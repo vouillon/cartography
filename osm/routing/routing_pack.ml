@@ -31,12 +31,19 @@ let hilbert_order xs ys =
   Array.stable_sort (fun i j -> compare keys.(i) keys.(j)) order;
   order
 
-(* A frame coordinate on the 0.1 grid ([Route_pack]: the cell pack stores the
-   coordinates as integers on this grid, and must give back the monolithic pack's
-   float32 values bit for bit). *)
-(* [+. 0.] turns -0 (from a coordinate within 0.05 below the origin) into 0: the
-   cell pack stores the integer, which gives back 0. *)
+(* A frame coordinate on the 0.1 m grid: [quantise_grid] returns the exact
+   signed 32-bit integer multiple of 0.1 m stored in OSMROUTE v5 and OSMRGEOM
+   (range +/-214,748 km, uniform 5 cm max error everywhere on Earth). *)
 let quantise v = (Float.round (v *. 10.) /. 10.) +. 0.
+
+let quantise_grid v =
+  let q = Float.round (v *. 10.) in
+  if (not (Float.is_finite q)) || q <. -2147483648. || q >. 2147483647. then
+    invalid_arg
+      (Printf.sprintf
+         "Routing_pack.quantise_grid: coordinate %g out of i32 0.1 m grid range"
+         v);
+  Int32.of_float q
 
 module PT = Engine_plan.Table
 
@@ -56,13 +63,13 @@ let int_list_view (col : Engine_core.Column.any) =
        (Engine_core.Column.cast (Engine_core.Type.List Engine_core.Type.Int) col))
 
 (* Count shape points per kept edge in parallel across chunks and compute the
-   exclusive prefix-sum offsets [shape_first] (unsigned 32-bit, up to 2^32 - 1
-   shape points in OSMROUTE v3). *)
+   exclusive prefix-sum offsets [shape_first] (unsigned 64-bit in OSMROUTE v5,
+   removing the 2^32 - 2 point limit). *)
 let count_shapes ~edges ~(edge_rows : Graph_file.int32s) =
   let ne = Array1.dim edge_rows in
-  let first = Array1.create int32 c_layout (ne + 1) in
+  let first = Array1.create int64 c_layout (ne + 1) in
   if ne = 0 then begin
-    Array1.unsafe_set first 0 0l;
+    Array1.unsafe_set first 0 0L;
     (first, [| 0 |], 0, 0, -1, -1)
   end
   else begin
@@ -100,31 +107,28 @@ let count_shapes ~edges ~(edge_rows : Graph_file.int32s) =
               Engine_core.Slice.Int_list.row_end lons_v i
               - Engine_core.Slice.Int_list.row_start lons_v i
             in
-            Array1.unsafe_set first e (Int32.of_int len)
+            Array1.unsafe_set first e (Int64.of_int len)
           done
         end);
     (* Sequential exclusive prefix sum to compute per-edge offsets and segment count. *)
     let points = ref 0 and segs = ref 0 in
     for e = 0 to ne - 1 do
-      let len = Int32.to_int (Array1.unsafe_get first e) land 0xFFFF_FFFF in
-      Array1.unsafe_set first e (Int32.of_int !points);
+      let len = Int64.to_int (Array1.unsafe_get first e) in
+      Array1.unsafe_set first e (Int64.of_int !points);
       points := !points + len;
       if len >= 2 then segs := !segs + (len - 1)
     done;
     let total_points = !points in
-    if total_points >= 0xFFFF_FFFF then
-      invalid_arg
-        "Routing_pack.shapes: exceeds 2^32 - 2 shape points for OSMROUTE v3";
-    Array1.unsafe_set first ne (Int32.of_int total_points);
+    Array1.unsafe_set first ne (Int64.of_int total_points);
     (first, chunk_e0, total_points, !segs, lons_col, lats_col)
   end
 
-(* Project and quantise kept edges in-memory into a single float32 [shape_xy]
-   array (used when shapes + radix-sort scratch comfortably fit in memory). *)
+(* Project and quantise kept edges in-memory into a single int32 [shape_xy]
+   array on the 0.1 m grid (used when shapes + radix-sort scratch fit in RAM). *)
 let project_shapes_in_memory ~frame ~edges ~(edge_rows : Graph_file.int32s)
-    ~(first : (int32, int32_elt, c_layout) Array1.t) ~chunk_e0 ~total_points
+    ~(first : (int64, int64_elt, c_layout) Array1.t) ~chunk_e0 ~total_points
     ~lons_col ~lats_col =
-  let xy = Array1.create float32 c_layout (2 * total_points) in
+  let xy = Array1.create int32 c_layout (2 * total_points) in
   if total_points = 0 then xy
   else begin
     let nc = Array.length chunk_e0 - 1 in
@@ -143,29 +147,27 @@ let project_shapes_in_memory ~frame ~edges ~(edge_rows : Graph_file.int32s)
             let x0 = Engine_core.Slice.Int_list.row_start lons_v i
             and x1 = Engine_core.Slice.Int_list.row_end lons_v i in
             let y0 = Engine_core.Slice.Int_list.row_start lats_v i in
-            let k0 =
-              Int32.to_int (Array1.unsafe_get first e) land 0xFFFF_FFFF
-            in
+            let k0 = Int64.to_int (Array1.unsafe_get first e) in
             for p = 0 to x1 - x0 - 1 do
               let lon = Engine_core.Slice.Int_list.elem lons_v (x0 + p) in
               let lat = Engine_core.Slice.Int_list.elem lats_v (y0 + p) in
               let kk = k0 + p in
               Array1.unsafe_set xy (2 * kk)
-                (quantise (Map_pack.x_of_lon frame lon));
+                (quantise_grid (Map_pack.x_of_lon frame lon));
               Array1.unsafe_set xy
                 ((2 * kk) + 1)
-                (quantise (Map_pack.y_of_lat frame lat))
+                (quantise_grid (Map_pack.y_of_lat frame lat))
             done
           done
         end);
     xy
   end
 
-(* Stream projected float32 [shape_xy] directly to [shape_xy_file] in parallel
-   chunk buffers, simultaneously computing the exact float32 segment midpoint
-   bounding box (bit-identical to reading back from an in-memory float32 array). *)
+(* Stream projected int32 [shape_xy] (0.1 m grid units) directly to
+   [shape_xy_file] in parallel chunk buffers, simultaneously computing the exact
+   segment midpoint bounding box (bit-identical to the in-memory path). *)
 let write_shapes_streaming ~frame ~edges ~(edge_rows : Graph_file.int32s)
-    ~(first : (int32, int32_elt, c_layout) Array1.t) ~chunk_e0 ~total_points
+    ~(first : (int64, int64_elt, c_layout) Array1.t) ~chunk_e0 ~total_points
     ~lons_col ~lats_col shape_xy_file =
   let nc = Array.length chunk_e0 - 1 in
   let file_bytes = 8 * total_points in
@@ -177,9 +179,7 @@ let write_shapes_streaming ~frame ~edges ~(edge_rows : Graph_file.int32s)
   let[@inline] edge_row i =
     Int32.to_int (Array1.unsafe_get edge_rows i) land 0xFFFF_FFFF
   in
-  let[@inline] first_u32 i =
-    Int32.to_int (Array1.unsafe_get first i) land 0xFFFF_FFFF
-  in
+  let[@inline] first_u64 i = Int64.to_int (Array1.unsafe_get first i) in
   let cx0 = Array.make nc infinity
   and cx1 = Array.make nc neg_infinity
   and cy0 = Array.make nc infinity
@@ -187,10 +187,10 @@ let write_shapes_streaming ~frame ~edges ~(edge_rows : Graph_file.int32s)
   Engine_pool.Pool.iter ~n:nc (fun c ->
       let e0 = chunk_e0.(c) and e1 = chunk_e0.(c + 1) in
       if e0 < e1 then begin
-        let p_base = first_u32 e0 and p_end = first_u32 e1 in
+        let p_base = first_u64 e0 and p_end = first_u64 e1 in
         let pts = p_end - p_base in
         if pts > 0 then begin
-          let buf = Array1.create float32 c_layout (2 * pts) in
+          let buf = Array1.create int32 c_layout (2 * pts) in
           Fun.protect
             ~finally:(fun () -> ignore (Engine_buffer.try_destroy buf))
             (fun () ->
@@ -209,27 +209,28 @@ let write_shapes_streaming ~frame ~edges ~(edge_rows : Graph_file.int32s)
                 let x0 = Engine_core.Slice.Int_list.row_start lons_v i
                 and x1 = Engine_core.Slice.Int_list.row_end lons_v i in
                 let y0 = Engine_core.Slice.Int_list.row_start lats_v i in
-                let k0 = first_u32 e - p_base in
+                let k0 = first_u64 e - p_base in
                 let len = x1 - x0 in
                 for p = 0 to len - 1 do
                   let lon = Engine_core.Slice.Int_list.elem lons_v (x0 + p) in
                   let lat = Engine_core.Slice.Int_list.elem lats_v (y0 + p) in
                   let kk = k0 + p in
                   Array1.unsafe_set buf (2 * kk)
-                    (quantise (Map_pack.x_of_lon frame lon));
+                    (quantise_grid (Map_pack.x_of_lon frame lon));
                   Array1.unsafe_set buf
                     ((2 * kk) + 1)
-                    (quantise (Map_pack.y_of_lat frame lat))
+                    (quantise_grid (Map_pack.y_of_lat frame lat))
                 done;
                 for p = 0 to len - 2 do
                   let kk = k0 + p in
                   let mx =
-                    (Array1.unsafe_get buf (2 * kk)
-                    +. Array1.unsafe_get buf (2 * (kk + 1)))
+                    (Int32.to_float (Array1.unsafe_get buf (2 * kk))
+                    +. Int32.to_float (Array1.unsafe_get buf (2 * (kk + 1))))
                     /. 2.
                   and my =
-                    (Array1.unsafe_get buf ((2 * kk) + 1)
-                    +. Array1.unsafe_get buf ((2 * (kk + 1)) + 1))
+                    (Int32.to_float (Array1.unsafe_get buf ((2 * kk) + 1))
+                    +. Int32.to_float
+                         (Array1.unsafe_get buf ((2 * (kk + 1)) + 1)))
                     /. 2.
                   in
                   lx0 := Float.min !lx0 mx;
@@ -251,7 +252,7 @@ let write_shapes_streaming ~frame ~edges ~(edge_rows : Graph_file.int32s)
                 ~finally:(fun () -> Out_channel.close oc)
                 (fun () ->
                   Out_channel.seek oc (Int64.of_int (8 * p_base));
-                  Flat_out.float32s buf oc))
+                  Flat_out.int32s buf oc))
         end
       end);
   let x0 = ref infinity
@@ -277,25 +278,24 @@ let read_exact ic buf pos len =
   go pos len
 
 (* Out-of-core top-bit Hilbert partitioned sort of snapping segments.
-   Reads [shape_xy_file] in bounded stripes, partitions packed (u32 key, u32 seg)
-   pairs into [1 lsl pbits] strictly ordered Hilbert buckets on disk (preserving
-   exact increasing segment order within each bucket for identical tie-breaking),
-   then radix-sorts each partition into [snap_seg_file]. Peak RAM stays bounded
-   well below [mem_limit] even at Planet scale (~2.2B shape points). *)
+   Reads [shape_xy_file] (i32 0.1 m grid pairs) in bounded stripes, partitions
+   12-byte (u32 key, u64 seg) records into [1 lsl pbits] strictly ordered
+   Hilbert buckets on disk (preserving exact increasing segment order within
+   each bucket for identical tie-breaking), then radix-sorts each partition
+   into [snap_seg_file] as u64. Peak RAM stays bounded well below [mem_limit]
+   even past 2^32 shape points. *)
 let write_snap_segments_streaming
-    ~(first : (int32, int32_elt, c_layout) Array1.t) ~n_segments
+    ~(first : (int64, int64_elt, c_layout) Array1.t) ~n_segments
     ~bbox:(x0, x1, y0, y1) ~mem_limit ~tmp shape_xy_file snap_seg_file =
   let ne = Array1.dim first - 1 in
-  let[@inline] first_u32 i =
-    Int32.to_int (Array1.unsafe_get first i) land 0xFFFF_FFFF
-  in
+  let[@inline] first_u64 i = Int64.to_int (Array1.unsafe_get first i) in
   let target_part_mem = max (4 lsl 20) (mem_limit / 2) in
   let pbits =
     let rec pick b =
       if b >= 8 then 8
       else
         let p = 1 lsl b in
-        if (n_segments + p - 1) / p * 24 <= target_part_mem then b
+        if (n_segments + p - 1) / p * 32 <= target_part_mem then b
         else pick (b + 1)
     in
     pick 4
@@ -311,11 +311,12 @@ let write_snap_segments_streaming
   in
   Fun.protect ~finally:cleanup_parts (fun () ->
       (* Phase A: stream shape_xy_file in bounded edge stripes, compute Hilbert
-         keys in parallel, and scatter (u32 key, u32 seg) to top-bit partitions. *)
+         keys in parallel, and scatter (u32 key, u64 seg) to top-bit partitions. *)
       let part_ocs =
         Array.init n_parts (fun p -> Out_channel.open_bin (part_path p))
       in
-      let buf_cap = 32_768 in
+      let buf_cap = 32_760 in
+      (* multiple of 12 *)
       let part_bufs = Array.init n_parts (fun _ -> Bytes.create buf_cap) in
       let part_pos = Array.make n_parts 0 in
       let flush_part p =
@@ -344,27 +345,27 @@ let write_snap_segments_streaming
           In_channel.with_open_bin shape_xy_file (fun ic ->
               let e0 = ref 0 in
               while !e0 < ne do
-                let p_base = first_u32 !e0 in
+                let p_base = first_u64 !e0 in
                 let e1 = ref (!e0 + 1) in
-                while !e1 < ne && first_u32 !e1 - p_base < stripe_target_pts do
+                while !e1 < ne && first_u64 !e1 - p_base < stripe_target_pts do
                   incr e1
                 done;
                 let e0_v = !e0 and e1_v = !e1 in
-                let p_end = first_u32 e1_v in
+                let p_end = first_u64 e1_v in
                 let pts = p_end - p_base in
                 let stripe_segs = ref 0 in
                 for e = e0_v to e1_v - 1 do
-                  let len = first_u32 (e + 1) - first_u32 e in
+                  let len = first_u64 (e + 1) - first_u64 e in
                   if len >= 2 then stripe_segs := !stripe_segs + (len - 1)
                 done;
                 let stripe_segs = !stripe_segs in
                 if stripe_segs > 0 then begin
-                  let xy = Array1.create float32 c_layout (2 * pts) in
+                  let xy = Array1.create int32 c_layout (2 * pts) in
                   let s_keys =
                     Engine_buffer.create Engine_buffer.int32 stripe_segs
                   in
                   let s_segs =
-                    Engine_buffer.create Engine_buffer.int32 stripe_segs
+                    Engine_buffer.create Engine_buffer.int64 stripe_segs
                   in
                   Fun.protect
                     ~finally:(fun () ->
@@ -372,18 +373,17 @@ let write_snap_segments_streaming
                       ignore (Engine_buffer.try_destroy s_keys);
                       ignore (Engine_buffer.try_destroy s_segs))
                     (fun () ->
-                      (* Read 2*pts float32 values sequentially from shape_xy_file. *)
-                      let total_floats = 2 * pts in
+                      (* Read 2*pts int32 values sequentially from shape_xy_file. *)
+                      let total_ints = 2 * pts in
                       let f_off = ref 0 in
-                      while !f_off < total_floats do
+                      while !f_off < total_ints do
                         let nf =
-                          min (Bytes.length io_buf / 4) (total_floats - !f_off)
+                          min (Bytes.length io_buf / 4) (total_ints - !f_off)
                         in
                         read_exact ic io_buf 0 (nf * 4);
                         for j = 0 to nf - 1 do
                           Array1.unsafe_set xy (!f_off + j)
-                            (Int32.float_of_bits
-                               (Bytes.get_int32_le io_buf (j * 4)))
+                            (Bytes.get_int32_le io_buf (j * 4))
                         done;
                         f_off := !f_off + nf
                       done;
@@ -400,7 +400,7 @@ let write_snap_segments_streaming
                         let te0 = e0_v + (t * ne_s / nt)
                         and te1 = e0_v + ((t + 1) * ne_s / nt) in
                         for e = te0 to te1 - 1 do
-                          let len = first_u32 (e + 1) - first_u32 e in
+                          let len = first_u64 (e + 1) - first_u64 e in
                           if len >= 2 then acc := !acc + (len - 1)
                         done
                       done;
@@ -409,17 +409,21 @@ let write_snap_segments_streaming
                           and te1 = e0_v + ((t + 1) * ne_s / nt) in
                           let out_i = ref tile_off.(t) in
                           for e = te0 to te1 - 1 do
-                            let k0 = first_u32 e
-                            and k1 = first_u32 (e + 1) - 2 in
+                            let k0 = first_u64 e
+                            and k1 = first_u64 (e + 1) - 2 in
                             for k = k0 to k1 do
                               let lk = k - p_base in
                               let mx =
-                                (Array1.unsafe_get xy (2 * lk)
-                                +. Array1.unsafe_get xy (2 * (lk + 1)))
+                                (Int32.to_float (Array1.unsafe_get xy (2 * lk))
+                                +. Int32.to_float
+                                     (Array1.unsafe_get xy (2 * (lk + 1))))
                                 /. 2.
                               and my =
-                                (Array1.unsafe_get xy ((2 * lk) + 1)
-                                +. Array1.unsafe_get xy ((2 * (lk + 1)) + 1))
+                                (Int32.to_float
+                                   (Array1.unsafe_get xy ((2 * lk) + 1))
+                                +. Int32.to_float
+                                     (Array1.unsafe_get xy ((2 * (lk + 1)) + 1))
+                                )
                                 /. 2.
                               in
                               let key =
@@ -427,20 +431,20 @@ let write_snap_segments_streaming
                                   (q my y0 y1)
                               in
                               Array1.unsafe_set s_keys !out_i (Int32.of_int key);
-                              Array1.unsafe_set s_segs !out_i (Int32.of_int k);
+                              Array1.unsafe_set s_segs !out_i (Int64.of_int k);
                               incr out_i
                             done
                           done);
                       (* Scatter in exact segment order so equal-key ties match in-memory sort. *)
                       for i = 0 to stripe_segs - 1 do
                         let k32 = Array1.unsafe_get s_keys i in
-                        let s32 = Array1.unsafe_get s_segs i in
+                        let s64 = Array1.unsafe_get s_segs i in
                         let b = (Int32.to_int k32 land 0xFFFF_FFFF) lsr shift in
                         let pos = part_pos.(b) in
                         let pb = part_bufs.(b) in
                         Bytes.set_int32_le pb pos k32;
-                        Bytes.set_int32_le pb (pos + 4) s32;
-                        let next_pos = pos + 8 in
+                        Bytes.set_int64_le pb (pos + 4) s64;
+                        let next_pos = pos + 12 in
                         part_pos.(b) <- next_pos;
                         part_counts.(b) <- part_counts.(b) + 1;
                         if next_pos = buf_cap then flush_part b
@@ -451,31 +455,36 @@ let write_snap_segments_streaming
                     (Int64.add (In_channel.pos ic) (Int64.of_int (8 * pts)));
                 e0 := e1_v
               done));
-      (* Phase B: sort each Hilbert partition independently and append to snap_seg_file.
-         Recursively sub-partitions any skewed bucket whose radix-sort working set
-         (24 B/seg) exceeds [target_part_mem] (e.g. Western Europe on Planet). *)
-      let io_buf = Bytes.create 1_048_576 in
+      (* Phase B: sort each Hilbert partition independently and append u64 segs
+         to snap_seg_file. Recursively sub-partitions any skewed bucket whose
+         radix-sort working set (32 B/seg) exceeds [target_part_mem]. *)
+      let io_buf = Bytes.create 1_048_560 in
+      (* multiple of 12 and 8 *)
       let rec sort_partition ~path ~m ~bits_left ~tag oc =
         if m <= 0 then try Sys.remove path with Sys_error _ -> ()
-        else if m * 24 <= target_part_mem || bits_left <= 0 then begin
+        else if m * 32 <= target_part_mem || bits_left <= 0 then begin
           let keys = Engine_buffer.create Engine_buffer.int64 m in
-          let segs = Engine_buffer.create Engine_buffer.int32 m in
+          let segs = Engine_buffer.create Engine_buffer.int64 m in
+          let order = Engine_buffer.create Engine_buffer.int32 m in
           Fun.protect
             ~finally:(fun () ->
               ignore (Engine_buffer.try_destroy keys);
-              ignore (Engine_buffer.try_destroy segs))
+              ignore (Engine_buffer.try_destroy segs);
+              ignore (Engine_buffer.try_destroy order))
             (fun () ->
               In_channel.with_open_bin path (fun ic ->
                   let idx = ref 0 in
                   while !idx < m do
-                    let batch = min (Bytes.length io_buf / 8) (m - !idx) in
-                    read_exact ic io_buf 0 (batch * 8);
+                    let batch = min (Bytes.length io_buf / 12) (m - !idx) in
+                    read_exact ic io_buf 0 (batch * 12);
                     for j = 0 to batch - 1 do
-                      let k32 = Bytes.get_int32_le io_buf (j * 8) in
-                      let s32 = Bytes.get_int32_le io_buf ((j * 8) + 4) in
-                      Array1.unsafe_set keys (!idx + j)
+                      let k32 = Bytes.get_int32_le io_buf (j * 12) in
+                      let s64 = Bytes.get_int64_le io_buf ((j * 12) + 4) in
+                      let p = !idx + j in
+                      Array1.unsafe_set keys p
                         (Int64.logand (Int64.of_int32 k32) 0xFFFF_FFFFL);
-                      Array1.unsafe_set segs (!idx + j) s32
+                      Array1.unsafe_set segs p s64;
+                      Array1.unsafe_set order p (Int32.of_int p)
                     done;
                     idx := !idx + batch
                   done);
@@ -488,10 +497,23 @@ let write_snap_segments_streaming
                     ignore (Engine_buffer.try_destroy tmp_keys);
                     ignore (Engine_buffer.try_destroy tmp_idx))
                   (fun () ->
-                    Engine_kernels.Active.radix_sort keys segs tmp_keys tmp_idx
+                    Engine_kernels.Active.radix_sort keys order tmp_keys tmp_idx
                       ~len:m ~bits:32)
               end;
-              Flat_out.int32s segs oc)
+              let per = Bytes.length io_buf / 8 in
+              let i = ref 0 in
+              while !i < m do
+                let k = min per (m - !i) in
+                for j = 0 to k - 1 do
+                  let src =
+                    Int32.to_int (Array1.unsafe_get order (!i + j))
+                    land 0xFFFF_FFFF
+                  in
+                  Bytes.set_int64_le io_buf (j * 8) (Array1.unsafe_get segs src)
+                done;
+                Out_channel.output oc io_buf 0 (k * 8);
+                i := !i + k
+              done)
         end
         else begin
           let sub_bits = min 4 bits_left in
@@ -509,7 +531,7 @@ let write_snap_segments_streaming
               let sub_ocs =
                 Array.init n_sub (fun s -> Out_channel.open_bin (sub_path s))
               in
-              let sub_cap = 32_768 in
+              let sub_cap = 32_760 in
               let sub_bufs = Array.init n_sub (fun _ -> Bytes.create sub_cap) in
               let sub_pos = Array.make n_sub 0 in
               let flush_sub s =
@@ -529,11 +551,11 @@ let write_snap_segments_streaming
                   In_channel.with_open_bin path (fun ic ->
                       let rem = ref m in
                       while !rem > 0 do
-                        let batch = min (Bytes.length io_buf / 8) !rem in
-                        read_exact ic io_buf 0 (batch * 8);
+                        let batch = min (Bytes.length io_buf / 12) !rem in
+                        read_exact ic io_buf 0 (batch * 12);
                         for j = 0 to batch - 1 do
-                          let k32 = Bytes.get_int32_le io_buf (j * 8) in
-                          let s32 = Bytes.get_int32_le io_buf ((j * 8) + 4) in
+                          let k32 = Bytes.get_int32_le io_buf (j * 12) in
+                          let s64 = Bytes.get_int64_le io_buf ((j * 12) + 4) in
                           let b =
                             ((Int32.to_int k32 land 0xFFFF_FFFF) lsr sub_shift)
                             land sub_mask
@@ -541,8 +563,8 @@ let write_snap_segments_streaming
                           let pos = sub_pos.(b) in
                           let sb = sub_bufs.(b) in
                           Bytes.set_int32_le sb pos k32;
-                          Bytes.set_int32_le sb (pos + 4) s32;
-                          let next_pos = pos + 8 in
+                          Bytes.set_int64_le sb (pos + 4) s64;
+                          let next_pos = pos + 12 in
                           sub_pos.(b) <- next_pos;
                           sub_counts.(b) <- sub_counts.(b) + 1;
                           if next_pos = sub_cap then flush_sub b
@@ -565,20 +587,20 @@ let write_snap_segments_streaming
           done))
 
 (* The segments (point [k] to [k + 1] within an edge), in Hilbert order of their
-   midpoints computed on the float32 values: stably radix-sorted off-heap on the 32-bit
-   order-16 Hilbert key with unsigned 32-bit segment indices, supporting up to 2^32 - 1
-   shape points without OCaml heap pressure or 2^30 bit-packing limits. *)
-let snap_segments (first : (int32, int32_elt, c_layout) Array1.t)
-    (xy : (float, float32_elt, c_layout) Array1.t) =
+   midpoints computed on the i32 0.1 m grid coordinates: stably radix-sorted
+   off-heap on the 32-bit order-16 Hilbert key with unsigned 64-bit segment
+   indices. *)
+let snap_segments (first : (int64, int64_elt, c_layout) Array1.t)
+    (xy : (int32, int32_elt, c_layout) Array1.t) =
   let ne = Array1.dim first - 1 in
-  if ne <= 0 then Engine_buffer.create Engine_buffer.int32 0
+  if ne <= 0 then Engine_buffer.create Engine_buffer.int64 0
   else begin
-    let[@inline] get (a : (int32, int32_elt, c_layout) Array1.t) i =
-      Int32.to_int (Array1.unsafe_get a i) land 0xFFFF_FFFF
+    let[@inline] get (a : (int64, int64_elt, c_layout) Array1.t) i =
+      Int64.to_int (Array1.unsafe_get a i)
     in
     let[@inline] mid c k =
-      (Array1.unsafe_get xy ((2 * k) + c)
-      +. Array1.unsafe_get xy ((2 * (k + 1)) + c))
+      (Int32.to_float (Array1.unsafe_get xy ((2 * k) + c))
+      +. Int32.to_float (Array1.unsafe_get xy ((2 * (k + 1)) + c)))
       /. 2.
     in
     let nd = Engine_pool.Pool.domains () in
@@ -633,9 +655,13 @@ let snap_segments (first : (int32, int32_elt, c_layout) Array1.t)
       if hi >. lo then int_of_float ((v -. lo) /. (hi -. lo) *. side) else 0
     in
     let keys = Engine_buffer.create Engine_buffer.int64 n in
-    let segs = Engine_buffer.create Engine_buffer.int32 n in
+    let segs = Engine_buffer.create Engine_buffer.int64 n in
+    let order = Engine_buffer.create Engine_buffer.int32 n in
     Fun.protect
-      ~finally:(fun () -> ignore (Engine_buffer.try_destroy keys))
+      ~finally:(fun () ->
+        ignore (Engine_buffer.try_destroy keys);
+        ignore (Engine_buffer.try_destroy segs);
+        ignore (Engine_buffer.try_destroy order))
       (fun () ->
         Engine_pool.Pool.iter ~n:nt (fun t ->
             let e0 = t * ne / nt and e1 = (t + 1) * ne / nt in
@@ -649,7 +675,8 @@ let snap_segments (first : (int32, int32_elt, c_layout) Array1.t)
                     (q (mid 1 k) y0 y1)
                 in
                 Array1.unsafe_set keys !i (Int64.of_int key);
-                Array1.unsafe_set segs !i (Int32.of_int k);
+                Array1.unsafe_set segs !i (Int64.of_int k);
+                Array1.unsafe_set order !i (Int32.of_int !i);
                 incr i
               done
             done);
@@ -661,10 +688,15 @@ let snap_segments (first : (int32, int32_elt, c_layout) Array1.t)
               ignore (Engine_buffer.try_destroy tmp_keys);
               ignore (Engine_buffer.try_destroy tmp_idx))
             (fun () ->
-              Engine_kernels.Active.radix_sort keys segs tmp_keys tmp_idx ~len:n
-                ~bits:32)
-        end);
-    segs
+              Engine_kernels.Active.radix_sort keys order tmp_keys tmp_idx
+                ~len:n ~bits:32)
+        end;
+        let out = Engine_buffer.create Engine_buffer.int64 n in
+        for i = 0 to n - 1 do
+          let src = Int32.to_int (Array1.unsafe_get order i) land 0xFFFF_FFFF in
+          Array1.unsafe_set out i (Array1.unsafe_get segs src)
+        done;
+        out)
   end
 
 (* Conservative peak RSS estimate for building one CCH topology group.
@@ -940,7 +972,7 @@ let write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp out =
         | Some b -> max (1 lsl 20) (b / 2)
         | None -> 4 lsl 30
       in
-      let est_in_mem = (points * 8) + (n_segments * 24) in
+      let est_in_mem = (points * 8) + (n_segments * 32) in
       let use_streaming = n_segments > 0 && est_in_mem > mem_limit in
       Fun.protect
         ~finally:(fun () ->
@@ -990,8 +1022,8 @@ let write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp out =
                  else [])
               @ [
                   section "arc_edge" 4 n_arcs (Flat_out.file arc_edge_file);
-                  section "shape_first" 4 (Array1.dim shape_first)
-                    (Flat_out.int32s shape_first);
+                  section "shape_first" 8 (Array1.dim shape_first)
+                    (Flat_out.int64s shape_first);
                   shape_xy_sec;
                   snap_seg_sec;
                 ]
@@ -1025,14 +1057,14 @@ let write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp out =
               ~shape_xy_sec:
                 {
                   Flat_out.name = "shape_xy";
-                  dtype = 6;
+                  dtype = 5;
                   count = 2 * points;
                   write = Flat_out.file shape_xy_file;
                 }
               ~snap_seg_sec:
                 {
                   Flat_out.name = "snap_seg";
-                  dtype = 4;
+                  dtype = 8;
                   count = n_segments;
                   write = Flat_out.file snap_seg_file;
                 }
@@ -1056,16 +1088,16 @@ let write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp out =
                       ~shape_xy_sec:
                         {
                           Flat_out.name = "shape_xy";
-                          dtype = 6;
+                          dtype = 5;
                           count = Array1.dim shape_xy;
-                          write = Flat_out.float32s shape_xy;
+                          write = Flat_out.int32s shape_xy;
                         }
                       ~snap_seg_sec:
                         {
                           Flat_out.name = "snap_seg";
-                          dtype = 4;
+                          dtype = 8;
                           count = Array1.dim snap_seg;
-                          write = Flat_out.int32s snap_seg;
+                          write = Flat_out.int64s snap_seg;
                         }))
           end))
 

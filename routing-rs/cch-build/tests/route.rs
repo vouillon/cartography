@@ -112,12 +112,14 @@ fn query_point(rng: &mut Rng, pack: &Pack, extent: [f64; 4]) -> (f64, f64) {
             extent[1] + y * (extent[3] - extent[1]),
         )
     } else {
-        let s = pack.snap_seg[rng.below_u32(pack.snap_seg.len() as u32) as usize];
+        let s = pack
+            .snap_seg
+            .get(rng.below_u32(pack.snap_seg.len() as u32) as usize);
         on_segment(rng, pack, s)
     }
 }
 
-fn on_segment(rng: &mut Rng, pack: &Pack, s: u32) -> (f64, f64) {
+fn on_segment(rng: &mut Rng, pack: &Pack, s: u64) -> (f64, f64) {
     let t = rng.below_u32(1001) as f64 / 1000.0;
     let (ax, ay) = pack.point(s);
     let (bx, by) = pack.point(s + 1);
@@ -152,7 +154,7 @@ fn check_snap(
             assert_eq!(rec[SNAP_FOUND], 1.0);
             assert_eq!(
                 rec[SNAP_SEG],
-                (s.seg - pack.shape_first[s.edge as usize]) as f64,
+                (s.seg - pack.shape_first.get(s.edge as usize)) as f64,
                 "snap ({x}, {y}) metric {k}: segment in its edge"
             );
             assert_eq!(rec[SNAP_EDGE], s.edge as f64);
@@ -211,12 +213,11 @@ fn check_pack(
     let mut ro = RouteOracle::new(&pack);
     let mut rng = Rng::new(seed);
     let mut t = Tally::default();
-    let shape_points: HashSet<(u32, u32)> = pack
-        .shape_xy
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|p| (p[0].to_bits(), p[1].to_bits()))
+    let shape_points: HashSet<(u32, u32)> = (0..pack.point_count() as u64)
+        .map(|i| {
+            let (x, y) = pack.point(i);
+            ((x as f32).to_bits(), (y as f32).to_bits())
+        })
         .collect();
     let (out_ptr, poly_ptr) = (rt.out().as_ptr(), rt.polyline_ptr());
     let metrics = pack.metric_count() as u32;
@@ -257,7 +258,7 @@ fn check_pack(
         let p1 = if rng.below_u32(4) == 0 {
             let r = pack.points(s.0);
             t.same_edge += 1;
-            let seg = r.start + rng.below_u32(r.end - r.start - 1);
+            let seg = r.start + rng.below_u32((r.end - r.start - 1) as u32) as u64;
             on_segment(&mut rng, &pack, seg)
         } else {
             query_point(&mut rng, &pack, extent)
@@ -431,8 +432,8 @@ fn real(name: &str, queries: usize) {
         f64::NEG_INFINITY,
         f64::NEG_INFINITY,
     ];
-    for p in pack.shape_xy.as_chunks::<2>().0 {
-        let (x, y) = (p[0] as f64, p[1] as f64);
+    for i in 0..pack.point_count() as u64 {
+        let (x, y) = pack.point(i);
         extent = [
             extent[0].min(x),
             extent[1].min(y),
@@ -628,12 +629,11 @@ fn errors_are_codes() {
         b[off..off + 4].copy_from_slice(&value.to_le_bytes());
         b
     };
-    let points = (pack.shape_xy.len() / 2) as u32;
+    let points = pack.point_count() as u32;
     for (sec, v) in [
         ("arc_edge", 2 * pack.edge_count() as u32),
         ("snap_seg", points - 1),
         ("shape_first", 5),
-        ("shape_xy", f32::NAN.to_bits()),
     ] {
         assert_eq!(
             Runtime::open(&corrupt(sec, v)).err(),
@@ -942,4 +942,124 @@ fn cell_pack_snap_and_route_allocate_only_to_grow() {
             }
         }
     }
+}
+
+/// Format v5 (`u64` `shape_first`/`snap_seg`, `i32` 0.1 m `shape_xy`),
+/// backwards-compatible zero-copy reading of legacy v3/v4 (`u32`/`f32`/`u32`),
+/// and exact 0.1 m grid coordinate transfer at 18,000 km from origin (far beyond
+/// `f32`'s 2.0 m ULP).
+#[test]
+fn osmroute_v5_and_legacy_compat() {
+    use cch_build::cch::cells::grid_f32;
+    use cch_build::cch::flat::{Container, Writer};
+    use cch_build::cch::pack::{MAGIC, ShapeCoords, ShapeIndex, VERSION, VERSION_3, VERSION_4};
+
+    let mut rng = Rng::new(42);
+    let s = synth::pack(&mut rng, 40, 1000.0, false);
+    let pack = Pack::from_bytes(&s.bytes).expect("v5 pack");
+    assert!(pack.zero_copy());
+    assert!(matches!(pack.shape_first, ShapeIndex::U64(_)));
+    assert!(matches!(pack.shape_xy, ShapeCoords::I32(_)));
+    assert!(matches!(pack.snap_seg, ShapeIndex::U64(_)));
+
+    // Repack as legacy v3 and v4 (`u32`/`f32`/`u32`) and verify zero-copy read
+    // + identical points/snaps + NaN rejection on v4.
+    let c = Container::parse(&s.bytes, MAGIC, VERSION).unwrap();
+    let make_legacy = |ver: u32, inject_nan: bool| {
+        let mut w = Writer::new(MAGIC, ver);
+        for sec in c.sections() {
+            match sec.name {
+                "shape_first" => {
+                    let v: Vec<u32> = c
+                        .u64s("shape_first", None)
+                        .unwrap()
+                        .iter()
+                        .map(|&x| x as u32)
+                        .collect();
+                    w.u32s("shape_first", &v);
+                }
+                "shape_xy" => {
+                    let mut v: Vec<f32> = c
+                        .i32s("shape_xy", None)
+                        .unwrap()
+                        .iter()
+                        .map(|&x| grid_f32(x as i64))
+                        .collect();
+                    if inject_nan {
+                        v[0] = f32::NAN;
+                    }
+                    w.f32s("shape_xy", &v);
+                }
+                "snap_seg" => {
+                    let v: Vec<u32> = c
+                        .u64s("snap_seg", None)
+                        .unwrap()
+                        .iter()
+                        .map(|&x| x as u32)
+                        .collect();
+                    w.u32s("snap_seg", &v);
+                }
+                "time_metric" | "restrictions" if ver == VERSION_3 => {}
+                name if ver == VERSION_3
+                    && (name.starts_with("copy_of:") || name.starts_with("copy_arcs:")) => {}
+                _ => {
+                    w.raw(sec.name, sec.dtype, sec.count, sec.bytes);
+                }
+            }
+        }
+        w.finish()
+    };
+
+    for ver in [VERSION_3, VERSION_4] {
+        let raw = make_legacy(ver, false);
+        let aligned = leak_aligned(&raw);
+        let leg = Pack::from_bytes(aligned).unwrap_or_else(|e| panic!("v{ver}: {e}"));
+        assert!(leg.zero_copy(), "v{ver} should be zero-copy");
+        assert!(matches!(leg.shape_first, ShapeIndex::U32(_)));
+        assert!(matches!(leg.shape_xy, ShapeCoords::F32(_)));
+        assert_eq!(leg.point_count(), pack.point_count());
+        assert_eq!(leg.snap_seg.len(), pack.snap_seg.len());
+        for i in 0..pack.point_count() as u64 {
+            assert_eq!(leg.point(i), pack.point(i), "v{ver} point {i}");
+        }
+        let leg_cells = Pack::from_bytes_for_cells(aligned).expect("from_bytes_for_cells");
+        assert_eq!(leg_cells.point_count(), pack.point_count());
+    }
+    assert_eq!(
+        Runtime::open(&make_legacy(VERSION_4, true)).err(),
+        Some(ERR_FORMAT),
+        "legacy v4 NaN shape_xy must be refused"
+    );
+
+    // Far-origin 0.1 m exactness in v5: shift all shape_xy coordinates by +18,000 km
+    // (180_000_000 grid units, where f32 ULP is 2.0 m) and verify point_grid is exact!
+    let shift: i32 = 180_000_000;
+    let mut w = Writer::new(MAGIC, VERSION);
+    for sec in c.sections() {
+        if sec.name == "shape_xy" {
+            let shifted: Vec<i32> = c
+                .i32s("shape_xy", None)
+                .unwrap()
+                .iter()
+                .map(|&v| v + shift)
+                .collect();
+            w.i32s("shape_xy", &shifted);
+        } else {
+            w.raw(sec.name, sec.dtype, sec.count, sec.bytes);
+        }
+    }
+    let far_bytes = w.finish();
+    let far = Pack::from_bytes(&far_bytes).expect("far-origin v5 pack");
+    for i in 0..pack.point_count() as u64 {
+        let (x0, y0) = pack.point_grid(i).unwrap();
+        let (x1, y1) = far.point_grid(i).unwrap();
+        assert_eq!(
+            (x1, y1),
+            (x0 + shift, y0 + shift),
+            "far-origin grid point {i}"
+        );
+    }
+    // Cell cutting (`cch cells`) succeeds on the 18,000 km v5 pack without `grid_of` failure!
+    let cp = cch_build::cells::split(&far, 20);
+    assert!(!cp.manifest.is_empty());
 }

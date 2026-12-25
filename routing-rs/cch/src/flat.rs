@@ -14,7 +14,7 @@
 //!     24     8  reserved         zero
 //!     32  48*k  section table, one entry per section:
 //!               +0  name     [u8; 24]  ASCII, NUL-padded, unique in the file
-//!               +24 dtype    u32       1 = u8, 4 = u32, 5 = i32, 6 = f32, 7 = f64
+//!               +24 dtype    u32       1 = u8, 4 = u32, 5 = i32, 6 = f32, 7 = f64, 8 = u64
 //!               +28 reserved u32       zero
 //!               +32 offset   u64       byte offset of the payload, multiple of 64
 //!               +40 count    u64       number of elements (not bytes)
@@ -52,6 +52,8 @@ pub enum DType {
     F32,
     /// `f64`, little-endian
     F64,
+    /// `u64`, little-endian
+    U64,
 }
 
 impl DType {
@@ -63,6 +65,7 @@ impl DType {
             DType::I32 => 5,
             DType::F32 => 6,
             DType::F64 => 7,
+            DType::U64 => 8,
         }
     }
     fn from_code(c: u32) -> Option<DType> {
@@ -72,6 +75,7 @@ impl DType {
             5 => Some(DType::I32),
             6 => Some(DType::F32),
             7 => Some(DType::F64),
+            8 => Some(DType::U64),
             _ => None,
         }
     }
@@ -80,7 +84,7 @@ impl DType {
         match self {
             DType::U8 => 1,
             DType::U32 | DType::I32 | DType::F32 => 4,
-            DType::F64 => 8,
+            DType::F64 | DType::U64 => 8,
         }
     }
 }
@@ -237,6 +241,11 @@ impl<'a> Container<'a> {
     pub fn f64s(&self, name: &'static str, len: Option<usize>) -> Result<Cow<'a, [f64]>, Error> {
         self.typed(name, DType::F64, len).map(f64_view)
     }
+
+    /// Required `u64` section, optionally of an exact length.
+    pub fn u64s(&self, name: &'static str, len: Option<usize>) -> Result<Cow<'a, [u64]>, Error> {
+        self.typed(name, DType::U64, len).map(u64_view)
+    }
 }
 
 /// Views little-endian bytes as `u32`s: borrowed when the bytes are 4-aligned
@@ -328,6 +337,27 @@ pub fn f64_view(bytes: &[u8]) -> Cow<'_, [f64]> {
     )
 }
 
+/// Same as [`u32_view`] for `u64` (borrowed when 8-aligned).
+pub fn u64_view(bytes: &[u8]) -> Cow<'_, [u64]> {
+    debug_assert!(bytes.len().is_multiple_of(8));
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: as in `u32_view`; every bit pattern is a valid `u64`.
+        let (pre, mid, post) = unsafe { bytes.align_to::<u64>() };
+        if pre.is_empty() && post.is_empty() {
+            return Cow::Borrowed(mid);
+        }
+    }
+    Cow::Owned(
+        bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect(),
+    )
+}
+
 /// Builds a container in memory.
 pub struct Writer {
     magic: [u8; 8],
@@ -396,6 +426,17 @@ impl Writer {
         self.add(
             name,
             DType::F64,
+            data.len(),
+            data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        );
+        self
+    }
+
+    /// Adds a `u64` section.
+    pub fn u64s(&mut self, name: &str, data: &[u64]) -> &mut Self {
+        self.add(
+            name,
+            DType::U64,
             data.len(),
             data.iter().flat_map(|x| x.to_le_bytes()).collect(),
         );

@@ -238,7 +238,7 @@ fn the_same_with_any_number_of_threads() {
         let mut rng = Rng::new(3000 + seed);
         let free = synth::pack_restricted(&mut rng, 120, 1000.0, false, &synth::GROUPS, 0);
         let c = |b| {
-            Container::parse(b, MAGIC, 4)
+            Container::parse(b, MAGIC, cch_build::cch::pack::VERSION)
                 .unwrap()
                 .get("cch:1")
                 .unwrap()
@@ -522,14 +522,57 @@ fn damaged_copies_are_refused() {
     }
 }
 
-/// Format 3, that of the packs without turn restrictions, is still read.
+/// Formats 3 and 4 (`u32`/`f32`/`u32` shapes/segments) route identically to v5.
 #[test]
 fn format_3_routes_as_before() {
+    use cch_build::cch::cells::grid_f32;
+    use cch_build::cch::flat::Writer;
+    use cch_build::cch::pack::{VERSION, VERSION_3, VERSION_4};
+
     let s = synth::pack(&mut Rng::new(5), 60, 1000.0, false);
-    assert_eq!(s.bytes[8..12], 4u32.to_le_bytes());
-    let mut old = s.bytes.clone();
-    old[8..12].copy_from_slice(&3u32.to_le_bytes());
-    let mut routers = [&s.bytes, &old].map(|b| Router::new(Pack::from_bytes(b).unwrap()));
+    assert_eq!(s.bytes[8..12], VERSION.to_le_bytes());
+    let c = Container::parse(&s.bytes, MAGIC, VERSION).unwrap();
+    let repack = |ver: u32| {
+        let mut w = Writer::new(MAGIC, ver);
+        for sec in c.sections() {
+            match sec.name {
+                "shape_first" => {
+                    let v: Vec<u32> = c
+                        .u64s("shape_first", None)
+                        .unwrap()
+                        .iter()
+                        .map(|&x| x as u32)
+                        .collect();
+                    w.u32s("shape_first", &v);
+                }
+                "shape_xy" => {
+                    let v: Vec<f32> = c
+                        .i32s("shape_xy", None)
+                        .unwrap()
+                        .iter()
+                        .map(|&x| grid_f32(x as i64))
+                        .collect();
+                    w.f32s("shape_xy", &v);
+                }
+                "snap_seg" => {
+                    let v: Vec<u32> = c
+                        .u64s("snap_seg", None)
+                        .unwrap()
+                        .iter()
+                        .map(|&x| x as u32)
+                        .collect();
+                    w.u32s("snap_seg", &v);
+                }
+                _ => {
+                    w.raw(sec.name, sec.dtype, sec.count, sec.bytes);
+                }
+            }
+        }
+        w.finish()
+    };
+    let old3 = repack(VERSION_3);
+    let old4 = repack(VERSION_4);
+    let mut routers = [&s.bytes, &old4, &old3].map(|b| Router::new(Pack::from_bytes(b).unwrap()));
     let open = routers[0].pack.edge_count() as u32;
     let mut rng = Rng::new(6);
     for r in &mut routers {
@@ -537,8 +580,10 @@ fn format_3_routes_as_before() {
     }
     for _ in 0..200 {
         let (a, b) = (rng.below_u32(open), rng.below_u32(open));
-        let [x, y] = &mut routers;
-        assert_eq!(route(x, (a, 0.3), (b, 0.6)), route(y, (a, 0.3), (b, 0.6)));
+        let [v5, v4, v3] = &mut routers;
+        let r5 = route(v5, (a, 0.3), (b, 0.6));
+        assert_eq!(r5, route(v4, (a, 0.3), (b, 0.6)));
+        assert_eq!(r5, route(v3, (a, 0.3), (b, 0.6)));
     }
 }
 

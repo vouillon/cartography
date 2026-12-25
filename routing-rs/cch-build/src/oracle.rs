@@ -11,7 +11,7 @@ use cch::snap::{Snap, nearest_brute};
 /// Fraction of edge `e`'s length at position `t` of segment `seg`, summed
 /// segment by segment from the source (written independently of the
 /// runtime's, with the same arithmetic, so the results are equal bit for bit).
-pub fn fraction(pack: &Pack, e: u32, seg: u32, t: f64) -> f64 {
+pub fn fraction(pack: &Pack, e: u32, seg: u64, t: f64) -> f64 {
     let r = pack.points(e);
     let lens: Vec<f64> = (r.start..r.end - 1)
         .map(|k| {

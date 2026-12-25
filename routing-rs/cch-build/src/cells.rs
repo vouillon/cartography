@@ -1171,7 +1171,9 @@ pub fn split_into_keeping<W: Write>(
                 .iter()
                 .any(|&k| pack.weights(k)[a as usize] != INF)
     };
-    if let Some(v) = pack.shape_xy.iter().find(|&&v| grid_of(v).is_none()) {
+    if let cch::pack::ShapeCoords::F32(xy) = &pack.shape_xy
+        && let Some(&v) = xy.iter().find(|&&v| grid_of(v).is_none())
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
@@ -1181,7 +1183,7 @@ pub fn split_into_keeping<W: Write>(
         ));
     }
     {
-        let np_pts = pack.shape_xy.len() / 2;
+        let np_pts = pack.point_count();
         let expected_segs = np_pts.saturating_sub(ne);
         assert_eq!(
             pack.snap_seg.len(),
@@ -1189,13 +1191,13 @@ pub fn split_into_keeping<W: Write>(
             "snap_seg leaves out segments: the cell pack snaps to every segment"
         );
         let mut is_end = vec![0u64; np_pts.div_ceil(64)];
-        for &end in &pack.shape_first[1..] {
-            let last = (end - 1) as usize;
+        for e in 1..=ne {
+            let last = (pack.shape_first.get(e) - 1) as usize;
             is_end[last / 64] |= 1u64 << (last % 64);
         }
         let mut seen = vec![0u64; np_pts.div_ceil(64)];
-        for &p in pack.snap_seg.iter() {
-            let pu = p as usize;
+        for i in 0..pack.snap_seg.len() {
+            let pu = pack.snap_seg.get(i) as usize;
             assert!(
                 pu + 1 < np_pts && (is_end[pu / 64] & (1u64 << (pu % 64))) == 0,
                 "snap_seg names an invalid segment"
@@ -1362,20 +1364,21 @@ pub fn split_into_keeping<W: Write>(
     crate::memtrace("geom_edges");
 
     let max_points = (0..ne as u32)
-        .map(|e| pack.points(e).len() as u32)
+        .map(|e| {
+            let r = pack.points(e);
+            (r.end - r.start) as u32
+        })
         .max()
         .unwrap_or(0);
 
     let mask_bytes = cch::cells::mask_bytes(nk);
     let geom_bytes = |q: usize| -> Vec<u8> {
         let es = &geom_edges[q];
-        let grid = |v: f64| grid_of(v as f32).expect("checked");
         let mut b = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
         let mut npts = 0usize;
         for &e in es {
             for p in pack.points(e) {
-                let (x, y) = pack.point(p);
-                let (x, y) = (grid(x), grid(y));
+                let (x, y) = pack.point_grid(p).expect("checked");
                 b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
                 npts += 1;
             }
@@ -1392,11 +1395,10 @@ pub fn split_into_keeping<W: Write>(
             mask.extend_from_slice(&pack.edge_mask[e as usize].to_le_bytes()[..mask_bytes]);
             id.push(e);
             let r = pack.points(e);
-            counts.push(r.len() as u32 - 2);
+            counts.push((r.end - r.start) as u32 - 2);
             let mut first = true;
             for p in r {
-                let (x, y) = pack.point(p);
-                let (x, y) = (grid(x), grid(y));
+                let (x, y) = pack.point_grid(p).expect("checked");
                 let d = [zigzag32(x - px), zigzag32(y - py)];
                 if first {
                     anchors.extend_from_slice(&d);
@@ -1406,8 +1408,7 @@ pub fn split_into_keeping<W: Write>(
                 }
                 (px, py) = (x, y);
             }
-            let (x, y) = pack.point(pack.points(e).start);
-            (px, py) = (grid(x), grid(y));
+            (px, py) = pack.point_grid(pack.points(e).start).expect("checked");
         }
         let mut ids = Vec::new();
         bp32::encode_deltas(&id, &mut ids);
@@ -1448,7 +1449,7 @@ pub fn split_into_keeping<W: Write>(
     let depth = 31 - opt.boxes.max(1).leading_zeros();
     let mut box_first = vec![0u32];
     let mut boxes: Vec<[f32; 4]> = Vec::new();
-    let seg_box_pt = |s: u32| {
+    let seg_box_pt = |s: u64| {
         let (x0, y0) = pack.point(s);
         let (x1, y1) = pack.point(s + 1);
         [
@@ -2033,8 +2034,8 @@ pub fn split_into_keeping<W: Write>(
     // Build root manifest (`OSMRCMAN`).
     let mut sizes = vec![0u32; SIZES];
     sizes[SIZE_EDGES] = ne as u32;
-    sizes[SIZE_POINTS] = (pack.shape_xy.len() / 2) as u32;
-    sizes[SIZE_SEGMENTS] = pack.snap_seg.len() as u32;
+    sizes[SIZE_POINTS] = pack.point_count().min(u32::MAX as usize) as u32;
+    sizes[SIZE_SEGMENTS] = pack.snap_seg.len().min(u32::MAX as usize) as u32;
     sizes[SIZE_METRICS] = nk as u32;
     sizes[SIZE_MAX_EDGE_POINTS] = max_points;
     sizes[SIZE_GROUPS] = ng as u32;

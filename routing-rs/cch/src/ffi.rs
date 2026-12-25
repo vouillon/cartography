@@ -626,7 +626,7 @@ pub unsafe extern "C" fn rt_snap(
             Ok(true) => {
                 let e = r.endpoints[slot as usize].unwrap_or_default();
                 let [u, v] = r.pack.edge_ends[e.snap.edge as usize];
-                let seg = e.snap.seg - r.pack.shape_first[e.snap.edge as usize];
+                let seg = e.snap.seg - r.pack.shape_first.get(e.snap.edge as usize);
                 Ok(Some([
                     1.0,
                     e.qx,

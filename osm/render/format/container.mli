@@ -1,7 +1,7 @@
 (** Flat section container: a header, a section table, and typed payloads
     aligned on 64 bytes, all little-endian. The same layout as
     [routing-rs/cch/src/flat.rs] (shared by the routing graph and CCH files),
-    with three more element types ([u16], [f32], [f64]).
+    with four more element types ([u16], [f32], [f64], [u64]).
 
     {v
     offset  size  field
@@ -13,7 +13,7 @@
         32  48*k  section table, one entry per section:
                   +0  name     [u8; 24]  ASCII, NUL-padded, unique in the file
                   +24 dtype    u32       1 = u8, 2 = u16, 4 = u32, 5 = i32,
-                                       6 = f32, 7 = f64
+                                       6 = f32, 7 = f64, 8 = u64
                   +28 reserved u32       zero
                   +32 offset   u64       byte offset of the payload, multiple of 64
                   +40 count    u64       number of elements (not bytes)
@@ -25,6 +25,7 @@
     array in place: see {!source}. *)
 
 type int32s = (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t
+type int64s = (int64, Bigarray.int64_elt, Bigarray.c_layout) Bigarray.Array1.t
 
 type float32s =
   (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t
@@ -37,7 +38,7 @@ type uint16s =
 
 exception Format_error of string
 
-type dtype = U8 | U16 | U32 | I32 | F32 | F64
+type dtype = U8 | U16 | U32 | I32 | F32 | F64 | U64
 
 val dtype_code : dtype -> int
 val dtype_size : dtype -> int
@@ -53,6 +54,7 @@ type payload =
   | I32 of int32s
   | F32 of float32s
   | F64 of float64s
+  | U64 of int64s  (** [u64], stored in [int64]. *)
 
 val blit_payload : bytes -> int -> payload -> unit
 (** Writes [payload] in little-endian wire format at byte offset [off] of [b].
@@ -119,6 +121,7 @@ val u32s : t -> string -> int32s
 val i32s : t -> string -> int32s
 val f32s : t -> string -> float32s
 val f64s : t -> string -> float64s
+val u64s : t -> string -> int64s
 
 val to_u32 : int32 -> int
 (** The unsigned value.

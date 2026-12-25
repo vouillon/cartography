@@ -281,7 +281,7 @@ impl<'a> Router<'a> {
     }
 
     /// Fraction of edge `e`'s length (along its shape) at `t` on segment `seg`.
-    pub fn fraction(&self, e: u32, seg: u32, t: f64) -> f64 {
+    pub fn fraction(&self, e: u32, seg: u64, t: f64) -> f64 {
         let (mut before, mut at, mut total) = (0.0, 0.0, 0.0);
         let r = self.pack.points(e);
         for k in r.start..r.end - 1 {
@@ -561,7 +561,10 @@ fn max_arcs(pack: &Pack) -> usize {
 /// once, but for the edges with several arcs in one direction, each of which
 /// it can use; and the two edges of the ends.
 fn max_points(pack: &Pack) -> usize {
-    let of_edge = |e: u32| pack.points(e).len();
+    let of_edge = |e: u32| {
+        let r = pack.points(e);
+        (r.end - r.start) as usize
+    };
     let longest = (0..pack.edge_count() as u32)
         .map(of_edge)
         .max()
@@ -570,7 +573,7 @@ fn max_points(pack: &Pack) -> usize {
         let c = c.as_ref().map_or(&[][..], |c| c.moved.as_chunks::<3>().0);
         c.iter().map(|x| of_edge(x[0] / 2)).sum::<usize>()
     });
-    pack.shape_xy.len() / 2 + moved.max().unwrap_or(0) + 2 * longest + 4
+    pack.point_count() + moved.max().unwrap_or(0) + 2 * longest + 4
 }
 
 /// The ends `of` some arcs, each once.
@@ -608,7 +611,7 @@ impl Poly<'_> {
     }
 
     #[inline]
-    fn point(&mut self, pack: &Pack, p: u32) -> Result<(), RouteError> {
+    fn point(&mut self, pack: &Pack, p: u64) -> Result<(), RouteError> {
         let (x, y) = pack.point(p);
         self.push(x, y)
     }

@@ -899,8 +899,8 @@ let check_routing_pack ~name ~vertices ~edges ~restrictions =
   in
   let g = Graph_file.build ~vertices ~edges in
   let u32 a i = Int32.to_int a.{i} land 0xFFFF_FFFF in
+  let u64 a i = Int64.to_int a.{i} in
   let ne = Bigarray.Array1.dim back.shape_first - 1 in
-  let f32 x = Int32.float_of_bits (Int32.bits_of_float x) in
   let module E = Route_tables.Edges in
   let rows = Dynarray.create () in
   Q.scan edges
@@ -992,11 +992,11 @@ let check_routing_pack ~name ~vertices ~edges ~restrictions =
       if (if r = 0 then (s, t) else (t, s)) <> (tails.(a), h) then
         raise (Failure (Printf.sprintf "arc %d: not the edge's ends" a))
     done;
-    (* Shapes: the projected shape of the row on the 0.1 grid, its ends at the
-       vertices. *)
-    let xf lon = f32 (Routing_pack.quantise (Map_pack.x_of_lon frame lon))
-    and yf lat = f32 (Routing_pack.quantise (Map_pack.y_of_lat frame lat)) in
-    let vx = Array.make n_nodes 0. and vy = Array.make n_nodes 0. in
+    (* Shapes: the projected shape of the row on the 0.1 m i32 grid, its ends at
+       the vertices. *)
+    let xf lon = Routing_pack.quantise_grid (Map_pack.x_of_lon frame lon)
+    and yf lat = Routing_pack.quantise_grid (Map_pack.y_of_lat frame lat) in
+    let vx = Array.make n_nodes 0l and vy = Array.make n_nodes 0l in
     for v = 0 to n_nodes - 1 do
       vx.(v) <- xf (Int32.to_int g.lon.{v});
       vy.(v) <- yf (Int32.to_int g.lat.{v})
@@ -1005,8 +1005,8 @@ let check_routing_pack ~name ~vertices ~edges ~restrictions =
       let s, t, lons, lats = rows.(u32 g.edge_rows e) in
       if not (has.(2 * e) || has.((2 * e) + 1)) then
         raise (Failure "edge without arc");
-      let first = u32 back.shape_first e
-      and last = u32 back.shape_first (e + 1) - 1 in
+      let first = u64 back.shape_first e
+      and last = u64 back.shape_first (e + 1) - 1 in
       if last - first + 1 <> List.length lons then
         raise (Failure "shape length");
       List.iteri
@@ -1027,18 +1027,20 @@ let check_routing_pack ~name ~vertices ~edges ~restrictions =
     done;
     (* Segments: each once, in Hilbert order of their midpoints. *)
     let segs =
-      Array.init (Bigarray.Array1.dim back.snap_seg) (u32 back.snap_seg)
+      Array.init (Bigarray.Array1.dim back.snap_seg) (u64 back.snap_seg)
     in
     let all = ref [] in
     for e = ne - 1 downto 0 do
-      for k = u32 back.shape_first (e + 1) - 2 downto u32 back.shape_first e do
+      for k = u64 back.shape_first (e + 1) - 2 downto u64 back.shape_first e do
         all := k :: !all
       done
     done;
     if List.sort compare (Array.to_list segs) <> !all then
       raise (Failure "segments: not every segment once");
     let mid c k =
-      (back.shape_xy.{(2 * k) + c} +. back.shape_xy.{(2 * (k + 1)) + c}) /. 2.
+      (Int32.to_float back.shape_xy.{(2 * k) + c}
+      +. Int32.to_float back.shape_xy.{(2 * (k + 1)) + c})
+      /. 2.
     in
     let sorted = List.sort compare !all |> Array.of_list in
     let order =
@@ -2276,6 +2278,123 @@ let antipodal_geo_test () =
   if dm < 200_000_000 || dm > 200_300_000 then
     failwith (Printf.sprintf "antipodal length_dm_sub = %d" dm)
 
+let osmroute_v5_tests () =
+  let open Bigarray in
+  let check name cond = if not cond then failwith name in
+  (* quantise_grid exactness including far-origin coordinates (> 2^20 m). *)
+  List.iter
+    (fun (v, expected) ->
+      let q = Routing_pack.quantise_grid v in
+      check
+        (Printf.sprintf "quantise_grid %g = %ld (got %ld)" v expected q)
+        (Int32.equal q expected))
+    [
+      (-0.04, 0l);
+      (0.04, 0l);
+      (-0.06, -1l);
+      (1234.56, 12346l);
+      (-7.25, -73l);
+      (18_000_000.3, 180_000_003l);
+      (-18_000_000.7, -180_000_007l);
+    ];
+  (* Far-origin pack: origin at (0, 0), nodes at ~162 deg E (x ~ 18,033 km)
+     preserve exact 0.1 m coordinates in v5 and streaming matches in-memory. *)
+  let nodes =
+    [
+      { Ref.id = 1; lon = 1_620_000_000; lat = 0; tags = [] };
+      { Ref.id = 2; lon = 1_620_000_030; lat = 0; tags = [] };
+      { Ref.id = 3; lon = 1_620_000_090; lat = 100; tags = [] };
+    ]
+  and ways = [ way 1 [ 1; 2; 3 ] ] in
+  let r = extract_tables ~nodes ~ways in
+  let frame : Map_pack.frame =
+    {
+      origin_x = 0.;
+      origin_y = 0.;
+      min_x = 0.;
+      min_y = 0.;
+      max_x = 20_000_000.;
+      max_y = 1000.;
+      units_per_metre = 1.;
+    }
+  in
+  let pack, _ =
+    Routing_pack.build ~frame ~groups:Routing_pack.default_groups
+      ~cch:(fun g ~open_ ~restrictions:_ ->
+        ( Printf.sprintf "cch of %d for %s" (String.length g)
+            (String.concat "," open_),
+          "",
+          "" ))
+      ~vertices:r.vertices ~edges:r.edges ()
+  in
+  (* Points 0 and 1 are ~0.33 m apart at x ~ 18,033 km (f32 ULP is 2.0 m!). *)
+  let x0 = pack.shape_xy.{0} and x1 = pack.shape_xy.{2} in
+  check "far-origin 0.3 m separation preserved in i32 shape_xy"
+    (Int32.abs (Int32.sub x1 x0) >= 3l && Int32.abs (Int32.sub x1 x0) <= 4l);
+  (* Force streaming write_shapes_streaming + write_snap_segments_streaming and
+     verify byte-for-byte identity with Route_pack.to_bytes. *)
+  let prev_budget = Engine.Config.memory_budget () in
+  let streamed =
+    let out = Filename.temp_file "test_routing_stream" ".routing" in
+    Fun.protect
+      ~finally:(fun () ->
+        Engine.Config.set_memory_budget prev_budget;
+        try Sys.remove out with Sys_error _ -> ())
+      (fun () ->
+        Engine.Config.set_memory_budget (Some 1);
+        let cch ~threads:_ ~graph ~open_ ~turns:_ file =
+          let g = In_channel.with_open_bin graph In_channel.input_all in
+          Out_channel.with_open_bin file (fun oc ->
+              Out_channel.output_string oc
+                (Printf.sprintf "cch of %d for %s" (String.length g)
+                   (String.concat "," open_)))
+        in
+        ignore
+          (Routing_pack.write ~frame ~groups:Routing_pack.default_groups ~cch
+             ~vertices:r.vertices ~edges:r.edges ~tmp:out out);
+        In_channel.with_open_bin out In_channel.input_all)
+  in
+  check "streaming OSMROUTE v5 matches Route_pack.to_bytes"
+    (String.equal streamed (Bytes.to_string (Route_pack.to_bytes pack)));
+  (* Backwards-compatible reading of legacy OSMROUTE v3 and v4 containers. *)
+  let make_legacy version =
+    let u32_arr a = Array1.of_array int32 c_layout a in
+    let f32_arr a = Array1.of_array float32 c_layout a in
+    Map_format.Container.to_bytes ~magic:Route_pack.magic ~version
+      [
+        ( "frame",
+          F64 (Array1.of_array float64 c_layout (Map_pack.frame_floats frame))
+        );
+        ("profiles", Bytes "car\n");
+        ("graph", Bytes "g");
+        ("groups", U32 (u32_arr [| 0l |]));
+        ("cch:0", Bytes "c0");
+        ("arc_edge", U32 (u32_arr [| 0l; 1l |]));
+        ("shape_first", U32 (u32_arr [| 0l; 3l |]));
+        ("shape_xy", F32 (f32_arr [| 0.; 0.; 10.5; -2.3; 20.; 0. |]));
+        ("snap_seg", U32 (u32_arr [| 0l; 1l |]));
+      ]
+    |> Bytes.to_string
+  in
+  List.iter
+    (fun v ->
+      let src = Map_format.Container.source_of_string (make_legacy v) in
+      let h = Route_pack.read_header src in
+      check
+        (Printf.sprintf "legacy v%d header" v)
+        (h.h_edges = 1 && h.h_shape_points = 3 && h.h_segments = 2);
+      let p = Route_pack.read src in
+      check
+        (Printf.sprintf "legacy v%d shape_first" v)
+        (Int64.equal p.shape_first.{0} 0L && Int64.equal p.shape_first.{1} 3L);
+      check
+        (Printf.sprintf "legacy v%d shape_xy" v)
+        (Int32.equal p.shape_xy.{2} 105l && Int32.equal p.shape_xy.{3} (-23l));
+      check
+        (Printf.sprintf "legacy v%d snap_seg" v)
+        (Int64.equal p.snap_seg.{0} 0L && Int64.equal p.snap_seg.{1} 1L))
+    [ Route_pack.version_v3; Route_pack.version_v4 ]
+
 let () =
   let packs, files =
     List.tl (Array.to_list Sys.argv)
@@ -2291,6 +2410,7 @@ let () =
       :: unit "manifests that name their data" named_manifest_tests
       :: unit "bucketed striped CSR (1 & 4 domains)" striped_bucketed_csr_test
       :: unit "antipodal haversine clamping" antipodal_geo_test
+      :: unit "OSMROUTE v5 and legacy v3/v4 read" osmroute_v5_tests
       :: unit "slopes: models" slope_model_tests
       :: unit "slopes: profiles of edges" slope_piece_tests
       :: unit "slopes: bridges and tunnels" bridge_tests

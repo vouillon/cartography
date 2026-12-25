@@ -2,8 +2,9 @@
 //!
 //! Written by `osmq routing-pack` (OCaml, `osm/render/format/route_pack.mli`
 //! documents the format) or by [`Parts::to_bytes`] (tests). A [`crate::flat`]
-//! container with magic `OSMROUTE`, version 4 (one topology per profile group,
-//! PLAN.md M8, and turn restrictions):
+//! container with magic `OSMROUTE`, version 5 (one topology per profile group,
+//! PLAN.md M8, turn restrictions, `u64` shape/segment indices, and `i32` 0.1 m
+//! grid coordinates):
 //!
 //! | name          | type | count       | content                                   |
 //! | :------------ | :--- | :---------- | :---------------------------------------- |
@@ -17,9 +18,9 @@
 //! | `copy_arcs:<g>` | u32 | 3 x arcs   | with `copy_of:<g>`: `2 e + r, tail, head` of the arcs of the edges whose ends are not just the road graph's |
 //! | `restrictions` | u32 | any        | optional: the turn restrictions of the car, from which the copies were made (`cch_build::turns`): not used to route |
 //! | `arc_edge`    | u32  | m           | `2 e + r`: edge of each arc, `r = 1` when the arc runs against the shape |
-//! | `shape_first` | u32  | E + 1       | offsets of each edge's points in `shape_xy` |
-//! | `shape_xy`    | f32  | 2 P         | edge shapes, frame coordinates (Mercator metres from the origin) |
-//! | `snap_seg`    | u32  | S           | snappable segments (index of their first point), in Hilbert order |
+//! | `shape_first` | u64  | E + 1       | offsets of each edge's points in `shape_xy` (`u32` in v3/v4) |
+//! | `shape_xy`    | i32  | 2 P         | edge shapes, exact 0.1 m integer grid coordinates (`f32` metres in v3/v4) |
+//! | `snap_seg`    | u64  | S           | snappable segments (index of their first point), in Hilbert order (`u32` in v3/v4) |
 //!
 //! Metric `k` routes on the topology of its group. The length metric, only
 //! of use for the shortest routes, is the arcs' length on the arcs of its group (open to some profile of the
@@ -30,8 +31,8 @@
 //! topology is that of [`Copies::graph`], and [`Pack::weights`] has one weight
 //! per arc of that graph.
 //!
-//! Version 3 had no copies (its routes ignore the turn restrictions); it is
-//! still read.
+//! Versions 3 (no copies) and 4 (`u32`/`f32` shape/segment sections) are still
+//! read zero-copy.
 //!
 //! Loading ([`Pack::from_bytes`]) checks everything the runtime later
 //! indexes with, so that no query can index out of bounds: the nested files
@@ -49,15 +50,113 @@ use alloc::vec::Vec;
 
 /// File magic.
 pub const MAGIC: &[u8; 8] = b"OSMROUTE";
-/// File format version.
-pub const VERSION: u32 = 4;
-/// The previous version, without copies of vertices, also read.
+/// File format version (`u64` shape/segment indices, `i32` 0.1 m grid coords).
+pub const VERSION: u32 = 5;
+/// Format 4 (`u32` indices, `f32` coords, turn restrictions), also read.
+pub const VERSION_4: u32 = 4;
+/// Format 3 (`u32` indices, `f32` coords, without copies of vertices), also read.
 pub const VERSION_3: u32 = 3;
 /// Name of the length attribute of the graph (decimetres).
 pub const LENGTH: &str = "length_dm";
 /// At most this many profiles (metric masks are `u32` bit sets, one bit is
 /// the length metric).
 pub const MAX_PROFILES: usize = 31;
+
+/// Zero-copy point/segment index array (`u32` in v3/v4, `u64` in v5).
+#[derive(Debug)]
+pub enum ShapeIndex<'a> {
+    /// Legacy v3/v4 `u32` indices.
+    U32(Cow<'a, [u32]>),
+    /// Format v5 `u64` indices (lifts the `2^32 - 2` point limit).
+    U64(Cow<'a, [u64]>),
+}
+
+impl ShapeIndex<'_> {
+    /// Number of elements.
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            ShapeIndex::U32(a) => a.len(),
+            ShapeIndex::U64(a) => a.len(),
+        }
+    }
+
+    /// Whether empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Element `i` widened to `u64`.
+    #[inline]
+    pub fn get(&self, i: usize) -> u64 {
+        match self {
+            ShapeIndex::U32(a) => a[i] as u64,
+            ShapeIndex::U64(a) => a[i],
+        }
+    }
+
+    /// Whether backed by a borrowed slice (zero-copy).
+    #[inline]
+    pub fn is_borrowed(&self) -> bool {
+        match self {
+            ShapeIndex::U32(a) => matches!(a, Cow::Borrowed(_)),
+            ShapeIndex::U64(a) => matches!(a, Cow::Borrowed(_)),
+        }
+    }
+
+    /// Index of the first element strictly greater than `target`.
+    #[inline]
+    pub fn partition_point_gt(&self, target: u64) -> usize {
+        match self {
+            ShapeIndex::U32(a) => {
+                if target >= u32::MAX as u64 {
+                    a.len()
+                } else {
+                    let t = target as u32;
+                    a.partition_point(|&f| f <= t)
+                }
+            }
+            ShapeIndex::U64(a) => a.partition_point(|&f| f <= target),
+        }
+    }
+}
+
+/// Zero-copy interleaved `(x, y)` shape coordinates (`f32` metres in v3/v4,
+/// `i32` exact 0.1 m grid units in v5).
+#[derive(Debug)]
+pub enum ShapeCoords<'a> {
+    /// Legacy v3/v4 `f32` frame metres.
+    F32(Cow<'a, [f32]>),
+    /// Format v5 `i32` 0.1 m integer grid coordinates.
+    I32(Cow<'a, [i32]>),
+}
+
+impl ShapeCoords<'_> {
+    /// Number of scalar coordinates (`2 * point_count`).
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            ShapeCoords::F32(a) => a.len(),
+            ShapeCoords::I32(a) => a.len(),
+        }
+    }
+
+    /// Whether empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Whether backed by a borrowed slice (zero-copy).
+    #[inline]
+    pub fn is_borrowed(&self) -> bool {
+        match self {
+            ShapeCoords::F32(a) => matches!(a, Cow::Borrowed(_)),
+            ShapeCoords::I32(a) => matches!(a, Cow::Borrowed(_)),
+        }
+    }
+}
 
 /// A loaded routing pack, borrowing from the file bytes where alignment
 /// allows (always, for a buffer aligned on 8 bytes).
@@ -87,11 +186,11 @@ pub struct Pack<'a> {
     /// Arc → `2 e + r`.
     pub arc_edge: Cow<'a, [u32]>,
     /// Edge → first point; length E + 1.
-    pub shape_first: Cow<'a, [u32]>,
+    pub shape_first: ShapeIndex<'a>,
     /// Points, `x, y` interleaved.
-    pub shape_xy: Cow<'a, [f32]>,
+    pub shape_xy: ShapeCoords<'a>,
     /// Snappable segments, by first point.
-    pub snap_seg: Cow<'a, [u32]>,
+    pub snap_seg: ShapeIndex<'a>,
     /// For profile `k`, the index of its weights in `graph.attrs`.
     pub profile_attr: Vec<usize>,
     /// Per edge: the arc along its shape and the arc against it
@@ -179,17 +278,45 @@ impl<'a> Pack<'a> {
         (0..self.metric_count()).filter(move |&k| self.metric_group[k] == g)
     }
 
-    /// Point `i` of `shape_xy`, in `f64`.
+    /// Number of shape points.
     #[inline]
-    pub fn point(&self, i: u32) -> (f64, f64) {
+    pub fn point_count(&self) -> usize {
+        self.shape_xy.len() / 2
+    }
+
+    /// Point `i` of `shape_xy`, in `f64` (matching [`crate::cells::grid_f32`]
+    /// for v5 so monolithic and cell-pack geometry agree bit for bit).
+    #[inline]
+    pub fn point(&self, i: u64) -> (f64, f64) {
         let i = i as usize;
-        (self.shape_xy[2 * i] as f64, self.shape_xy[2 * i + 1] as f64)
+        match &self.shape_xy {
+            ShapeCoords::F32(xy) => (xy[2 * i] as f64, xy[2 * i + 1] as f64),
+            ShapeCoords::I32(xy) => (
+                crate::cells::grid_f32(xy[2 * i] as i64) as f64,
+                crate::cells::grid_f32(xy[2 * i + 1] as i64) as f64,
+            ),
+        }
+    }
+
+    /// Exact `0.1 m` integer grid coordinates of point `i`: direct for v5
+    /// (`i32` without float round-trip), or via [`crate::cells::grid_of`] for
+    /// legacy v3/v4 (`f32`).
+    #[inline]
+    pub fn point_grid(&self, i: u64) -> Option<(i32, i32)> {
+        let i = i as usize;
+        match &self.shape_xy {
+            ShapeCoords::I32(xy) => Some((xy[2 * i], xy[2 * i + 1])),
+            ShapeCoords::F32(xy) => Some((
+                crate::cells::grid_of(xy[2 * i])?,
+                crate::cells::grid_of(xy[2 * i + 1])?,
+            )),
+        }
     }
 
     /// Point range of edge `e`.
     #[inline]
-    pub fn points(&self, e: u32) -> core::ops::Range<u32> {
-        self.shape_first[e as usize]..self.shape_first[e as usize + 1]
+    pub fn points(&self, e: u32) -> core::ops::Range<u64> {
+        self.shape_first.get(e as usize)..self.shape_first.get(e as usize + 1)
     }
 
     /// Whether every array of the file is used in place (borrowed from the
@@ -226,9 +353,9 @@ impl<'a> Pack<'a> {
             && self.copies.iter().flatten().all(copies)
             && b(&self.frame)
             && b(&self.arc_edge)
-            && b(&self.shape_first)
-            && b(&self.shape_xy)
-            && b(&self.snap_seg)
+            && self.shape_first.is_borrowed()
+            && self.shape_xy.is_borrowed()
+            && self.snap_seg.is_borrowed()
             && b(&g.first_out)
             && b(&g.head)
             && b(&g.lon)
@@ -249,9 +376,12 @@ impl<'a> Pack<'a> {
     }
 
     fn from_bytes_impl(bytes: &'a [u8], build_seg_edge: bool) -> Result<Self, Error> {
-        let c = match Container::parse(bytes, MAGIC, VERSION) {
-            Err(Error::BadVersion(VERSION_3)) => Container::parse(bytes, MAGIC, VERSION_3)?,
-            c => c?,
+        let (version, c) = match Container::parse(bytes, MAGIC, VERSION) {
+            Ok(c) => (VERSION, c),
+            Err(Error::BadVersion(v @ (VERSION_3 | VERSION_4))) => {
+                (v, Container::parse(bytes, MAGIC, v)?)
+            }
+            Err(e) => return Err(e),
         };
         let frame = c.f64s("frame", None)?;
         if frame.len() < 7 {
@@ -298,23 +428,44 @@ impl<'a> Pack<'a> {
             return Err(Error::Invalid("groups: each group needs a profile"));
         }
         let arc_edge = c.u32s("arc_edge", Some(m))?;
-        let shape_first = c.u32s("shape_first", None)?;
-        let shape_xy = c.f32s("shape_xy", None)?;
-        let snap_seg = c.u32s("snap_seg", None)?;
+        let (shape_first, shape_xy, snap_seg) = if version < VERSION {
+            let sf = c.u32s("shape_first", None)?;
+            let xy = c.f32s("shape_xy", None)?;
+            let ss = c.u32s("snap_seg", None)?;
+            if xy.iter().any(|v| !v.is_finite()) {
+                return Err(Error::Invalid("shape coordinate not finite"));
+            }
+            (
+                ShapeIndex::U32(sf),
+                ShapeCoords::F32(xy),
+                ShapeIndex::U32(ss),
+            )
+        } else {
+            (
+                ShapeIndex::U64(c.u64s("shape_first", None)?),
+                ShapeCoords::I32(c.i32s("shape_xy", None)?),
+                ShapeIndex::U64(c.u64s("snap_seg", None)?),
+            )
+        };
         if shape_first.is_empty() || !shape_xy.len().is_multiple_of(2) {
             return Err(Error::BadSection("shape_first"));
         }
         let ne = shape_first.len() - 1;
         let np = shape_xy.len() / 2;
-        crate::check_first_out(&shape_first, ne, np, "shape_first")?;
-        if ne >= (INVALID / 2) as usize || np >= INVALID as usize {
-            return Err(Error::Invalid("too many edges or points"));
+        if ne >= (INVALID / 2) as usize {
+            return Err(Error::Invalid("too many edges"));
         }
-        if shape_first.windows(2).any(|w| w[1] - w[0] < 2) {
-            return Err(Error::Invalid("edge with fewer than 2 points"));
+        if shape_first.get(0) != 0 || shape_first.get(ne) != np as u64 {
+            return Err(Error::BadSection("shape_first"));
         }
-        if shape_xy.iter().any(|v| !v.is_finite()) {
-            return Err(Error::Invalid("shape coordinate not finite"));
+        for e in 0..ne {
+            let a = shape_first.get(e);
+            let b = shape_first.get(e + 1);
+            match b.checked_sub(a) {
+                Some(len) if len >= 2 => {}
+                Some(_) => return Err(Error::Invalid("edge with fewer than 2 points")),
+                None => return Err(Error::BadSection("shape_first")),
+            }
         }
         // Arcs of each edge; ends from the arcs, which must agree.
         let tails = graph.tails();
@@ -440,9 +591,10 @@ impl<'a> Pack<'a> {
         // the same edge.
         let seg_edge = if build_seg_edge {
             let mut seg_edge = Vec::with_capacity(snap_seg.len());
-            for &s in snap_seg.iter() {
-                let e = shape_first.partition_point(|&f| f <= s);
-                if e == 0 || e > ne || s + 1 >= shape_first[e] {
+            for i in 0..snap_seg.len() {
+                let s = snap_seg.get(i);
+                let e = shape_first.partition_point_gt(s);
+                if e == 0 || e > ne || s + 1 >= shape_first.get(e) {
                     return Err(Error::Invalid("snap_seg: not a segment of an edge"));
                 }
                 seg_edge.push((e - 1) as u32);
@@ -451,11 +603,15 @@ impl<'a> Pack<'a> {
         } else {
             // O(P + S) bitset validation without 2.5B random binary searches.
             let mut is_end = vec![0u64; np.div_ceil(64)];
-            for &end in &shape_first[1..] {
-                let last = (end - 1) as usize;
+            for e in 1..=ne {
+                let last = (shape_first.get(e) - 1) as usize;
                 is_end[last / 64] |= 1u64 << (last % 64);
             }
-            for &s in snap_seg.iter() {
+            for i in 0..snap_seg.len() {
+                let s = snap_seg.get(i);
+                if s >= np as u64 {
+                    return Err(Error::Invalid("snap_seg: not a segment of an edge"));
+                }
                 let su = s as usize;
                 if su + 1 >= np || (is_end[su / 64] & (1u64 << (su % 64))) != 0 {
                     return Err(Error::Invalid("snap_seg: not a segment of an edge"));
@@ -656,15 +812,15 @@ pub struct Parts<'p> {
     /// See [`Pack::arc_edge`].
     pub arc_edge: &'p [u32],
     /// See [`Pack::shape_first`].
-    pub shape_first: &'p [u32],
-    /// See [`Pack::shape_xy`].
-    pub shape_xy: &'p [f32],
+    pub shape_first: &'p [u64],
+    /// See [`Pack::shape_xy`] (`i32` 0.1 m grid units).
+    pub shape_xy: &'p [i32],
     /// See [`Pack::snap_seg`].
-    pub snap_seg: &'p [u32],
+    pub snap_seg: &'p [u64],
 }
 
 impl Parts<'_> {
-    /// Serialises the pack.
+    /// Serialises the pack in format [`VERSION`] (v5).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut names = Vec::new();
         for p in self.profiles {
@@ -690,9 +846,9 @@ impl Parts<'_> {
             w.u32s("restrictions", self.restrictions);
         }
         w.u32s("arc_edge", self.arc_edge)
-            .u32s("shape_first", self.shape_first)
-            .f32s("shape_xy", self.shape_xy)
-            .u32s("snap_seg", self.snap_seg);
+            .u64s("shape_first", self.shape_first)
+            .i32s("shape_xy", self.shape_xy)
+            .u64s("snap_seg", self.snap_seg);
         w.finish()
     }
 }

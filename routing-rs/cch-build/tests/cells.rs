@@ -451,13 +451,9 @@ fn ffi_lazy_with(
         f64::NEG_INFINITY,
         f64::NEG_INFINITY,
     ];
-    for p in pack.shape_xy.as_chunks::<2>().0 {
-        ext = [
-            ext[0].min(p[0] as f64),
-            ext[1].min(p[1] as f64),
-            ext[2].max(p[0] as f64),
-            ext[3].max(p[1] as f64),
-        ];
+    for i in 0..pack.point_count() as u64 {
+        let (x, y) = pack.point(i);
+        ext = [ext[0].min(x), ext[1].min(y), ext[2].max(x), ext[3].max(y)];
     }
     let mut rng = Rng::new(seed);
     let mut loads = 0;
@@ -466,7 +462,9 @@ fn ffi_lazy_with(
     let pt = |rng: &mut Rng| {
         let u = |r: &mut Rng| r.below_u32(1 << 20) as f64 / (1 << 20) as f64;
         if near && rng.below_u32(2) == 0 {
-            let s = pack.snap_seg[rng.below_u32(pack.snap_seg.len() as u32) as usize];
+            let s = pack
+                .snap_seg
+                .get(rng.below_u32(pack.snap_seg.len() as u32) as usize);
             let ((ax, ay), (bx, by)) = (pack.point(s), pack.point(s + 1));
             let t = u(rng);
             return (

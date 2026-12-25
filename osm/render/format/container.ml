@@ -1,6 +1,7 @@
 open Bigarray
 
 type int32s = (int32, int32_elt, c_layout) Array1.t
+type int64s = (int64, int64_elt, c_layout) Array1.t
 type float32s = (float, float32_elt, c_layout) Array1.t
 type float64s = (float, float64_elt, c_layout) Array1.t
 type uint16s = (int, int16_unsigned_elt, c_layout) Array1.t
@@ -9,7 +10,7 @@ exception Format_error of string
 
 let fail fmt = Printf.ksprintf (fun s -> raise (Format_error s)) fmt
 
-type dtype = U8 | U16 | U32 | I32 | F32 | F64
+type dtype = U8 | U16 | U32 | I32 | F32 | F64 | U64
 
 let dtype_code = function
   | U8 -> 1
@@ -18,6 +19,7 @@ let dtype_code = function
   | I32 -> 5
   | F32 -> 6
   | F64 -> 7
+  | U64 -> 8
 
 let dtype_of_code = function
   | 1 -> Some U8
@@ -26,9 +28,14 @@ let dtype_of_code = function
   | 5 -> Some I32
   | 6 -> Some F32
   | 7 -> Some F64
+  | 8 -> Some U64
   | _ -> None
 
-let dtype_size = function U8 -> 1 | U16 -> 2 | U32 | I32 | F32 -> 4 | F64 -> 8
+let dtype_size = function
+  | U8 -> 1
+  | U16 -> 2
+  | U32 | I32 | F32 -> 4
+  | F64 | U64 -> 8
 
 let dtype_name = function
   | U8 -> "u8"
@@ -37,6 +44,7 @@ let dtype_name = function
   | I32 -> "i32"
   | F32 -> "f32"
   | F64 -> "f64"
+  | U64 -> "u64"
 
 let header_len = 32
 let entry_len = 48
@@ -52,6 +60,7 @@ type payload =
   | I32 of int32s
   | F32 of float32s
   | F64 of float64s
+  | U64 of int64s
 
 let payload_info = function
   | Bytes s -> (U8, String.length s)
@@ -60,6 +69,7 @@ let payload_info = function
   | I32 a -> (I32, Array1.dim a)
   | F32 a -> (F32, Array1.dim a)
   | F64 a -> (F64, Array1.dim a)
+  | U64 a -> (U64, Array1.dim a)
 
 let blit_payload b off = function
   | Bytes s -> Bytes.blit_string s 0 b off (String.length s)
@@ -82,6 +92,10 @@ let blit_payload b off = function
         Bytes.set_int64_le b
           (off + (8 * i))
           (Int64.bits_of_float (Array1.unsafe_get a i))
+      done
+  | U64 a ->
+      for i = 0 to Array1.dim a - 1 do
+        Bytes.set_int64_le b (off + (8 * i)) (Array1.unsafe_get a i)
       done
 
 let to_bytes_with ~blit ~magic ~version sections =
@@ -271,6 +285,23 @@ let f32s t name =
 let f64s t name =
   let e = get t name F64 in
   t.src.float64s ~pos:e.offset ~len:e.count
+
+let u64s t name =
+  let e = get t name U64 in
+  let a = Array1.create int64 c_layout e.count in
+  let chunk = 131_072 in
+  let rec go off =
+    if off < e.count then begin
+      let k = min chunk (e.count - off) in
+      let s = t.src.sub_string ~pos:(e.offset + (8 * off)) ~len:(8 * k) in
+      for i = 0 to k - 1 do
+        Array1.unsafe_set a (off + i) (String.get_int64_le s (8 * i))
+      done;
+      go (off + k)
+    end
+  in
+  go 0;
+  a
 
 let sub_source src ~pos ~len =
   if pos < 0 || len < 0 || pos + len > src.length || pos mod 64 <> 0 then
