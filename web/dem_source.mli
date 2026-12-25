@@ -39,6 +39,7 @@ val paged : t -> bool
 val stats : t -> int * int
 
 val window :
+  ?aside:int ->
   t ->
   int ->
   int ->
@@ -48,7 +49,9 @@ val window :
   on_change:(unit -> unit) ->
   (tile list * int) option
 (** [window t z left top right bottom] returns the covered tiles and number of
-    distinct blobs in a half-open rectangle, or [None] while loading. Call
+    distinct blobs in a half-open rectangle, or [None] while loading. The last
+    rectangle of each level is kept, for each value of [aside] (0 to 2): two asked in
+    turn at the same place would be read for ever. Call
     [request] on indices from the selected window. *)
 
 val blended_labels :

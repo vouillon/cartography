@@ -102,10 +102,10 @@ let find t z x y =
   if z < 0 || z >= 16 then None
   else List.find_map (fun p -> Int_tbl.find_opt p.lookup.(z) (key x y)) t.packs
 
-let prepare p level left top right bottom ~on_change =
+let prepare ~aside p level left top right bottom ~on_change =
   if not (Dem_source.paged p.source) then true
   else
-    match Dem_source.window p.source level left top right bottom ~on_change with
+    match Dem_source.window ~aside p.source level left top right bottom ~on_change with
     | None -> false
     | Some (hits, _) ->
         if hits != p.previous.(level) then (
@@ -162,7 +162,7 @@ let transition candidates source level x y =
 
 type window = Pending | Too_many | Ready of tile list
 
-let window t z left top right bottom ~capacity ~on_change =
+let window ?(aside = 0) t z left top right bottom ~capacity ~on_change =
   if z < 0 || z >= 16 || left >= right || top >= bottom then Ready []
   else if float (right - left) *. float (bottom - top) >. 1024. then Too_many
   else
@@ -188,7 +188,7 @@ let window t z left top right bottom ~capacity ~on_change =
           let dz = z - lvl and n = 1 lsl lvl in
           let down v = max 0 ((v lsr dz) - halo)
           and up v = min n (((v - 1) lsr dz) + 1 + halo) in
-          prepare p lvl (down left) (down top) (up right) (up bottom) ~on_change
+          prepare ~aside p lvl (down left) (down top) (up right) (up bottom) ~on_change
         in
         let needs_more candidates =
           let missing = ref false in

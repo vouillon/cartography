@@ -21,12 +21,12 @@ let glsl =
 uniform highp mat4 u_tilt;
 uniform highp sampler2DArray u_heights;
 uniform mediump int u_layers;
-uniform highp vec3 u_height_x[3];
-uniform highp vec3 u_height_y[3];
-uniform highp float u_above[3];
-uniform highp vec3 u_box_x[3];
-uniform highp vec3 u_box_y[3];
-uniform highp vec2 u_middle_at[3];
+uniform highp vec3 u_height_x[4];
+uniform highp vec3 u_height_y[4];
+uniform highp float u_above[4];
+uniform highp vec3 u_box_x[4];
+uniform highp vec3 u_box_y[4];
+uniform highp vec2 u_middle_at[4];
 uniform highp vec3 u_eye;
 highp float ground(highp vec2 p) {
   highp vec3 q = vec3(p, 1.0);
@@ -40,7 +40,7 @@ highp float ground(highp vec2 p) {
     vec2 e = abs(uv - u_middle_at[i]);
     vec2 b = abs(vec2(dot(q, u_box_x[i]), dot(q, u_box_y[i])) - 0.5);
     float inside = i == u_layers - 1 ? 1.0
-      : (1.0 - smoothstep(0.32, 0.45, max(e.x, e.y)))
+      : (1.0 - smoothstep(0.32, 0.44, max(e.x, e.y)))
         * (1.0 - smoothstep(0.38, 0.49, max(b.x, b.y)));
     if (inside > 0.0) {
       highp vec2 h = textureLod(u_heights, vec3(uv, float(i)), 0.0).rg;

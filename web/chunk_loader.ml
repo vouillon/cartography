@@ -116,7 +116,7 @@ type t = {
   max_gap : int;
   max_length : int;
   margin : float;
-  hysteresis : float;
+  mutable hysteresis : float;
   mutable forced : int option;
   mutable labels_on : bool;
   mutable tier : int option;
@@ -1600,6 +1600,8 @@ let stats t =
     label_reads = t.label_reads;
     early_labels = t.early_labels;
   }
+
+let set_hysteresis t h = t.hysteresis <- h
 
 let complete t =
   t.pages_ok

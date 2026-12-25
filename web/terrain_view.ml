@@ -26,6 +26,7 @@ type t = {
       (** North up; of the layers, of the pictures from the third. *)
   waiting : float array;  (** Since when each waits for its heights, or [nan]. *)
   mutable cell : float;
+  mutable near_version : int;  (** Of the first layer. *)
   drawn_h0 : float array;  (** Of the heights, drawn with their picture. *)
   anisotropy : (int * float) option;
 }
@@ -34,8 +35,8 @@ type t = {
    view, it would meet other points of the ridges at every frame, that would tremble. It
    is made of squares of [cells] cells a side around each other, each of cells twice as
    large; near its edge, a square takes the shape of the next one. *)
-let cells = 128
-let squares = 5 (* Two more for each picture further. *)
+let cells = 192
+let squares = 6 (* Two more for each picture further. *)
 let heights_size = 1024
 
 (* The units before are those of the map, some of them bound once. *)
@@ -149,7 +150,7 @@ let create (gl : Gl.ctx) =
         set gl##._TEXTURE_WRAP_S_ gl##._CLAMP_TO_EDGE_;
         set gl##._TEXTURE_WRAP_T_ gl##._CLAMP_TO_EDGE_;
         let rg16f = Js.Unsafe.get gl (Js.string "RG16F") in
-        gl##texStorage3D target 1 rg16f heights_size heights_size 3;
+        gl##texStorage3D target 1 rg16f heights_size heights_size 4;
         let heights_fbo = gl##createFramebuffer in
         gl##bindFramebuffer gl##._FRAMEBUFFER heights_fbo;
         gl##framebufferTextureLayer gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_
@@ -168,7 +169,7 @@ let create (gl : Gl.ctx) =
                 8. ))
         in
         Some
-          { gl; program; vao; meshes; heights; heights_fbo; pictures = [||]; turn = 0; height_views = Array.make 3 None; cell = 0.; drawn_h0 = Array.make 3 0.; waiting = Array.make 5 Float.nan; anisotropy }
+          { gl; program; vao; meshes; heights; heights_fbo; pictures = [||]; turn = 0; height_views = Array.make 4 None; cell = 0.; drawn_h0 = Array.make 4 0.; near_version = -1; waiting = Array.make 5 Float.nan; anisotropy }
       with Failure e ->
         Gl.report e;
         None)
@@ -257,8 +258,12 @@ let ahead (cam : Camera.t) up =
   let e, n = Camera.unturn cam 0. (up /. Camera.pixels_per_unit cam) in
   (cam.cx +. e, cam.cy +. n)
 
+(* The first layer is of the near picture, from the same relief: its contour lines would
+   zigzag on a steep side of other heights. The next are of the pictures from the third. *)
+let picture_of layer = if layer = 0 then 0 else layer + 1
+
 (* Where the middle of each layer of the heights is, screens before the centre. *)
-let heights_ahead = [| 0.9; 2.5; 10. |]
+let heights_ahead = [| 0.25; 0.9; 2.5; 10. |]
 
 (* The pictures that are there: the further ones wait for their heights. *)
 let shown (t : t) (v : views) =
@@ -276,18 +281,18 @@ let perspective (t : t) (cam : Camera.t) (v : views) ~h0 ~px_per_metre
       0.5 +. (0.5 *. (c +. (b *. y))) )
   in
   let layers =
-    List.init (shown t v - 2) (fun i ->
+    List.init (shown t v - 1) (fun i ->
         let c =
           match t.height_views.(i) with
           | Some c -> c
-          | None -> v.pictures.(i + 2)
+          | None -> v.pictures.(picture_of i)
         in
         let mx, my = affine cam c in
-        let bx, by = affine cam v.pictures.(i + 2) in
+        let bx, by = affine cam v.pictures.(picture_of i) in
         let middle =
           let x, y = Camera.offset c (ahead cam (heights_ahead.(i) *. cam.height)) in
           let at v =
-            0.5 +. Float.max (-0.04) (Float.min 0.04 (v /. float heights_size))
+            0.5 +. Float.max (-0.05) (Float.min 0.05 (v /. float heights_size))
           in
           (at x, at y)
         in
@@ -382,7 +387,7 @@ let cell (t : t) (cam : Camera.t) =
 let snap x step = step *. Float.round (x /. step)
 
 let heights_from_above t (cam : Camera.t) layer =
-  let size = cell t cam *. Float.pow 4. (float layer) in
+  let size = cell t cam *. Float.pow 4. (float (layer - 1)) in
   let x, y = ahead cam (heights_ahead.(layer) *. cam.height) in
   let c =
     {
@@ -449,12 +454,25 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~h0 ~ready ~heights ~pi
     end
   in
   let draw i =
-    if i >= 2 then begin
-      let layer = i - 2 in
+    if i <> 1 then begin
+      let layer = max 0 (i - 1) in
       let above = heights_from_above t cam layer in
-      draw_heights t layer ~h0 (fun () -> heights i above);
-      t.height_views.(layer) <- Some above;
-      t.drawn_h0.(layer) <- h0
+      let kept =
+        (* The near picture is drawn at every other frame, not its heights. *)
+        i = 0 && t.near_version = version
+        &&
+        match t.height_views.(0) with
+        | Some c ->
+            let x, y = Camera.offset c (above.cx, above.cy) in
+            c.zoom =. above.zoom && Float.abs x <=. 50. && Float.abs y <=. 50.
+        | None -> false
+      in
+      if not kept then begin
+        draw_heights t layer ~h0 (fun () -> heights i above);
+        t.height_views.(layer) <- Some above;
+        t.drawn_h0.(layer) <- h0;
+        if i = 0 then t.near_version <- version
+      end
     end;
     picture i wanted.(i);
     take t i;
@@ -524,7 +542,7 @@ let draw (t : t) (cam : Camera.t) (v : views) tilt ~px_per_metre ~haze:(r, g, b)
   gl##uniform2f (u "u_rot") (Js.float cam.cos) (Js.float cam.sin);
   let scale = Camera.pixels_per_unit cam in
   let mx, my = ahead cam (0.3 *. cam.height) in
-  let first = cell t cam in
+  let first = cell t cam /. 2. in
   let centre k =
     let step = 2. *. first *. Float.pow 2. (float k) in
     (step *. Float.floor (mx /. step), step *. Float.floor (my /. step))

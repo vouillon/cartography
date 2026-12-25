@@ -33,6 +33,7 @@ type scene =
 (* The map tilted ({!Terrain_view}): what it needs besides, made when first tilted. *)
 type tilt = {
   view : Terrain_view.t;
+  middle : Relief.t Lazy.t;  (** Of the second picture. *)
   distant : (Chunk_loader.t * Relief.t) Lazy.t array;
       (** Of the pictures from the third, made when first needed. *)
 }
@@ -222,7 +223,14 @@ let set_ground app tilt =
         | None when Lazy.is_val l ->
             Relief.elevation_at (snd (Lazy.force l)) app.frame ~fx ~fy
         | _ -> h)
-      None tilt.distant
+      (match app.relief with
+      | Some d when app.relief_enabled -> (
+          match Relief.elevation_at d app.frame ~fx ~fy with
+          | None when Lazy.is_val tilt.middle ->
+              Relief.elevation_at (Lazy.force tilt.middle) app.frame ~fx ~fy
+          | h -> h)
+      | _ -> None)
+      tilt.distant
   in
   if (not (Camera.tilted cam)) || Motion.gliding app.motion then
     app.base <- Float.nan;
@@ -315,17 +323,29 @@ let draw_tilted app tilt r l =
   let cam = app.cam in
   let h0, moving = set_ground app tilt in
   let v = tilted_views app in
-  let relief = if app.relief_enabled then app.relief else None in
+  (* Over a relief the zoom changes as the view moves: the levels stay for longer. The
+     relief of each picture but the first is a level coarser, as its pixels are. *)
+  Chunk_loader.set_hysteresis l 0.7;
   Chunk_loader.update l v.pictures.(1);
-  Option.iter
-    (fun d ->
-      Relief.update ~reserve:true d app.frame v.pictures.(1);
-      Relief.set_gaps d [])
-    relief;
-  for i = 2 to Array.length v.pictures - 1 do
-    let loader, relief = Lazy.force tilt.distant.(i - 2) in
-    Chunk_loader.update loader v.pictures.(i);
-    Relief.update ~reserve:true relief app.frame v.pictures.(i)
+  let relief i =
+    if not app.relief_enabled then None
+    else if i = 0 then app.relief
+    else if i = 1 then Some (Lazy.force tilt.middle)
+    else Some (snd (Lazy.force tilt.distant.(i - 2)))
+  in
+  let loader i =
+    if i < 2 then l else fst (Lazy.force tilt.distant.(i - 2))
+  in
+  for i = 0 to Array.length v.pictures - 1 do
+    if i >= 2 then Chunk_loader.update (loader i) v.pictures.(i);
+    Option.iter
+      (fun d ->
+        Relief.update ~reserve:true
+          ~shift:(if i = 0 then 0 else 1)
+          d app.frame v.pictures.(i);
+        if i = 0 then Relief.set_gaps d [])
+      (if i >= 2 then Some (snd (Lazy.force tilt.distant.(i - 2)))
+       else relief i)
   done;
   Option.iter
     (fun ll ->
@@ -347,28 +367,14 @@ let draw_tilted app tilt r l =
   let pending =
     Terrain_view.update tilt.view cam v ~version:app.version ~h0
       ~ready:(fun i ->
-        let loader, relief =
-          if i < 2 then (l, relief)
-          else
-            let loader, relief = Lazy.force tilt.distant.(i - 2) in
-            (loader, Some relief)
-        in
-        Chunk_loader.complete loader
-        && Option.fold ~none:true ~some:Relief.covered relief)
+        Chunk_loader.complete (loader i)
+        && Option.fold ~none:true ~some:Relief.covered (relief i))
       ~heights:(fun i c ->
-        Relief.draw_heights
-          (snd (Lazy.force tilt.distant.(i - 2)))
-          app.frame c ~h0)
+        Option.iter (fun d -> Relief.draw_heights d app.frame c ~h0) (relief i))
       ~picture:(fun i c ->
-        let relief, loader =
-          if i < 2 then (relief, l)
-          else
-            let loader, relief = Lazy.force tilt.distant.(i - 2) in
-            ((if app.relief_enabled then Some relief else None), loader)
-        in
         count
-          (Chunk_renderer.draw ?relief ~stage:Ground r c
-             (Chunk_loader.passes loader)))
+          (Chunk_renderer.draw ?relief:(relief i) ~stage:Ground r c
+             (Chunk_loader.passes (loader i))))
   in
   let px_per_metre =
     Tree_layer.ground app.frame cam.cy *. Camera.pixels_per_unit cam
@@ -412,6 +418,7 @@ let draw_scene app =
       s
   | Pack (r, _) -> Renderer.draw r app.cam
   | Chunked (r, l) ->
+      Chunk_loader.set_hysteresis l 0.3;
       Chunk_loader.update l app.cam;
       let active_relief = if app.relief_enabled then app.relief else None in
       app.tilting <- false;
@@ -2475,13 +2482,15 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                             let used =
                               Array.length (tilted_views app).pictures - 2
                             in
-                            Array.for_all
+                            (Array.for_all
                                  (fun d ->
                                    (not (Lazy.is_val d))
                                    ||
                                    let l, r = Lazy.force d in
                                    Chunk_loader.settled l && Relief.settled r)
-                                 (Array.sub t.distant 0 used))
+                                 (Array.sub t.distant 0 used)
+                               && ((not (Lazy.is_val t.middle))
+                                  || Relief.settled (Lazy.force t.middle))))
                           app.tilt
                      &&
                      match app.labels with
@@ -4866,6 +4875,7 @@ let start_map hud url buf ~fetch_ms ~routing =
         ?budget ~check ?max_length renderer m ~data_url ~on_change
     in
     Chunk_loader.set_labels l false;
+    Chunk_loader.set_hysteresis l 0.7;
     l
   in
   let loader =
@@ -5016,6 +5026,10 @@ let start_map hud url buf ~fetch_ms ~routing =
             (fun view ->
               {
                 view;
+                middle =
+                  lazy
+                    (Relief.create gl ~labels:false ~store:!Offline.store
+                       ~urls ~capacity:128 ~on_change);
                 distant =
                   Array.init 3 (fun _ ->
                       lazy

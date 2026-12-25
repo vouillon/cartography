@@ -21,7 +21,9 @@ val ready : t -> bool
 val covered : t -> bool
 (** Heights are there for the whole view of the last {!update}, perhaps coarser ones. *)
 
-val update : ?reserve:bool -> t -> Map_format.Map_pack.frame -> Camera.t -> unit
+(** [reserve]: for the pictures of a tilted view: keeps some coarser tiles, and its level
+    when the zoom changes a little; [shift] levels coarser. *)
+val update : ?reserve:bool -> ?shift:int -> t -> Map_format.Map_pack.frame -> Camera.t -> unit
 val stats : t -> labels:int -> Js_of_ocaml.Js.Unsafe.any
 
 type contour = {

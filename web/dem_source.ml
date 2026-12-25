@@ -299,9 +299,10 @@ let schedule_retry t ~on_change delay =
 (* Only one viewport query at a time. If the camera moved while waiting,
    the next frame asks for the latest rectangle. Region downloads use a
    separate query and never replace the visible blob descriptors. *)
-let window t z left top right bottom ~on_change =
+let window ?(aside = 0) t z left top right bottom ~on_change =
   let bounds = (left, top, right, bottom) in
-  match t.views.(z) with
+  let place = z + (16 * aside) in
+  match t.views.(place) with
   | Some v when Poly.(v.bounds = bounds) ->
       t.descriptors <- v.payloads;
       t.fail_bounds <- None;
@@ -309,7 +310,7 @@ let window t z left top right bottom ~on_change =
       Some (v.hits, Int_tbl.length v.payloads)
   | _ when t.loading -> None
   | _ when !(t.dead) -> Some ([], 0)
-  | _ when Poly.(t.fail_bounds = Some (z, bounds)) && now () <. t.fail_until ->
+  | _ when Poly.(t.fail_bounds = Some (place, bounds)) && now () <. t.fail_until ->
       schedule_retry t ~on_change (t.fail_until -. now () +. 5.);
       Some ([], 0)
   | _ ->
@@ -321,7 +322,7 @@ let window t z left top right bottom ~on_change =
             t.fail_bounds <- None;
             t.fail_attempts <- 0;
             let payloads = Int_tbl.of_seq (Array.to_seq blobs) in
-            t.views.(z) <- Some { bounds; hits = tiles; payloads };
+            t.views.(place) <- Some { bounds; hits = tiles; payloads };
             on_change ())
         |> Promise.catch (fun _ ->
             Gl.report "DEM directory page unavailable";
@@ -331,7 +332,7 @@ let window t z left top right bottom ~on_change =
             let delay =
               Float.min 30000. (1000. *. Float.ldexp 1. (attempts - 1))
             in
-            t.fail_bounds <- Some (z, bounds);
+            t.fail_bounds <- Some (place, bounds);
             t.fail_until <- now () +. delay;
             schedule_retry t ~on_change (delay +. 5.);
             on_change ();
@@ -440,7 +441,7 @@ let open_pack ~labels ~include_flat ~store ~url ~on_ready ~on_tile ~on_failure
                   fail_until = 0.;
                   fail_attempts = 0;
                   retry_timer = false;
-                  views = Array.make 16 None;
+                  views = Array.make 48 None;
                   descriptors = Int_tbl.create 8;
                   unique =
                     (if paged then int msg "unique" else Array.length blobs);

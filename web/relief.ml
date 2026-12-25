@@ -315,6 +315,8 @@ type layer = {
   wanted : unit Int_tbl.t;
   mutable pending : int;
   mutable level : int;  (** Of the last view, before any limit. *)
+  mutable used : int;
+  mutable shade : int;  (** The zoom of the shading and of the contour lines. *)
   mutable reserve : Dem_stack.tile list;  (** Coarser ones, kept too. *)
   mutable visible : Dem_stack.tile list;
   mutable evictions : int;
@@ -425,6 +427,8 @@ let make_layer (gl : Gl.ctx) source capacity =
     visible = [];
     reserve = [];
     level = 0;
+    used = 0;
+    shade = 0;
     evictions = 0;
     fallbacks = 0;
     cached = None;
@@ -516,7 +520,7 @@ let geometry (frame : Map_pack.frame) (cam : Camera.t) z =
 
 (* Choose a uniform zoom that fits the cache, even on a large display.
    A pack with no sufficiently coarse overview stays hidden at that scale. *)
-let visible l frame (cam : Camera.t) ~steady ~on_change =
+let visible l frame (cam : Camera.t) ~steady ~shift ~on_change =
   if cam.width <=. 0. || cam.height <=. 0. || cam.dpr <=. 0. then ([], true)
   else
     let lo, hi = Dem_stack.levels l.source in
@@ -528,10 +532,18 @@ let visible l frame (cam : Camera.t) ~steady ~on_change =
         else
           match
             Dem_stack.window l.source z left top right bottom
-              ~capacity:l.capacity ~on_change
+              ~capacity:
+                (* A finer level only with room to spare: at the limit, it would change
+                   back and forth, and what has just left the view be loaded again. *)
+                (if steady && z <> l.used then 6 * l.capacity / 10
+                 else if steady then 8 * l.capacity / 10
+                 else l.capacity)
+              ~on_change
           with
           | Too_many -> select (z - 1)
-          | Ready hits -> (hits, true)
+          | Ready hits ->
+              l.used <- z;
+              (hits, true)
           | Pending ->
               let pending = ref [] in
               for y = top to bottom - 1 do
@@ -548,16 +560,17 @@ let visible l frame (cam : Camera.t) ~steady ~on_change =
     in
     (* In a tilted view, the level stays for a zoom a little out of it: the zoom changes as
        the view moves over the relief, that would change each time. *)
-    let z = int_of_float cam.zoom in
-    let z =
+    let level last zoom =
       if
-        steady && l.level > 0
-        && cam.zoom >. float l.level -. 0.3
-        && cam.zoom <. float l.level +. 1.3
-      then l.level
-      else z
+        steady && last > 0
+        && zoom >. float last -. 0.3
+        && zoom <. float last +. 1.3
+      then last
+      else int_of_float zoom
     in
+    let z = level l.level (cam.zoom -. float shift) in
     l.level <- z;
+    l.shade <- level l.shade cam.zoom;
     select (max lo (min hi z))
 
 let upload (gl : Gl.ctx) l (d : Dem_source.decoded) =
@@ -664,15 +677,15 @@ let same_view (a : Camera.t) (b : Camera.t) =
    fallbacks. No asynchronous callback changes texture contents during drawing. *)
 (* Coarser tiles of the view and around it, a few: there when the map is zoomed out, before
    those of the new level. *)
-let coarser l frame (cam : Camera.t) ~on_change =
+let coarser l frame (cam : Camera.t) ~shift ~on_change =
   let lo, hi = Dem_stack.levels l.source in
-  let z = min hi (int_of_float cam.zoom) in
-  let level dz =
+  let z = min hi (int_of_float cam.zoom - shift) in
+  let level ~aside dz =
     let z = max lo (z - dz) in
     let _, _, (left, right), (top, bottom) = geometry frame cam z in
     let last = (1 lsl z) - 1 in
     match
-      Dem_stack.window l.source z
+      Dem_stack.window ~aside l.source z
         (max 0 (left - 1))
         (max 0 (top - 1))
         (min last right + 1)
@@ -682,9 +695,9 @@ let coarser l frame (cam : Camera.t) ~on_change =
     | Ready hits -> hits
     | Too_many | Pending -> []
   in
-  if z <= lo then [] else level 4 @ level 2
+  if z <= lo then [] else level ~aside:1 4 @ level ~aside:2 2
 
-let update ?(reserve = false) t frame cam =
+let update ?(reserve = false) ?(shift = 0) t frame cam =
   match t.state with
   | Loading | Empty -> ()
   | Loaded l ->
@@ -696,13 +709,13 @@ let update ?(reserve = false) t frame cam =
           t.on_change ()
         in
         let previous = l.visible in
-        let tiles, ready = visible l frame cam ~steady:reserve ~on_change:on_window in
+        let tiles, ready = visible l frame cam ~steady:reserve ~shift ~on_change:on_window in
         l.visible <- tiles;
         Int_tbl.clear l.wanted;
         iter_indices (fun i -> Int_tbl.replace l.wanted i ()) tiles;
         let kept = l.reserve in
         l.reserve <-
-          (if reserve then coarser l frame cam ~on_change:on_window else []);
+          (if reserve then coarser l frame cam ~shift ~on_change:on_window else []);
         iter_indices (fun i -> Int_tbl.replace l.wanted i ()) l.reserve;
         iter_indices
           (fun i ->
@@ -800,8 +813,8 @@ let resolve l (tile : Dem_stack.tile) =
   let dz = tile.z - tile.level in
   find tile.level (tile.x lsr dz) (tile.y lsr dz) tile.index
 
-let style (cam : Camera.t) =
-  match int_of_float cam.zoom with
+let style zoom =
+  match zoom with
   | n when n < 9 -> (1.5, 0.)
   | 9 | 10 -> (1.5, 100.)
   | 11 | 12 -> (1.3, 50.)
@@ -832,7 +845,7 @@ let in_transition (b : Dem_stack.blend) x y =
   in
   inside b.mask (blend_width b) || inside (b.mask lsr 8) 2.
 
-let contour_step (cam : Camera.t) = int_of_float (snd (style cam))
+let contour_step (cam : Camera.t) = int_of_float (snd (style (int_of_float cam.zoom)))
 
 (* A coarse base tile can fill several cells beside an overlay. Assign
    anchors to their owning cell and omit temporary fallback labels. *)
@@ -1046,7 +1059,7 @@ let draw t frame ~dark (cam : Camera.t) =
     | Loaded ({ visible = first :: _; _ } as l) ->
         let gl = t.gl in
         let x, y, _, _ = geometry frame cam first.z in
-        let ex, interval = style cam in
+        let ex, interval = style (if l.shade > 0 then l.shade else int_of_float cam.zoom) in
         (* Fade from regional to local contrast independently of the contour
            interval. Ease the slope exaggeration down continuously as well. *)
         let ex, contrast =
