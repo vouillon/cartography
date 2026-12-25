@@ -61,6 +61,29 @@ highp vec4 tilted(highp vec2 p, highp float metres) {
 }
 |}
 
+(* Whether a box of the ground, by its corners in the clip space of the view from above and
+   its lowest and highest heights, has a part on the screen: not all beyond one side. *)
+let sees t ~low ~high corners =
+  let m = t.matrix in
+  let out = ref 31 in
+  List.iter
+    (fun (x, y) ->
+      List.iter
+        (fun z ->
+          let at i = (m.(i) *. x) +. (m.(4 + i) *. y) +. (m.(8 + i) *. z) +. m.(12 + i) in
+          let cx = at 0 and cy = at 1 and w = at 3 in
+          let side b v = if b then v else 0 in
+          out :=
+            !out
+            land (side (cx >. w) 1
+                 lor side (cx <. -.w) 2
+                 lor side (cy >. w) 4
+                 lor side (cy <. -.w) 8
+                 lor side (w <. 0.) 16))
+        [ low; high ])
+    corners;
+  !out = 0
+
 (* From the ground, as the screen when seen from above: CSS pixels to the right, up and
    above, from the centre. *)
 let raised (cam : Camera.t) ~flat =

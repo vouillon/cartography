@@ -2266,7 +2266,7 @@ let texture_strength ~zoom =
 
 type stage = All | Ground | Kinds | Raised of Perspective.t
 
-let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) t (cam : Camera.t)
+let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground t (cam : Camera.t)
     passes =
   let raised_only = match stage with Raised _ -> true | _ -> false in
   let kinds = stage == Kinds in
@@ -2717,12 +2717,47 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) t (cam : Camera.t)
                      && y1 >=. cy -. fill_hh -. near
                      && y0 <=. cy +. fill_hh +. near
                    in
-                   if not (near_view r.x0 r.y0 r.x1 r.y1) then None
+                   let range = ref (0., 0.) in
+                   let on_screen () =
+                     match (stage, ground) with
+                     | Raised p, Some ground ->
+                         (* The ground at a few places, and what it may do between
+                            them. No building is higher than 500 metres. *)
+                         let low = ref Float.infinity
+                         and high = ref Float.neg_infinity in
+                         for i = 0 to 4 do
+                           for j = 0 to 4 do
+                             let part a b k = a +. (float k /. 4. *. (b -. a)) in
+                             let h =
+                               ground
+                                 (c.origin_x +. part r.x0 r.x1 i)
+                                 (c.origin_y +. part r.y0 r.y1 j)
+                             in
+                             low := Float.min !low h;
+                             high := Float.max !high h
+                           done
+                         done;
+                         let more = 30. +. (0.5 *. (!high -. !low)) in
+                         let at x y =
+                           let x, y =
+                             Camera.turn cam ((x -. cx) *. ppu) ((y -. cy) *. ppu)
+                           in
+                           (2. *. x /. w, 2. *. y /. h)
+                         in
+                         let low = !low -. more
+                         and high = !high +. more +. (500. *. fst p.raise_) in
+                         range := (low, high);
+                         Perspective.sees p ~low ~high
+                           [ at r.x0 r.y0; at r.x1 r.y0; at r.x0 r.y1; at r.x1 r.y1 ]
+                     | _ -> true
+                   in
+                   if not (near_view r.x0 r.y0 r.x1 r.y1 && on_screen ()) then
+                     None
                    else
                      let seen (g : group) =
                        near_view g.min_x g.min_y g.max_x g.max_y
                      in
-                     Some (c, r, spans ~seen r.runs, cx, cy)))
+                     Some (c, r, spans ~seen r.runs, cx, cy, !range)))
           passes
       in
       if List.is_empty raised then None
@@ -2759,10 +2794,11 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) t (cam : Camera.t)
           | Slopes | Slope_walls -> run.sloping
         in
         List.iter
-          (fun (c, r, spans, cx, cy) ->
+          (fun (c, r, spans, cx, cy, range) ->
             if List.exists (fun s -> concerned s.run) spans then begin
               Extrude.set_chunk ex part ~points:c.texture ~rows:r.rows
                 ~corners:r.corners cx cy;
+              if raised_only then Extrude.set_range ex part range;
               List.iter
                 (fun s ->
                   if concerned s.run then begin

@@ -241,11 +241,13 @@ val draw :
   ?fbo:Js_of_ocaml.WebGL.framebuffer Js_of_ocaml.Js.t ->
   ?size:int * int ->
   ?stage:stage ->
+  ?ground:(float -> float -> float) ->
   t ->
   Camera.t ->
   chunk list list ->
   Renderer.stats
-(** Clears, then draws each list of chunks in turn (all its layers), then
+(** [ground]: for [Raised], the height at a place, metres over that of the centre.
+    Clears, then draws each list of chunks in turn (all its layers), then
     [labels] (which gives its draw calls), then the overlays. With [sides], without
     grain nor contour lines on the steep sides of these heights. With [relief],
     landcover from all passes is drawn first, then terrain once, then water and

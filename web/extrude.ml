@@ -196,6 +196,17 @@ let segment =
 uniform vec2 u_half_viewport;  // device pixels
 uniform int u_first;
 const int corners[6] = int[6](0, 1, 2, 2, 1, 3);
+uniform highp vec2 u_range;  // tilted: the lowest and highest heights around, metres
+// In the view tilted, off the screen whatever the ground and the height there: known
+// before reading them.
+bool off_screen(vec2 a, vec2 b) {
+  vec4 up = u_tilt[2] * (u_range.y - u_range.x), low = u_tilt[2] * u_range.x + u_tilt[3];
+  vec4 p = u_tilt[0] * a.x + u_tilt[1] * a.y + low, q = u_tilt[0] * b.x + u_tilt[1] * b.y + low;
+  // Of each side of the screen, how far inside, at the best height
+  vec2 u1 = max(vec2(0.0), up.ww - up.xy), u2 = max(vec2(0.0), up.ww + up.xy);
+  vec2 l = max(p.ww - p.xy, q.ww - q.xy) + u1, r = max(p.ww + p.xy, q.ww + q.xy) + u2;
+  return min(min(l.x, l.y), min(r.x, r.y)) < 0.0;
+}
 |}
 
 let slope_fragment grain =
@@ -252,6 +263,7 @@ void main() {
     gl_Position = nowhere;
     return;
   }
+  if (u_tilted == 1 && off_screen(a, b)) { gl_Position = nowhere; return; }
   vec4 style = style_of(seg);
   v_colour = colour_of(style);
   v_shades = mix(u_low, u_high, darker(style.y)) * vec3(1.0, 1.0, at_foot);
@@ -327,6 +339,10 @@ void main() {
   vec2 a = point(seg), b = point(seg + 1);
   v_across = 0.0;
   if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { gl_Position = nowhere; return; }
+  if (u_tilted == 1) {
+    vec2 c = u_scale * (a - u_centre), d = u_scale * (b - u_centre);
+    if (off_screen(c, d)) { gl_Position = nowhere; return; }
+  }
   vec4 style = style_of(seg);
   float lift = lift_of(style.y);
   float k = 1.0 / (1.0 - lift);
@@ -814,6 +830,11 @@ let set_chunk t part ~points ~rows ~corners x y =
   gl##activeTexture gl##._TEXTURE0;
   gl##bindTexture gl##._TEXTURE_2D_ points;
   gl##uniform2f (prog t part).centre (Js.float x) (Js.float y)
+
+let set_range t part (low, high) =
+  let p = prog t part in
+  if Option.is_some p.first && part != Shadow then
+    t.gl##uniform2f (uniform t p "u_range") (Js.float low) (Js.float high)
 
 let set_run t part ~rows ~corners =
   let p = prog t part in

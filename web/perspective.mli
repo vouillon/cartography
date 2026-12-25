@@ -23,6 +23,10 @@ type t = {
           height of what is very high. *)
 }
 
+val sees : t -> low:float -> high:float -> (float * float) list -> bool
+(** Whether something may be on the screen of what stands on a part of the ground, from its
+    corners in the clip space of the view from above and its heights, metres. *)
+
 val unit_ : int
 (** The texture unit of the heights; {!Terrain_view} uses the next twelve. *)
 

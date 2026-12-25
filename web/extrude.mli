@@ -85,6 +85,9 @@ val set_chunk :
 (** The textures, and the centre of the view in the coordinates of the points.
 *)
 
+val set_range : t -> part -> float * float -> unit
+(** In a view tilted, the lowest and the highest heights of the chunk, metres. *)
+
 val set_run : t -> part -> rows:int -> corners:int -> unit
 (** The point [i] is at [i + rows] in its texture, [i + corners] in that of the
     corners. *)

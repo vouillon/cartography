@@ -473,6 +473,9 @@ let draw_tilted app tilt r l ~h0 =
     count
       (Chunk_renderer.draw
          ~stage:(Raised (place v.middle_box))
+         ~ground:(fun x y ->
+           cam.ground x y
+           /. (Tree_layer.ground app.frame cam.cy *. Camera.rise cam))
          r
          v.pictures.(1)
          (Chunk_loader.passes l));
