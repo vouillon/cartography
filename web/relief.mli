@@ -84,6 +84,9 @@ val draw :
 val contrast : t -> zoom:float -> float
 (** For [shade_glsl]. *)
 
+val exaggeration : t -> zoom:float -> float
+(** Slope exaggeration factor used by {!draw} with [~slopes:true]. *)
+
 type shown
 
 val same_shown : shown -> shown -> bool

@@ -37,21 +37,29 @@ val update :
   version:int ->
   contents:(int -> Camera.t -> contents) ->
   h0:float ->
-  ground:float ->
+  exaggeration:(int -> float) ->
   ready:(int -> bool) ->
   stamp:(int -> int) ->
   heights:(int -> Camera.t -> unit) ->
   slopes:(int -> Camera.t -> bool) ->
-  kinds:(int -> Camera.t -> bool) ->
-  picture:(int -> ?sides:Chunk_renderer.sides -> Camera.t -> float) ->
+  kinds:(int -> fbo:Js_of_ocaml.WebGL.framebuffer Js_of_ocaml.Js.t -> size:int * int -> Camera.t -> bool) ->
+  picture:
+    (int ->
+    ?sides:Chunk_renderer.sides ->
+    ?fbo:Js_of_ocaml.WebGL.framebuffer Js_of_ocaml.Js.t ->
+    ?size:int * int ->
+    Camera.t ->
+    float) ->
   bool
 (** [contents]: what there is now for a picture in such a view; it is drawn again for
-    something new, or for another [version]. [ground]: Mercator metres for one of the ground. Draws again some of the pictures whose heights are [ready], on the canvas, with their heights above [h0] from the
-    third; [stamp]: another number when
-    [heights] would draw something else at the same place. [slopes] draws {!Relief.draw} its [slopes], or
-    returns [false]. [kinds] draws what the ground is made of
-    ({!Chunk_renderer.Kinds}), or returns [false]; [picture] returns the interval of its contour lines, for {!draw} to draw them on
-    the steep sides; whether others are still of another view or version. *)
+    something new, or for another [version]. [exaggeration]: the slope exaggeration used by
+    [slopes] for picture [i]. Draws again some of the pictures whose heights are [ready],
+    on the canvas or offscreen for distant ones, with their heights above [h0] from the
+    third; [stamp]: another number when [heights] would draw something else at the same
+    place. [slopes] draws {!Relief.draw} its [slopes], or returns [false]. [kinds] draws
+    what the ground is made of ({!Chunk_renderer.Kinds}), or returns [false]; [picture]
+    returns the interval of its contour lines, for {!draw} to draw them on the steep sides;
+    whether others are still of another view or version. *)
 
 val draw :
   t ->

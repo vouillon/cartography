@@ -93,33 +93,69 @@ let make (cam : Camera.t) ~half_width ~half_height ~y ~px_per_metre ~flat ~heigh
     eye = (0., ((-.d *. s) -. y) /. half_height, d *. c /. k);
   }
 
-let set (gl : Gl.ctx) p tilt =
+type locs = {
+  tilted : int WebGL.uniformLocation Js.t;
+  tilt : [ `mat4 ] WebGL.uniformLocation Js.t;
+  layers : int WebGL.uniformLocation Js.t;
+  height_x : [ `vec3 ] WebGL.uniformLocation Js.t array;
+  height_y : [ `vec3 ] WebGL.uniformLocation Js.t array;
+  box_x : [ `vec3 ] WebGL.uniformLocation Js.t array;
+  box_y : [ `vec3 ] WebGL.uniformLocation Js.t array;
+  middle_at : [ `vec2 ] WebGL.uniformLocation Js.t array;
+  above : Js.number_t WebGL.uniformLocation Js.t array;
+  raise_ : [ `vec2 ] WebGL.uniformLocation Js.t;
+  eye : [ `vec3 ] WebGL.uniformLocation Js.t;
+}
+
+let locs (gl : Gl.ctx) p =
+  gl##useProgram p;
   let u name = Gl.uniform_if_used gl p name in
+  let arr prefix =
+    Array.init 4 (fun i -> u (Printf.sprintf "%s[%d]" prefix i))
+  in
   gl##uniform1i (u "u_heights") unit_;
+  {
+    tilted = u "u_tilted";
+    tilt = u "u_tilt";
+    layers = u "u_layers";
+    height_x = arr "u_height_x";
+    height_y = arr "u_height_y";
+    box_x = arr "u_box_x";
+    box_y = arr "u_box_y";
+    middle_at = arr "u_middle_at";
+    above = arr "u_above";
+    raise_ = u "u_raise";
+    eye = u "u_eye";
+  }
+
+let mat4_buf = new%js Typed_array.float32Array 16
+
+let set (gl : Gl.ctx) l tilt =
   match tilt with
-  | None -> gl##uniform1i (u "u_tilted") 0
+  | None -> gl##uniform1i l.tilted 0
   | Some t ->
-      gl##uniform1i (u "u_tilted") 1;
-      gl##uniformMatrix4fv (u "u_tilt") Js._false
-        (Js.array (Array.map Js.float t.matrix));
-      let three name (x, y, z) =
-        gl##uniform3f (u name) (Js.float x) (Js.float y) (Js.float z)
+      gl##uniform1i l.tilted 1;
+      for i = 0 to 15 do
+        Typed_array.set mat4_buf i (Js.float (Array.unsafe_get t.matrix i))
+      done;
+      gl##uniformMatrix4fv_typed l.tilt Js._false mat4_buf;
+      let three loc (x, y, z) =
+        gl##uniform3f loc (Js.float x) (Js.float y) (Js.float z)
       in
-      gl##uniform1i (u "u_layers") (List.length t.layers);
+      gl##uniform1i l.layers (List.length t.layers);
       List.iteri
         (fun i { map = x, y; above; box = bx, by; middle = mx, my } ->
-          let name = Printf.sprintf "%s[%d]" in
-          three (name "u_height_x" i) x;
-          three (name "u_height_y" i) y;
-          three (name "u_box_x" i) bx;
-          three (name "u_box_y" i) by;
-          gl##uniform2f (u (name "u_middle_at" i)) (Js.float mx) (Js.float my);
-          gl##uniform1f (u (name "u_above" i)) (Js.float above))
+          three l.height_x.(i) x;
+          three l.height_y.(i) y;
+          three l.box_x.(i) bx;
+          three l.box_y.(i) by;
+          gl##uniform2f l.middle_at.(i) (Js.float mx) (Js.float my);
+          gl##uniform1f l.above.(i) (Js.float above))
         t.layers;
       let up, truth = t.raise_ in
-      gl##uniform2f (u "u_raise") (Js.float up) (Js.float truth);
+      gl##uniform2f l.raise_ (Js.float up) (Js.float truth);
       let x, y, z = t.eye in
-      gl##uniform3f (u "u_eye") (Js.float x) (Js.float y) (Js.float z);
+      gl##uniform3f l.eye (Js.float x) (Js.float y) (Js.float z);
       gl##activeTexture (gl##._TEXTURE0 + unit_);
       gl##bindTexture gl##._TEXTURE_2D_ARRAY_ t.heights;
       gl##activeTexture gl##._TEXTURE0

@@ -182,16 +182,11 @@ uniform highp vec2 u_grain_rot;  // cosine and sine of the bearing
 uniform highp vec4 u_grain0;
 uniform highp vec4 u_grain1;
 uniform mediump vec2 u_terrain; // woodland, rock and water; scree and shingle
-uniform highp sampler2DArray u_sides; // the heights
-uniform highp vec4 u_sides_at;        // layer, or -1, or -2 for the kinds; metres of the ground for a texel
-uniform highp vec3 u_sides_x;         // to their texels, from device pixels
-uniform highp vec3 u_sides_y;
+uniform highp sampler2D u_sides; // slopes from Relief.draw ~slopes:true
+uniform highp vec4 u_sides_at;   // >= 0: slopes, -1: none, -2: kinds; inv_ex; 1/w, 1/h
 |}
   ^ noise_glsl
-  ^ {|highp float height_at(highp vec2 p) {
-  return textureLod(u_sides, vec3(p / vec2(textureSize(u_sides, 0).xy), u_sides_at.x), 0.0).r;
-}
-vec4 paper_fill(vec4 colour) {
+  ^ {|vec4 paper_fill(vec4 colour) {
   if (u_sides_at.x == -2.0) {
     if (colour.a < 0.99) return vec4(vec3(0.0), colour.a);
     return vec4(colour.a == 3.0, colour.a == 2.0, colour.a == 4.0 || colour.a == 5.0, 1.0);
@@ -199,12 +194,7 @@ vec4 paper_fill(vec4 colour) {
   if (colour.a < 0.99) return colour;
   float lying = 1.0;
   if (u_sides_at.x >= 0.0) {
-    highp vec3 at = vec3(gl_FragCoord.xy - u_grain_vp, 1.0);
-    highp vec2 p = vec2(dot(at, u_sides_x), dot(at, u_sides_y));
-    // Far enough apart for the precision of the heights
-    highp vec2 slope = vec2(height_at(p + vec2(1.5, 0.0)) - height_at(p - vec2(1.5, 0.0)),
-                            height_at(p + vec2(0.0, 1.5)) - height_at(p - vec2(0.0, 1.5)))
-      / (3.0 * u_sides_at.y);
+    highp vec2 slope = textureLod(u_sides, gl_FragCoord.xy * u_sides_at.zw, 0.0).rg * u_sides_at.y;
     lying = 1.0 - sides(length(slope));
     if (lying == 0.0) return vec4(colour.rgb, min(colour.a, 1.0));
   }
@@ -349,17 +339,9 @@ type grain_locs = {
   g_step0 : [ `vec4 ] WebGL.uniformLocation Js.t;
   g_step1 : [ `vec4 ] WebGL.uniformLocation Js.t;
   g_sides : [ `vec4 ] WebGL.uniformLocation Js.t;
-  g_sides_x : [ `vec3 ] WebGL.uniformLocation Js.t;
-  g_sides_y : [ `vec3 ] WebGL.uniformLocation Js.t;
 }
 
-type sides = {
-  heights : WebGL.texture Js.t;
-  layer : int;
-  metres : float;
-  to_x : float * float * float;
-  to_y : float * float * float;
-}
+type sides = { slopes : WebGL.texture Js.t; inv_ex : float }
 
 type fill_program = {
   fp : WebGL.program Js.t;
@@ -757,10 +739,14 @@ let paint_equal (a : Map_pack.paint) (b : Map_pack.paint) =
       && Bool.equal x.ornament y.ornament
   | _ -> false
 
+(* Distinct from Perspective.unit_ (sampler2DArray) so Extrude never shares a unit
+   between sampler2D and sampler2DArray in the same program. *)
+let sides_unit = Perspective.unit_ + 1
+
 let grain_locs (gl : Gl.ctx) p =
   gl##useProgram p;
   gl##uniform1i (Gl.uniform gl p "u_noise") 2;
-  gl##uniform1i (Gl.uniform_if_used gl p "u_sides") Perspective.unit_;
+  gl##uniform1i (Gl.uniform_if_used gl p "u_sides") sides_unit;
   {
     g_vp = Gl.uniform gl p "u_grain_vp";
     g_rot = Gl.uniform gl p "u_grain_rot";
@@ -769,8 +755,6 @@ let grain_locs (gl : Gl.ctx) p =
     g_step0 = Gl.uniform_if_used gl p "u_grain0";
     g_step1 = Gl.uniform_if_used gl p "u_grain1";
     g_sides = Gl.uniform_if_used gl p "u_sides_at";
-    g_sides_x = Gl.uniform_if_used gl p "u_sides_x";
-    g_sides_y = Gl.uniform_if_used gl p "u_sides_y";
   }
 
 let fill_program gl ~name ~fragment ~has_grain =
@@ -2256,18 +2240,30 @@ let texture_strength ~zoom =
 
 type stage = All | Ground | Kinds | Raised of Perspective.t
 
-let draw ?labels ?relief ?sides ?(stage = All) t (cam : Camera.t) passes =
+let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) t (cam : Camera.t)
+    passes =
   let raised_only = match stage with Raised _ -> true | _ -> false in
   let kinds = stage == Kinds in
   let gl = t.gl and m = t.manifest in
-  let bw = gl##.drawingBufferWidth and bh = gl##.drawingBufferHeight in
-  let bw, bh = if kinds then (max 1 (bw / 2), max 1 (bh / 2)) else (bw, bh) in
+  let bw, bh =
+    match size with
+    | Some (w, h) -> (max 1 w, max 1 h)
+    | None ->
+        let bw = gl##.drawingBufferWidth and bh = gl##.drawingBufferHeight in
+        if kinds then (max 1 (bw / 2), max 1 (bh / 2)) else (bw, bh)
+  in
   let w = float bw and h = float bh in
+  let bind_target () =
+    match fbo with
+    | Some f -> gl##bindFramebuffer gl##._FRAMEBUFFER f
+    | None -> gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null
+  in
+  bind_target ();
   gl##viewport 0 0 bw bh;
   Option.iter
-    (fun s ->
-      gl##activeTexture (gl##._TEXTURE0 + Perspective.unit_);
-      gl##bindTexture gl##._TEXTURE_2D_ARRAY_ s.heights;
+    (fun (s : sides) ->
+      gl##activeTexture (gl##._TEXTURE0 + sides_unit);
+      gl##bindTexture gl##._TEXTURE_2D_ s.slopes;
       gl##activeTexture gl##._TEXTURE0)
     sides;
   let ppu = Camera.pixels_per_unit cam *. cam.dpr in
@@ -2325,17 +2321,10 @@ let draw ?labels ?relief ?sides ?(stage = All) t (cam : Camera.t) passes =
       | None ->
           gl##uniform4f locs.g_sides
             (Js.float (if kinds then -2. else -1.))
-            (Js.float 1.)
-            (Js.float 0.) (Js.float 0.)
+            (Js.float 1.) (Js.float 0.) (Js.float 0.)
       | Some s ->
-          let three l (x, y, z) =
-            gl##uniform3f l (Js.float x) (Js.float y) (Js.float z)
-          in
-          gl##uniform4f locs.g_sides
-            (Js.float (float s.layer))
-            (Js.float s.metres) (Js.float 0.) (Js.float 0.);
-          three locs.g_sides_x s.to_x;
-          three locs.g_sides_y s.to_y);
+          gl##uniform4f locs.g_sides (Js.float 1.) (Js.float s.inv_ex)
+            (Js.float (1. /. w)) (Js.float (1. /. h)));
       gl##uniform2f locs.g_vp (Js.float (w /. 2.)) (Js.float (h /. 2.));
       gl##uniform2f locs.g_rot (Js.float cam.cos) (Js.float cam.sin);
       gl##uniform4f locs.g_step0 (Js.float gx0) (Js.float gy0) (Js.float ik0)
@@ -2346,6 +2335,8 @@ let draw ?labels ?relief ?sides ?(stage = All) t (cam : Camera.t) passes =
   (* After what is drawn apart (the shade of the shores and of the buildings): a phone
      draws by tiles, and would have to save the screen and to read it again. *)
   let begin_frame () =
+    bind_target ();
+    gl##viewport 0 0 bw bh;
     let r, g, b, a =
       (* Only used where it is steep: there, what is not known is rock. *)
       if kinds then (1., 0., 0., 1.) else Line_program.premultiplied m.background
@@ -2642,7 +2633,7 @@ let draw ?labels ?relief ?sides ?(stage = All) t (cam : Camera.t) passes =
      is drawn, not even the empty mask. *)
   let shore =
     match t.shore with
-    | Some sh when cam.zoom >. 7. && not raised_only ->
+    | Some sh when cam.zoom >. 7. && (not raised_only) && not kinds ->
         let seen = ref false in
         List.iter
           (fun chunks ->
@@ -4175,7 +4166,7 @@ let draw ?labels ?relief ?sides ?(stage = All) t (cam : Camera.t) passes =
                   (match !cov_ct with
                   | None -> ()
                   | Some ct ->
-                      gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
+                      bind_target ();
                       gl##blendEquation gl##._FUNC_ADD_;
                       if n_opaque > 0 then gl##enable gl##._DEPTH_TEST_;
                       gl##useProgram t.cov.cp;
@@ -4370,17 +4361,24 @@ let draw ?labels ?relief ?sides ?(stage = All) t (cam : Camera.t) passes =
   in
   Option.iter (fun (_, draw) -> draw ()) raised_buildings;
   let lc = match labels with Some f -> f () | None -> 0 in
-  Overlay.align t.overlays (fun add ->
-      List.iter
-        (List.iter (fun c ->
-             if not (List.is_empty c.roads) then
-               add ~index:c.index ~origin_x:c.origin_x ~origin_y:c.origin_y
-                 c.roads))
-        passes);
+  if not raised_only then
+    Overlay.align t.overlays (fun add ->
+        List.iter
+          (List.iter (fun c ->
+               if not (List.is_empty c.roads) then
+                 add ~index:c.index ~origin_x:c.origin_x ~origin_y:c.origin_y
+                   c.roads))
+          passes);
   let oc, os =
     if raised_only then (0, 0)
     else Overlay.draw t.overlays t.line cam ~ppu ~w ~h
   in
+  Option.iter
+    (fun _ ->
+      gl##activeTexture (gl##._TEXTURE0 + sides_unit);
+      gl##bindTexture_ gl##._TEXTURE_2D_ Js.null;
+      gl##activeTexture gl##._TEXTURE0)
+    sides;
   gl##bindVertexArray_ Js.null;
   (* getError waits for the GPU process: a stall of 1 to 5 ms per frame when it is busy
      (measured on the zoom benchmark, more while label images are uploaded). Checked

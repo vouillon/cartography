@@ -16,6 +16,7 @@ type t = {
   mutable tcos : float;
   mutable tsin : float;
   mutable ground : float -> float -> float;
+  mutable flat_ground : bool;
 }
 
 let create () =
@@ -35,6 +36,7 @@ let create () =
     tcos = 1.;
     tsin = 0.;
     ground = (fun _ _ -> 0.);
+    flat_ground = true;
   }
 
 let min_zoom = 3.
@@ -96,7 +98,8 @@ let offset c (x, y) =
   let px, py = turn c ((x -. c.cx) *. s) ((y -. c.cy) *. s) in
   if not (tilted c) then (px, py)
   else
-    let d = eye_distance c and z = c.ground x y *. s in
+    let d = eye_distance c
+    and z = if c.flat_ground then 0. else c.ground x y *. s in
     let away = d +. (py *. c.tsin) -. (z *. c.tcos) in
     if away <=. 0.02 *. d then
       (* Behind the eye: far below the screen, even for high ground. *)
@@ -110,19 +113,26 @@ let offset c (x, y) =
 
 (* By how much the ground hides the point, over the height of the eye: negative when it is
    in sight. The point is taken a little above the ground. *)
-let behind c (x, y) =
-  let s = pixels_per_unit c and d = eye_distance c in
-  let ex, ey = unturn c 0. (-.d *. c.tsin /. s) in
-  let ex = c.cx +. ex and ey = c.cy +. ey and ez = d *. c.tcos /. s in
-  let z = c.ground x y +. (0.02 *. ez) in
-  let most = ref Float.neg_infinity in
-  let n = 40 in
-  for i = 2 to n do
-    let t = 0.7 *. float (i * i) /. float (n * n) in
-    let g = c.ground (x +. (t *. (ex -. x))) (y +. (t *. (ey -. y))) in
-    most := Float.max !most (g -. z -. (t *. (ez -. z)))
-  done;
-  !most /. ez
+let behind ?(limit = Float.infinity) c (x, y) =
+  if c.flat_ground then -1.
+  else
+    let s = pixels_per_unit c and d = eye_distance c in
+    let ex, ey = unturn c 0. (-.d *. c.tsin /. s) in
+    let ex = c.cx +. ex and ey = c.cy +. ey and ez = d *. c.tcos /. s in
+    let z = c.ground x y +. (0.02 *. ez) in
+    let cap = limit *. ez in
+    let most = ref Float.neg_infinity in
+    let n = 40 in
+    let i = ref 2 in
+    while !i <= n && !most <=. cap do
+      let fi = float !i in
+      let t = 0.7 *. fi *. fi /. float (n * n) in
+      let g = c.ground (x +. (t *. (ex -. x))) (y +. (t *. (ey -. y))) in
+      let v = g -. z -. (t *. (ez -. z)) in
+      if v >. !most then most := v;
+      incr i
+    done;
+    !most /. ez
 
 (* How far it is from the eye, against the centre. *)
 let away c (x, y) =
@@ -139,7 +149,8 @@ let near_screen c ~margin p =
   let s = pixels_per_unit c in
   let _, py = turn c ((fst p -. c.cx) *. s) ((snd p -. c.cy) *. s) in
   let d = eye_distance c in
-  let away = d +. (py *. c.tsin) -. (c.ground (fst p) (snd p) *. s *. c.tcos) in
+  let z = if c.flat_ground then 0. else c.ground (fst p) (snd p) *. s in
+  let away = d +. (py *. c.tsin) -. (z *. c.tcos) in
   away >. 0.05 *. d
   && Float.abs x <. (c.width /. 2.) +. margin
   && Float.abs y <. (c.height /. 2.) +. margin
@@ -165,7 +176,7 @@ let on_plane c z (px, py) =
 
 (* The first ground met from the eye. *)
 let of_screen c p =
-  if not (tilted c) then on_plane c 0. p
+  if (not (tilted c)) || c.flat_ground then on_plane c 0. p
   else
     let s = pixels_per_unit c in
     let over z =
@@ -201,7 +212,10 @@ let clamp_zoom z = Float.min max_zoom (Float.max min_zoom z)
 
 (* Put the point [(x, y)] back under [p]. *)
 let hold c (x, y) p =
-  let z = if tilted c then c.ground x y *. pixels_per_unit c else 0. in
+  let z =
+    if tilted c && not c.flat_ground then c.ground x y *. pixels_per_unit c
+    else 0.
+  in
   let x', y' = on_plane c z p in
   c.cx <- c.cx +. (x -. x');
   c.cy <- c.cy +. (y -. y')

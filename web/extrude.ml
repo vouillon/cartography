@@ -446,6 +446,7 @@ module Names = Hashtbl.Make (String)
 
 type prog = {
   p : WebGL.program Js.t;
+  persp : Perspective.locs;
   uniforms : Js.Unsafe.any Names.t;
   centre : [ `vec2 ] WebGL.uniformLocation Js.t;
   scale : [ `mat2 ] WebGL.uniformLocation Js.t;
@@ -509,6 +510,7 @@ let create gl ~quads ~width ~grain =
     ( part,
       {
         p;
+        persp = Perspective.locs gl p;
         uniforms = Names.create 8;
         centre = Gl.uniform gl p "u_centre";
         scale = Gl.uniform gl p "u_scale";
@@ -676,7 +678,7 @@ let use t part v =
     (fun l -> gl##uniform2f l (Js.float (v.w /. 2.)) (Js.float (v.h /. 2.)))
     p.half_viewport;
   let grown = grown ~zoom in
-  Perspective.set gl p.p v.tilt;
+  Perspective.set gl p.persp v.tilt;
   let rate () =
     if Option.is_some v.tilt then one "u_rate" (0.001 *. grown)
     else

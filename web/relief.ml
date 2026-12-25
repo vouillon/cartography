@@ -29,7 +29,7 @@ let light_glsl =
   {|float light_delta(vec3 n) {
   // SW, W, NW and N, weighted by the squared slope in each direction.
   vec4 d = vec4(-0.707107*(n.x+n.y), -n.x, 0.707107*(n.y-n.x), n.y);
-  vec4 w = d*d * vec4(0.85, 1., 1.15, 1.) + 1e-6;
+  vec4 w = d*d * vec4(0.85, 1., 1.15, 1.) + 1e-4;
   const float alt = 0.65;
   vec4 light = clamp(d*cos(alt) + n.z*sin(alt), 0., 1.);
   return dot(light, w)/dot(w, vec4(1.)) - sin(alt);
@@ -312,7 +312,7 @@ type layer = {
   mask : WebGL.texture Js.t;
   mutable gaps : (contour * float) list;
   mutable mask_view : (Camera.t * float * float) option;
-  mutable last_view : Camera.t option;
+  mutable last_view : (Camera.t * bool * int) option;
   mutable retry_timer : bool;
   bounds : [ `vec4 ] WebGL.uniformLocation Js.t;
   view : [ `mat2 ] WebGL.uniformLocation Js.t;
@@ -750,7 +750,12 @@ let update ?(reserve = false) ?(shift = 0) t frame cam =
   match t.state with
   | Loading | Empty -> ()
   | Loaded l ->
-      if t.settled && Option.fold ~none:false ~some:(same_view cam) l.last_view
+      if
+        t.settled
+        && Option.fold ~none:false
+             ~some:(fun (v, r, sh) ->
+               Bool.equal r reserve && sh = shift && same_view cam v)
+             l.last_view
       then ()
       else begin
         let on_window () =
@@ -844,7 +849,8 @@ let update ?(reserve = false) ?(shift = 0) t frame cam =
                (Js.float delay)));
         if ready && cam.zoom >=. 9. then prepare_labels t l;
         l.last_view <-
-          (if t.settled then Some { cam with cx = cam.cx } else None)
+          (if t.settled then Some ({ cam with cx = cam.cx }, reserve, shift)
+           else None)
       end
 
 let resolve l (tile : Dem_stack.tile) =
@@ -1108,6 +1114,7 @@ let strength t ~zoom =
   else (fst (style (int_of_float zoom)), 0.)
 
 let contrast t ~zoom = snd (strength t ~zoom)
+let exaggeration t ~zoom = fst (strength t ~zoom)
 
 let draw ?(cliffs = true) ?(shade = true) ?(slopes = false) t frame ~dark
     ?(depth = 0.) (cam : Camera.t) =
@@ -1208,7 +1215,16 @@ let draw ?(cliffs = true) ?(shade = true) ?(slopes = false) t frame ~dark
         !calls
     | _ -> 0
 
-let heights_program : WebGL.program Js.t option ref = ref None
+type heights_prog = {
+  hp : WebGL.program Js.t;
+  h_view : [ `mat2 ] WebGL.uniformLocation Js.t;
+  h_uv : [ `vec3 ] WebGL.uniformLocation Js.t;
+  h_bounds : [ `vec4 ] WebGL.uniformLocation Js.t;
+  h_height : [ `vec2 ] WebGL.uniformLocation Js.t;
+  h_slot : int WebGL.uniformLocation Js.t;
+}
+
+let heights_program : heights_prog option ref = ref None
 
 let draw_heights t frame (cam : Camera.t) ~h0 =
   match t.state with
@@ -1218,20 +1234,31 @@ let draw_heights t frame (cam : Camera.t) ~h0 =
         match !heights_program with
         | Some p -> p
         | None ->
-            let p =
+            let hp =
               Gl.program gl ~name:"heights" ~vertex ~fragment:height_fragment
+            in
+            gl##useProgram hp;
+            let u name = Gl.uniform_if_used gl hp name in
+            gl##uniform1i (u "u_grid") 0;
+            let p =
+              {
+                hp;
+                h_view = u "u_view";
+                h_uv = u "u_uv";
+                h_bounds = u "u_bounds";
+                h_height = u "u_height";
+                h_slot = u "u_slot";
+              }
             in
             heights_program := Some p;
             p
       in
-      let u name = Gl.uniform_if_used gl p name in
       let x, y, _, _ = geometry frame cam first.z in
-      gl##useProgram p;
+      gl##useProgram p.hp;
       gl##bindVertexArray_ Js.null;
       gl##activeTexture gl##._TEXTURE0;
       gl##bindTexture gl##._TEXTURE_2D_ARRAY_ l.texture;
-      gl##uniform1i (u "u_grid") 0;
-      Gl.turned_scale gl (u "u_view") ~cos:cam.cos ~sin:cam.sin
+      Gl.turned_scale gl p.h_view ~cos:cam.cos ~sin:cam.sin
         ~sx:(2. /. Float.round (cam.width *. cam.dpr))
         ~sy:(2. /. Float.round (cam.height *. cam.dpr));
       List.iter
@@ -1242,17 +1269,17 @@ let draw_heights t frame (cam : Camera.t) ~h0 =
               let dz = tile.z - z in
               let scale = 1. /. float (1 lsl dz) in
               let offset v a = Js.float (float (v - (a lsl dz)) *. scale) in
-              gl##uniform3f (u "u_uv") (offset tile.x ax) (offset tile.y ay)
+              gl##uniform3f p.h_uv (offset tile.x ax) (offset tile.y ay)
                 (Js.float scale);
-              gl##uniform4f (u "u_bounds")
+              gl##uniform4f p.h_bounds
                 (Js.float (x tile.x))
                 (Js.float (y tile.y))
                 (Js.float (x (tile.x + 1)))
                 (Js.float (y (tile.y + 1)));
-              gl##uniform2f (u "u_height")
+              gl##uniform2f p.h_height
                 (Js.float (r.base -. h0))
                 (Js.float r.step);
-              gl##uniform1i (u "u_slot") r.slot;
+              gl##uniform1i p.h_slot r.slot;
               gl##drawArrays gl##._TRIANGLE_STRIP_ 0 4)
         l.visible
   | _ -> ()

@@ -30,6 +30,9 @@ type t = {
   mutable ground : float -> float -> float;
       (** The ground at a point of the frame above that at the centre, Mercator
           metres; only when tilted. *)
+  mutable flat_ground : bool;
+      (** [true] when {!ground} is identically 0 (no relief), allowing O(1)
+          raycasts and horizon occlusion checks. *)
 }
 
 val create : unit -> t
@@ -56,9 +59,9 @@ val eye_distance : t -> float
 val hold : t -> float * float -> float * float -> unit
 (** Moves the map: this point of the ground is then at this position. *)
 
-val behind : t -> float * float -> float
+val behind : ?limit:float -> t -> float * float -> float
 (** Tilted: by how much the ground hides this point, over the height of the eye; negative
-    when it is in sight. *)
+    when it is in sight. Stops early as soon as a sample exceeds [limit]. *)
 
 val away : t -> float * float -> float
 (** Its distance from the eye, that of the centre being 1. *)

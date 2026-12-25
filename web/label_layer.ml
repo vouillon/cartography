@@ -268,6 +268,7 @@ type t = {
   u_half : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_now : Js.number_t WebGL.uniformLocation Js.t;
   u_atlas : [ `vec2 ] WebGL.uniformLocation Js.t;
+  persp : Perspective.locs;
   vao : WebGL2.vertexArrayObject Js.t;
   vbuf : WebGL.buffer Js.t;
   mutable base : float;
@@ -538,6 +539,7 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     u_half = Gl.uniform gl p "u_half";
     u_now = Gl.uniform gl p "u_now";
     u_atlas = Gl.uniform gl p "u_atlas";
+    persp = Perspective.locs gl p;
     vao;
     vbuf;
     base = now ();
@@ -2101,17 +2103,19 @@ let declutter t (cam : Camera.t) ~below entries =
           else 14.
         in
         let shown = Float.is_nan it.hid in
+        let behind_limit = if shown then 0.01 else -0.005 in
         (more >. 0. && time -. it.hid <. 600.)
-        || Camera.tilted cam
-           && (Camera.away cam (it.p.x, it.p.y) >. (if shown then 2.6 else 2.45)
-              || Camera.behind cam (it.p.x, it.p.y)
-                 >. if shown then 0.01 else -0.005)
+        || (Camera.tilted cam
+           && Camera.away cam (it.p.x, it.p.y) >. (if shown then 2.6 else 2.45))
         ||
         (item_boxes cam ~pad:1. it strips (fun x0 y0 x1 y1 ->
              if not !hit then
                hit :=
                  meets (x0 -. more) (y0 -. more) (x1 +. more) (y1 +. more));
          !hit)
+        || (Camera.tilted cam
+           && Camera.behind ~limit:behind_limit cam (it.p.x, it.p.y)
+              >. behind_limit)
       in
       List.iter
         (fun (it, _, _, strips) ->
@@ -2615,7 +2619,7 @@ let draw ?tilt t (cam : Camera.t) =
       if w <=. 0. || h <=. 0. then 0
       else begin
         gl##useProgram t.program;
-        Perspective.set gl t.program tilt;
+        Perspective.set gl t.persp tilt;
         gl##bindVertexArray t.vao;
         Text_atlas.flush t.atlas;
         gl##activeTexture gl##._TEXTURE0;

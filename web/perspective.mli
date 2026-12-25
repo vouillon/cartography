@@ -26,6 +26,12 @@ type t = {
 val unit_ : int
 (** The texture unit of the heights; {!Terrain_view} uses the next twelve. *)
 
+type locs
+
+val locs : Gl.ctx -> WebGL.program Js.t -> locs
+(** Caches the uniform locations of a program that includes {!glsl} and binds
+    [u_heights] to {!unit_}. *)
+
 val glsl : string
 (** For a vertex shader: [int u_tilted] and [vec4 tilted(vec2 p, float metres)]. *)
 
@@ -42,5 +48,5 @@ val make :
 (** Of a view from above of these dimensions, whose centre is [y] above that of the
     camera. CSS pixels at the camera's zoom. *)
 
-val set : Gl.ctx -> WebGL.program Js.t -> t option -> unit
+val set : Gl.ctx -> locs -> t option -> unit
 (** For the program in use. *)

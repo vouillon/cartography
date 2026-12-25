@@ -27,17 +27,44 @@ type target = {
       (** Between its contour lines, that are left for {!draw} on the steep sides. *)
 }
 
+type locs = {
+  persp : Perspective.locs;
+  u_far : [ `vec4 ] WebGL.uniformLocation Js.t;
+  u_count : int WebGL.uniformLocation Js.t;
+  u_views : [ `vec3 ] WebGL.uniformLocation Js.t array;
+  u_lines : [ `vec4 ] WebGL.uniformLocation Js.t array;
+  u_shade : [ `vec2 ] WebGL.uniformLocation Js.t;
+  u_turn : [ `vec2 ] WebGL.uniformLocation Js.t;
+  u_haze : [ `vec4 ] WebGL.uniformLocation Js.t;
+  u_textures : [ `vec4 ] WebGL.uniformLocation Js.t;
+  u_paper : [ `vec4 ] WebGL.uniformLocation Js.t;
+  u_paper_at : [ `vec4 ] WebGL.uniformLocation Js.t;
+  u_line : [ `vec4 ] WebGL.uniformLocation Js.t;
+  u_rot : [ `vec2 ] WebGL.uniformLocation Js.t;
+  u_square : [ `vec4 ] WebGL.uniformLocation Js.t;
+  u_cell : Js.number_t WebGL.uniformLocation Js.t;
+}
+
+type block = { bx : int; by : int; byte_offset : int; count : int }
+
 type t = {
   gl : Gl.ctx;
   program : WebGL.program Js.t;
+  locs : locs;
   vao : WebGL2.vertexArrayObject Js.t;
-  meshes : (WebGL.buffer Js.t * int) array;
-      (** Whole, then with the hole of the square inside, at its four places. *)
+  meshes : (WebGL.buffer Js.t * block array) array;
+      (** Whole, then with the hole of the square inside, at its four places;
+          each partitioned into 4x4 sub-blocks for frustum culling. *)
   heights : WebGL.texture Js.t;
   heights_fbo : WebGL.framebuffer Js.t;
   slopes_fbo : WebGL.framebuffer Js.t;
+  half_fbo : WebGL.framebuffer Js.t;
+  half_ds : Js.Unsafe.any;
   no_slopes : WebGL.texture Js.t;
   no_kinds : WebGL.texture Js.t;
+  mutable buf_w : int;
+  mutable buf_h : int;
+  mutable draws : int;
   mutable pictures : target array;
   mutable turn : int;
   height_views : Camera.t option array;
@@ -48,7 +75,7 @@ type t = {
   mutable last : Camera.t option;
   mutable moved : float;  (** When the view did last. *)
   drawn_h0 : float array;  (** Of the heights, drawn with their picture. *)
-  anisotropy : (int * float) option;
+  anisotropy : int option;
 }
 
 (* The mesh is fixed to the ground, as the points where the heights are: moving with the
@@ -94,22 +121,22 @@ void main() {
    too coarse for it. *)
 let fragment =
   {|#version 300 es
-precision highp float;
+precision mediump float;
 uniform sampler2D u_near;
 uniform sampler2D u_middle;
 uniform sampler2D u_afar;
 uniform sampler2D u_far1;
 uniform sampler2D u_far2;
 uniform int u_count;
-uniform vec3 u_views[10];  // to the clip space of each picture
+uniform highp vec3 u_views[10];  // to the clip space of each picture
 uniform highp sampler2D u_slopes[5]; // the way down, east and north, in each picture
-uniform vec2 u_shade;     // height of the centre, contrast
+uniform highp vec2 u_shade;     // height of the centre, contrast
 uniform vec2 u_turn;      // cosine and sine of the bearing
-uniform vec4 u_haze;      // colour, distance it takes
-uniform vec4 u_lines[3];   // of the first pictures: interval, phases, pixels of the view for one
-uniform vec4 u_line;       // CSS pixels for a metre, their device pixels, distance of the eye, dark
-in vec2 v_at;
-in float v_away;
+uniform highp vec4 u_haze;      // colour, distance it takes
+uniform highp vec4 u_lines[3];   // of the first pictures: interval, phases, pixels of the view for one
+uniform highp vec4 u_line;       // CSS pixels for a metre, their device pixels, distance of the eye, dark
+in highp vec2 v_at;
+in highp float v_away;
 in highp float v_height;
 out vec4 o_colour;
 uniform sampler2D u_kinds1;       // what the ground is made of, in the second and third pictures
@@ -119,7 +146,7 @@ uniform highp vec4 u_paper;       // its place at the centre, east, north and up
 uniform highp vec4 u_paper_at;    // units for a metre up; levels above the coarsest; rotation
 |} ^ Relief.light_glsl ^ Relief.shade_glsl ^ Relief.cliffs_glsl ^ Chunk_renderer.noise_glsl ^ {|
 // The grain of the paper laid on a steep side: along it, and up.
-float paper(vec2 q, float level, vec3 kinds) {
+float paper(highp vec2 q, float level, vec3 kinds) {
   float n = floor(level), t = level - n;
   q *= exp2(n);
   float mid = noiseGrid(q * 2.0, 0, false) - 0.5;
@@ -134,51 +161,51 @@ float paper(vec2 q, float level, vec3 kinds) {
   if (much.b > 0.01) over += much.b * mix(landcover(q, a, 4.0), landcover(q * 2.0, b, 4.0), t);
   return g + over * (u_line.w > 0.0 ? 0.6 : 1.0);
 }
-float side(vec2 slope, vec3 kinds) {
+float side(highp vec2 slope, vec3 kinds) {
   vec2 r = u_paper_at.zw;
   mat2 back = mat2(r.x, -r.y, r.y, r.x);
-  vec3 q = vec3(back * v_at * u_paper.w, v_height * u_paper_at.x) + u_paper.xyz;
-  vec2 s = back * slope;
-  float m = max(abs(s.x), abs(s.y));
+  highp vec3 q = vec3(back * v_at * u_paper.w, v_height * u_paper_at.x) + u_paper.xyz;
+  highp vec2 s = back * slope;
+  highp float m = max(abs(s.x), abs(s.y));
   s /= max(m, 1e-9);
-  float east = smoothstep(0.35, 0.65, s.x * s.x / dot(s, s));
+  float east = smoothstep(0.35, 0.65, float(s.x * s.x / dot(s, s)));
   // As fine on the screen near and far
-  float level = clamp(u_paper_at.y + log2(u_line.z / v_away), 0.0, 7.0);
+  float level = clamp(u_paper_at.y + log2(float(u_line.z / v_away)), 0.0, 7.0);
   float g = 0.0;
   if (east > 0.0) g += east * paper(q.yz, level, kinds);
   if (east < 1.0) g += (1.0 - east) * paper(q.xz, level, kinds);
   // Not where it is seen edge-on
-  vec3 wide = fwidth(q) * exp2(level);
-  return g * (1.0 - smoothstep(1.0, 2.0, max(max(wide.x, wide.y), wide.z)));
+  highp vec3 wide = fwidth(q) * exp2(level);
+  return g * (1.0 - smoothstep(1.0, 2.0, float(max(max(wide.x, wide.y), wide.z))));
 }
-float line(float interval, float phase, float grad, float width, vec2 crowded) {
-  float density = grad * u_line.y / interval;
+float line(highp float interval, highp float phase, highp float grad, float width, vec2 crowded) {
+  float density = float(grad * u_line.y / interval);
   float fade = 1.0 - smoothstep(crowded.x, crowded.y, density);
-  float from = abs(fract(phase + v_height / interval + 0.5) - 0.5) * interval;
-  float radius = 0.5 * width * u_line.y;
-  return fade * (1.0 - smoothstep(radius - 0.5, radius + 0.5, from / max(grad, 1e-7)));
+  highp float from = abs(fract(phase + v_height / interval + 0.5) - 0.5) * interval;
+  float radius = 0.5 * width * float(u_line.y);
+  return fade * (1.0 - smoothstep(radius - 0.5, radius + 0.5, float(from / max(grad, 1e-7))));
 }
 // As in the relief
-float lines(vec4 l, float grad) {
+float lines(highp vec4 l, highp float grad) {
   if (l.x <= 0.0) return 0.0;
-  float wide = l.w * min(1.5, u_line.z / v_away);
+  float wide = float(l.w) * min(1.5, float(u_line.z / v_away));
   float major = line(5.0 * l.x, l.z, grad, 1.25 * wide, vec2(1.0 / 6.0, 1.0 / 3.0));
   float minor = line(l.x, l.y, grad, 0.80 * wide, vec2(1.0 / 8.0, 1.0 / 4.0));
   return major * 0.44 + (1.0 - major) * minor * 0.28;
 }
-vec2 ax, ay;     // from this pixel to the next ones
+highp vec2 ax, ay;     // from this pixel to the next ones
 vec2 down;
 vec3 sum;        // what is seen, and what is left for the next pictures
 float left;
-float look(sampler2D s, highp sampler2D slopes, vec3 vx, vec3 vy) {
+float look(sampler2D s, highp sampler2D slopes, highp vec3 vx, highp vec3 vy) {
   if (left <= 0.0) return 0.0;
-  vec3 at = vec3(v_at, 1.0);
-  vec2 q = vec2(dot(at, vx), dot(at, vy));
-  vec2 e = abs(q);
-  float inside = 1.0 - smoothstep(0.90, 0.98, max(e.x, e.y));
+  highp vec3 at = vec3(v_at, 1.0);
+  highp vec2 q = vec2(dot(at, vx), dot(at, vy));
+  highp vec2 e = abs(q);
+  float inside = 1.0 - smoothstep(0.90, 0.98, float(max(e.x, e.y)));
   if (inside > 0.0) {
-    vec2 dx = 0.5 * vec2(dot(ax, vx.xy), dot(ax, vy.xy));
-    vec2 dy = 0.5 * vec2(dot(ay, vx.xy), dot(ay, vy.xy));
+    highp vec2 dx = 0.5 * vec2(dot(ax, vx.xy), dot(ax, vy.xy));
+    highp vec2 dy = 0.5 * vec2(dot(ay, vx.xy), dot(ay, vy.xy));
     sum += left * inside * textureGrad(s, 0.5 + 0.5 * q, dx, dy).rgb;
     down += left * inside * textureGrad(slopes, 0.5 + 0.5 * q, dx, dy).rg;
     left *= 1.0 - inside;
@@ -188,7 +215,7 @@ float look(sampler2D s, highp sampler2D slopes, vec3 vx, vec3 vy) {
 void main() {
   ax = dFdx(v_at);
   ay = dFdy(v_at);
-  vec2 dh = vec2(dFdx(v_height), dFdy(v_height));
+  highp vec2 dh = vec2(dFdx(v_height), dFdy(v_height));
   sum = vec3(0.0);
   down = vec2(0.0);
   left = 1.0;
@@ -198,7 +225,7 @@ void main() {
   if (u_count >= 4) look(u_far1, u_slopes[3], u_views[6], u_views[7]);
   if (u_count >= 5) look(u_far2, u_slopes[4], u_views[8], u_views[9]);
   // None around what is looked at.
-  float haze = 1.0 - exp(-pow(max(0.0, v_away - u_line.z) / u_haze.w, 1.3));
+  float haze = 1.0 - exp(-pow(float(max(0.0, v_away - u_line.z) / u_haze.w), 1.3));
   float seen = 1.0 - left;
   if (seen <= 0.0) discard;
   vec3 colour = sum / seen;
@@ -207,15 +234,15 @@ void main() {
   float level = dot(colour, vec3(0.30, 0.59, 0.11));
   float ink = u_line.w > 0.0 ? smoothstep(0.42, 0.58, level) : 1.0 - smoothstep(0.55, 0.74, level);
   // The slope, from what changes to the next pixels.
-  float det = ax.x * ay.y - ax.y * ay.x;
-  vec2 slope = abs(det) < 1e-9 ? vec2(0.0)
+  highp float det = ax.x * ay.y - ax.y * ay.x;
+  highp vec2 slope = abs(det) < 1e-9 ? vec2(0.0)
     : vec2(dh.x * ay.y - dh.y * ax.y, dh.y * ax.x - dh.x * ay.x)
       * (u_line.x / det);
-  float steep = cliffs(length(slope));
-  float upright = sides(length(slope)) * max(max(a, b), c);
+  float steep = cliffs(float(length(slope)));
+  float upright = sides(float(length(slope))) * max(max(a, b), c);
   float grain = 0.0;
   if (upright > 0.0) {
-    vec3 at = vec3(v_at, 1.0);
+    highp vec3 at = vec3(v_at, 1.0);
     vec3 k1 = u_textures.z > 0.0
       ? u_textures.z * textureLod(u_kinds1,
           0.5 + 0.5 * vec2(dot(at, u_views[2]), dot(at, u_views[3])), 0.0).rgb
@@ -230,11 +257,11 @@ void main() {
   down /= seen;
   down = vec2(down.x * u_turn.x - down.y * u_turn.y, down.x * u_turn.y + down.y * u_turn.x);
   float light;
-  vec4 lit = shade(normalize(vec3(down, 1.0)), u_shade.x + v_height, u_shade.y, light);
+  vec4 lit = shade(normalize(vec3(down, 1.0)), float(u_shade.x + v_height), float(u_shade.y), light);
   lit *= 1.0 - 0.85 * ink;
   colour = lit.rgb + (1.0 - lit.a) * colour + grain;
   if (steep > 0.0) {
-    float grad = length(dh);
+    highp float grad = length(dh);
     float l = 0.0;
     if (a > 0.0) l += a * lines(u_lines[0], grad);
     if (a < 1.0 && b > 0.0) l += (1.0 - a) * b * lines(u_lines[1], grad);
@@ -253,33 +280,86 @@ let create (gl : Gl.ctx) =
   | Some _ -> (
       try
         let program = Gl.program gl ~name:"terrain view" ~vertex ~fragment in
+        let persp = Perspective.locs gl program in
+        gl##useProgram program;
+        let u name = Gl.uniform_if_used gl program name in
+        List.iteri
+          (fun i name -> gl##uniform1i (u name) (first_unit + i))
+          [ "u_near"; "u_middle"; "u_afar"; "u_far1"; "u_far2" ];
+        gl##uniform1i (u "u_kinds1") (first_unit + 5);
+        gl##uniform1i (u "u_kinds2") (first_unit + 6);
+        (* Units above 16: a shader may read 16 textures, of at least 32 units. *)
+        gl##uniform1iv (u "u_slopes")
+          (Js.array (Array.init 5 (fun i -> slopes_unit + i)));
+        gl##uniform1i (u "u_noise") 2;
+        let locs =
+          {
+            persp;
+            u_far = u "u_far";
+            u_count = u "u_count";
+            u_views =
+              Array.init 10 (fun i -> u (Printf.sprintf "u_views[%d]" i));
+            u_lines =
+              Array.init 3 (fun i -> u (Printf.sprintf "u_lines[%d]" i));
+            u_shade = u "u_shade";
+            u_turn = u "u_turn";
+            u_haze = u "u_haze";
+            u_textures = u "u_textures";
+            u_paper = u "u_paper";
+            u_paper_at = u "u_paper_at";
+            u_line = u "u_line";
+            u_rot = u "u_rot";
+            u_square = u "u_square";
+            u_cell = u "u_cell";
+          }
+        in
         let vao = gl##createVertexArray in
         gl##bindVertexArray vao;
         let mesh hole =
-          let l = ref [] and n = ref 0 in
           let q = cells / 4 in
-          for j = cells - 1 downto 0 do
-            for i = cells - 1 downto 0 do
-              let inside =
-                match hole with
-                | None -> false
-                | Some (x, y) ->
-                    i >= q + x && i < (3 * q) + x && j >= q + y && j < (3 * q) + y
-              in
-              if not inside then begin
-                let a = (j * (cells + 1)) + i in
-                let b = a + cells + 1 in
-                l := a :: (a + 1) :: b :: b :: (a + 1) :: (b + 1) :: !l;
-                n := !n + 6
+          let chunks = ref [] and blocks = ref [] and total = ref 0 in
+          for by = 0 to 3 do
+            for bx = 0 to 3 do
+              let l = ref [] and n = ref 0 in
+              for j = ((by + 1) * q) - 1 downto by * q do
+                for i = ((bx + 1) * q) - 1 downto bx * q do
+                  let inside =
+                    match hole with
+                    | None -> false
+                    | Some (x, y) ->
+                        i >= q + x && i < (3 * q) + x && j >= q + y
+                        && j < (3 * q) + y
+                  in
+                  if not inside then begin
+                    let a = (j * (cells + 1)) + i in
+                    let b = a + cells + 1 in
+                    l := a :: (a + 1) :: b :: b :: (a + 1) :: (b + 1) :: !l;
+                    n := !n + 6
+                  end
+                done
+              done;
+              if !n > 0 then begin
+                blocks :=
+                  { bx; by; byte_offset = 2 * !total; count = !n } :: !blocks;
+                chunks := !l :: !chunks;
+                total := !total + !n
               end
             done
           done;
-          let index = new%js Typed_array.uint16Array !n in
-          List.iteri (fun k v -> Typed_array.set index k v) !l;
+          let index = new%js Typed_array.uint16Array !total in
+          let pos = ref 0 in
+          List.iter
+            (fun l ->
+              List.iter
+                (fun v ->
+                  Typed_array.set index !pos v;
+                  incr pos)
+                l)
+            (List.rev !chunks);
           let buf = gl##createBuffer in
           gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
           gl##bufferData gl##._ELEMENT_ARRAY_BUFFER_ index gl##._STATIC_DRAW_;
-          (buf, !n)
+          (buf, Array.of_list (List.rev !blocks))
         in
         let meshes =
           Array.map mesh
@@ -308,6 +388,8 @@ let create (gl : Gl.ctx) =
         gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
         if not ok then failwith "no target for the heights";
         let slopes_fbo = gl##createFramebuffer in
+        let half_fbo = gl##createFramebuffer in
+        let half_ds = Js.Unsafe.meth_call gl "createRenderbuffer" [||] in
         let blank fmt =
           let tex = gl##createTexture in
           gl##bindTexture gl##._TEXTURE_2D_ tex;
@@ -332,11 +414,10 @@ let create (gl : Gl.ctx) =
           Js.Opt.to_option
             (gl##getExtension (Js.string "EXT_texture_filter_anisotropic"))
           |> Option.map (fun e ->
-              ( (Js.Unsafe.get e (Js.string "TEXTURE_MAX_ANISOTROPY_EXT") : int),
-                8. ))
+              (Js.Unsafe.get e (Js.string "TEXTURE_MAX_ANISOTROPY_EXT") : int))
         in
         Some
-          { gl; program; vao; meshes; heights; heights_fbo; slopes_fbo; no_slopes; no_kinds; pictures = [||]; turn = 0; height_views = Array.make 4 None; cell = 0.; drawn_h0 = Array.make 4 0.; stamps = Array.make 4 (-1); last = None; moved = 0.; waiting = Array.make 5 Float.nan; anisotropy }
+          { gl; program; locs; vao; meshes; heights; heights_fbo; slopes_fbo; half_fbo; half_ds; no_slopes; no_kinds; buf_w = 0; buf_h = 0; draws = 0; pictures = [||]; turn = 0; height_views = Array.make 4 None; cell = 0.; drawn_h0 = Array.make 4 0.; stamps = Array.make 4 (-1); last = None; moved = 0.; waiting = Array.make 5 Float.nan; anisotropy }
       with Failure e ->
         Gl.report e;
         None)
@@ -499,23 +580,48 @@ let mip_levels cap w h =
 let make_pictures t n =
   let gl = t.gl in
   let w = max 1 gl##.drawingBufferWidth and h = max 1 gl##.drawingBufferHeight in
+  let hw = max 1 (w / 2) and hh = max 1 (h / 2) in
   gl##activeTexture gl##._TEXTURE0;
-  let fits p = p.tw = w && p.th = h in
-  if Array.length t.pictures > 0 && not (fits t.pictures.(0)) then begin
+  if t.buf_w <> w || t.buf_h <> h then begin
     Array.iter
       (fun p ->
         gl##deleteTexture p.tex;
         Option.iter (fun k -> gl##deleteTexture k) p.kinds;
         Option.iter (fun k -> gl##deleteTexture k) p.slopes)
       t.pictures;
-    t.pictures <- [||]
+    t.pictures <- [||];
+    t.buf_w <- w;
+    t.buf_h <- h;
+    let rbt = Js.Unsafe.get gl (Js.string "RENDERBUFFER") in
+    let ds_fmt = Js.Unsafe.get gl (Js.string "DEPTH24_STENCIL8") in
+    let ds_att = Js.Unsafe.get gl (Js.string "DEPTH_STENCIL_ATTACHMENT") in
+    ignore
+      (Js.Unsafe.meth_call gl "bindRenderbuffer" [| rbt; t.half_ds |]
+        : Js.Unsafe.any);
+    ignore
+      (Js.Unsafe.meth_call gl "renderbufferStorage"
+         [| rbt; ds_fmt; Js.Unsafe.inject hw; Js.Unsafe.inject hh |]
+        : Js.Unsafe.any);
+    gl##bindFramebuffer gl##._FRAMEBUFFER t.half_fbo;
+    ignore
+      (Js.Unsafe.meth_call gl "framebufferRenderbuffer"
+         [| Js.Unsafe.inject gl##._FRAMEBUFFER; ds_att; rbt; t.half_ds |]
+        : Js.Unsafe.any);
+    gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
+    ignore
+      (Js.Unsafe.meth_call gl "bindRenderbuffer"
+         [| rbt; Js.Unsafe.inject Js.null |]
+        : Js.Unsafe.any)
   end;
   let had = Array.length t.pictures in
   if had < n then begin
-    let levels = mip_levels 5 w h in
     t.pictures <-
       Array.append t.pictures
-      @@ Array.init (n - had) (fun _ ->
+      @@ Array.init (n - had) (fun j ->
+          let idx = had + j in
+          let distant = idx >= 3 in
+          let pw = if distant then hw else w and ph = if distant then hh else h in
+          let levels = mip_levels 5 pw ph in
           let tex = gl##createTexture in
           gl##bindTexture gl##._TEXTURE_2D_ tex;
           let set k v = gl##texParameteri gl##._TEXTURE_2D_ k v in
@@ -524,7 +630,8 @@ let make_pictures t n =
           set gl##._TEXTURE_WRAP_S_ gl##._CLAMP_TO_EDGE_;
           set gl##._TEXTURE_WRAP_T_ gl##._CLAMP_TO_EDGE_;
           Option.iter
-            (fun (name, v) ->
+            (fun name ->
+              let v = if distant then 2. else 4. in
               ignore
                 (Js.Unsafe.meth_call gl "texParameterf"
                    [|
@@ -534,8 +641,10 @@ let make_pictures t n =
                    |]
                   : Js.Unsafe.any))
             t.anisotropy;
-          gl##texStorage2D gl##._TEXTURE_2D_ levels gl##._RGB8_ w h;
-          { tex; tw = w; th = h; drawn = None; contents = { chunks = []; tiles = [] }; kinds = None; slopes = None; interval = 0. })
+          gl##texStorage2D gl##._TEXTURE_2D_ levels
+            (if distant then gl##._RGBA8_ else gl##._RGB8_)
+            pw ph;
+          { tex; tw = pw; th = ph; drawn = None; contents = { chunks = []; tiles = [] }; kinds = None; slopes = None; interval = 0. })
   end
 
 (* Keeps what was just drawn. *)
@@ -552,7 +661,7 @@ let take t i =
 let draw_slopes t i f =
   let gl = t.gl in
   let p = t.pictures.(i) in
-  let w = max 1 (p.tw / 2) and h = max 1 (p.th / 2) in
+  let w = max 1 (t.buf_w / 2) and h = max 1 (t.buf_h / 2) in
   gl##activeTexture gl##._TEXTURE0;
   let tex =
     match p.slopes with
@@ -592,25 +701,49 @@ let draw_slopes t i f =
     p.slopes <- None
   end
 
-(* The same for the kinds of ground. *)
-let take_kinds t i =
+let detach_colour (gl : Gl.ctx) =
+  ignore
+    (Js.Unsafe.meth_call gl "framebufferTexture2D"
+       [|
+         Js.Unsafe.inject gl##._FRAMEBUFFER;
+         Js.Unsafe.inject gl##._COLOR_ATTACHMENT0_;
+         Js.Unsafe.inject gl##._TEXTURE_2D_;
+         Js.Unsafe.inject Js.null;
+         Js.Unsafe.inject 0;
+       |]
+      : Js.Unsafe.any)
+
+(* Renders the kinds of ground directly into the half-resolution non-MSAA FBO. *)
+let draw_kinds t i f =
   let gl = t.gl in
   let p = t.pictures.(i) in
-  let w = max 1 (p.tw / 2) and h = max 1 (p.th / 2) in
+  let w = max 1 (t.buf_w / 2) and h = max 1 (t.buf_h / 2) in
   gl##activeTexture gl##._TEXTURE0;
-  (match p.kinds with
-  | Some k -> gl##bindTexture gl##._TEXTURE_2D_ k
-  | None ->
-      let k = gl##createTexture in
-      gl##bindTexture gl##._TEXTURE_2D_ k;
-      let set k v = gl##texParameteri gl##._TEXTURE_2D_ k v in
-      set gl##._TEXTURE_MIN_FILTER_ gl##._LINEAR;
-      set gl##._TEXTURE_MAG_FILTER_ gl##._LINEAR;
-      set gl##._TEXTURE_WRAP_S_ gl##._CLAMP_TO_EDGE_;
-      set gl##._TEXTURE_WRAP_T_ gl##._CLAMP_TO_EDGE_;
-      gl##texStorage2D gl##._TEXTURE_2D_ 1 gl##._RGB8_ w h;
-      p.kinds <- Some k);
-  gl##copyTexSubImage2D gl##._TEXTURE_2D_ 0 0 0 0 0 w h
+  let tex =
+    match p.kinds with
+    | Some k -> k
+    | None ->
+        let k = gl##createTexture in
+        gl##bindTexture gl##._TEXTURE_2D_ k;
+        let set k v = gl##texParameteri gl##._TEXTURE_2D_ k v in
+        set gl##._TEXTURE_MIN_FILTER_ gl##._LINEAR;
+        set gl##._TEXTURE_MAG_FILTER_ gl##._LINEAR;
+        set gl##._TEXTURE_WRAP_S_ gl##._CLAMP_TO_EDGE_;
+        set gl##._TEXTURE_WRAP_T_ gl##._CLAMP_TO_EDGE_;
+        gl##texStorage2D gl##._TEXTURE_2D_ 1 gl##._RGBA8_ w h;
+        p.kinds <- Some k;
+        k
+  in
+  gl##bindFramebuffer gl##._FRAMEBUFFER t.half_fbo;
+  gl##framebufferTexture2D gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_
+    gl##._TEXTURE_2D_ tex 0;
+  let some = f ~fbo:t.half_fbo ~size:(w, h) () in
+  detach_colour gl;
+  gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
+  if not some then begin
+    gl##deleteTexture tex;
+    p.kinds <- None
+  end
 
 (* The size of the cells of the first square and of the heights, Mercator metres: a power of
    2, so the same places as the view moves. The heights reach from under the eye to
@@ -650,9 +783,8 @@ let heights_from_above t (cam : Camera.t) layer =
 (* The pictures lie on the ground: they stay right as the view moves, as far as they
    reach. So at most one is drawn a frame, the near one every other time, but for those
    that would be missed. *)
-let update (t : t) (cam : Camera.t) (v : views) ~version ~contents ~h0 ~ground
-    ~ready
-    ~stamp ~heights ~slopes ~kinds ~picture =
+let update (t : t) (cam : Camera.t) (v : views) ~version ~contents ~h0
+    ~exaggeration ~ready ~stamp ~heights ~slopes ~kinds ~picture =
   let wanted = v.pictures in
   let n = Array.length wanted in
   make_pictures t n;
@@ -774,44 +906,57 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~contents ~h0 ~ground
         t.stamps.(layer) <- stamp i
       end
     end;
-    let sides =
-      let layer = max 0 (i - 1) in
-      let layer = if Option.is_some t.height_views.(layer) then layer else 0 in
-      match t.height_views.(layer) with
-      | Some above when i < 3 ->
-          let c = wanted.(i) in
-          let of_pixels (a, b, k) =
-            let half = float heights_size /. 2. in
-            (half *. a /. c.dpr, half *. b /. c.dpr, half *. (1. +. k))
-          in
-          let x, y = affine c above in
-          Some
-            {
-              Chunk_renderer.heights = t.heights;
-              layer;
-              metres = 1. /. (Camera.pixels_per_unit above *. ground);
-              to_x = of_pixels x;
-              to_y = of_pixels y;
-            }
-      | _ -> None
-    in
     (let c = wanted.(i) in
      draw_slopes t i (fun () ->
          slopes i { c with cx = c.cx; dpr = c.dpr /. 2. }));
+    let sides =
+      if i < 3 then
+        Option.map
+          (fun slopes ->
+            let ex = exaggeration i in
+            {
+              Chunk_renderer.slopes;
+              inv_ex = if ex >. 0. then 1. /. ex else 1.;
+            })
+          t.pictures.(i).slopes
+      else None
+    in
     (* That of the second is good enough for the first. *)
     if i = 1 || i = 2 then begin
-      let c = wanted.(i) in
-      if kinds i { c with cx = c.cx; dpr = c.dpr /. 2. } then take_kinds t i
+      if
+        Option.is_some t.pictures.(i).slopes
+        && fst (Chunk_renderer.texture_strength ~zoom:cam.zoom) >. 0.
+      then
+        let c = wanted.(i) in
+        draw_kinds t i (fun ~fbo ~size () ->
+            kinds i ~fbo ~size { c with cx = c.cx; dpr = c.dpr /. 2. })
       else begin
         Option.iter (fun k -> t.gl##deleteTexture k) t.pictures.(i).kinds;
         t.pictures.(i).kinds <- None
       end
     end;
-    t.pictures.(i).interval <- picture i ?sides wanted.(i);
-    take t i;
     let c = wanted.(i) in
-    t.pictures.(i).contents <- contents i c;
-    t.pictures.(i).drawn <- Some ({ c with cx = c.cx }, version)
+    let p = t.pictures.(i) in
+    if i >= 3 then begin
+      let gl = t.gl in
+      gl##bindFramebuffer gl##._FRAMEBUFFER t.half_fbo;
+      gl##framebufferTexture2D gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_
+        gl##._TEXTURE_2D_ p.tex 0;
+      p.interval <-
+        picture i ?sides ?fbo:(Some t.half_fbo) ?size:(Some (p.tw, p.th))
+          { c with cx = c.cx; dpr = c.dpr /. 2. };
+      detach_colour gl;
+      gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
+      gl##activeTexture gl##._TEXTURE0;
+      gl##bindTexture gl##._TEXTURE_2D_ p.tex;
+      gl##generateMipmap gl##._TEXTURE_2D_
+    end
+    else begin
+      p.interval <- picture i ?sides ?fbo:None ?size:None c;
+      take t i
+    end;
+    p.contents <- contents i c;
+    p.drawn <- Some ({ c with cx = c.cx }, version)
   in
   let all = List.filter can (List.init n (fun i -> n - 1 - i)) in
   (match List.filter missed all with
@@ -833,69 +978,63 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~contents ~h0 ~ground
 
 let draw (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_metre ~contrast
     ~dark ~haze:(r, g, b) =
-  let gl = t.gl in
+  let gl = t.gl and locs = t.locs in
   gl##viewport 0 0 gl##.drawingBufferWidth gl##.drawingBufferHeight;
   gl##disable gl##._BLEND;
   gl##enable gl##._DEPTH_TEST_;
+  gl##enable gl##._CULL_FACE_;
+  gl##cullFace gl##._BACK;
   gl##depthMask Js._true;
   gl##depthFunc gl##._LESS;
   gl##clearColor (Js.float r) (Js.float g) (Js.float b) (Js.float 1.);
   gl##clearDepth (Js.float 1.);
   gl##clear (gl##._COLOR_BUFFER_BIT_ lor gl##._DEPTH_BUFFER_BIT_);
   gl##useProgram t.program;
-  Perspective.set gl t.program (Some tilt);
-  let u name = Gl.uniform_if_used gl t.program name in
-  let four name x y z w =
-    gl##uniform4f (u name) (Js.float x) (Js.float y) (Js.float z) (Js.float w)
+  Perspective.set gl locs.persp (Some tilt);
+  let four loc x y z w =
+    gl##uniform4f loc (Js.float x) (Js.float y) (Js.float z) (Js.float w)
   in
-  let three name (x, y, z) =
-    gl##uniform3f (u name) (Js.float x) (Js.float y) (Js.float z)
+  let three loc (x, y, z) =
+    gl##uniform3f loc (Js.float x) (Js.float y) (Js.float z)
   in
   let d = Camera.eye_distance cam in
   let hw, hh, y = v.afar_box in
-  four "u_far" hw hh y 0.;
+  four locs.u_far hw hh y 0.;
   let n = shown t v in
-  gl##uniform1i (u "u_count") n;
-  List.iteri
-    (fun i name ->
-      gl##activeTexture (gl##._TEXTURE0 + first_unit + i);
-      gl##uniform1i (u name) (first_unit + i);
-      let p = t.pictures.(min i (n - 1)) in
-      gl##bindTexture gl##._TEXTURE_2D_ p.tex;
-      let c =
-        match p.drawn with
-        | Some (c, _) -> c
-        | None -> v.pictures.(min i (n - 1))
+  gl##uniform1i locs.u_count n;
+  for i = 0 to 4 do
+    gl##activeTexture (gl##._TEXTURE0 + first_unit + i);
+    let p = t.pictures.(min i (n - 1)) in
+    gl##bindTexture gl##._TEXTURE_2D_ p.tex;
+    let c =
+      match p.drawn with
+      | Some (c, _) -> c
+      | None -> v.pictures.(min i (n - 1))
+    in
+    let mx, my = affine cam c in
+    three locs.u_views.(2 * i) mx;
+    three locs.u_views.((2 * i) + 1) my;
+    if i < 3 then
+      let interval = p.interval in
+      let phase every =
+        if interval <=. 0. then 0.
+        else
+          let x = h0 /. (every *. interval) in
+          x -. Float.floor x
       in
-      let mx, my = affine cam c in
-      three (Printf.sprintf "u_views[%d]" (2 * i)) mx;
-      three (Printf.sprintf "u_views[%d]" ((2 * i) + 1)) my;
-      if i < 3 then
-        let interval = p.interval in
-        let phase every =
-          if interval <=. 0. then 0.
-          else
-            let x = h0 /. (every *. interval) in
-            x -. Float.floor x
-        in
-        four
-          (Printf.sprintf "u_lines[%d]" i)
-          interval (phase 1.) (phase 5.)
-          (Camera.pixels_per_unit cam /. Camera.pixels_per_unit c))
-    [ "u_near"; "u_middle"; "u_afar"; "u_far1"; "u_far2" ];
-  (* Units above 16: a shader may read 16 textures, of at least 32 units. *)
-  gl##uniform1iv (u "u_slopes")
-    (Js.array (Array.init 5 (fun i -> slopes_unit + i)));
+      four locs.u_lines.(i) interval (phase 1.) (phase 5.)
+        (Camera.pixels_per_unit cam /. Camera.pixels_per_unit c)
+  done;
   for i = 0 to 4 do
     gl##activeTexture (gl##._TEXTURE0 + slopes_unit + i);
     match t.pictures.(min i (n - 1)).slopes with
     | Some s -> gl##bindTexture gl##._TEXTURE_2D_ s
     | None -> gl##bindTexture gl##._TEXTURE_2D_ t.no_slopes
   done;
-  gl##uniform2f (u "u_shade") (Js.float h0) (Js.float contrast);
-  gl##uniform2f (u "u_turn") (Js.float cam.cos) (Js.float cam.sin);
+  gl##uniform2f locs.u_shade (Js.float h0) (Js.float contrast);
+  gl##uniform2f locs.u_turn (Js.float cam.cos) (Js.float cam.sin);
   (* In the mountains, one sees tens of kilometres away. *)
-  four "u_haze" r g b (Float.max (14_000. *. px_per_metre) (2.4 *. d));
+  four locs.u_haze r g b (Float.max (14_000. *. px_per_metre) (2.4 *. d));
   (let from = Float.floor cam.zoom -. 4. in
    let units = 0.32 *. Map_format.Mercator.pixels_per_unit ~zoom:from in
    let up = units *. px_per_metre /. Camera.pixels_per_unit cam in
@@ -903,11 +1042,9 @@ let draw (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_metre ~contrast
      let r = Float.rem x 256. in
      if r <. 0. then r +. 256. else r
    in
-   gl##uniform1i (u "u_noise") 2;
    let kinds i =
      let unit_ = first_unit + 4 + i in
      gl##activeTexture (gl##._TEXTURE0 + unit_);
-     gl##uniform1i (u (Printf.sprintf "u_kinds%d" i)) unit_;
      match t.pictures.(i).kinds with
      | Some k ->
          gl##bindTexture gl##._TEXTURE_2D_ k;
@@ -919,16 +1056,16 @@ let draw (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_metre ~contrast
    let one = kinds 1 in
    let two = kinds 2 in
    let cover, stones = Chunk_renderer.texture_strength ~zoom:cam.zoom in
-   four "u_textures" cover stones one two;
-   four "u_paper"
+   four locs.u_textures cover stones one two;
+   four locs.u_paper
      (place (cam.cx *. units))
      (place (cam.cy *. units))
      (place (h0 *. up))
      (units /. Camera.pixels_per_unit cam);
-   four "u_paper_at" up (cam.zoom -. from) cam.cos cam.sin);
-  four "u_line" px_per_metre cam.dpr d (if dark then 1. else 0.);
+   four locs.u_paper_at up (cam.zoom -. from) cam.cos cam.sin);
+  four locs.u_line px_per_metre cam.dpr d (if dark then 1. else 0.);
   gl##bindVertexArray t.vao;
-  gl##uniform2f (u "u_rot") (Js.float cam.cos) (Js.float cam.sin);
+  gl##uniform2f locs.u_rot (Js.float cam.cos) (Js.float cam.sin);
   let scale = Camera.pixels_per_unit cam in
   let mx, my = ahead cam (0.3 *. cam.height) in
   let first = cell t cam /. 2. in
@@ -936,6 +1073,41 @@ let draw (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_metre ~contrast
     let step = 2. *. first *. Float.pow 2. (float k) in
     (step *. Float.floor (mx /. step), step *. Float.floor (my /. step))
   in
+  let rise = Camera.rise cam in
+  let max_up = Float.max 0. ((9000. -. h0) *. px_per_metre *. rise) in
+  let max_down = Float.max 0. ((h0 +. 500.) *. px_per_metre *. rise) in
+  let sx = d /. (cam.width /. 2.) and sy = d /. (cam.height /. 2.) in
+  let near = 0.05 *. d in
+  let ccos = cam.cos and csin = cam.sin and tcos = cam.tcos and tsin = cam.tsin in
+  let block_visible x0 y0 x1 y1 =
+    let mask = ref 31 in
+    let test gx gy z =
+      let vx = (gx *. ccos) -. (gy *. csin)
+      and vy = (gx *. csin) +. (gy *. ccos) in
+      let w = d +. (vy *. tsin) -. (z *. tcos) in
+      let xc = vx *. sx and yc = ((vy *. tcos) +. (z *. tsin)) *. sy in
+      let m =
+        (if w <=. near then 1 else 0)
+        lor (if xc <. -.w then 2 else 0)
+        lor (if xc >. w then 4 else 0)
+        lor (if yc <. -.w then 8 else 0)
+        lor if yc >. w then 16 else 0
+      in
+      mask := !mask land m
+    in
+    test x0 y0 (-.max_down);
+    test x1 y0 (-.max_down);
+    test x0 y1 (-.max_down);
+    test x1 y1 (-.max_down);
+    if !mask <> 0 then begin
+      test x0 y0 max_up;
+      test x1 y0 max_up;
+      test x0 y1 max_up;
+      test x1 y1 max_up
+    end;
+    !mask = 0
+  in
+  let q_f = float (cells / 4) and half_f = float (cells / 2) in
   for k = 0 to squares + (2 * (n - 3)) - 1 do
     let size = first *. Float.pow 2. (float k) in
     let x, y = centre k in
@@ -948,15 +1120,22 @@ let draw (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_metre ~contrast
         let ox = off x x' and oy = off y y' in
         1 + ox + (2 * oy)
     in
-    four "u_square"
-      ((x -. cam.cx) *. scale)
-      ((y -. cam.cy) *. scale)
-      ((mx -. cam.cx) *. scale)
-      ((my -. cam.cy) *. scale);
-    gl##uniform1f (u "u_cell") (Js.float (size *. scale));
-    let buf, n = t.meshes.(mesh) in
+    let sqx = (x -. cam.cx) *. scale and sqy = (y -. cam.cy) *. scale in
+    let cell_px = size *. scale in
+    four locs.u_square sqx sqy ((mx -. cam.cx) *. scale) ((my -. cam.cy) *. scale);
+    gl##uniform1f locs.u_cell (Js.float cell_px);
+    let buf, blocks = t.meshes.(mesh) in
     gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
-    gl##drawElements gl##._TRIANGLES n gl##._UNSIGNED_SHORT_ 0
+    let span = q_f *. cell_px in
+    for b = 0 to Array.length blocks - 1 do
+      let blk = Array.unsafe_get blocks b in
+      let x0 = sqx +. (((float blk.bx *. q_f) -. half_f -. 1.) *. cell_px)
+      and y0 = sqy +. (((float blk.by *. q_f) -. half_f -. 1.) *. cell_px) in
+      if block_visible x0 y0 (x0 +. span +. cell_px) (y0 +. span +. cell_px)
+      then
+        gl##drawElements gl##._TRIANGLES blk.count gl##._UNSIGNED_SHORT_
+          blk.byte_offset
+    done
   done;
   gl##bindVertexArray_ Js.null;
   List.iter
@@ -965,5 +1144,8 @@ let draw (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_metre ~contrast
       gl##bindTexture_ gl##._TEXTURE_2D_ Js.null)
     [ 11; 10; 9; 8; 7; 6; 5; 4; 3; 2; 1; 0 ];
   gl##activeTexture gl##._TEXTURE0;
+  gl##disable gl##._CULL_FACE_;
   gl##disable gl##._DEPTH_TEST_;
-  gl##enable gl##._BLEND
+  gl##enable gl##._BLEND;
+  t.draws <- t.draws + 1;
+  if t.draws land 63 = 1 then Gl.check gl "terrain view"

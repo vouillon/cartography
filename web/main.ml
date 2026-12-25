@@ -252,7 +252,10 @@ let set_ground app tilt =
   let rises k h0 x y =
     match at x y with Some h -> (h -. h0) *. k | None -> -.h0 *. k
   in
-  let around h0 = cam.ground <- rises k h0 in
+  let around h0 =
+    cam.ground <- rises k h0;
+    cam.flat_ground <- not app.relief_enabled
+  in
   let base () = if Float.is_nan app.base then 0. else app.base in
   around (base ());
   let d = Camera.eye_distance cam in
@@ -345,6 +348,7 @@ let set_ground app tilt =
   end;
   if not (Camera.tilted cam) then app.base <- Float.nan;
   cam.ground <- rises (whole *. Camera.rise cam) h0;
+  cam.flat_ground <- not app.relief_enabled;
   (h0, moving)
 
 let tilted_views app =
@@ -419,7 +423,10 @@ let draw_tilted app tilt r l ~h0 =
               ~some:(fun d -> Relief.shown_in d app.frame c)
               (relief i);
         })
-      ~ground:(Tree_layer.ground app.frame cam.cy)
+      ~exaggeration:(fun i ->
+        Option.fold ~none:1.
+          ~some:(fun d -> Relief.exaggeration d ~zoom:v.pictures.(i).zoom)
+          (relief i))
       ~ready:(fun i ->
         Chunk_loader.complete (loader i)
         && Option.fold ~none:true ~some:Relief.covered (relief i))
@@ -430,19 +437,19 @@ let draw_tilted app tilt r l ~h0 =
         Option.fold ~none:false
           ~some:(fun d -> Relief.draw ~slopes:true d app.frame ~dark:false c > 0)
           (relief i))
-      ~kinds:(fun i c ->
+      ~kinds:(fun i ~fbo ~size c ->
         Option.is_some (relief i)
         && fst (Chunk_renderer.texture_strength ~zoom:cam.zoom) >. 0.
         && begin
           count
-            (Chunk_renderer.draw ~stage:Kinds r c
+            (Chunk_renderer.draw ~fbo ~size ~stage:Kinds r c
                (Chunk_loader.passes (loader i)));
           true
         end)
-      ~picture:(fun i ?sides c ->
+      ~picture:(fun i ?sides ?fbo ?size c ->
         let relief = relief i in
         count
-          (Chunk_renderer.draw ?relief ?sides ~stage:Ground r c
+          (Chunk_renderer.draw ?relief ?sides ?fbo ?size ~stage:Ground r c
              (Chunk_loader.passes (loader i)));
         Option.fold ~none:0. ~some:(fun d -> Relief.interval d c) relief)
   in
@@ -462,12 +469,13 @@ let draw_tilted app tilt r l ~h0 =
          Option.fold ~none:1. ~some:(Relief.contrast ~zoom:cam.zoom) app.relief
        else 0.)
     ~dark:(app.theme == Map_theme.Dark) ~haze;
-  count
-    (Chunk_renderer.draw
-       ~stage:(Raised (place v.middle_box))
-       r
-       v.pictures.(1)
-       (Chunk_loader.passes l));
+  if cam.zoom >=. Extrude.from_zoom && Chunk_renderer.tall r then
+    count
+      (Chunk_renderer.draw
+         ~stage:(Raised (place v.middle_box))
+         r
+         v.pictures.(1)
+         (Chunk_loader.passes l));
   let n =
     match app.labels with
     | None -> 0

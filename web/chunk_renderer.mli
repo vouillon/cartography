@@ -226,12 +226,9 @@ val noise_glsl : string
     of the pictures with {!sides}. [u_noise] is unit 2. *)
 
 type sides = {
-  heights : Js_of_ocaml.WebGL.texture Js_of_ocaml.Js.t;  (** Layers of heights, metres. *)
-  layer : int;
-  metres : float;  (** Between the texels. *)
-  to_x : float * float * float;
-  to_y : float * float * float;
-      (** To the texels, from (x, y, 1), device pixels from the middle. *)
+  slopes : Js_of_ocaml.WebGL.texture Js_of_ocaml.Js.t;
+      (** Half-resolution slopes from {!Relief.draw} [~slopes:true] for this view. *)
+  inv_ex : float;  (** [1. /. Relief.exaggeration] *)
 }
 
 val texture_strength : zoom:float -> float * float
@@ -241,6 +238,8 @@ val draw :
   ?labels:(unit -> int) ->
   ?relief:Relief.t ->
   ?sides:sides ->
+  ?fbo:Js_of_ocaml.WebGL.framebuffer Js_of_ocaml.Js.t ->
+  ?size:int * int ->
   ?stage:stage ->
   t ->
   Camera.t ->
