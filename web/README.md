@@ -1883,10 +1883,9 @@ box jumps away (`Chunk_build.jump`), as it cuts geometry chunks. Luxembourg's la
 take 0.96 MB instead of 3.07 MB. The manifest is unchanged: its record's length is the
 stored (deflated) length, its `prefix` that length too, and the chunk's version says the
 format, so a format-3 map built before still loads (label chunks of version 1). The client
-inflates with `DecompressionStream('deflate-raw')` (`inflate.mli`, which refuses a
+inflates synchronously with `Map_format.Zlib_inflate.raw` (which refuses a
 stream longer or shorter than the length in the header), then reads the body in OCaml
-(`Map_labels.read_body_v2`, strict); the chunk stays loading meanwhile, and a reset drops
-an inflation still running. The offline store keeps the deflated bytes (the hash is
+(`Map_labels.read_body_v2`, strict). The offline store keeps the deflated bytes (the hash is
 theirs). See `bench/m10-france.md`, "Label chunks in format 2".
 
 The client fetches a chunk's first `prefix` bytes only (ranges of several chunks are

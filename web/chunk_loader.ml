@@ -189,9 +189,8 @@ type t = {
   mutable store_hits : int;
   mutable store_bytes : float;
   mutable stale : int;
-  mutable inflating : int;  (** Label chunks of format 2 being inflated. *)
   mutable generation : int;
-      (** Incremented by {!reset}: an inflation of before is dropped. *)
+      (** Incremented by {!reset}: a decode of before is dropped. *)
   mutable touched : int;
       (** Geometry chunks handled and chunks refused: what may change the
           drawing (label chunks change it only once their set is complete). *)
@@ -280,7 +279,6 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6)
     store_hits = 0;
     store_bytes = 0.;
     stale = 0;
-    inflating = 0;
     generation = 0;
     touched = 0;
     remote_labels = false;
@@ -467,7 +465,6 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
               e.features));
     h
   in
-  let timed = ref true in
   let label = Map_manifest.is_label_chunk t.m i in
   if label then begin
     t.label_reads <- t.label_reads + 1;
@@ -481,79 +478,35 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
          back_off t [ i ];
          Gl.report (Printf.sprintf "label chunk %d: %s" i msg)
      | v when v = Map_labels.version_2 -> (
-         (* Format 2 (maps of format 3): the deflate stream copied out of the buffer
-            (which may hold a whole range), inflated by the browser, then read; the chunk
-            stays [Loading] meanwhile, its timing recorded at the end (decode_ms: the
-            inflation, from its start to its end; read_ms: the reading on this thread,
-            before and after). *)
-         match Map_labels.deflated_v2 (sub ()) with
+         (* Format 2 (maps of format 3): inflate synchronously in Wasm
+            (Zlib_inflate.raw), then read. *)
+         match
+           let n, p = Map_labels.deflated_v2 (sub ()) in
+           let t1 = now () in
+           let z =
+             Typed_array.String.of_uint8Array
+               (new%js Typed_array.uint8Array_inBuffer buf (pos + p) (len - p))
+           in
+           let body = Zlib_inflate.raw ~length:n z in
+           let t2 = now () in
+           let l =
+             Map_labels.read_body_v2
+               ?icons:(Map_manifest.icons_of_classes t.m)
+               body
+           in
+           Map_manifest.check_labels t.m i l;
+           (l, n, t1, t2)
+         with
+         | l, n, t1, t2 ->
+             decode_ms := t2 -. t1;
+             read_ms := t1 -. t0 +. (now () -. t2);
+             t.failures.(i) <- 0;
+             t.states.(i) <- Labels l;
+             (* The decoded labels and their strings: about twice the body. *)
+             Lru.add t.lru i ~bytes:(2 * n)
          | exception Container.Format_error msg ->
              back_off t [ i ];
-             Gl.report (Printf.sprintf "label chunk %d: %s" i msg)
-         | n, p ->
-             timed := false;
-             let z =
-               new%js Typed_array.uint8Array_fromBuffer
-                 (buf##slice (pos + p) (pos + len))
-             in
-             let generation = t.generation in
-             let t1 = now () in
-             t.inflating <- t.inflating + 1;
-             (* Once only (an exception in the reading below reaches the [catch] too):
-                whether the result is still wanted. *)
-             let pending = ref true in
-             let finish () =
-               let first = !pending in
-               if first then t.inflating <- t.inflating - 1;
-               pending := false;
-               first && generation = t.generation
-               && match t.states.(i) with Loading -> true | _ -> false
-             in
-             let failed msg =
-               back_off t [ i ];
-               Gl.report (Printf.sprintf "label chunk %d: %s" i msg)
-             in
-             ignore
-               (Inflate.raw z ~length:n
-               |> Promise.map (fun body ->
-                   let t2 = now () in
-                   if finish () then begin
-                     (match
-                        let l =
-                          Map_labels.read_body_v2
-                            ?icons:(Map_manifest.icons_of_classes t.m)
-                            body
-                        in
-                        Map_manifest.check_labels t.m i l;
-                        l
-                      with
-                     | l ->
-                         t.failures.(i) <- 0;
-                         t.states.(i) <- Labels l;
-                         (* The decoded labels and their strings: about twice the body. *)
-                         Lru.add t.lru i ~bytes:(2 * n)
-                     | exception Container.Format_error msg -> failed msg);
-                     let t3 = now () in
-                     push_timing t
-                       {
-                         chunk = i;
-                         length = len;
-                         triangles = 0;
-                         read_ms = t1 -. t0 +. (t3 -. t2);
-                         decode_ms = t2 -. t1;
-                         upload_ms = 0.;
-                         check_ms = 0.;
-                         at = t0;
-                         nth;
-                       };
-                     (* A frame once the set is complete (failed chunks back off
-                        via [back_off]'s timer). *)
-                     if labels_ready t then t.on_change ()
-                   end)
-               |> Promise.catch (fun e ->
-                   if finish () then
-                     failed (Printf.sprintf "inflating: %s" (error_text e));
-                   Promise.resolve ())))
+             Gl.report (Printf.sprintf "label chunk %d: %s" i msg))
      | _ -> (
          match
            let l = Map_labels.read (sub ()) in
@@ -629,26 +582,24 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
          | exception Container.Format_error msg ->
              back_off t [ i ];
              Gl.report (Printf.sprintf "chunk %d: %s" i msg)));
-  if !timed then begin
-    let dt = now () -. t0 in
-    t.uploads <- t.uploads + 1;
-    t.upload_ms <- t.upload_ms +. dt;
-    t.upload_max_ms <- Float.max t.upload_max_ms dt;
-    t.decode_ms <- t.decode_ms +. !decode_ms;
-    t.decode_max_ms <- Float.max t.decode_max_ms !decode_ms;
-    push_timing t
-      {
-        chunk = i;
-        length = len;
-        triangles = !triangles;
-        read_ms = !read_ms;
-        decode_ms = !decode_ms;
-        upload_ms = dt -. !read_ms -. !decode_ms;
-        check_ms = !check_ms;
-        at = t0;
-        nth;
-      }
-  end
+  let dt = now () -. t0 in
+  t.uploads <- t.uploads + 1;
+  t.upload_ms <- t.upload_ms +. dt;
+  t.upload_max_ms <- Float.max t.upload_max_ms dt;
+  t.decode_ms <- t.decode_ms +. !decode_ms;
+  t.decode_max_ms <- Float.max t.decode_max_ms !decode_ms;
+  push_timing t
+    {
+      chunk = i;
+      length = len;
+      triangles = !triangles;
+      read_ms = !read_ms;
+      decode_ms = !decode_ms;
+      upload_ms = dt -. !read_ms -. !decode_ms;
+      check_ms = !check_ms;
+      at = t0;
+      nth;
+    }
 
 (* Uploads a format-3 geometry chunk already decoded by [decode_worker].
    Only the WebGL texture/buffer upload runs on the main thread; [decode_ms]
@@ -1602,8 +1553,7 @@ let stats t =
   }
 
 let settled t =
-  List.is_empty t.live && t.queue_len = 0 && t.decoding = 0 && t.inflating = 0
-  && t.wide_pages_ok
+  List.is_empty t.live && t.queue_len = 0 && t.decoding = 0 && t.wide_pages_ok
   && List.for_all (loaded t) t.visible
   && (t.remote_labels || List.for_all (loaded t) t.label_view)
 

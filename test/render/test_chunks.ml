@@ -5375,9 +5375,56 @@ let test_phase name db ~work phase =
           ~manifest:(Filename.concat dir3p (name ^ ".map"))
           ~data:(Filename.concat dir3p (name ^ ".chunks"))
       in
+      let m3_ref = Map_manifest.read (Container.source_of_string manifest3) in
+      let max_chunk3 =
+        Array.fold_left
+          (fun a (c : Map_manifest.chunk) -> max a c.length)
+          0 m3_ref.chunks
+      in
+      let part_limit = max (max_chunk3 * 2) 65_536 in
+      let dir3_parts = subdir work "again-v3-parts" in
+      let data_parts_path = Filename.concat dir3_parts (name ^ ".chunks") in
+      let m3_parts, _ =
+        Chunk_build.build
+          ~options:
+            {
+              Chunk_build.default_options with
+              format_v3 = true;
+              part_bytes = Some part_limit;
+            }
+          (Db.create (Filename.concat work "v3db-parts-again"))
+          (tables ())
+          ~manifest:(Filename.concat dir3_parts (name ^ ".map"))
+          ~data:data_parts_path
+      in
       Config.set_domains 1;
       Config.set_parallel_chunk_rows 65536;
       Config.set_memory_budget None;
+      let expected_cuts =
+        let spans =
+          List.init (Array.length m3_ref.chunks) (fun i ->
+              let c = m3_ref.chunks.(i) in
+              (c.offset, c.length))
+        in
+        Parts.plan_cuts ~max_bytes:(float part_limit) ~total:m3_ref.data_length
+          spans
+      in
+      let joined_parts =
+        let buf = Buffer.create (String.length data3) in
+        for p = 0 to Array.length m3_parts.data_parts do
+          Buffer.add_string buf (read_file (Parts.part_url data_parts_path p))
+        done;
+        Buffer.contents buf
+      in
+      check
+        (name
+       ^ ": inline multi-part .chunks matches Parts.plan_cuts byte-for-byte (2 \
+          domains)")
+        (Array.length m3_parts.data_parts >= 2
+        && Array.length m3_parts.data_parts = Array.length expected_cuts
+        && Array.for_all2 Float.equal m3_parts.data_parts expected_cuts
+        && String.equal joined_parts data3)
+        "part cuts or bytes differ";
       check
         (name
        ^ ": with points of interest, rebuild byte-identical (2 domains, 16 MB \

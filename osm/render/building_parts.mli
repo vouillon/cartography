@@ -10,7 +10,13 @@ val none : t
 val find : Build.tables -> t
 (** Reads the parts in memory, then the buildings near them. A building is drawn
     by its parts when they cover most of it. A part without height takes that of
-    its building. *)
+    its building. Partitions into longitude bands when the part count is large
+    and spills roof steps to a temporary file above the in-memory threshold so
+    Planet builds stay bounded in heap. *)
+
+val find_with : ?band_limit:int -> ?step_spill:int -> Build.tables -> t
+(** Like {!find}, with explicit longitude-band part limit and roof-step spill
+    threshold (for tests). *)
 
 val cls : t -> int E.t -> int E.t
 (** The class of a polygon ({!Osm_geometry.Feature_tables.Polygons}) from that

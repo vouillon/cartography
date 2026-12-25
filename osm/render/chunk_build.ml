@@ -15,6 +15,7 @@ type options = {
   poi_label_bytes : int;
   drop_intermediate : bool;
   origin : (float * float) option;
+  part_bytes : int option;
 }
 
 let default_options =
@@ -31,6 +32,7 @@ let default_options =
     poi_label_bytes = 8 * 1024;
     drop_intermediate = false;
     origin = None;
+    part_bytes = None;
   }
 
 type fill_stats = {
@@ -2269,9 +2271,15 @@ module Chunk_writer = struct
       write_all fd b (pos + n) (len - n)
 
   type direct = {
-    fd : Unix.file_descr;
+    base_path : string;
+    max_part_bytes : int option;
+    mutable fd : Unix.file_descr;
     buf : bytes;
     mutable buf_pos : int;
+    mutable part : int;
+    mutable part_start : int;
+    mutable pos : int;
+    mutable cuts : int list;
     mutable closed : bool;
   }
 
@@ -2281,15 +2289,17 @@ module Chunk_writer = struct
       d.buf_pos <- 0
     end
 
-  let write_item_direct d pad bytes =
+  let write_pad_direct d pad =
     if pad > 0 then begin
       if d.buf_pos + pad > buf_cap then flush_direct d;
       Bytes.fill d.buf d.buf_pos pad '\000';
       d.buf_pos <- d.buf_pos + pad
-    end;
+    end
+
+  let write_bytes_direct d bytes =
     let len = Bytes.length bytes in
     if len > 0 then
-      begin if d.buf_pos + len <= buf_cap then begin
+      if d.buf_pos + len <= buf_cap then begin
         Bytes.blit bytes 0 d.buf d.buf_pos len;
         d.buf_pos <- d.buf_pos + len
       end
@@ -2301,7 +2311,57 @@ module Chunk_writer = struct
           d.buf_pos <- len
         end
       end
-      end
+
+  let rotate_part d cut =
+    flush_direct d;
+    d.closed <- true;
+    Unix.close d.fd;
+    d.cuts <- cut :: d.cuts;
+    d.part <- d.part + 1;
+    d.part_start <- cut;
+    let next_path = Parts.part_url d.base_path d.part in
+    d.fd <-
+      Unix.openfile next_path
+        [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ]
+        0o666;
+    d.closed <- false
+
+  let write_item_direct d pad bytes =
+    let len = Bytes.length bytes in
+    match d.max_part_bytes with
+    | None ->
+        write_pad_direct d pad;
+        write_bytes_direct d bytes;
+        d.pos <- d.pos + pad + len
+    | Some max_b ->
+        if len > max_b then
+          invalid_arg
+            (Printf.sprintf
+               "Chunk_build: chunk of %d bytes exceeds part_bytes %d" len max_b);
+        let o = d.pos + pad in
+        let end_ = o + len in
+        if end_ - d.part_start > max_b then
+          begin if o - d.part_start <= max_b then begin
+            write_pad_direct d pad;
+            rotate_part d o;
+            write_bytes_direct d bytes
+          end
+          else begin
+            if end_ - d.pos > max_b then
+              invalid_arg
+                (Printf.sprintf
+                   "Chunk_build: chunk at %d+%d exceeds part_bytes %d after cut"
+                   o len max_b);
+            rotate_part d d.pos;
+            write_pad_direct d pad;
+            write_bytes_direct d bytes
+          end
+          end
+        else begin
+          write_pad_direct d pad;
+          write_bytes_direct d bytes
+        end;
+        d.pos <- end_
 
   let close_direct d =
     if not d.closed then begin
@@ -2327,11 +2387,28 @@ module Chunk_writer = struct
 
   type t = Direct of direct | Async of async_state
 
-  let create path =
+  let create ?part_bytes path =
+    (match part_bytes with
+    | Some n when n <= 0 ->
+        invalid_arg "Chunk_build: part_bytes must be positive"
+    | _ -> ());
     let fd =
       Unix.openfile path [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o666
     in
-    let d = { fd; buf = Bytes.create buf_cap; buf_pos = 0; closed = false } in
+    let d =
+      {
+        base_path = path;
+        max_part_bytes = part_bytes;
+        fd;
+        buf = Bytes.create buf_cap;
+        buf_pos = 0;
+        part = 0;
+        part_start = 0;
+        pos = 0;
+        cuts = [];
+        closed = false;
+      }
+    in
     if Engine_pool.Pool.domains () <= 1 then Direct d
     else begin
       let max_queued_bytes =
@@ -2464,6 +2541,10 @@ module Chunk_writer = struct
                 st.aborting <- true;
                 Condition.broadcast st.not_empty);
             try Domain.join dom with _ -> ()))
+
+  let cuts t =
+    let d = match t with Direct d -> d | Async st -> st.d in
+    Array.of_list (List.rev_map float d.cuts)
 end
 
 let build ?(options = default_options) ?(keep_caches = false) db tables
@@ -2527,7 +2608,7 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
   let line_seconds = Sys.time () -. c0 in
   let line_memory = Memory.peak () in
   Memory.reset_peak ();
-  let writer = Chunk_writer.create data in
+  let writer = Chunk_writer.create ?part_bytes:options.part_bytes data in
   let offset = ref 0 in
   let entries = Grow.create None in
   let tiers = ref [] and nodes = ref [] and stats = ref [] in
@@ -4496,6 +4577,16 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
       label_seconds_ref := Sys.time () -. c0;
       Chunk_writer.close writer);
   let options = !options_ref in
+  let data_parts = Chunk_writer.cuts writer in
+  if Option.is_some options.part_bytes then begin
+    let rec remove_stale p =
+      let path = Parts.part_url data p in
+      if Sys.file_exists path then (
+        Sys.remove path;
+        remove_stale (p + 1))
+    in
+    remove_stale (Array.length data_parts + 1)
+  end;
   let label_sources = !label_sources_ref
   and poi_sources = !poi_sources_ref
   and label_seconds = !label_seconds_ref
@@ -4518,7 +4609,7 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
       label_nodes = Array.of_list (List.rev !label_nodes);
       data = Filename.basename data;
       data_length = float !offset;
-      data_parts = [||];
+      data_parts;
       chunk_format =
         (if options.format_v3 then Map_chunk_v3.format else Map_chunk.version);
       content_hash;

@@ -930,7 +930,7 @@ fn cmd_cell_curve(pack_path: &str, o: &[(String, String)]) {
             .unwrap();
         }
         let cell_bytes = |c: usize| -> Vec<u8> {
-            let ci = mf.cells[c].as_ref().unwrap();
+            let ci = mf.cell(c).unwrap();
             let mut v = Vec::new();
             for &gc in &ci.geom_chunks {
                 let (b, e) = mf.range(gc as usize).unwrap();
@@ -1081,7 +1081,7 @@ fn cmd_bench_cells(prefix: &str, o: &[(String, String)]) {
         let mut big = c0;
         let mut big_arcs = 0u32;
         for c in c0..c0 + nm {
-            let ci = r.manifest().cells[c].as_ref().unwrap();
+            let ci = r.manifest().cell(c).unwrap();
             if ci.stats[2] > big_arcs {
                 big_arcs = ci.stats[2];
                 big = c;
@@ -1853,7 +1853,7 @@ fn cmd_part_sizes(prefix: &str, o: &[(String, String)]) {
         let first = mf.group_info(g, GROUP_FIRST_CELL) as usize;
         let nm = mf.group_info(g, GROUP_CELLS) as usize;
         for c in first..first + nm {
-            let cb = chunk(mf.cells[c].as_ref().unwrap().chunk as usize);
+            let cb = chunk(mf.cell(c).unwrap().chunk as usize);
             let cell = Cell::from_bytes(cb, c, &mf).unwrap();
             let (d, deg) = deltas(&cell.up_first_out, &cell.up_head);
             a.verts += cell.k as usize;

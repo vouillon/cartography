@@ -17,6 +17,9 @@ try {
     const ev = (e) => evaluate(cdp, page.sessionId, e);
     if (page.state !== 'ready') throw new Error(`page not ready: ${page.state}`);
     if (!(await ev('__map.settled(60000)'))) throw new Error('not settled');
+    // The routing comes after the map.
+    for (let i = 0; i < 600 && !(await ev('__map.routing')); i++) await sleep(100);
+    if (!(await ev('__map.routing'))) throw new Error('no routing');
     const loaded = await ev(`[...new Set(performance.getEntriesByType('resource').map((e) => new URL(e.name).pathname.slice(1)).filter((p) => /routing.*\\.wasm$/.test(p)))].join()`);
     const errors = page.errors.concat(await ev('__map.errors ? __map.errors() : []'));
     if (errors.length) throw new Error(JSON.stringify(errors));

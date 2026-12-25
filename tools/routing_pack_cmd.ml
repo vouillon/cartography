@@ -197,7 +197,7 @@ let run_cells binary pack ~kib ~partition =
   | _ -> failwith (Printf.sprintf "%s failed" cmd)
 
 let routing_pack memory domains dir out map cch cells groups reuse partition_out
-    previous dem =
+    previous work dem =
   Option.iter Config.set_domains domains;
   Option.iter
     (fun m ->
@@ -220,24 +220,25 @@ let routing_pack memory domains dir out map cch cells groups reuse partition_out
           failwith ("--previous " ^ f ^ ": no such file")
       | _ -> ());
       let db = Db.open_ dir in
+      let work_db = match work with Some w -> Db.create w | None -> db in
       let c0 = Sys.time () and t0 = Unix.gettimeofday () in
       let vertices, edges, restrictions =
         if reuse then begin
-          if not (Db.mem db Route_tables.Restrictions.path) then
+          if not (Db.mem work_db Route_tables.Restrictions.path) then
             failwith
-              (dir
-             ^ " has no turn restrictions: run osmq routing-graph again, or \
-                routing-pack without --reuse");
-          ( Route_tables.Vertices.table db,
-            Route_tables.Edges.table db,
-            Route_tables.Restrictions.table db )
+              (Option.value work ~default:dir
+              ^ " has no turn restrictions: run osmq routing-graph again, or \
+                 routing-pack without --reuse");
+          ( Route_tables.Vertices.table work_db,
+            Route_tables.Edges.table work_db,
+            Route_tables.Restrictions.table work_db )
         end
         else
           let r =
             Dem_args.with_heights dem @@ fun heights ->
             Extract.run_compact ?heights
-              ~drop:(fun p -> if Db.mem db p then Db.drop db p)
-              (Extract.in_db db) (Extract.base_of_db db)
+              ~drop:(fun p -> if Db.mem work_db p then Db.drop work_db p)
+              (Extract.in_db work_db) (Extract.base_of_db db)
           in
           (r.vertices, r.edges, r.restrictions)
       in
@@ -402,6 +403,15 @@ let routing_pack_cmd =
              the file does not have are cut afresh, with a message. Without \
              it, the whole graph is cut afresh. Needs $(b,--partition-out).")
   in
+  let work =
+    Arg.(
+      value
+      & opt (some string) None
+      & info [ "work" ] ~docv:"DIR"
+          ~doc:
+            "Write routing/* intermediate tables to this database (created if \
+             needed) instead of DB_DIR, leaving DB_DIR read-only.")
+  in
   Cmd.v
     (Cmd.info "routing-pack"
        ~doc:
@@ -413,6 +423,6 @@ let routing_pack_cmd =
           pack is written as it is built (streamed).")
     Term.(
       const routing_pack $ memory $ domains $ db_arg $ out $ map_pack $ cch
-      $ cells $ groups $ reuse $ partition_out $ previous $ Dem_args.term)
+      $ cells $ groups $ reuse $ partition_out $ previous $ work $ Dem_args.term)
 
 let cmds = [ routing_pack_cmd ]

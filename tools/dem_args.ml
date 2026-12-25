@@ -1,4 +1,5 @@
-(* The terrain packs that give the slopes: --dem, of routing-graph and routing-pack. *)
+(* The terrain packs that give the slopes: --dem, of routing-graph, routing-pack and
+   build-all. *)
 
 open Cmdliner
 

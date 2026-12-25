@@ -7,9 +7,10 @@
    on the way, have no known hash: if one is wrong, so are those made from it.
 
    Pipelined execution: synchronous RFC 1951 raw inflate in Wasm (no DecompressionStream),
-   parallel reference reads from the store, up to [max_puts] concurrent store puts so CPU
-   repacking overlaps with store SHA-256 hashing and OPFS writes, next-window range
-   prefetching, batched item notifications, and worker reuse via [reset].
+   parallel reference reads from the store, up to [max_put_batches] concurrent batched
+   store puts ([putMany]) so CPU repacking overlaps with store SHA-256 hashing and OPFS
+   writes, next-window range prefetching, batched item notifications, and worker reuse
+   via [reset].
 
    Page -> worker:
      init {port}
@@ -212,6 +213,19 @@ let find id =
   | Some n -> n
   | None -> fail "no node %s" id
 
+let come_ready id =
+  let seen = String_tbl.create 8 in
+  let rec go id =
+    if String_tbl.mem seen id then true
+    else begin
+      String_tbl.replace seen id ();
+      let n = find id in
+      Option.is_some n.patch
+      && List.for_all (function Node id -> go id | Stored _ -> true) n.refs
+    end
+  in
+  try go id with Failed _ -> false
+
 (* Once all the patches that a node needs have come, or failed to. *)
 let come id =
   let seen = String_tbl.create 16 and coming = ref [] in
@@ -268,16 +282,26 @@ let repack_buf ~kind s =
   if buf##.byteLength = String.length chunk then buf
   else buf##slice u8##.byteOffset (u8##.byteOffset + String.length chunk)
 
-let put_item ~key buf =
-  let* d =
-    ask
-      ~transfer:[| inj buf |]
-      [ ("op", str "put"); ("key", str key); ("buf", inj buf) ]
+let put_many items =
+  let arr =
+    Array.of_list items
+    |> Array.map (fun (_, key, buf) -> inj (Js.array [| str key; inj buf |]))
+    |> Js.array
   in
+  let transfer =
+    Array.of_list items |> Array.map (fun (_, _, buf) -> inj buf)
+  in
+  let* d = ask ~transfer [ ("op", str "putMany"); ("items", inj arr) ] in
   let ok = field d "ok" in
-  if not (present ok && Js.to_bool (Js.Unsafe.coerce ok)) then
-    fail "%s: wrong hash, or not stored" key;
-  Promise.resolve ()
+  if not (present ok) then fail "store putMany failed";
+  let flags = elements ok in
+  if List.length flags <> List.length items then fail "store putMany mismatch";
+  Promise.resolve
+    (List.map2
+       (fun (index, key, _) f ->
+         if present f && Js.to_bool (Js.Unsafe.coerce f) then (index, Ok ())
+         else (index, Error (Printf.sprintf "%s: wrong hash, or not stored" key)))
+       items flags)
 
 let error_string e =
   try
@@ -460,7 +484,9 @@ let on_reset () =
   old := String_tbl.create 64;
   young_bytes := 0
 
-let max_puts = 8
+let max_put_batches = 2
+let put_batch_items = 16
+let put_batch_bytes = 512 * 1024
 
 let on_window d =
   List.iter
@@ -549,6 +575,7 @@ let on_window d =
     end
   in
   let in_flight : unit Promise.t Queue.t = Queue.create () in
+  let put_buf = ref [] and put_count = ref 0 and put_bytes = ref 0 in
   let rec drain_to limit =
     if Queue.length in_flight <= limit then Promise.resolve ()
     else
@@ -556,8 +583,27 @@ let on_window d =
       let* () = p in
       drain_to limit
   in
+  let flush_puts () =
+    if !put_count = 0 then Promise.resolve ()
+    else begin
+      let items = List.rev !put_buf in
+      put_buf := [];
+      put_count := 0;
+      put_bytes := 0;
+      let p =
+        attempt (fun () -> put_many items)
+        |> Promise.map (function
+          | Ok results -> List.iter (fun (index, r) -> record index r) results
+          | Error e ->
+              List.iter (fun (index, _, _) -> record index (Error e)) items)
+      in
+      Queue.push p in_flight;
+      drain_to (max_put_batches - 1)
+    end
+  in
   let rec go index = function
     | [] ->
+        let* () = flush_puts () in
         let* () = drain_to 0 in
         flush_items ();
         List.iter
@@ -573,6 +619,10 @@ let on_window d =
         let id = to_string (field item "node")
         and key = to_string (field item "key")
         and kind_code = to_int (field item "kind") in
+        let* () =
+          if !put_count > 0 && not (come_ready id) then flush_puts ()
+          else Promise.resolve ()
+        in
         let* built =
           attempt (fun () ->
               let* () = come id in
@@ -586,12 +636,14 @@ let on_window d =
             record index (Error e);
             go (index + 1) rest
         | Ok buf ->
-            let p =
-              attempt (fun () -> put_item ~key buf)
-              |> Promise.map (fun r -> record index r)
+            put_buf := (index, key, buf) :: !put_buf;
+            incr put_count;
+            put_bytes := !put_bytes + buf##.byteLength;
+            let* () =
+              if !put_count >= put_batch_items || !put_bytes >= put_batch_bytes
+              then flush_puts ()
+              else Promise.resolve ()
             in
-            Queue.push p in_flight;
-            let* () = drain_to (max_puts - 1) in
             go (index + 1) rest)
   in
   go 0 (elements (field d "items"))

@@ -229,7 +229,7 @@ fn check_lazy_unpack(name: &str, pack: &Pack, s: &Split, rounds: usize, pairs: u
                             for ch in r.missing_cell(c) {
                                 s.load_chunk(&mut r, ch as usize);
                             }
-                            let pp = r.manifest().cells[c].as_ref().unwrap().parent_piece;
+                            let pp = r.manifest().cell(c).unwrap().parent_piece;
                             if pp != INVALID {
                                 let ancs = r.manifest().piece_ancestors(pp as usize).to_vec();
                                 for ap in ancs {

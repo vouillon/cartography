@@ -2158,8 +2158,8 @@ pub fn plan_chunk_cuts(mf: &cch::cells::Manifest, max_bytes: u64) -> Result<Vec<
     }
     let total = mf.chunks_bytes();
     let mut spans: Vec<(u64, u32)> = Vec::with_capacity(mf.chunk_count());
-    for (i, ch) in mf.chunks.iter().enumerate() {
-        let Some(ck) = ch else {
+    for i in 0..mf.chunk_count() {
+        let Some(ck) = mf.chunk(i) else {
             return Err(format!("chunk {i} metadata not loaded"));
         };
         spans.push((ck.offset, ck.length));
