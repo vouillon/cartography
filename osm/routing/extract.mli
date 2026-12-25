@@ -67,6 +67,7 @@ type compact_result = { ways : Table.t; vertices : Table.t; edges : Table.t }
 
 val run_compact :
   ?stage:(string -> (unit -> Table.t) -> Table.t) ->
+  ?explain:(string -> Q.t -> unit) ->
   ?drop:(string -> unit) ->
   store ->
   base ->
