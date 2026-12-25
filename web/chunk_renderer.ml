@@ -342,10 +342,11 @@ let cov_fragment =
   {|#version 300 es
 precision mediump float;
 uniform sampler2D u_cov;
+uniform vec4 u_channel;  // the one of the layer
 uniform vec4 u_colour;  // premultiplied
 out vec4 o_colour;
 void main() {
-  float c = texelFetch(u_cov, ivec2(gl_FragCoord.xy), 0).r;
+  float c = dot(texelFetch(u_cov, ivec2(gl_FragCoord.xy), 0), u_channel);
   if (c <= 0.0) discard;
   o_colour = u_colour * c;
 }
@@ -355,6 +356,7 @@ type cov_program = {
   cp : WebGL.program Js.t;
   c_depth : WebGL.clampf WebGL.uniformLocation Js.t;
   c_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
+  c_channel : [ `vec4 ] WebGL.uniformLocation Js.t;
 }
 
 type bg_program = {
@@ -371,6 +373,9 @@ type shore = {
   tint : fill_program;
   tint_map : [ `vec4 ] WebGL.uniformLocation Js.t;
 }
+
+(* The textures of the translucent strokes prepared before the frame. *)
+let cov_ahead = 4
 
 type cov_target = {
   fbo : WebGL.framebuffer Js.t;
@@ -592,7 +597,10 @@ type t = {
   bg_grain : bg_program option;
   river : (Line_program.solid_prog * grain_locs) option;
   blend_max : WebGL.blendMode;
-  mutable cov_target : cov_target option;
+  cov_targets : cov_target option array;
+      (** Made when needed: [cov_ahead] for the strokes prepared, four in each,
+          and one for those that it cannot hold. *)
+  mutable cov_idle : int;  (** Frames since the last use. *)
   shore : shore option;
   depth : bool;
   multi_draw : multi_draw option;
@@ -832,6 +840,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       cp;
       c_depth = Gl.uniform gl cp "u_depth";
       c_colour = Gl.uniform gl cp "u_colour";
+      c_channel = Gl.uniform gl cp "u_channel";
     }
   in
   let bg_grain =
@@ -1053,7 +1062,8 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       bg_grain;
       river;
       blend_max;
-      cov_target = None;
+      cov_targets = Array.make (cov_ahead + 1) None;
+      cov_idle = 0;
       shore;
       depth;
       multi_draw;
@@ -2150,8 +2160,8 @@ let free t c =
 let arrow_min_px ~dpr = if dpr >=. 2. then 4. else 5.
 let cov_white : Map_pack.colour = { r = 1.; g = 1.; b = 1.; a = 1. }
 
-let ensure_cov t bw bh =
-  match t.cov_target with
+let ensure_cov t i bw bh =
+  match t.cov_targets.(i) with
   | Some ct when ct.w = bw && ct.h = bh -> Some ct
   | prev ->
       let gl = t.gl in
@@ -2173,7 +2183,7 @@ let ensure_cov t bw bh =
         gl##._CLAMP_TO_EDGE_;
       gl##texParameteri gl##._TEXTURE_2D_ gl##._TEXTURE_WRAP_T_
         gl##._CLAMP_TO_EDGE_;
-      gl##texStorage2D gl##._TEXTURE_2D_ 1 gl##._R8_ bw bh;
+      gl##texStorage2D gl##._TEXTURE_2D_ 1 gl##._RGBA8_ bw bh;
       gl##bindFramebuffer gl##._FRAMEBUFFER fbo;
       gl##framebufferTexture2D gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_
         gl##._TEXTURE_2D_ tex 0;
@@ -2185,15 +2195,32 @@ let ensure_cov t bw bh =
       gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
       if ok then begin
         let ct = { fbo; tex; w = bw; h = bh } in
-        t.cov_target <- Some ct;
+        t.cov_targets.(i) <- Some ct;
         Some ct
       end
       else begin
         gl##deleteTexture tex;
         gl##deleteFramebuffer fbo;
-        t.cov_target <- None;
+        t.cov_targets.(i) <- None;
         None
       end
+
+(* They are as large as the screen: not kept when no layer has faded for a while. *)
+let rest_cov t ~used =
+  if used then t.cov_idle <- 0
+  else begin
+    t.cov_idle <- t.cov_idle + 1;
+    if t.cov_idle = 240 then
+      Array.iteri
+        (fun i ct ->
+          Option.iter
+            (fun ct ->
+              t.gl##deleteTexture ct.tex;
+              t.gl##deleteFramebuffer ct.fbo;
+              t.cov_targets.(i) <- None)
+            ct)
+        t.cov_targets
+  end
 
 (* Strength at z10 through z15. Ease between stops independently of the
    crossfade between world-anchored paper grain scales. *)
@@ -2782,7 +2809,6 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
     if t.tall_shown then Option.bind t.tall prepare_tall else None
   in
   Option.iter (fun (shade, _) -> shade ()) raised_buildings;
-  begin_frame ();
   (* The line of the coast gives way to the shade of the water, that marks the shore of
      the lakes as well. Afar, it shows the small islands and the spits. In the dark
      theme, where the land is hardly lighter than the sea, some of it stays. *)
@@ -2812,10 +2838,14 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
     && l.cls < Array.length t.coastline_class
     && t.coastline_class.(l.cls)
   in
-  let draw_layers accept =
+  (* The translucent strokes, by pass and run: the texture and the channel where they were
+     prepared, or [None] without room for them. A run that is not there has nothing in
+     view. *)
+  let prepared = Poly.Hashtbl.create 16 and n_prepared = ref 0 in
+  let draw_layers ?(prepare = false) accept =
     (* The parts of the buildings are only drawn with their height. *)
     let accept l = (not (is_part l)) && accept l in
-    let draw_chunks chunks =
+    let draw_chunks pass chunks =
       if not (List.is_empty chunks) then begin
         for wi = 0 to n_words - 1 do
           pass_mask.(wi) <- 0
@@ -3035,8 +3065,9 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
             runs;
           !r1
         in
-        draw_opaque ();
-        if not !bg_drawn then draw_bg_grain ~use_depth:(n_opaque > 0);
+        if not prepare then draw_opaque ();
+        if not (prepare || !bg_drawn) then
+          draw_bg_grain ~use_depth:(n_opaque > 0);
         let relief_drawn = ref false in
         let draw_inline_relief () =
           if not !relief_drawn then
@@ -3058,7 +3089,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                 triangles := !triangles + (2 * n)
             | None -> ()
         in
-        if last_landcover_r < 0 then draw_inline_relief ();
+        if last_landcover_r < 0 && not prepare then draw_inline_relief ();
         (* A municipality often ends at the shore: its boundary, along the coast, was
            hidden by the line there. Where that line fades, it still hides the boundary,
            in the depth buffer only. *)
@@ -3499,11 +3530,13 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
           end
         in
         for r = 0 to n_runs - 1 do
-          if r = last_landcover_r + 1 then draw_inline_relief ();
-          if r = first_water_r then draw_water_depth ();
-          if r = first_bldg_r then draw_building_shadows ();
-          if r = shore_r + 1 then draw_shore ();
-          if r = first_local_r then hide_shore_boundaries ();
+          if not prepare then begin
+            if r = last_landcover_r + 1 then draw_inline_relief ();
+            if r = first_water_r then draw_water_depth ();
+            if r = first_bldg_r then draw_building_shadows ();
+            if r = shore_r + 1 then draw_shore ();
+            if r = first_local_r then hide_shore_boundaries ()
+          end;
           let w_idx = r / 30 and bit = 1 lsl (r mod 30) in
           if pass_mask.(w_idx) land bit <> 0 then begin
             let first_layer, last = runs.(r) in
@@ -3566,6 +3599,9 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
               (* At the start of a fade, nothing to see on a screen of 8 bits a
                  channel: a stroke would still take a pass over the whole screen. *)
               | _ when colour.a <. 1. /. 512. -> ()
+              | _ when prepare && not (l.kind == Segments && colour.a <. 0.999)
+                ->
+                  ()
               | Triangles ->
                   if
                     not
@@ -3671,8 +3707,9 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                     else colour
                   in
                   (* Translucent strokes (e.g. protected_area, fading strokes): accumulate
-                     union SDF coverage in an R8 FBO with gl.MAX so overlapping segments
-                     and vertex joins never stack alpha, then composite once at [z]. *)
+                     union SDF coverage in a channel of an FBO with gl.MAX so overlapping segments
+                     and vertex joins never stack alpha, then composite once at [z]. They
+                     are prepared before the frame, but for those without room. *)
                   let translucent =
                     colour.a <. 0.999
                     && (not (double_arrows l))
@@ -3685,20 +3722,61 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                     then `River
                     else `Line
                   in
+                  let ready =
+                    if prepare || not translucent then `No
+                    else
+                      match Hashtbl.find_opt prepared (pass, r) with
+                      | Some (Some (i, channel)) -> `At (i, channel)
+                      | Some None -> `No
+                      | None -> `Nothing
+                  in
+                  let stroked = match ready with `No -> chunks | _ -> [] in
+                  (* Without room: only noted. *)
+                  let full = prepare && !n_prepared >= 4 * cov_ahead in
+                  let stroked =
+                    if not (prepare && ((not translucent) || full)) then stroked
+                    else begin
+                      if translucent then
+                        Hashtbl.replace prepared (pass, r) None;
+                      []
+                    end
+                  in
                   let cov_ct = ref None in
-                  let begin_cov () =
-                    if translucent && Option.is_none !cov_ct then
-                      match ensure_cov t bw bh with
-                      | None -> ()
-                      | Some ct ->
-                          cov_ct := Some ct;
-                          current := `None;
-                          if n_opaque > 0 then gl##disable gl##._DEPTH_TEST_;
+                  let begin_ahead () =
+                    let i = !n_prepared / 4 and channel = !n_prepared land 3 in
+                    match ensure_cov t i bw bh with
+                    | None -> Hashtbl.replace prepared (pass, r) None
+                    | Some ct ->
+                        cov_ct := Some ct;
+                        incr n_prepared;
+                        Hashtbl.replace prepared (pass, r) (Some (i, channel));
+                        current := `None;
+                        let on c = Js.bool (c = channel) in
+                        if channel = 0 then begin
                           gl##bindFramebuffer gl##._FRAMEBUFFER ct.fbo;
+                          gl##colorMask Js._true Js._true Js._true Js._true;
                           gl##clearColor (Js.float 0.) (Js.float 0.)
                             (Js.float 0.) (Js.float 0.);
                           gl##clear gl##._COLOR_BUFFER_BIT_;
                           gl##blendEquation t.blend_max
+                        end;
+                        gl##colorMask (on 0) (on 1) (on 2) (on 3)
+                  in
+                  let begin_cov () =
+                    if translucent && Option.is_none !cov_ct then
+                      if prepare then begin_ahead ()
+                      else
+                        match ensure_cov t cov_ahead bw bh with
+                        | None -> ()
+                        | Some ct ->
+                            cov_ct := Some ct;
+                            current := `None;
+                            if n_opaque > 0 then gl##disable gl##._DEPTH_TEST_;
+                            gl##bindFramebuffer gl##._FRAMEBUFFER ct.fbo;
+                            gl##clearColor (Js.float 0.) (Js.float 0.)
+                              (Js.float 0.) (Js.float 0.);
+                            gl##clear gl##._COLOR_BUFFER_BIT_;
+                            gl##blendEquation t.blend_max
                   in
                   let seg_colour () =
                     if Option.is_some !cov_ct then cov_white else colour
@@ -3794,6 +3872,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                   let is_bridge_shadow =
                     t.shadows && t.layering && cam.zoom >=. 14.5
                     && Option.is_none offset && (not translucent)
+                    && (not prepare)
                     && level m l > 0
                     && (l.pass == Casing
                        || (l.pass == Inline && is_rail_cls l.cls))
@@ -4087,24 +4166,33 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
                           end
                         end
                       end)
-                    chunks;
-                  (match !cov_ct with
-                  | None -> ()
-                  | Some ct ->
+                    stroked;
+                  let composite ct channel =
+                    let on c = Js.float (if c = channel then 1. else 0.) in
+                    gl##useProgram t.cov.cp;
+                    gl##bindVertexArray t.vao;
+                    gl##activeTexture gl##._TEXTURE0;
+                    gl##bindTexture gl##._TEXTURE_2D_ ct.tex;
+                    gl##uniform1f t.cov.c_depth (Js.float z);
+                    Line_program.set_colour gl t.cov.c_colour colour;
+                    gl##uniform4f t.cov.c_channel (on 0) (on 1) (on 2) (on 3);
+                    gl##drawArrays gl##._TRIANGLES 0 3;
+                    gl##bindTexture_ gl##._TEXTURE_2D_ Js.null;
+                    current := `None;
+                    incr calls
+                  in
+                  (match (ready, !cov_ct) with
+                  | `At (i, channel), _ ->
+                      Option.iter
+                        (fun ct -> composite ct channel)
+                        t.cov_targets.(i)
+                  | _, Some ct when not prepare ->
                       gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
                       gl##blendEquation gl##._FUNC_ADD_;
                       if n_opaque > 0 then gl##enable gl##._DEPTH_TEST_;
-                      gl##useProgram t.cov.cp;
-                      gl##bindVertexArray t.vao;
-                      gl##activeTexture gl##._TEXTURE0;
-                      gl##bindTexture gl##._TEXTURE_2D_ ct.tex;
-                      gl##uniform1f t.cov.c_depth (Js.float z);
-                      Line_program.set_colour gl t.cov.c_colour colour;
-                      gl##drawArrays gl##._TRIANGLES 0 3;
-                      gl##bindTexture_ gl##._TEXTURE_2D_ Js.null;
-                      current := `None;
-                      incr calls);
-                  if is_tunnel_portal then begin
+                      composite ct 0
+                  | _ -> ());
+                  if is_tunnel_portal && not prepare then begin
                     let fade = Float.min 1. ((cam.zoom -. 15.0) /. 0.6) in
                     let portal_col : Map_pack.colour =
                       match t.theme with
@@ -4157,16 +4245,28 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
             end
           end
         done;
-        if last_landcover_r + 1 >= n_runs then draw_inline_relief ();
-        if shore_r + 1 >= n_runs then draw_shore ();
-        if n_opaque > 0 then begin
+        if last_landcover_r + 1 >= n_runs && not prepare then
+          draw_inline_relief ();
+        if shore_r + 1 >= n_runs && not prepare then draw_shore ();
+        if n_opaque > 0 && not prepare then begin
           gl##disable gl##._DEPTH_TEST_;
           gl##depthMask Js._true
         end
       end
     in
-    List.iter draw_chunks passes
+    List.iteri draw_chunks passes
   in
+  (* Each apart from the screen, that a phone would have to save and to read again for
+     each of them ([begin_frame]). *)
+  draw_layers ~prepare:true (fun _ -> true);
+  if !n_prepared > 0 then begin
+    gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
+    gl##blendEquation gl##._FUNC_ADD_;
+    gl##colorMask Js._true Js._true Js._true Js._true;
+    current := `None
+  end;
+  rest_cov t ~used:(Hashtbl.length prepared > 0);
+  begin_frame ();
   (match (relief_inline, relief) with
   | Some _, _ -> draw_layers (fun _ -> true)
   | None, Some dem when Relief.ready dem ->
