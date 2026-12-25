@@ -26,7 +26,7 @@ val remove : t -> lon:float -> lat:float -> bool
 val pick : t -> float * float -> place option
 (** The star at a point of the screen. *)
 
-val update : t -> unit
-(** Each frame: moves the stars with the camera. *)
+val put : t -> Marks.t -> unit
+(** Each frame: their stars. *)
 
 val toggle_drawer : t -> unit

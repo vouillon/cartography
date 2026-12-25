@@ -9,6 +9,7 @@ type t
 type trace
 
 val create :
+  marks:Marks.t ->
   cam:Camera.t ->
   frame:Map_format.Map_pack.frame ->
   overlays:Overlay.t ->

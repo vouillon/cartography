@@ -80,11 +80,7 @@ type env = {
 }
 
 let now () = Js.to_float Performance.performance##now
-
-let raf f =
-  ignore
-    (Dom_html.window##requestAnimationFrame
-       (Js.wrap_callback (fun ts -> f (Js.to_float ts))))
+let raf = Frame_clock.request
 
 (* ---- The camera along a path ---- *)
 

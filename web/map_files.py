@@ -56,7 +56,7 @@ def split_name(name):
         return m[1], m[2], False
     if m := re.fullmatch(r"([^./]+)\.(mapidx|rcellsidx)", name):
         return m[1], m[2], False
-    if m := re.fullmatch(r"([^./]+)(?:\.[0-9a-f]{32}){1,2}(?:\.aside)?(?:\.\d{3})?\.patches"
+    if m := re.fullmatch(r"([^./]+)(?:\.[0-9a-f]{32}){1,2}(?:\.\d{3})?\.patches"
                          r"|([^./]+)(?:\.[0-9a-f]{32}){1,2}\.patchidx"
                          r"|([^./]+)\.[0-9a-f]{32}\.patchchain", name):
         return m[1] or m[2] or m[3], name.rpartition(".")[2], True
@@ -156,23 +156,21 @@ class Step:
 
     def owns(self, name):
         return bool(re.fullmatch(
-            re.escape(self.stem) + r"(\.patchidx|(\.aside)?(\.\d{3})?\.patches)", name))
+            re.escape(self.stem) + r"(\.patchidx|(\.\d{3})?\.patches)", name))
 
     def files(self, index):
         """The files of patches with their lengths, from the index, then the index."""
         if len(index) < 64 or index[:8] != b"OSMPATCH":
             raise Unreadable("not an index of patches")
+        if (version := struct.unpack_from("<I", index, 8)[0]) != 4:
+            raise Unreadable(f"an index of patches of version {version}")
         if index[16:32] != self.old or index[32:48] != self.new:
             raise Unreadable("the index of the patches between other versions")
         head = index[64:64 + struct.unpack_from("<I", index, 12)[0]]
         if hashlib.md5(index[16:48] + head).digest() != index[48:64]:
             raise Unreadable("wrong checksum")
         get = _numbers(head, [0])
-        found = []
-        for ext in (".patches", ".aside.patches"):
-            for p in range(next(get)):
-                part = f".{p:03d}" if p else ""
-                found.append((self.stem + ext.replace(".patches", f"{part}.patches"), next(get)))
+        found = [(part_name(f"{self.stem}.patches", p), next(get)) for p in range(next(get))]
         return found + [(self.index, self.index_bytes)]
 
 

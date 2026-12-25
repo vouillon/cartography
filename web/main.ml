@@ -96,7 +96,9 @@ type app = {
   mutable inspect_point : float * float -> unit;
   mutable refresh_inspect : unit -> unit;
   mutable close_inspect : unit -> unit;
-  mutable update_pin : unit -> unit;
+  marks : Marks.t;
+  mutable regions : Region_overlay.t option;  (** Those downloaded. *)
+  mutable put_pin : unit -> unit;
   mutable update_compass : unit -> unit;
   mutable turning : bool;  (** By a gesture in progress. *)
   mutable pitch : float;  (** Wanted; the camera's follows. *)
@@ -110,7 +112,7 @@ type app = {
   mutable tilt : tilt option;
   mutable make_tilt : unit -> tilt option;
   mutable update_tilt : unit -> unit;
-  mutable update_profile : unit -> unit;
+  mutable put_profile : unit -> unit;
   mutable track : Track.t option;
   mutable transit : Transit_layer.t option;
   mutable close_route : unit -> unit;
@@ -136,8 +138,9 @@ let resize app =
     c.dpr <- dpr;
     let w = int_of_float (Float.round (c.width *. c.dpr))
     and h = int_of_float (Float.round (c.height *. c.dpr)) in
-    if app.canvas##.width <> w then app.canvas##.width := w;
-    if app.canvas##.height <> h then app.canvas##.height := h
+    let surface = Gl.surface app.gl in
+    if surface##.width <> w then surface##.width := w;
+    if surface##.height <> h then surface##.height := h
   end
 
 let mb x = x /. 1048576.
@@ -370,6 +373,7 @@ let draw_tilted app tilt r l =
       ~ready:(fun i ->
         Chunk_loader.complete (loader i)
         && Option.fold ~none:true ~some:Relief.covered (relief i))
+      ~stamp:(fun i -> Option.fold ~none:0 ~some:Relief.stamp (relief i))
       ~heights:(fun i c ->
         Option.iter (fun d -> Relief.draw_heights d app.frame c ~h0) (relief i))
       ~kinds:(fun i c ->
@@ -471,21 +475,27 @@ let draw_scene app =
 
 let rec render ?(changed = true) app =
   if not app.context_lost then begin
-    if changed then app.version <- app.version + 1;
+    if changed || app.changed then app.version <- app.version + 1;
     app.changed <- false;
     resize app;
     let t0 = now () in
+    Option.iter (fun r -> Region_overlay.prepare r app.cam) app.regions;
     app.stats <- draw_scene app;
-    Location.update_overlay app.location;
+    (* It lies flat. *)
+    if not (Camera.tilted app.cam) then
+      Option.iter (Region_overlay.draw ~dark:(Marks.dark ())) app.regions;
     app.update_scale ();
     app.update_offline_cta ();
-    app.update_pin ();
     app.update_compass ();
     app.update_tilt ();
-    app.update_profile ();
+    (* The last above the others. *)
+    Option.iter (fun l -> Transit_layer.update l app.marks) app.transit;
+    Favourites.put app.favourites app.marks;
+    app.put_profile ();
     Option.iter Track.update app.track;
-    Option.iter Transit_layer.update app.transit;
-    Favourites.update app.favourites;
+    Location.put app.location app.marks;
+    app.put_pin ();
+    Marks.draw app.marks;
     let t1 = now () in
     Hud.record_frame app.hud (t1 -. t0);
     let label_anim =
@@ -513,15 +523,13 @@ let rec render ?(changed = true) app =
 and request_frame app =
   if not (app.scheduled || app.held || app.context_lost) then begin
     app.scheduled <- true;
-    ignore
-      (window##requestAnimationFrame
-         (Js.wrap_callback (fun ts ->
-              app.scheduled <- false;
-              if not (app.held || app.context_lost) then begin
-                let moving = Motion.step app.motion (Js.to_float ts) in
-                render ~changed:app.changed app;
-                if moving then request_frame app
-              end)))
+    Frame_clock.request (fun ts ->
+        app.scheduled <- false;
+        if not (app.held || app.context_lost) then begin
+          let moving = Motion.step app.motion ts in
+          render ~changed:app.changed app;
+          if moving then request_frame app
+        end)
   end
 
 let request app =
@@ -652,7 +660,7 @@ let install_input app =
         on_marker := false;
         turn_drag := Some (e##.pointerId, fst p, ref secondary);
         turn_y := snd p;
-        request app;
+        request_frame app;
         Js._false
       end
       else if is_mouse && e##.button <> 0 then Js._true
@@ -742,7 +750,7 @@ let install_input app =
                      (app.pitch -. ((y -. !turn_y) *. 0.35)));
               if app.pitch <. 3. && y >. !turn_y then app.pitch <- 0.;
               turn_y := y;
-              request app
+              request_frame app
             end
         | _ -> ());
         Js._false
@@ -896,7 +904,7 @@ let install_input app =
                     Inertia.Velocity.add samples ~time:(time e) px py pz
                 | _ -> ()));
             Int_tbl.replace pointers id p1;
-            request app);
+            (if Option.is_some !dragging then request else request_frame) app);
         Js._false
       end);
   (* The gesture is over: the labels are placed for the bearing, and a map left almost
@@ -905,7 +913,7 @@ let install_input app =
     if app.turning then begin
       app.turning <- false;
       app.schedule_save ();
-      request app
+      request_frame app
     end;
     twist := 0.;
     let c = app.cam in
@@ -918,7 +926,7 @@ let install_input app =
       Motion.move_to motion ~bearing:0. ~time:(now ()) ~duration_ms:200.
         ~cx:c.cx ~cy:c.cy ~zoom:c.zoom;
       app.schedule_save ();
-      request app
+      request_frame app
     end
   in
   let end_turn ~cancel e =
@@ -956,7 +964,7 @@ let install_input app =
               Motion.finish motion;
               Camera.zoom_at app.cam (ax, ay) 1.;
               app.schedule_save ();
-              request app
+              request_frame app
             end
         | None -> (
             if
@@ -988,7 +996,7 @@ let install_input app =
               | Some (f, anchor, start) ->
                   Motion.fling motion ~time:start f ~anchor;
                   app.schedule_save ();
-                  request app
+                  request_frame app
               | None -> ()));
         Inertia.Velocity.clear samples;
         on_leg := None;
@@ -1063,7 +1071,7 @@ let install_input app =
         Camera.zoom_at app.cam p 1.
       end;
       app.schedule_save ();
-      request app;
+      request_frame app;
       Js._false);
   (* Wheel: a notch eases (from the target of the ease in progress), a trackpad's
      stream of small deltas and a trackpad pinch (ctrlKey) zoom at once
@@ -1096,7 +1104,7 @@ let install_input app =
   let on_resize () =
     app.needs_resize <- true;
     Motion.finish motion;
-    request app
+    request_frame app
   in
   ignore
     (Dom_html.addEventListener window Dom_html.Event.resize
@@ -1508,10 +1516,10 @@ let install_panel app r =
 
   Dom.appendChild summary metrics_row;
   Dom.appendChild summary meta_row;
-  let elevation = Elevation_profile.create app.cam in
+  let elevation = Elevation_profile.create app.cam app.marks in
   Dom.appendChild summary (Elevation_profile.element elevation);
-  app.update_profile <-
-    (fun () -> Elevation_profile.update elevation ~visible:!panel_open);
+  app.put_profile <-
+    (fun () -> Elevation_profile.put elevation ~visible:!panel_open);
   Dom.appendChild summary status_el;
   Dom.appendChild summary actions_row;
 
@@ -2054,7 +2062,7 @@ let unproject app px py =
 let pixel_stats app =
   render app;
   let gl = app.gl in
-  let w = app.canvas##.width and h = app.canvas##.height in
+  let w = (Gl.surface app.gl)##.width and h = (Gl.surface app.gl)##.height in
   if w <= 0 || h <= 0 then
     Js.Unsafe.obj
       [|
@@ -2097,7 +2105,7 @@ let pixels app (points : Js.Unsafe.any) =
     Js.Unsafe.coerce points
   in
   let px = new%js Typed_array.uint8Array 4 in
-  let h = app.canvas##.height in
+  let h = (Gl.surface app.gl)##.height in
   let out =
     Array.init pts##.length (fun i ->
         let p = Js.Optdef.get (Js.array_get pts i) (fun () -> Js.array [||]) in
@@ -2123,7 +2131,7 @@ let pixels app (points : Js.Unsafe.any) =
 let read_canvas app =
   render app;
   let gl = app.gl in
-  let w = app.canvas##.width and h = app.canvas##.height in
+  let w = (Gl.surface app.gl)##.width and h = (Gl.surface app.gl)##.height in
   let px = new%js Typed_array.uint8Array (w * h * 4) in
   gl##readPixels 0 0 w h gl##._RGBA gl##._UNSIGNED_BYTE_ px;
   Js.Unsafe.fun_call
@@ -2154,7 +2162,7 @@ let scene_decoder app =
 let bench_env app =
   {
     Bench.gl = app.gl;
-    canvas = app.canvas;
+    canvas = Gl.surface app.gl;
     cam = app.cam;
     frame = app.frame;
     loader = (match app.scene with Chunked (_, l) -> Some l | Pack _ -> None);
@@ -2300,13 +2308,13 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
        (Js.wrap_callback (fun lon lat zoom ->
             set_view app ~lon:(Js.to_float lon) ~lat:(Js.to_float lat)
               ~zoom:(Js.to_float zoom);
-            render app)));
+            render ~changed:false app)));
   set "setBearing"
     (f
        (Js.wrap_callback (fun bearing ->
             Motion.stop app.motion;
             Camera.set_bearing app.cam (Js.to_float bearing);
-            render app)));
+            render ~changed:false app)));
   (match app.scene with
   | Chunked (r, _) ->
       set "trees"
@@ -2376,8 +2384,8 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                 ("frameMs", f (Js.float (Hud.average_ms app.hud)));
                 ("frames", f (Hud.frames app.hud));
                 ("dpr", f (Js.float app.cam.dpr));
-                ("canvasWidth", f app.canvas##.width);
-                ("canvasHeight", f app.canvas##.height);
+                ("canvasWidth", f (Gl.surface app.gl)##.width);
+                ("canvasHeight", f (Gl.surface app.gl)##.height);
               |]
             |> fun o ->
             (match app.scene with
@@ -2714,6 +2722,7 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
             in
             Js.array [| Js.float fx; Js.float fy |])));
   set "pixels" (f (Js.wrap_callback (fun points -> pixels app points)));
+  set "gl" (Js.Unsafe.inject app.gl);
   set "readCanvas" (f (Js.wrap_callback (fun () -> read_canvas app)));
   install_route_hook app;
   set "zeroCopy" zero_copy;
@@ -3128,8 +3137,25 @@ let install_meta app =
 
 (* ---- Tap-to-inspect feature card ---- *)
 
-let svg_pin =
-  {|<svg viewBox="0 0 26 36" width="26" height="36"><path d="M13 35C13 35 24.5 20.5 24.5 12.8A11.5 11.5 0 0 0 1.5 12.8C1.5 20.5 13 35 13 35Z" fill="#d93025" stroke="#fff" stroke-width="1.5"/><circle cx="13" cy="12.8" r="4.2" fill="#fff"/></svg>|}
+let pin =
+  Marks.image ~left:(-18.) ~top:(-41.) ~right:18. ~bottom:8. (fun c ~dpr ->
+      c##translate (Js.float (-13.)) (Js.float (-35.));
+      let path =
+        Marks.path
+          "M13 35C13 35 24.5 20.5 24.5 12.8A11.5 11.5 0 0 0 1.5 12.8C1.5 20.5 \
+           13 35 13 35Z"
+      in
+      c##.fillStyle := Js.string "#d93025";
+      c##.strokeStyle := Js.string "#fff";
+      c##.lineWidth := Js.float 1.5;
+      Marks.shadow c ~dpr ~dy:1. ~sigma:2. 0.4;
+      Marks.stroke c path;
+      Marks.shadow c ~dpr ~dy:0. ~sigma:0. 0.;
+      Marks.fill c path;
+      Marks.stroke c path;
+      c##.fillStyle := Js.string "#fff";
+      Marks.fill c
+        (Marks.path "M8.8 12.8a4.2 4.2 0 1 0 8.4 0a4.2 4.2 0 1 0 -8.4 0"))
 
 let pretty_style s =
   let strip p s =
@@ -3194,32 +3220,21 @@ let install_inspect app ~toast =
   Dom.appendChild sheet coords_el;
   Dom.appendChild sheet actions;
   Dom.appendChild document##.body sheet;
-  let pin = Dom_html.createDiv document in
-  pin##.id := Js.string "map-pin";
-  pin##.innerHTML := Js.string svg_pin;
-  Dom.appendChild document##.body pin;
   let current : (string * float * float * float * float) option ref =
     ref None
   in
-  let update_pin () =
-    match !current with
-    | None -> pin##.style##.display := Js.string "none"
-    | Some (_, _, _, fx, fy) ->
+  let put_pin () =
+    Option.iter
+      (fun (_, _, _, fx, fy) ->
         let x, y = Camera.to_screen app.cam (fx, fy) in
-        let w = app.cam.width and h = app.cam.height in
-        if x <. -20. || y <. 0. || x >. w +. 20. || y >. h +. 40. then
-          pin##.style##.display := Js.string "none"
-        else begin
-          pin##.style##.display := Js.string "block";
-          Js.Unsafe.set pin##.style (Js.string "transform")
-            (Js.string (Printf.sprintf "translate(%.1fpx,%.1fpx)" x y))
-        end
+        Marks.put app.marks pin ~x ~y ())
+      !current
   in
-  app.update_pin <- update_pin;
+  app.put_pin <- put_pin;
   let close () =
     current := None;
     Back.set "place" false ignore;
-    update_pin ();
+    Marks.changed app.marks;
     sheet##.className := Js.string ""
   in
   share_btn##.onclick :=
@@ -3407,7 +3422,7 @@ let install_inspect app ~toast =
     app.shrink_panels ();
     Back.set "place" true (fun () -> app.close_inspect ());
     sync_favourite ();
-    update_pin ()
+    Marks.changed app.marks
   in
   let open_place ~cat (p : Favourites.place) =
     open_inspect ~title:p.name ~cat
@@ -4222,6 +4237,9 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
   in
   let toast = make_toast () in
   let app_ref = ref None in
+  let marks =
+    Marks.create gl cam ~request:(fun () -> Option.iter request !app_ref)
+  in
   let location =
     Location.create ~frame ~cam
       ~on_change:(fun () -> Option.iter request !app_ref)
@@ -4323,8 +4341,10 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       inspect_point = ignore;
       refresh_inspect = ignore;
       close_inspect = (fun () -> ());
-      update_pin = ignore;
-      update_profile = ignore;
+      put_pin = ignore;
+      marks;
+      regions = None;
+      put_profile = ignore;
       track = None;
       transit = None;
       close_route = ignore;
@@ -4365,7 +4385,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
           request app));
   app.track <-
     Some
-      (Track.create ~cam ~frame ~overlays ~keep:(persists ())
+      (Track.create ~marks:app.marks ~cam ~frame ~overlays ~keep:(persists ())
          ~fit:(fun ?panel b -> fit_bounds app ?panel b)
          ~lookup:(fun ~fx ~fy ->
            Option.bind app.relief (fun rel ->
@@ -4514,7 +4534,7 @@ let install_context_loss app =
   in
   let on name f =
     ignore
-      (Dom_html.addEventListener app.canvas (Dom_html.Event.make name)
+      (Dom_html.addEventListener (Gl.surface app.gl) (Dom_html.Event.make name)
          (Dom_html.handler (fun e ->
               f e;
               Js._false))
@@ -4572,9 +4592,13 @@ let fallback app loader : Offline.fallback =
   { needs; switch }
 
 let new_canvas ?(depth = false) () =
-  let canvas = Dom_html.createCanvas document in
-  canvas##.id := Js.string "map";
-  Dom.appendChild document##.body canvas;
+  let add () =
+    let canvas = Dom_html.createCanvas document in
+    canvas##.id := Js.string "map";
+    Dom.appendChild document##.body canvas;
+    canvas
+  in
+  let canvas = add () in
   let dpr =
     match dpr_param () with
     | Some d -> d
@@ -4589,7 +4613,18 @@ let new_canvas ?(depth = false) () =
     | Some "1" -> true
     | _ -> dpr <. 2.5
   in
-  (canvas, Gl.create ~msaa ~depth canvas)
+  let create = Gl.create ~msaa ~depth in
+  if Frame_clock.wanted () then (
+    match create (Gl.hand_over canvas) with
+    | gl ->
+        Frame_clock.use_worker ();
+        (canvas, gl)
+    | exception Failure _ ->
+        (* It cannot be taken back. *)
+        Dom.removeChild document##.body canvas;
+        let canvas = add () in
+        (canvas, create canvas))
+  else (canvas, create canvas)
 
 let start_pack hud url buf ~fetch_ms ~routing =
   let t0 = now () in
@@ -5058,8 +5093,13 @@ let start_map hud url buf ~fetch_ms ~routing =
   (* M8: the manifest's chunks for the offline store, named regions CTA and drawer. *)
   Offline.register_map ~url pages;
   let installed = now () in
+  let overlay =
+    Region_overlay.create gl (Chunk_renderer.line renderer) ~request:(fun () ->
+        request a)
+  in
+  if not Marks.hidden then a.regions <- Some overlay;
   let update_cta, toggle_drawer, here =
-    Offline.install_regions ~on_toast:a.toast
+    Offline.install_regions ~overlay ~on_toast:a.toast
       ~idle:(fun () ->
         Chunk_loader.settled loader
         && (not (Motion.active a.motion))

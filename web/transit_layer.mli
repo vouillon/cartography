@@ -20,5 +20,5 @@ val set_visible : t -> bool -> unit
 val when_available : t -> (unit -> unit) -> unit
 (** Calls back once if the map has such a file. *)
 
-val update : t -> unit
-(** Each frame. *)
+val update : t -> Marks.t -> unit
+(** Each frame: also puts the numbers of the lines. *)

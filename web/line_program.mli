@@ -14,6 +14,7 @@ open Js_of_ocaml
 type t
 
 val create : Gl.ctx -> t
+val quads : t -> Quads.t
 
 type solid_prog
 

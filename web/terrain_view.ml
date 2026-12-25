@@ -30,7 +30,9 @@ type t = {
       (** North up; of the layers, of the pictures from the third. *)
   waiting : float array;  (** Since when each waits for its heights, or [nan]. *)
   mutable cell : float;
-  mutable near_version : int;  (** Of the first layer. *)
+  stamps : int array;  (** Of what each layer of the heights shows. *)
+  mutable last : Camera.t option;
+  mutable moved : float;  (** When the view did last. *)
   drawn_h0 : float array;  (** Of the heights, drawn with their picture. *)
   anisotropy : (int * float) option;
 }
@@ -39,8 +41,8 @@ type t = {
    view, it would meet other points of the ridges at every frame, that would tremble. It
    is made of squares of [cells] cells a side around each other, each of cells twice as
    large; near its edge, a square takes the shape of the next one. *)
-let cells = 192
-let squares = 6 (* Two more for each picture further. *)
+let cells = 96
+let squares = 7 (* Two more for each picture further. *)
 let heights_size = 1024
 
 (* The units before are those of the map, some of them bound once. *)
@@ -144,28 +146,39 @@ float lines(vec4 l, float grad) {
   float minor = line(l.x, l.y, grad, 0.80 * wide, vec2(1.0 / 8.0, 1.0 / 4.0));
   return major * 0.44 + (1.0 - major) * minor * 0.28;
 }
-vec3 look(sampler2D s, vec3 vx, vec3 vy, out float inside) {
+vec2 ax, ay;     // from this pixel to the next ones
+vec3 sum;        // what is seen, and what is left for the next pictures
+float left;
+float look(sampler2D s, vec3 vx, vec3 vy) {
+  if (left <= 0.0) return 0.0;
   vec3 at = vec3(v_at, 1.0);
   vec2 q = vec2(dot(at, vx), dot(at, vy));
   vec2 e = abs(q);
-  inside = 1.0 - smoothstep(0.90, 0.98, max(e.x, e.y));
-  return texture(s, 0.5 + 0.5 * q).rgb;
+  float inside = 1.0 - smoothstep(0.90, 0.98, max(e.x, e.y));
+  if (inside > 0.0) {
+    sum += left * inside * textureGrad(s, 0.5 + 0.5 * q,
+      0.5 * vec2(dot(ax, vx.xy), dot(ax, vy.xy)),
+      0.5 * vec2(dot(ay, vx.xy), dot(ay, vy.xy))).rgb;
+    left *= 1.0 - inside;
+  }
+  return inside;
 }
 void main() {
-  float a, b, c, d, e;
-  vec3 near = look(u_near, u_views[0], u_views[1], a);
-  vec3 middle = look(u_middle, u_views[2], u_views[3], b);
-  vec3 afar = look(u_afar, u_views[4], u_views[5], c);
-  vec3 far1 = look(u_far1, u_views[6], u_views[7], d);
-  vec3 far2 = look(u_far2, u_views[8], u_views[9], e);
-  float haze = 1.0 - exp(-pow(v_away / u_haze.w, 1.3));
-  if (u_count < 5) { far2 = far1; e = d; }
-  if (u_count < 4) { far1 = far2 = afar; d = e = c; }
-  if (e == 0.0) discard;
-  vec3 colour = mix(mix(mix(mix(far2, far1, d), afar, c), middle, b), near, a);
-  // The slope, from what changes to the next pixels.
-  vec2 ax = dFdx(v_at), ay = dFdy(v_at);
+  ax = dFdx(v_at);
+  ay = dFdy(v_at);
   vec2 dh = vec2(dFdx(v_height), dFdy(v_height));
+  sum = vec3(0.0);
+  left = 1.0;
+  float a = look(u_near, u_views[0], u_views[1]);
+  float b = look(u_middle, u_views[2], u_views[3]);
+  float c = look(u_afar, u_views[4], u_views[5]);
+  if (u_count >= 4) look(u_far1, u_views[6], u_views[7]);
+  if (u_count >= 5) look(u_far2, u_views[8], u_views[9]);
+  float haze = 1.0 - exp(-pow(v_away / u_haze.w, 1.3));
+  float seen = 1.0 - left;
+  if (seen <= 0.0) discard;
+  vec3 colour = sum / seen;
+  // The slope, from what changes to the next pixels.
   float det = ax.x * ay.y - ax.y * ay.x;
   vec2 slope = vec2(dh.x * ay.y - dh.y * ax.y, dh.y * ax.x - dh.x * ay.x)
     * u_line.x / (abs(det) < 1e-9 ? 1e-9 : det);
@@ -181,13 +194,16 @@ void main() {
   }
   if (steep > 0.0) {
     float grad = length(dh);
-    float l = mix(mix(c * lines(u_lines[2], grad), lines(u_lines[1], grad), b),
-                  lines(u_lines[0], grad), a) * steep;
+    float l = 0.0;
+    if (a > 0.0) l += a * lines(u_lines[0], grad);
+    if (a < 1.0 && b > 0.0) l += (1.0 - a) * b * lines(u_lines[1], grad);
+    if ((1.0 - a) * (1.0 - b) * c > 0.0) l += (1.0 - a) * (1.0 - b) * c * lines(u_lines[2], grad);
+    l *= steep;
     float light = light_delta(normalize(vec3(-slope, 1.0)));
     if (u_line.w > 0.0) light = abs(light);
     colour = mix(colour, line_ink * (1.0 + 0.7 * light), l);
   }
-  o_colour = vec4(mix(u_haze.rgb, colour, (1.0 - haze) * e), 1.0);
+  o_colour = vec4(mix(u_haze.rgb, colour, (1.0 - haze) * seen), 1.0);
 }
 |}
 
@@ -259,7 +275,7 @@ let create (gl : Gl.ctx) =
                 8. ))
         in
         Some
-          { gl; program; vao; meshes; heights; heights_fbo; pictures = [||]; turn = 0; height_views = Array.make 4 None; cell = 0.; drawn_h0 = Array.make 4 0.; near_version = -1; waiting = Array.make 5 Float.nan; anisotropy }
+          { gl; program; vao; meshes; heights; heights_fbo; pictures = [||]; turn = 0; height_views = Array.make 4 None; cell = 0.; drawn_h0 = Array.make 4 0.; stamps = Array.make 4 (-1); last = None; moved = 0.; waiting = Array.make 5 Float.nan; anisotropy }
       with Failure e ->
         Gl.report e;
         None)
@@ -523,7 +539,7 @@ let heights_from_above t (cam : Camera.t) layer =
    reach. So at most one is drawn a frame, the near one every other time, but for those
    that would be missed. *)
 let update (t : t) (cam : Camera.t) (v : views) ~version ~h0 ~ground ~ready
-    ~heights ~kinds ~picture =
+    ~stamp ~heights ~kinds ~picture =
   let wanted = v.pictures in
   let n = Array.length wanted in
   make_pictures t n;
@@ -537,10 +553,38 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~h0 ~ground ~ready
     && Float.abs (c.zoom -. w.zoom) <=. zoom
     && Float.abs (Camera.difference c.bearing w.bearing) <=. turn
   in
-  let fresh i =
+  let time = Js.to_float Performance.performance##now in
+  (match t.last with
+  | Some c
+    when c.cx =. cam.cx && c.cy =. cam.cy && c.zoom =. cam.zoom
+         && c.bearing =. cam.bearing && c.pitch =. cam.pitch ->
+      ()
+  | _ ->
+      t.last <- Some { cam with cx = cam.cx };
+      t.moved <- time);
+  (* As the view moves, a picture drawn a little before will do; they are all as they
+     should be shortly after it stops. *)
+  let moving = time -. t.moved <. 120. in
+  let near_enough i (c : Camera.t) (w : Camera.t) =
+    let x, y = Camera.offset w (c.cx, c.cy) in
+    let reach = if i = 0 then 0.07 else 0.09 in
+    Float.abs x <=. reach *. w.width
+    && Float.abs y <=. reach *. w.height
+    && Float.abs (c.zoom -. w.zoom) <=. (if i = 0 then 0.06 else 0.1)
+    && Float.abs (Camera.difference c.bearing w.bearing) <=. 4.
+  in
+  let exact i =
     match t.pictures.(i).drawn with
     | Some (c, n) -> n = version && close i c wanted.(i)
     | None -> false
+  in
+  let fresh i =
+    exact i
+    || moving
+       &&
+       match t.pictures.(i).drawn with
+       | Some (c, n) -> n = version && near_enough i c wanted.(i)
+       | None -> false
   and missed i =
     match t.pictures.(i).drawn with
     | None -> true
@@ -554,7 +598,6 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~h0 ~ground ~ready
         || i > 0
            && Float.abs (Camera.difference c.bearing w.bearing) >. 15.
   in
-  let time = Js.to_float Performance.performance##now in
   (* Drawn without its relief, the ground would be flat for a moment: rather what was drawn
      before, or what is under it. Not for ever, should the heights never come. *)
   let can i =
@@ -573,10 +616,10 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~h0 ~ground ~ready
       let layer = max 0 (i - 1) in
       let above = heights_from_above t cam layer in
       let kept =
-        (* The near picture is drawn at every other frame, not its heights. *)
-        i = 0 && t.near_version = version
+        (* They are of a wider place, fixed to the ground. *)
+        t.stamps.(layer) = stamp i
         &&
-        match t.height_views.(0) with
+        match t.height_views.(layer) with
         | Some c ->
             let x, y = Camera.offset c (above.cx, above.cy) in
             c.zoom =. above.zoom && Float.abs x <=. 50. && Float.abs y <=. 50.
@@ -586,7 +629,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~h0 ~ground ~ready
         draw_heights t layer ~h0 (fun () -> heights i above);
         t.height_views.(layer) <- Some above;
         t.drawn_h0.(layer) <- h0;
-        if i = 0 then t.near_version <- version
+        t.stamps.(layer) <- stamp i
       end
     end;
     let sides =
@@ -640,7 +683,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~h0 ~ground ~ready
       in
       next 0
   | l -> List.iter draw l);
-  not (List.for_all fresh all)
+  not (List.for_all exact all)
 
 let draw (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_metre ~dark
     ~haze:(r, g, b) =

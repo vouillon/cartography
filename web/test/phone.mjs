@@ -238,10 +238,10 @@ async function run({ mode, path, dpr, variant, round }) {
       }
     }
     if (!result && !failed) failed = `no result after ${cfg.timeout / 1000} s`;
-    // The WebGL error flags (getContext returns the page's own context) and context loss.
+    // The WebGL error flags (__map.gl: a canvas handed over has no getContext) and context loss.
     // The page's own record (__map.errors(): its checks, which consume the flags) too.
-    gl = await evaluate(cdp, sessionId, `JSON.stringify({ canvases: [...document.querySelectorAll('canvas')].map((c) => {
-        const g = c.getContext('webgl2'); if (!g) return null;
+    gl = await evaluate(cdp, sessionId, `JSON.stringify({ canvases: [window.__map && window.__map.gl].map((g) => {
+        if (!g) return null;
         const e = []; for (let k = 0, x; k < 8 && (x = g.getError()) !== 0; k++) e.push(x);
         return { errors: e, lost: g.isContextLost() }; }).filter(Boolean),
       page: window.__map && window.__map.errors ? [...window.__map.errors()] : null })`).then(JSON.parse).catch(() => null);

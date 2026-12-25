@@ -371,9 +371,11 @@ above, one of seven or else by class; only the parts below are added to the map 
 - **Paper**: the grain of a roof moves with it and keeps its size on the screen.
 - **Walls** are darker the higher the building, so that towers keep their shape and
   ordinary streets stay light.
-- **On the ground**: ambient occlusion along the walls and a short cast shadow, drawn
-  together in a target of half the resolution (maximum blending), composited once.
-  Shadows do not fall on roofs or walls.
+- **On the ground**: ambient occlusion along the walls and a short cast shadow, composited
+  together once. The shadows are drawn in a target of half the resolution (maximum
+  blending). For the occlusion, the fills of the buildings are drawn at a quarter of the
+  resolution of a phone and blurred (`Blur`, as the shade of the shores). Shadows do not
+  fall on roofs or walls.
 
 - **Flicker**: of two walls at the same place, a tower on the front of its building, the
   higher one is drawn in front, and recesses of a few pixels share one shade.
@@ -434,9 +436,10 @@ street (median of four runs, one version after the other), with the parts and wi
 | GPU, median | 10.8 ms | 11.1 ms | 9.9 ms | 10.3 ms |
 | GPU, 95th percentile | 15.2 ms | 14.8 ms | 13.1 ms | 13.9 ms |
 
-The differences of the GPU are about those between two runs. What counts most there is the
-ambient occlusion, whose bands overlap: one more value read by its fragment shader, and the
-groups out of the view drawn too, cost 1.5 to 2 ms.
+The differences of the GPU are about those between two runs. What counted most there was the
+ambient occlusion, then a band around each segment, which overlap: one more value read by its
+fragment shader, and the groups out of the view drawn too, cost 1.5 to 2 ms (see "120 frames
+per second").
 
 ## Crossings, pitches, forests
 
@@ -548,7 +551,7 @@ downloaded or the button is closed.
 ## Downloaded regions on the map
 
 Regions kept for offline use are tinted and outlined up to z8.5, fading out by z9.5
-(`region_overlay.ml`). A named region shows its boundary from `NAME.regions.json`, which
+(`region_overlay.ml`), once where they overlap. A named region shows its boundary from `NAME.regions.json`, which
 the service worker keeps for offline reloads; other downloads show their box.
 
 ## Shaded relief and contours (regional prototype)
@@ -3425,11 +3428,8 @@ are taken unpacked (`chunk_unpack.mli`): the bit-packed columns as bytes, the la
 There is no patch when it would take more than three quarters of the chunk, nor for tails,
 which regions do not hold.
 
-At the edge of a region, one of the two old chunks may not have been downloaded. So a patch
-is made from one alone when that costs at most 5% more; else the one from two has another
-beside it, from the one of them that gives the shortest, when that is worth it, in
-`NAME.OLD.aside.patches`: a client takes the cheapest that it can apply. They are apart so
-that the others stay next to one another and are fetched by long ranges.
+At the edge of a region, one of the two old chunks may not have been downloaded: the new one
+is then fetched whole. So a patch is made from one alone when that costs at most 5% more.
 
 The routing cell pack has its own files, made by the same command from the two `.rcells`. As
 its files may keep their names from a build to the next, the patches have both identities in
@@ -3467,8 +3467,8 @@ What the page does (`patches.ml`, `patch_plan.mli`):
 - For the chunks it lacks, it reads the last index, then the one before for what that one
   names, and so on back to the version held: of a large index, only the pages of its
   directory (2.5 kB for 65,536 chunks) and the blocks (256 chunks, 1 to 2 kB) concerned.
-- Knowing which old chunks are in the store, it takes for each chunk the cheapest patches that
-  lead to it. A patch that several chunks need, whatever the step, is fetched once. A chunk is
+- Knowing which old chunks are in the store, it takes for each chunk the patches that lead to
+  it. A patch that several chunks need, whatever the step, is fetched once. A chunk is
   fetched whole when it cannot be made, or when the patches that it alone needs are not
   smaller than itself. The bytes shown are those of the requests it will make, none of
   which spans two files.
@@ -3582,9 +3582,13 @@ A Luxembourg region at z14 around the centre: 55 map and 324 routing chunks, 15.
 downloaded in 1.6 s locally. `navigator.storage.persist()` is asked; headless Chrome
 answers false (no site engagement), so the store is "best effort" there.
 
-Tests: `web/test/offline.sh` (driver `offline.mjs`) runs its own server and browser
-profile under `_build-offline/run` (OPFS lives in the profile; never `/tmp`),
-and checks: (a) a second load of a view and a route makes no range request (server
+Tests: `web/test/offline.sh` (driver `offline.mjs`) runs up to four checks at a time
+(`JOBS=N`; half the cores at most, fewer when memory is short or the machine is busy),
+each in a process with a server, a site and browser profiles of its own under
+`_build-offline/run` (OPFS lives in the profile; never `/tmp`); (h) and (i) are cut in four
+parts, which repeat the cases that they compare with. `JOBS=1` runs all in turn, which the
+load times that (a) reports need; what is measured (bench, `OFFLINE_PAIR`) always runs alone.
+It checks: (a) a second load of a view and a route makes no range request (server
 log); (b) server killed: reload and browser restart give the same pixels and route;
 (c) a map and a cell pack regenerated under the same name: the new identities, old
 files removed, the drawing and route equal the new version without the store, and a page
@@ -3603,7 +3607,8 @@ the new version, the server lost and the browser killed on the way, patches or t
 missing or damaged, of the map, of the routing or of both (whole chunks instead), patches
 in parts, whole then with one missing, cut short or damaged, the same from two versions
 behind (the patches or the index of the first step missing, no chain for the map or for the
-routing), then (g) with patches, those aside among them, and with
+routing), then (g) with patches, the chunks at the edges of the regions whose patch needs one
+that is not there fetched whole, and with
 `OFFLINE_PAIR="OLD.map ... NEW.map LON,LAT,ZOOM"`
 (`OFFLINE_PAIR_ROUTING="OLD.rcells ... NEW.rcells"` for its routing too) the update of a whole
 map from the first version to the last, measured; (i) a small update installed by itself: the
@@ -3875,7 +3880,7 @@ map, wheel notches eased to exactly the zoom and view of `inertia=0`, trackpad d
 and ctrl+wheel applied at once, scripted moves stopping a fling, pinch flings anchored at
 their centre, two fingers then one without a jump or a fling, `inertia=0` as before,
 and no frame drawn for a second once everything is still. Then `web/test/context.mjs`
-(see "A lost WebGL context").
+(see "A lost WebGL context"), and `web/test/clock.mjs` (see "120 frames per second").
 
 `web/test/reference.sh DB` (DB: the Monaco database the pack was built from) takes
 three `hud=0` screenshots of Monaco (whole, harbour, street level) and runs
@@ -3900,6 +3905,49 @@ most once a minute (the view itself may be too much for the GPU); else, or witho
 context after 3 s, a notice offers to reload. `web/test/context.mjs` checks these cases on
 Monaco with `WEBGL_lose_context`; it is run by `web/test/smoke.sh`.
 
+## 120 frames per second
+
+Chrome on Android holds the animation frames of a page to 60 a second on a screen of 120 Hz
+(since version 145), but for those of a touch: a fling, or a zoom that eases, would be at 60.
+The animation frames of a worker are not held back, nor is what is shown of a canvas handed
+over with `transferControlToOffscreen`; both are needed (on a Pixel 8a, 125 frames a second
+reached the screen with both, 63 with either). So there a small worker keeps the time, and the
+page draws, as elsewhere, at its ticks (`Frame_clock`). The worker stops a few ticks after the
+last frame. The other browsers use the animation frames of the page; `frameclock=worker` and
+`frameclock=page` in the address choose.
+
+Without the worker, Chrome would draw at 120 while a finger moves on the screen (each touch
+event frees the next frame) or once the page has asked for the full screen with a canvas in it,
+not in an app installed with `"display": "fullscreen"`. Since version 158 it can hold back the
+workers and the canvases handed over as well (`ThrottleOffscreenCanvasTo60Hz`, off by default),
+even during a touch. So when the ticks of the worker come at 60 for 4 s of movement, the next
+visits use the frames of the page, for a week or until another version of the browser.
+
+All that moves with the map is drawn in the canvas: elements of the page would still be shown 60
+times a second, up to two refreshes of the screen away from the map. What is at a point (the
+pin, the location, the favourites, the numbers of the metro, the dot of the profile) is a
+picture that the 2D canvas draws once, put above the labels (`Marks`); the downloaded regions
+have a coverage of their own (`Region_overlay`). The page keeps the panels and the buttons.
+
+`web/test/clock.mjs` checks the pixels of a canvas handed over, and, with a worker that plays a
+screen of 120 Hz, a frame at each tick, with a pin in view too, that the pin is drawn, the
+ticks that stop when nothing moves, and the frames of the page when there is no worker.
+
+For a frame to take less than 8.3 ms on the GPU of a phone:
+
+- What is drawn apart comes first, before anything on the screen (the shade of the shores and
+  of the buildings): a phone draws by tiles, and to leave the screen for another target it
+  saves it, to read it again after. 11.0 ms of GPU became 9.9 in the centre of Paris.
+- The quads of the lines and of the walls have indices (`Quads`): four vertices for a segment
+  rather than six. The GPU takes as long, the CPU less (its 95th percentile from 9.7 ms to 5.0
+  at 120 frames per second, both changes together).
+- The ambient occlusion of the buildings is their fills blurred, not a band around each
+  segment of their outlines, whose overlaps cost most: 8.7 ms became 7.1.
+
+A minute of panning without a pause in the centre of Paris, on a Pixel 8a, is then at 117
+frames per second, with 7.1 ms of GPU a frame on average (95th percentile 8.5). With the
+bands it was at 110: over 8.3 ms, frames wait for each other until the page has to stop.
+
 ## The debug hook `window.__map`
 
 Set once the first frame is drawn (`__map.ready === true`; `__map.failed` holds the
@@ -3911,6 +3959,7 @@ error otherwise):
 | `unproject(x, y)` | `[lon, lat]` |
 | `setView(lon, lat, zoom)` | moves and draws now |
 | `stats()` | zoom, draw calls, triangles, segments, mean frame time, frames drawn, buffer sizes, device pixel ratio, drawing buffer size; chunked maps: tier, chunks visible, loaded, in flight and drawn, cache and fetched bytes, requests, aborted, uploads and their time (and decoding), complete, fallback tier, label chunks of the view (`labelChunks`, `labelsComplete`), label chunks read (`labelReads`) and of them before the view's geometry was loaded (`earlyLabels`) |
+| `gl` | the WebGL context |
 | `pixelStats()` | draws, reads the canvas back in the same task, returns the share of non-background pixels and the number of distinct colours |
 | `bench(n)` | draws `n` frames, each forced to completion by reading a pixel back; mean milliseconds |
 | `bench(name \| { name, path, frames, mode })` | the benchmark mode (above): a promise of the result, also left in `benchResult` |

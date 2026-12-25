@@ -19,7 +19,15 @@ val begin_mask : t -> w:float -> h:float -> dpr:float -> unit
 (** Binds and clears the mask. The water is to be drawn in it in white, without
     blending. *)
 
-val end_mask : t -> sigma:float -> dpr:float -> bw:int -> bh:int -> unit
+val end_mask :
+  t ->
+  w:float ->
+  h:float ->
+  sigma:float ->
+  dpr:float ->
+  bw:int ->
+  bh:int ->
+  unit
 (** Blurs it, by [sigma] CSS pixels, and leaves the strength in unit 3 and the
     screen bound, its viewport [bw] by [bh], with blending. A vertex array must
     be bound. *)

@@ -357,10 +357,12 @@ type t = {
   directory : Dem_stack.t option Promise.t;
   on_change : unit -> unit;
   mutable settled : bool;
+  mutable stamp : int;
 }
 
 let directory t = t.directory
 let settled t = t.settled
+let stamp t = t.stamp
 
 let ready t =
   match t.state with Loaded l -> not (List.is_empty l.visible) | _ -> false
@@ -467,7 +469,7 @@ let wanted l i = Int_tbl.mem l.wanted i
 let create ?(atmosphere = true) gl ~labels ~store ~urls ~capacity ~on_change =
   let directory, resolve, _ = Promise.with_resolvers () in
   let t =
-    { gl; atmosphere; state = Loading; on_change; settled = false; directory }
+    { gl; atmosphere; state = Loading; on_change; settled = false; stamp = 0; directory }
   in
   let empty () =
     t.state <- Empty;
@@ -717,6 +719,16 @@ let coarser l frame (cam : Camera.t) ~shift ~on_change =
   in
   if z <= lo then [] else level ~aside:1 4 @ level ~aside:2 2
 
+let same_blend (a : Dem_stack.blend) (b : Dem_stack.blend) =
+  a.parent = b.parent && a.mask = b.mask && a.u =. b.u && a.v =. b.v
+  && a.scale =. b.scale
+
+let same_tile (a : Dem_stack.tile) (b : Dem_stack.tile) =
+  a.z = b.z && a.x = b.x && a.y = b.y && a.level = b.level && a.index = b.index
+  && Option.equal same_blend a.blend b.blend
+
+let same_tiles a b = List.equal same_tile a b
+
 let update ?(reserve = false) ?(shift = 0) t frame cam =
   match t.state with
   | Loading | Empty -> ()
@@ -730,6 +742,7 @@ let update ?(reserve = false) ?(shift = 0) t frame cam =
         in
         let previous = l.visible in
         let tiles, ready = visible l frame cam ~steady:reserve ~shift ~on_change:on_window in
+        if not (same_tiles tiles previous) then t.stamp <- t.stamp + 1;
         l.visible <- tiles;
         Int_tbl.clear l.wanted;
         iter_indices (fun i -> Int_tbl.replace l.wanted i ()) tiles;
@@ -797,6 +810,7 @@ let update ?(reserve = false) ?(shift = 0) t frame cam =
                   else next_retry := Float.min !next_retry until
               | Resident _ -> ())
             l.visible;
+        if !uploaded then t.stamp <- t.stamp + 1;
         (* Their heights can be read now ({!elevation_at}), not when they arrived. *)
         if !uploaded then t.on_change ();
         if not (List.is_empty !missing) then
@@ -840,16 +854,6 @@ let style zoom =
   | 11 | 12 -> (1.3, 50.)
   | 13 | 14 -> (1.15, 20.)
   | _ -> (1., 10.)
-
-let same_blend (a : Dem_stack.blend) (b : Dem_stack.blend) =
-  a.parent = b.parent && a.mask = b.mask && a.u =. b.u && a.v =. b.v
-  && a.scale =. b.scale
-
-let same_tile (a : Dem_stack.tile) (b : Dem_stack.tile) =
-  a.z = b.z && a.x = b.x && a.y = b.y && a.level = b.level && a.index = b.index
-  && Option.equal same_blend a.blend b.blend
-
-let same_tiles a b = List.equal same_tile a b
 
 (* Match the support of detailWeight, also used to suppress stale anchors
    if the worker cannot produce a corrected set. *)

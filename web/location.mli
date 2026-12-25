@@ -36,9 +36,9 @@ val on_user_pan : t -> unit
 (** Leaves follow mode when the user pans the map manually, while keeping the
     live location marker visible. *)
 
-val update_overlay : t -> unit
-(** Updates the SVG marker (position, accuracy circle radius, heading cone) for
-    the current camera. Called once per rendered frame. *)
+val put : t -> Marks.t -> unit
+(** Each frame: the position, the circle of its accuracy, and a cone to the
+    heading. *)
 
 val set_mock :
   t ->

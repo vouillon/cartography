@@ -76,15 +76,11 @@ let give t s f =
           match said with
           | Set.Unchanged i -> need t s i
           | Same_as i -> need t (s + 1) i
-          | Patch (p, _) -> List.iter (need t s) p.references))
+          | Patch p -> List.iter (need t s) p.references))
     items
 
 let old_items t =
   List.sort Int.compare (Int_tbl.fold (fun i () l -> i :: l) t.old [])
-
-(* The bytes of the patches to make a node, one needed twice counted twice. *)
-type made = { cost : float; node : node }
-type found = Found of made | Lost
 
 let finish t ~held ~whole =
   let steps = Array.length t.said in
@@ -99,67 +95,49 @@ let finish t ~held ~whole =
         b
   in
   let said v item = Option.join (Int_tbl.find_opt t.said.(v - 1) item) in
-  (* Where the bytes of an item of version [v] come from, at what cost. *)
+  (* Where the bytes of an item of version [v] come from; [None]: something is missing. *)
   let rec source v item =
-    if v = 0 then if held item then Some (Held item, 0.) else None
+    if v = 0 then if held item then Some (Held item) else None
     else
       match said v item with
       | None -> None
       | Some (Unchanged i) -> source (v - 1) i
       | Some (Same_as i) -> (
           match said v i with Some (Patch _) -> source v i | _ -> None)
-      | Some (Patch (p, aside)) -> (
-          match made (v - 1) item (p :: aside) with
-          | Found m -> Some (Made m.node, m.cost)
-          | Lost -> None)
-  and made step item patches =
+      | Some (Patch p) -> Option.map (fun n -> Made n) (made (v - 1) item p)
+  and made step item (patch : Set.patch) =
     match Int_tbl.find_opt nodes.(step) item with
-    | Some m -> m
+    | Some n -> n
     | None ->
-        let one (p : Set.patch) =
-          let rec all sources cost = function
-            | [] ->
-                Some
-                  {
-                    cost;
-                    node =
-                      {
-                        step;
-                        item;
-                        patch = p;
-                        sources = List.rev sources;
-                        id = -1;
-                        taken = false;
-                        mark = 0;
-                        last = -1;
-                        live = false;
-                      };
-                  }
-            | r :: rest -> (
-                match source step r with
-                | None -> None
-                | Some (s, c) -> all (s :: sources) (cost +. c) rest)
-          in
-          all [] (float p.length) p.references
+        let rec all sources = function
+          | [] ->
+              Some
+                {
+                  step;
+                  item;
+                  patch;
+                  sources = List.rev sources;
+                  id = -1;
+                  taken = false;
+                  mark = 0;
+                  last = -1;
+                  live = false;
+                }
+          | r :: rest -> (
+              match source step r with
+              | None -> None
+              | Some s -> all (s :: sources) rest)
         in
-        let best =
-          List.fold_left
-            (fun best p ->
-              match (best, one p) with
-              | Found a, Some b when a.cost <=. b.cost -> best
-              | _, Some b -> Found b
-              | _, None -> best)
-            Lost patches
-        in
-        Int_tbl.replace nodes.(step) item best;
-        best
+        let n = all [] patch.references in
+        Int_tbl.replace nodes.(step) item n;
+        n
   in
   let wanted =
     List.filter_map
       (fun item ->
         match source steps item with
-        | Some (Made n, _) -> Some (item, n)
-        | Some (Held _, _) | None -> None)
+        | Some (Made n) -> Some (item, n)
+        | Some (Held _) | None -> None)
       t.wanted
   in
   (* The bytes of the patches of a node that are not taken yet; [take]s them. *)
@@ -196,7 +174,7 @@ let finish t ~held ~whole =
 
 (* ---- In what order ---- *)
 
-type file = { of_step : int; aside : bool; part : int }
+type file = { of_step : int; part : int }
 
 type window = {
   requests : (file * node Chunk_policy.range) list;
@@ -217,14 +195,11 @@ let iter_needed f n =
   in
   go n
 
-let file_of n = { of_step = n.step; aside = n.patch.aside; part = n.patch.part }
+let file_of n = { of_step = n.step; part = n.patch.part }
 
 let compare_files a b =
   match Int.compare a.of_step b.of_step with
-  | 0 -> (
-      match Bool.compare a.aside b.aside with
-      | 0 -> Int.compare a.part b.part
-      | c -> c)
+  | 0 -> Int.compare a.part b.part
   | c -> c
 
 (* The patches of these nodes, which come in the order in which they are needed. *)

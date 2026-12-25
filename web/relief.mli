@@ -71,6 +71,9 @@ val draw :
     contour ink is for a dark map. Without [cliffs], no contour lines on the steep
     sides. *)
 
+val stamp : t -> int
+(** Another number when {!draw_heights} may draw something else for the same view. *)
+
 val draw_heights :
   t -> Map_format.Map_pack.frame -> Camera.t -> h0:float -> unit
 (** The heights above [h0], metres, of the tiles of the last {!update}, in a

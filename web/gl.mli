@@ -12,6 +12,16 @@ val create : ?msaa:bool -> ?depth:bool -> Dom_html.canvasElement Js.t -> ctx
     buffer.
     @raise Failure if WebGL2 is not available. *)
 
+val hand_over : Dom_html.canvasElement Js.t -> Dom_html.canvasElement Js.t
+(** The canvas out of the page ([OffscreenCanvas]) whose picture this one shows
+    from now on: that to make the context of, see {!Frame_clock}. Of the type of
+    a canvas for [width], [height] and the events of the context only. There is
+    no way back.
+    @raise Failure if the browser cannot. *)
+
+val surface : ctx -> Dom_html.canvasElement Js.t
+(** The canvas the context was made of: that has its size and its events. *)
+
 val program :
   ctx -> name:string -> vertex:string -> fragment:string -> WebGL.program Js.t
 (** Compiles and links.

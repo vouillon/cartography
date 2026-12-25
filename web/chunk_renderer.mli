@@ -109,6 +109,7 @@ val set_check_uploads : t -> bool -> unit
 (** Whether each upload ends with [getError] (default [false]: it waits for the
     GPU process; see {!Chunk_loader.create}). *)
 
+val line : t -> Line_program.t
 val overlays : t -> Overlay.t
 
 val trees : t -> Tree_layer.t

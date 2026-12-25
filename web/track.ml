@@ -347,7 +347,7 @@ let disc_batches t (v : Overlay.view) =
     t.placed
   @ ends
 
-let update t = Elevation_profile.update t.profile ~visible:t.is_open
+let update t = Elevation_profile.put t.profile ~visible:t.is_open
 
 let summary l =
   let duration =
@@ -397,7 +397,7 @@ let rec set_open t v =
   t.is_open <- v;
   Back.set "trace" v (fun () -> set_open t false);
   t.panel##.className := Js.string (if v then "open" else "");
-  Elevation_profile.update t.profile ~visible:v
+  t.request ()
 
 let close t = set_open t false
 let collapse t v = Option.iter (fun s -> Sheet.collapse s v) t.sheet
@@ -776,8 +776,8 @@ let export ~name ~(frame : Map_pack.frame) ~height points =
 
 (* ---- *)
 
-let create ~cam ~frame ~overlays ~keep ~fit:fit_bounds ~lookup ~on_open ~request
-    ~toast =
+let create ~marks ~cam ~frame ~overlays ~keep ~fit:fit_bounds ~lookup ~on_open
+    ~request ~toast =
   let div cls =
     let d = Dom_html.createDiv document in
     d##.className := Js.string cls;
@@ -813,7 +813,7 @@ let create ~cam ~frame ~overlays ~keep ~fit:fit_bounds ~lookup ~on_open ~request
       swatch;
       title = div "track-title";
       info = div "track-info";
-      profile = Elevation_profile.create cam;
+      profile = Elevation_profile.create cam marks;
       input;
       errors = div "trace-errors";
       list = div "trace-list";

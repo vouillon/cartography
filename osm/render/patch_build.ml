@@ -116,12 +116,7 @@ type made =
   | Held of int  (** Unchanged: the old item. *)
   | Copy  (** As another item, before it. *)
   | Whole of string  (** No patch: why. *)
-  | Patch of {
-      patch : string;
-      references : int list;
-      aside : (string * int) list;
-          (** Patches from one reference only, by its position. *)
-    }
+  | Patch of { patch : string; references : int list }
 
 (* Not worth a patch above this share of the whole chunk. *)
 let worth patch whole = 4 * patch <= 3 * whole
@@ -189,27 +184,21 @@ let make ~old_unpacked ~references side r item =
       | None -> Whole "nothing in common"
       | Some made when not (is_worth made) -> Whole "patch not smaller"
       | Some ((patch, old) as made) ->
-          (* For a client that lacks one of them, the shortest from one alone. *)
           let alone =
             match old with
             | [ _ ] -> None
             | _ -> best (List.map (fun (i, _) -> [ i ]) old)
           in
-          let made, aside =
+          let ((patch, old) as made) =
             match alone with
-            | Some ((p, (i, _) :: _) as other) when is_worth other ->
-                if String.length p <= near * String.length patch / 100 then
-                  (other, [])
-                else begin
-                  check other;
-                  let before = List.take_while (fun (j, _) -> j <> i) old in
-                  (made, [ (p, List.length before) ])
-                end
-            | _ -> (made, [])
+            | Some ((p, _) as other)
+              when is_worth other
+                   && String.length p <= near * String.length patch / 100 ->
+                other
+            | _ -> made
           in
           check made;
-          Patch
-            { patch = fst made; references = List.map fst (snd made); aside })
+          Patch { patch; references = List.map fst old })
 
 (* Runs of items of a kind, as Patch_set. *)
 let runs side =
@@ -229,8 +218,6 @@ type counts = {
   patches : int;
   whole_bytes : int;
   patch_bytes : int;
-  aside : int;
-  aside_bytes : int;
   left : int;
   left_bytes : int;
 }
@@ -238,8 +225,6 @@ type counts = {
 type result = {
   patches_file : string;
   parts : int;
-  aside_file : string;
-  aside_parts : int;
   index_file : string;
   index_bytes : int;
   chain_file : string;
@@ -249,23 +234,13 @@ type result = {
 }
 
 let none =
-  {
-    patches = 0;
-    whole_bytes = 0;
-    patch_bytes = 0;
-    aside = 0;
-    aside_bytes = 0;
-    left = 0;
-    left_bytes = 0;
-  }
+  { patches = 0; whole_bytes = 0; patch_bytes = 0; left = 0; left_bytes = 0 }
 
 let add a b =
   {
     patches = a.patches + b.patches;
     whole_bytes = a.whole_bytes + b.whole_bytes;
     patch_bytes = a.patch_bytes + b.patch_bytes;
-    aside = a.aside + b.aside;
-    aside_bytes = a.aside_bytes + b.aside_bytes;
     left = a.left + b.left;
     left_bytes = a.left_bytes + b.left_bytes;
   }
@@ -340,7 +315,6 @@ let write ?(max_bytes = default_max_bytes) ?(steps = []) ~old side ~name
   let patched = Bytes.make items '\000' in
   let path f = Filename.concat dir (f ~data:name ~old_identity:old.identity) in
   let patches_file = path Set.patches_name
-  and aside_file = path Set.aside_name
   and index_file = path Set.index_name
   and chain_file = Filename.concat dir chain_name in
   (* A task: items close to one another, so that they share their references. *)
@@ -375,9 +349,8 @@ let write ?(max_bytes = default_max_bytes) ?(steps = []) ~old side ~name
     String_tbl.replace why reason
       (1 + Option.value ~default:0 (String_tbl.find_opt why reason))
   in
-  let main = output patches_file and beside = output aside_file in
-  let said entry = ignore (Set.add index entry : int * int list) in
-  let fits s = String.length s <= max_bytes in
+  let out = output patches_file in
+  let said entry = ignore (Set.add index entry : int) in
   let entry item = function
     | Held i -> said (Old i)
     | Copy -> (
@@ -387,36 +360,25 @@ let write ?(max_bytes = default_max_bytes) ?(steps = []) ~old side ~name
     | Whole reason ->
         left item reason;
         said Nothing
-    | Patch { patch; _ } when not (fits patch) ->
+    | Patch { patch; _ } when String.length patch > max_bytes ->
         left item "larger than a file of patches";
         said Nothing
-    | Patch { patch; references; aside } ->
-        let aside = List.filter (fun (s, _) -> fits s) aside in
-        let lengths = List.map (fun (s, k) -> (String.length s, k)) aside in
+    | Patch { patch; references } ->
+        let length = String.length patch in
         count item
           {
             none with
             patches = 1;
             whole_bytes = side.length item;
-            patch_bytes = String.length patch;
-            aside = List.length aside;
-            aside_bytes = List.fold_left (fun n (l, _) -> n + l) 0 lengths;
+            patch_bytes = length;
           };
-        let part, parts =
-          Set.add index
-            (Patched
-               { length = String.length patch; references; aside = lengths })
-        in
-        put main part patch;
-        List.iter2 (fun part (s, _) -> put beside part s) parts aside;
+        put out (Set.add index (Patched { length; references })) patch;
         Bytes.set_uint8 patched item 1
   in
   (* There even if it is empty. *)
-  put main 0 "";
+  put out 0 "";
   Fun.protect
-    ~finally:(fun () ->
-      abandon main;
-      abandon beside)
+    ~finally:(fun () -> abandon out)
     (fun () ->
       Pool.map_ordered
         ~n:((items + task_items - 1) / task_items)
@@ -429,8 +391,7 @@ let write ?(max_bytes = default_max_bytes) ?(steps = []) ~old side ~name
       in
       (* The patches first, then the index, by which a client finds them, then the chain,
          by which it finds the index. *)
-      commit main;
-      commit beside;
+      commit out;
       write_file index_file index;
       let steps =
         Chain.add steps
@@ -445,9 +406,7 @@ let write ?(max_bytes = default_max_bytes) ?(steps = []) ~old side ~name
       write_file chain_file (Chain.to_string steps);
       {
         patches_file;
-        parts = main.last + 1;
-        aside_file;
-        aside_parts = beside.last + 1;
+        parts = out.last + 1;
         index_file;
         index_bytes = String.length index;
         chain_file;

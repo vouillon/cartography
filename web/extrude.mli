@@ -6,7 +6,7 @@ open Js_of_ocaml
 
 type t
 
-val create : Gl.ctx -> width:int -> grain:string option -> t
+val create : Gl.ctx -> quads:Quads.t -> width:int -> grain:string option -> t
 (** [width]: of the textures of points, a power of 2. [grain]: the GLSL of
     [vec4 paper_fill(vec4)], the grain of the paper. *)
 
@@ -64,6 +64,10 @@ val use : t -> part -> view -> unit
 val set_over : t -> Map_format.Map_pack.colour option -> unit
 (** For {!Roofs}, after {!use}: all of this colour instead of theirs. *)
 
+val set_bevel : t -> float -> float -> unit
+(** For {!Roofs}, after {!use}: shift in clip units [(dx, dy)] independent of
+    roof height. Reset to [(0., 0.)] by {!use}. *)
+
 val set_chunk :
   t ->
   part ->
@@ -93,14 +97,18 @@ val corners_texture : Gl.ctx -> width:int -> Bytes.t -> WebGL.texture Js.t
 val shadow_px : metres:float -> px_per_metre:float -> dpr:float -> float
 (** The length of a shadow, device pixels. *)
 
-val draw_shade :
-  t ->
-  w:int ->
-  h:int ->
-  blend_max:WebGL.blendMode ->
-  dark:bool ->
-  (unit -> unit) ->
-  unit
-(** The shade on the ground, from the coverage that the function draws
-    ({!Contact}, {!Shadow} and {!Shadow_ends}), in a target of half this size.
-*)
+val make_contact :
+  t -> view -> blend_max:WebGL.blendMode -> (view -> unit) -> unit
+(** The soft shade around the buildings, from their fills ({!Contact}) that the
+    function draws for the view given. Before {!make_shade}, that restores the
+    screen. *)
+
+val make_shade :
+  t -> w:int -> h:int -> blend_max:WebGL.blendMode -> (unit -> unit) -> unit
+(** The coverage of the shadows on the ground, that the function draws
+    ({!Shadow} and {!Shadow_ends}), in a target of half this size. Before
+    anything is drawn on the screen: a phone draws by tiles, and would have to
+    save it and to read it again. *)
+
+val draw_shade : t -> view -> contact:bool -> w:int -> h:int -> unit
+(** Both, over what is on the screen; [contact]: with the first. *)

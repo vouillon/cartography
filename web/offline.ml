@@ -1521,8 +1521,8 @@ let svg_download =
   {|<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>|}
 
 let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
-    ?fallback ?(idle = fun () -> true) ~cam ~map_url ~data_url ~open_routing
-    pages ~routing ~dem () =
+    ?fallback ?(idle = fun () -> true) ~cam ~overlay ~map_url ~data_url
+    ~open_routing pages ~routing ~dem () =
   match !store with
   | None -> (ignore, ignore, fun () -> "")
   | Some store -> (
@@ -1685,7 +1685,6 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
       let catalog : named_region list ref = ref [] in
       let saved : saved_region list ref = ref [] in
       let saved_names : unit String_tbl.t = String_tbl.create 16 in
-      let overlay = Region_overlay.create () in
       (* The outline of a named region; the box downloaded for any other. *)
       let show_saved () =
         Region_overlay.set_regions overlay
@@ -1705,8 +1704,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                    in
                    Some [ [| (x 0, y 1); (x 2, y 1); (x 2, y 3); (x 0, y 3) |] ]
                | None -> None)
-             !saved);
-        Region_overlay.update overlay cam
+             !saved)
       in
       let total_bytes = ref 0. and pinned_bytes = ref 0. in
       let stats_known = ref false in
@@ -3028,9 +3026,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                               ("level", inj r.level);
                             |])
                         !catalog)))));
-      ( (fun () ->
-          refresh_cta ();
-          Region_overlay.update overlay cam),
+      ( (fun () -> refresh_cta ()),
         (fun () -> set_drawer (not !drawer_open)),
         fun () ->
           match !active_dl with
