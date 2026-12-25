@@ -109,6 +109,7 @@ type app = {
       (** The height of the centre of the view tilted, metres; nan: that of the
           ground there. *)
   mutable tilting : bool;  (** The camera's still moves, or a picture is late. *)
+  mutable tilt_label_timer : bool;
   mutable version : int;  (** Of what the map shows. *)
   mutable changed : bool;  (** Since the last frame, maybe. *)
   mutable tilt : tilt option;
@@ -222,23 +223,28 @@ let sync_label_bearing app =
 let set_ground app tilt =
   let cam = app.cam in
   let at fx fy =
-    Array.fold_left
-      (fun h l ->
-        match h with
-        | None when Lazy.is_val l ->
-            Relief.elevation_at (snd (Lazy.force l)) app.frame ~fx ~fy
-        | _ -> h)
-      (match app.relief with
-      | Some d when app.relief_enabled -> (
-          match Relief.elevation_at d app.frame ~fx ~fy with
-          | None when Lazy.is_val tilt.middle ->
-              Relief.elevation_at (Lazy.force tilt.middle) app.frame ~fx ~fy
-          | h -> h)
-      | _ -> None)
-      tilt.distant
+    if not app.relief_enabled then None
+    else
+      Array.fold_left
+        (fun h l ->
+          match h with
+          | None when Lazy.is_val l ->
+              Relief.elevation_at (snd (Lazy.force l)) app.frame ~fx ~fy
+          | _ -> h)
+        (match app.relief with
+        | Some d -> (
+            match Relief.elevation_at d app.frame ~fx ~fy with
+            | None when Lazy.is_val tilt.middle ->
+                Relief.elevation_at (Lazy.force tilt.middle) app.frame ~fx ~fy
+            | h -> h)
+        | None -> None)
+        tilt.distant
   in
-  if (not (Camera.tilted cam)) || Motion.gliding app.motion then
-    app.base <- Float.nan;
+  if
+    (not (Camera.tilted cam))
+    || (not app.relief_enabled)
+    || Motion.gliding app.motion
+  then app.base <- Float.nan;
   if Float.is_nan app.base then
     Option.iter (fun h -> app.base <- h) (at cam.cx cam.cy);
   let whole = Tree_layer.ground app.frame cam.cy in
@@ -328,10 +334,16 @@ let set_ground app tilt =
     end
   in
   Camera.set_pitch cam (if moving then cam.pitch +. step else target);
-  if (not moving) && not (Float.is_nan app.base) then begin
+  if
+    (not moving)
+    && ((not (Float.is_nan app.base))
+       || (not app.relief_enabled)
+       || not (Camera.tilted cam))
+  then begin
     app.pitch <- target;
     app.pitch_kept <- target
   end;
+  if not (Camera.tilted cam) then app.base <- Float.nan;
   cam.ground <- rises (whole *. Camera.rise cam) h0;
   (h0, moving)
 
@@ -348,9 +360,8 @@ let tilted_views app =
 let wide_camera app =
   if Camera.tilted app.cam then (tilted_views app).pictures.(1) else app.cam
 
-let draw_tilted app tilt r l =
+let draw_tilted app tilt r l ~h0 =
   let cam = app.cam in
-  let h0, moving = set_ground app tilt in
   let v = tilted_views app in
   (* Over a relief the zoom changes as the view moves: the levels stay for longer. The
      relief of each picture but the first is a level coarser, as its pixels are. *)
@@ -373,8 +384,7 @@ let draw_tilted app tilt r l =
           ~shift:(if i = 0 then 0 else 1)
           d app.frame v.pictures.(i);
         if i = 0 then Relief.set_gaps d [])
-      (if i >= 2 then Some (snd (Lazy.force tilt.distant.(i - 2)))
-       else relief i)
+      (relief i)
   done;
   Option.iter
     (fun ll ->
@@ -448,7 +458,9 @@ let draw_tilted app tilt r l =
   in
   Terrain_view.draw tilt.view cam v (place v.afar_box) ~h0 ~px_per_metre
     ~contrast:
-      (Option.fold ~none:1. ~some:(Relief.contrast ~zoom:cam.zoom) app.relief)
+      (if app.relief_enabled then
+         Option.fold ~none:1. ~some:(Relief.contrast ~zoom:cam.zoom) app.relief
+       else 0.)
     ~dark:(app.theme == Map_theme.Dark) ~haze;
   count
     (Chunk_renderer.draw
@@ -465,60 +477,70 @@ let draw_tilted app tilt r l =
           ~tilt:(place (cam.width /. 2., cam.height /. 2., 0.))
           ll cam
   in
-  ({ !stats with draw_calls = !stats.draw_calls + n + 1 }, moving || pending)
+  ({ !stats with draw_calls = !stats.draw_calls + n + 1 }, pending)
 
 let draw_scene app =
-  sync_label_bearing app;
   if app.pitch >. 0. && Option.is_none app.tilt then begin
     app.tilt <- app.make_tilt ();
     if Option.is_none app.tilt then app.pitch <- 0.
   end;
+  let draw_2d r l =
+    sync_label_bearing app;
+    Chunk_loader.set_hysteresis l 0.3;
+    Chunk_loader.update l app.cam;
+    let active_relief = if app.relief_enabled then app.relief else None in
+    app.tilting <- false;
+    Option.iter (fun d -> Relief.update d app.frame app.cam) active_relief;
+    let labels =
+      Option.map
+        (fun ll ->
+          let chunks = Chunk_loader.labels l in
+          Label_layer.update ll app.cam chunks;
+          (let version, trees = Label_layer.trees ll in
+           Tree_layer.set_trees (Chunk_renderer.trees r) ~version trees);
+          (match active_relief with
+          | Some d ->
+              let t0 = now () in
+              let step = Relief.contour_step app.cam in
+              (* Admit numbers as a batch, after both layers have arrived.
+                 Otherwise the order in the shared atlas depends on I/O.
+                 While panning or loading newly entered tiles/chunks, hold
+                 the already-placed numbers instead of flashing them off. *)
+              let candidates =
+                if step = 0 then Some []
+                else if Relief.settled d && Label_layer.labels_known ll chunks
+                then Some (Relief.contours d app.frame app.cam)
+                else None
+              in
+              Label_layer.set_contours ll app.cam ~step candidates;
+              Relief.set_gaps d (Label_layer.contour_gaps ll app.cam);
+              Label_layer.note_contour_ms ll (now () -. t0)
+          | None ->
+              if Option.is_some app.relief then
+                Label_layer.set_contours ll app.cam ~step:0 (Some []));
+          fun () -> Label_layer.draw ll app.cam)
+        app.labels
+    in
+    Chunk_renderer.draw ?labels ?relief:active_relief r app.cam
+      (Chunk_loader.passes l)
+  in
   match app.scene with
   | Chunked (r, l)
     when (app.pitch >. 0. || Camera.tilted app.cam) && Option.is_some app.tilt
     ->
-      let s, moving = draw_tilted app (Option.get app.tilt) r l in
-      app.tilting <- moving;
-      s
-  | Pack (r, _) -> Renderer.draw r app.cam
-  | Chunked (r, l) ->
-      Chunk_loader.set_hysteresis l 0.3;
-      Chunk_loader.update l app.cam;
-      let active_relief = if app.relief_enabled then app.relief else None in
-      app.tilting <- false;
-      Option.iter (fun d -> Relief.update d app.frame app.cam) active_relief;
-      let labels =
-        Option.map
-          (fun ll ->
-            let chunks = Chunk_loader.labels l in
-            Label_layer.update ll app.cam chunks;
-            (let version, trees = Label_layer.trees ll in
-             Tree_layer.set_trees (Chunk_renderer.trees r) ~version trees);
-            (match active_relief with
-            | Some d ->
-                let t0 = now () in
-                let step = Relief.contour_step app.cam in
-                (* Admit numbers as a batch, after both layers have arrived.
-                   Otherwise the order in the shared atlas depends on I/O.
-                   While panning or loading newly entered tiles/chunks, hold
-                   the already-placed numbers instead of flashing them off. *)
-                let candidates =
-                  if step = 0 then Some []
-                  else if Relief.settled d && Label_layer.labels_known ll chunks
-                  then Some (Relief.contours d app.frame app.cam)
-                  else None
-                in
-                Label_layer.set_contours ll app.cam ~step candidates;
-                Relief.set_gaps d (Label_layer.contour_gaps ll app.cam);
-                Label_layer.note_contour_ms ll (now () -. t0)
-            | None ->
-                if Option.is_some app.relief then
-                  Label_layer.set_contours ll app.cam ~step:0 (Some []));
-            fun () -> Label_layer.draw ll app.cam)
-          app.labels
-      in
-      Chunk_renderer.draw ?labels ?relief:active_relief r app.cam
-        (Chunk_loader.passes l)
+      let tilt = Option.get app.tilt in
+      let h0, moving = set_ground app tilt in
+      if not (Camera.tilted app.cam) then draw_2d r l
+      else begin
+        sync_label_bearing app;
+        let s, pending = draw_tilted app tilt r l ~h0 in
+        app.tilting <- moving || pending;
+        s
+      end
+  | Pack (r, _) ->
+      sync_label_bearing app;
+      Renderer.draw r app.cam
+  | Chunked (r, l) -> draw_2d r l
 
 let rec render ?(changed = true) app =
   if not app.context_lost then begin
@@ -562,6 +584,18 @@ let rec render ?(changed = true) app =
     end;
     (* Label fades, or runnable time-sliced placement/raster work: another frame. *)
     if label_anim || app.tilting then request_frame app
+    else
+      match Option.bind app.labels Label_layer.next_tilt_ms with
+      | Some ms when ms <=. 0. -> request_frame app
+      | Some ms when not app.tilt_label_timer ->
+          app.tilt_label_timer <- true;
+          ignore
+            (window##setTimeout
+               (Js.wrap_callback (fun () ->
+                    app.tilt_label_timer <- false;
+                    request_frame app))
+               (Js.float (ms +. 5.)))
+      | _ -> ()
   end
 
 (* Redraws at the next animation frame, once, only when something changed; while
@@ -905,8 +939,10 @@ let install_input app =
                              || Float.abs (y1 -. oy)
                                 >. turned +. (0.35 *. Float.abs (x1 -. ox))
                            then tilting := `No
-                           else if Float.abs (my -. sy) >. 14. then
-                             tilting := `Yes;
+                           else if Float.abs (my -. sy) >. 14. then begin
+                             Inertia.Velocity.clear samples;
+                             tilting := `Yes
+                           end;
                            (match !tilting with `Yes -> true | _ -> false)) ->
                     app.turning <- true;
                     app.pitch <-
@@ -1147,7 +1183,7 @@ let install_input app =
                 Motion.finish motion;
                 Camera.zoom_at app.cam p dz);
             app.schedule_save ();
-            request app;
+            request_frame app;
             Js._false)));
   let on_resize () =
     app.needs_resize <- true;
@@ -1167,7 +1203,7 @@ let install_input app =
       let cb =
         Js.wrap_callback (fun _ ->
             app.needs_resize <- true;
-            request app)
+            request_frame app)
       in
       let ro = Js.Unsafe.new_obj ctor [| Js.Unsafe.inject cb |] in
       ignore
@@ -3850,7 +3886,7 @@ let install_controls app =
       b##.onclick :=
         Dom_html.handler (fun _ ->
             app.pitch <- (if app.pitch >. 0. then 0. else 55.);
-            request app;
+            request_frame app;
             Js._false);
       Dom.appendChild bar b;
       let shown = ref false in
@@ -4380,6 +4416,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       pitch_kept = 0.;
       base = Float.nan;
       tilting = false;
+      tilt_label_timer = false;
       version = 0;
       changed = false;
       tilt = None;
@@ -4953,13 +4990,9 @@ let start_map hud url buf ~fetch_ms ~routing =
         Option.iter Decode_worker.discard_prestarted pre;
         None
   in
-  let afar_loader () =
-    let pages =
-      Map_pages.create ?store:!Offline.store m
-        ~url:(Filename.concat (Filename.dirname url) m.paging.index)
-    in
-    let decode_worker =
-      match (Chunk_renderer.wasm renderer, !tricodec, m.chunk_format) with
+  let afar_decode_worker =
+    lazy
+      (match (Chunk_renderer.wasm renderer, !tricodec, m.chunk_format) with
       | Some _, Some (_, wasm_module), 3 ->
           let buckets, dashed, has_offset, smoothing =
             Chunk_renderer.masks renderer
@@ -4967,11 +5000,23 @@ let start_map hud url buf ~fetch_ms ~routing =
           let make_store_port () = Option.bind !Offline.store Store.port in
           Decode_worker.create ~count:1 ~make_store_port ~wasm_module ~buckets
             ~dashed ~has_offset ~smoothing ()
-      | _ -> None
+      | _ -> None)
+  in
+  let afar_limit =
+    match limit with
+    | Some b -> max (8 * 1048576) (b / 4)
+    | None -> 24 * 1048576
+  in
+  let afar_loader () =
+    let pages =
+      Map_pages.create ?store:!Offline.store m
+        ~url:(Filename.concat (Filename.dirname url) m.paging.index)
     in
+    let decode_worker = Lazy.force afar_decode_worker in
     let l =
-      Chunk_loader.create ?store:!Offline.store ?decode_worker ~pages ?limit
-        ?budget ~check ?max_length renderer m ~data_url ~on_change
+      Chunk_loader.create ?store:!Offline.store ?decode_worker ~pages
+        ~limit:afar_limit ?budget ~check ?max_length renderer m ~data_url
+        ~on_change
     in
     Chunk_loader.set_labels l false;
     Chunk_loader.set_hysteresis l 0.7;
@@ -5128,13 +5173,13 @@ let start_map hud url buf ~fetch_ms ~routing =
                 middle =
                   lazy
                     (Relief.create gl ~labels:false ~store:!Offline.store
-                       ~urls ~capacity:128 ~on_change);
+                       ~urls ~capacity:96 ~on_change);
                 distant =
                   Array.init 3 (fun _ ->
                       lazy
                         ( afar_loader (),
                           Relief.create gl ~labels:false ~store:!Offline.store
-                            ~urls ~capacity:96 ~on_change ));
+                            ~urls ~capacity:64 ~on_change ));
               })
             (Terrain_view.create gl));
   (match Option.bind (param "pitch") float_of_string_opt with

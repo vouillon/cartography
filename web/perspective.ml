@@ -43,7 +43,8 @@ highp float ground(highp vec2 p) {
     // texture nor its tiles, that move by steps, and the far ridges with them.
     vec2 e = abs(uv - u_middle_at[i]);
     vec2 b = abs(vec2(dot(q, u_box_x[i]), dot(q, u_box_y[i])) - 0.5);
-    float inside = i == u_layers - 1 ? 1.0
+    float inside = i == u_layers - 1
+      ? 1.0 - smoothstep(0.45, 0.5, max(abs(uv.x - 0.5), abs(uv.y - 0.5)))
       : (1.0 - smoothstep(0.32, 0.44, max(e.x, e.y)))
         * (1.0 - smoothstep(0.38, 0.49, max(b.x, b.y)));
     if (inside > 0.0) {

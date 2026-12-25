@@ -36,6 +36,8 @@ type t = {
   heights : WebGL.texture Js.t;
   heights_fbo : WebGL.framebuffer Js.t;
   slopes_fbo : WebGL.framebuffer Js.t;
+  no_slopes : WebGL.texture Js.t;
+  no_kinds : WebGL.texture Js.t;
   mutable pictures : target array;
   mutable turn : int;
   height_views : Camera.t option array;
@@ -137,6 +139,8 @@ float side(vec2 slope, vec3 kinds) {
   mat2 back = mat2(r.x, -r.y, r.y, r.x);
   vec3 q = vec3(back * v_at * u_paper.w, v_height * u_paper_at.x) + u_paper.xyz;
   vec2 s = back * slope;
+  float m = max(abs(s.x), abs(s.y));
+  s /= max(m, 1e-9);
   float east = smoothstep(0.35, 0.65, s.x * s.x / dot(s, s));
   // As fine on the screen near and far
   float level = clamp(u_paper_at.y + log2(u_line.z / v_away), 0.0, 7.0);
@@ -204,17 +208,22 @@ void main() {
   float ink = u_line.w > 0.0 ? smoothstep(0.42, 0.58, level) : 1.0 - smoothstep(0.55, 0.74, level);
   // The slope, from what changes to the next pixels.
   float det = ax.x * ay.y - ax.y * ay.x;
-  vec2 slope = vec2(dh.x * ay.y - dh.y * ax.y, dh.y * ax.x - dh.x * ay.x)
-    * u_line.x / (abs(det) < 1e-9 ? 1e-9 : det);
+  vec2 slope = abs(det) < 1e-9 ? vec2(0.0)
+    : vec2(dh.x * ay.y - dh.y * ax.y, dh.y * ax.x - dh.x * ay.x)
+      * (u_line.x / det);
   float steep = cliffs(length(slope));
   float upright = sides(length(slope)) * max(max(a, b), c);
   float grain = 0.0;
   if (upright > 0.0) {
     vec3 at = vec3(v_at, 1.0);
-    vec3 k1 = u_textures.z * textureLod(u_kinds1,
-      0.5 + 0.5 * vec2(dot(at, u_views[2]), dot(at, u_views[3])), 0.0).rgb;
-    vec3 k2 = u_textures.w * textureLod(u_kinds2,
-      0.5 + 0.5 * vec2(dot(at, u_views[4]), dot(at, u_views[5])), 0.0).rgb;
+    vec3 k1 = u_textures.z > 0.0
+      ? u_textures.z * textureLod(u_kinds1,
+          0.5 + 0.5 * vec2(dot(at, u_views[2]), dot(at, u_views[3])), 0.0).rgb
+      : vec3(0.0);
+    vec3 k2 = u_textures.w > 0.0
+      ? u_textures.w * textureLod(u_kinds2,
+          0.5 + 0.5 * vec2(dot(at, u_views[4]), dot(at, u_views[5])), 0.0).rgb
+      : vec3(0.0);
     grain = upright * side(slope, mix(c * k2, k1, b));
   }
   // The light stays at the top left of the screen, however old the pictures.
@@ -298,6 +307,27 @@ let create (gl : Gl.ctx) =
         in
         gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
         if not ok then failwith "no target for the heights";
+        let slopes_fbo = gl##createFramebuffer in
+        let blank fmt =
+          let tex = gl##createTexture in
+          gl##bindTexture gl##._TEXTURE_2D_ tex;
+          let set k v = gl##texParameteri gl##._TEXTURE_2D_ k v in
+          set gl##._TEXTURE_MIN_FILTER_ gl##._NEAREST;
+          set gl##._TEXTURE_MAG_FILTER_ gl##._NEAREST;
+          set gl##._TEXTURE_WRAP_S_ gl##._CLAMP_TO_EDGE_;
+          set gl##._TEXTURE_WRAP_T_ gl##._CLAMP_TO_EDGE_;
+          gl##texStorage2D gl##._TEXTURE_2D_ 1 fmt 1 1;
+          gl##bindFramebuffer gl##._FRAMEBUFFER slopes_fbo;
+          gl##framebufferTexture2D gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_
+            gl##._TEXTURE_2D_ tex 0;
+          gl##viewport 0 0 1 1;
+          gl##clearColor (Js.float 0.) (Js.float 0.) (Js.float 0.) (Js.float 1.);
+          gl##clear gl##._COLOR_BUFFER_BIT_;
+          gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
+          tex
+        in
+        let no_slopes = blank rg16f in
+        let no_kinds = blank gl##._RGBA8_ in
         let anisotropy =
           Js.Opt.to_option
             (gl##getExtension (Js.string "EXT_texture_filter_anisotropic"))
@@ -306,7 +336,7 @@ let create (gl : Gl.ctx) =
                 8. ))
         in
         Some
-          { gl; program; vao; meshes; heights; heights_fbo; slopes_fbo = gl##createFramebuffer; pictures = [||]; turn = 0; height_views = Array.make 4 None; cell = 0.; drawn_h0 = Array.make 4 0.; stamps = Array.make 4 (-1); last = None; moved = 0.; waiting = Array.make 5 Float.nan; anisotropy }
+          { gl; program; vao; meshes; heights; heights_fbo; slopes_fbo; no_slopes; no_kinds; pictures = [||]; turn = 0; height_views = Array.make 4 None; cell = 0.; drawn_h0 = Array.make 4 0.; stamps = Array.make 4 (-1); last = None; moved = 0.; waiting = Array.make 5 Float.nan; anisotropy }
       with Failure e ->
         Gl.report e;
         None)
@@ -462,9 +492,13 @@ let draw_heights t layer ~h0 f =
   gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
   gl##enable gl##._BLEND
 
+let mip_levels cap w h =
+  let m = max 1 (max w h) in
+  min cap (1 + int_of_float (Float.floor (Float.log2 (float m))))
+
 let make_pictures t n =
   let gl = t.gl in
-  let w = gl##.drawingBufferWidth and h = gl##.drawingBufferHeight in
+  let w = max 1 gl##.drawingBufferWidth and h = max 1 gl##.drawingBufferHeight in
   gl##activeTexture gl##._TEXTURE0;
   let fits p = p.tw = w && p.th = h in
   if Array.length t.pictures > 0 && not (fits t.pictures.(0)) then begin
@@ -478,7 +512,7 @@ let make_pictures t n =
   end;
   let had = Array.length t.pictures in
   if had < n then begin
-    let levels = 5 in
+    let levels = mip_levels 5 w h in
     t.pictures <-
       Array.append t.pictures
       @@ Array.init (n - had) (fun _ ->
@@ -531,7 +565,7 @@ let draw_slopes t i f =
         set gl##._TEXTURE_MAG_FILTER_ gl##._LINEAR;
         set gl##._TEXTURE_WRAP_S_ gl##._CLAMP_TO_EDGE_;
         set gl##._TEXTURE_WRAP_T_ gl##._CLAMP_TO_EDGE_;
-        gl##texStorage2D gl##._TEXTURE_2D_ 4
+        gl##texStorage2D gl##._TEXTURE_2D_ (mip_levels 4 w h)
           (Js.Unsafe.get gl (Js.string "RG16F"))
           w h;
         p.slopes <- Some s;
@@ -622,6 +656,22 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~contents ~h0 ~ground
   let wanted = v.pictures in
   let n = Array.length wanted in
   make_pictures t n;
+  (* After a jump or a large zoom change, a picture from elsewhere cannot stand in: drop
+     it so near ones redraw at once and far ones wait for their heights instead of showing
+     stale terrain. *)
+  let overlaps (c : Camera.t) (w : Camera.t) =
+    Float.abs (c.zoom -. w.zoom) <=. 2.5
+    &&
+    let min_x, min_y, max_x, max_y = Camera.view_box c ~margin:0. in
+    Camera.meets w ~margin:0. ~min_x ~min_y ~max_x ~max_y
+  in
+  for i = 0 to n - 1 do
+    match t.pictures.(i).drawn with
+    | Some (c, _) when not (overlaps c wanted.(i)) ->
+        t.pictures.(i).drawn <- None;
+        if i <> 1 then t.height_views.(max 0 (i - 1)) <- None
+    | _ -> ()
+  done;
   (* The farthest are drawn again only for a visible change. *)
   let close i (c : Camera.t) (w : Camera.t) =
     let x, y = Camera.offset w (c.cx, c.cy) in
@@ -840,7 +890,7 @@ let draw (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_metre ~contrast
     gl##activeTexture (gl##._TEXTURE0 + slopes_unit + i);
     match t.pictures.(min i (n - 1)).slopes with
     | Some s -> gl##bindTexture gl##._TEXTURE_2D_ s
-    | None -> gl##bindTexture_ gl##._TEXTURE_2D_ Js.null
+    | None -> gl##bindTexture gl##._TEXTURE_2D_ t.no_slopes
   done;
   gl##uniform2f (u "u_shade") (Js.float h0) (Js.float contrast);
   gl##uniform2f (u "u_turn") (Js.float cam.cos) (Js.float cam.sin);
@@ -863,7 +913,7 @@ let draw (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_metre ~contrast
          gl##bindTexture gl##._TEXTURE_2D_ k;
          1.
      | None ->
-         gl##bindTexture_ gl##._TEXTURE_2D_ Js.null;
+         gl##bindTexture gl##._TEXTURE_2D_ t.no_kinds;
          0.
    in
    let one = kinds 1 in

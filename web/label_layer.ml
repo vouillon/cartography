@@ -2132,6 +2132,7 @@ let declutter t (cam : Camera.t) ~below entries =
   else begin
     (* At or above the step's zoom (or a new step): those hidden fade in again. *)
     t.hidden <- 0;
+    t.tilt_recent <- false;
     List.iter
       (fun it ->
         if it.dir >. 0. && not (Float.is_nan it.hid) then begin
@@ -2407,6 +2408,7 @@ let behind_tilted t (cam : Camera.t) =
 
 let needs_layout t (cam : Camera.t) =
   t.dirty
+  || ((not (Camera.tilted cam)) && t.tilt_pitch >. 0.)
   || behind_tilted t cam
      && now () -. t.tilt_at >. 120.
   || cam.bearing <>. t.layout_bearing
@@ -2486,11 +2488,15 @@ let fading t =
    while merely waiting on async worker/network replies (which invoke [on_change] or
    the worker watchdog timer). *)
 let animating t =
-  t.enabled && t.tilt_behind
-  ||   (Option.is_none t.remote && t.pending)
+  (Option.is_none t.remote && t.pending)
   || t.raster_pending || (t.enabled && t.dirty)
   || Text_atlas.has_arrived t.atlas
   || fading t
+
+let next_tilt_ms t =
+  if t.enabled && t.tilt_behind then
+    Some (Float.max 0. (120. -. (now () -. t.tilt_at)))
+  else None
 
 let shown_current t (cam : Camera.t) =
   if Option.is_some t.remote then remote_shown t cam

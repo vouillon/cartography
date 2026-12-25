@@ -98,9 +98,15 @@ let offset c (x, y) =
   else
     let d = eye_distance c and z = c.ground x y *. s in
     let away = d +. (py *. c.tsin) -. (z *. c.tcos) in
-    (* Behind the eye: far below the screen. *)
-    let k = d /. Float.max (0.02 *. d) away in
-    (px *. k, ((py *. c.tcos) +. (z *. c.tsin)) *. k)
+    if away <=. 0.02 *. d then
+      (* Behind the eye: far below the screen, even for high ground. *)
+      let k = 50. in
+      ( px *. k,
+        -.Float.max (10. *. d)
+          (Float.abs ((py *. c.tcos) +. (z *. c.tsin)) *. k) )
+    else
+      let k = d /. away in
+      (px *. k, ((py *. c.tcos) +. (z *. c.tsin)) *. k)
 
 (* By how much the ground hides the point, over the height of the eye: negative when it is
    in sight. The point is taken a little above the ground. *)
@@ -132,9 +138,12 @@ let near_screen c ~margin p =
   let x, y = offset c p in
   let s = pixels_per_unit c in
   let _, py = turn c ((fst p -. c.cx) *. s) ((snd p -. c.cy) *. s) in
-  Float.abs x <. (c.width /. 2.) +. margin
+  let d = eye_distance c in
+  let away = d +. (py *. c.tsin) -. (c.ground (fst p) (snd p) *. s *. c.tcos) in
+  away >. 0.05 *. d
+  && Float.abs x <. (c.width /. 2.) +. margin
   && Float.abs y <. (c.height /. 2.) +. margin
-  && py *. c.tsin <. 2. *. eye_distance c
+  && py *. c.tsin <. 2. *. d
 
 (* The point of the plane [z] CSS pixels above the centre that is seen there. *)
 let on_plane c z (px, py) =
@@ -164,20 +173,22 @@ let of_screen c p =
       z -. (c.ground x y *. s)
     in
     let top = 0.9 *. eye_distance c *. c.tcos in
-    let step = top /. 40. in
-    let rec search z =
-      if z <. -.top then on_plane c 0. p
-      else if over z >. 0. then search (z -. step)
-      else
-        let rec refine lo hi n =
-          let m = (lo +. hi) /. 2. in
-          if n = 0 then on_plane c m p
-          else if over m >. 0. then refine lo m (n - 1)
-          else refine m hi (n - 1)
-        in
-        refine z (z +. step) 12
+    let step0 = top /. 40. in
+    let bottom = -.Float.max (8. *. top) (10_000. *. s) in
+    let rec refine lo hi n =
+      let m = (lo +. hi) /. 2. in
+      if n = 0 then on_plane c m p
+      else if over m >. 0. then refine lo m (n - 1)
+      else refine m hi (n - 1)
     in
-    search top
+    let rec search prev z step =
+      if z <. bottom then on_plane c 0. p
+      else if over z >. 0. then
+        let step' = if z <. -.top then step *. 1.35 else step in
+        search z (z -. step') step'
+      else refine z prev 14
+    in
+    search top top step0
 
 let pan c ~dx ~dy =
   let s = pixels_per_unit c in

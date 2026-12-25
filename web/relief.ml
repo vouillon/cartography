@@ -709,9 +709,10 @@ let same_view (a : Camera.t) (b : Camera.t) =
    those of the new level. *)
 let coarser l frame (cam : Camera.t) ~shift ~on_change =
   let lo, hi = Dem_stack.levels l.source in
-  let z = min hi (int_of_float cam.zoom - shift) in
-  let level ~aside dz =
-    let z = max lo (z - dz) in
+  let base =
+    min hi (if l.used > 0 then l.used else int_of_float cam.zoom - shift)
+  in
+  let level ~aside z =
     let _, _, (left, right), (top, bottom) = geometry frame cam z in
     let last = (1 lsl z) - 1 in
     match
@@ -725,7 +726,12 @@ let coarser l frame (cam : Camera.t) ~shift ~on_change =
     | Ready hits -> hits
     | Too_many | Pending -> []
   in
-  if z <= lo then [] else level ~aside:1 4 @ level ~aside:2 2
+  if base <= lo then []
+  else
+    let z1 = max lo (base - 4) and z2 = max lo (base - 2) in
+    let a = if z1 < base then level ~aside:1 z1 else [] in
+    let b = if z2 < base && z2 <> z1 then level ~aside:2 z2 else [] in
+    a @ b
 
 let same_blend (a : Dem_stack.blend) (b : Dem_stack.blend) =
   a.parent = b.parent && a.mask = b.mask && a.u =. b.u && a.v =. b.v

@@ -1571,7 +1571,13 @@ let sees t (cam : Camera.t) l =
 let drawn_in t cam =
   match List.rev t.drawn with
   | [] -> []
-  | l :: _ -> sees t cam (List.map Chunk_renderer.index l)
+  | l :: rest -> (
+      match sees t cam (List.map Chunk_renderer.index l) with
+      | [] -> (
+          match rest with
+          | fb :: _ -> sees t cam (List.map Chunk_renderer.index fb)
+          | [] -> [])
+      | hits -> hits)
 
 let in_flight t =
   List.fold_left

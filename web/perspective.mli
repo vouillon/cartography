@@ -24,7 +24,7 @@ type t = {
 }
 
 val unit_ : int
-(** The texture unit of the heights; {!Terrain_view} uses the next three. *)
+(** The texture unit of the heights; {!Terrain_view} uses the next twelve. *)
 
 val glsl : string
 (** For a vertex shader: [int u_tilted] and [vec4 tilted(vec2 p, float metres)]. *)

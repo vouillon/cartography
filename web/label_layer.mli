@@ -127,6 +127,10 @@ val animating : t -> bool
 (** Fades in progress, a placement pending, or a change not yet laid out (by
     {!draw}): draw another frame. *)
 
+val next_tilt_ms : t -> float option
+(** In a tilted view, milliseconds until the next throttled layout pass (when
+    the view moved or hidden labels may come back), or [None]. *)
+
 val settled : t -> Camera.t -> bool
 (** The last placement is of a complete set at the current zoom, no fade is in
     progress, and it has been laid out: what is drawn, and {!placed}, are that

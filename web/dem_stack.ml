@@ -37,9 +37,9 @@ let stats t =
 (* z <= 15: the packed x,y pair fits a 31-bit OCaml int. *)
 let key x y = (y lsl 15) lor x
 
-let add p (v : Dem_source.tile) =
+let add ?(aside = 0) p (v : Dem_source.tile) =
   let index = if v.index < 0 then -1 else p.base + v.index in
-  Int_tbl.replace p.lookup.(v.z) (key v.x v.y) index
+  Int_tbl.replace p.lookup.(v.z + (16 * aside)) (key v.x v.y) index
 
 let open_packs ~labels ~store ~urls ~on_ready ~on_tile ~on_failure ~on_error =
   (* Always track inline flat tiles so same-pack ancestor fallback does not fall
@@ -75,8 +75,8 @@ let open_packs ~labels ~store ~urls ~on_ready ~on_tile ~on_failure ~on_error =
             {
               source;
               base = !base;
-              lookup = Array.init 16 (fun _ -> Int_tbl.create 16);
-              previous = Array.make 16 [];
+              lookup = Array.init 48 (fun _ -> Int_tbl.create 16);
+              previous = Array.make 48 [];
             }
           in
           Array.iter (add p) (Dem_source.tiles source);
@@ -108,38 +108,42 @@ let prepare ~aside p level left top right bottom ~on_change =
     match Dem_source.window ~aside p.source level left top right bottom ~on_change with
     | None -> false
     | Some (hits, _) ->
-        if hits != p.previous.(level) then (
-          p.previous.(level) <- hits;
-          Int_tbl.clear p.lookup.(level);
-          List.iter (add p) hits);
+        let place = level + (16 * aside) in
+        if hits != p.previous.(place) then (
+          p.previous.(place) <- hits;
+          Int_tbl.clear p.lookup.(place);
+          List.iter (add ~aside p) hits);
         true
 
 (* Candidates are sorted by descending native zoom, then URL order. *)
-let lookup candidates z x y =
+let lookup ~aside candidates z x y =
   List.find_map
     (fun (level, p) ->
       let dz = z - level in
       if dz < 0 then None
       else
+        let slot =
+          if Dem_source.paged p.source then level + (16 * aside) else level
+        in
         Option.map
           (fun index -> (level, index, p.source))
-          (Int_tbl.find_opt p.lookup.(level) (key (x lsr dz) (y lsr dz))))
+          (Int_tbl.find_opt p.lookup.(slot) (key (x lsr dz) (y lsr dz))))
     candidates
 
 (* Use native neighbours, even if the tile is drawn as several subquads.
    A diagonal-only contact rounds the inside corner of an L-shaped extract.
    Missing coverage and inline constants are not surfaces to blend with. *)
-let transition candidates source level x y =
+let transition ~aside candidates source level x y =
   if level = 0 then None
   else
-    match lookup candidates (level - 1) (x lsr 1) (y lsr 1) with
+    match lookup ~aside candidates (level - 1) (x lsr 1) (y lsr 1) with
     | Some (zoom, parent, _) when parent >= 0 ->
         let n = 1 lsl level in
         let bit flag dx dy =
           let x = x + dx and y = y + dy in
           if x < 0 || y < 0 || x >= n || y >= n then 0
           else
-            match lookup candidates level x y with
+            match lookup ~aside candidates level x y with
             | Some (z, i, _) when z = zoom && i >= 0 ->
                 (* The source-distance fade is already in the heights around
                    sparse holes. Match only the last two texels to the base. *)
@@ -195,7 +199,7 @@ let window ?(aside = 0) t z left top right bottom ~capacity ~on_change =
           for y = top to bottom - 1 do
             for x = left to right - 1 do
               if not !missing then
-                match lookup candidates z x y with
+                match lookup ~aside candidates z x y with
                 | None -> missing := true
                 | Some (lvl, index, _) when index >= 0 && lvl > min_lo -> (
                     let dz = z - lvl in
@@ -206,14 +210,14 @@ let window ?(aside = 0) t z left top right bottom ~capacity ~on_change =
                         if (dx <> 0 || dy <> 0) && not !exposed then
                           let nx = cx + dx and ny = cy + dy in
                           if nx >= 0 && ny >= 0 && nx < n && ny < n then
-                            match lookup candidates lvl nx ny with
+                            match lookup ~aside candidates lvl nx ny with
                             | Some (nlvl, _, _) when nlvl = lvl -> ()
                             | _ -> exposed := true
                       done
                     done;
                     if !exposed then
                       match
-                        lookup candidates (lvl - 1) (cx lsr 1) (cy lsr 1)
+                        lookup ~aside candidates (lvl - 1) (cx lsr 1) (cy lsr 1)
                       with
                       | Some _ -> ()
                       | None -> missing := true)
@@ -273,12 +277,13 @@ let window ?(aside = 0) t z left top right bottom ~capacity ~on_change =
             in
             for y = top to bottom - 1 do
               for x = left to right - 1 do
-                match lookup candidates z x y with
+                match lookup ~aside candidates z x y with
                 | Some (level, index, source) when index >= 0 ->
                     let dz = z - level in
                     let blend =
                       if mixed then
-                        transition candidates source level (x lsr dz) (y lsr dz)
+                        transition ~aside candidates source level (x lsr dz)
+                          (y lsr dz)
                       else None
                     in
                     add_hit level x y index blend
