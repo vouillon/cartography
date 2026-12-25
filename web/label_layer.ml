@@ -14,6 +14,7 @@ let vertex =
 uniform vec2 u_centre;     // view centre - reference point, frame metres
 uniform float u_ppu;       // device pixels per metre
 uniform vec2 u_rot;        // cosine and sine of the bearing
+uniform vec2 u_since;      // of what the view turned by since the layout
 uniform vec2 u_half;       // half the drawing buffer, device pixels
 uniform float u_now;       // ms
 uniform vec2 u_atlas;      // atlas size, pixels
@@ -43,13 +44,16 @@ void main() {
     return;
   }
   vec2 p = (a_anchor - u_centre) * u_ppu;
-  // The texts are laid out for the bearing; only the anchors turn.
+  // The texts are laid out for the bearing; only the anchors turn, and those along a line
+  // in a tilted view, that is not laid out at every frame.
   p = vec2(p.x * u_rot.x - p.y * u_rot.y, -(p.x * u_rot.y + p.y * u_rot.x));
   if (u_tilted == 1) {
     vec2 flip = vec2(1.0, -1.0);
     vec2 at = p * flip / u_half;
     // Along a line, the text lies on the ground; else it stands.
-    vec4 c = tilted(a_misc.w > 0.5 ? at : at + a_offset * flip / u_half, 0.0);
+    vec2 o = a_offset * flip;
+    o = vec2(o.x * u_since.x - o.y * u_since.y, o.x * u_since.y + o.y * u_since.x);
+    vec4 c = tilted(a_misc.w > 0.5 ? at : at + o / u_half, 0.0);
     if (c.w <= 0.0 || alpha <= 0.0) { alpha = 0.0; gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }
     else {
       if (a_misc.w > 0.5) {
@@ -265,6 +269,7 @@ type t = {
   u_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_ppu : Js.number_t WebGL.uniformLocation Js.t;
   u_rot : [ `vec2 ] WebGL.uniformLocation Js.t;
+  u_since : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_half : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_now : Js.number_t WebGL.uniformLocation Js.t;
   u_atlas : [ `vec2 ] WebGL.uniformLocation Js.t;
@@ -536,6 +541,7 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     u_centre = Gl.uniform gl p "u_centre";
     u_ppu = Gl.uniform gl p "u_ppu";
     u_rot = Gl.uniform gl p "u_rot";
+    u_since = Gl.uniform gl p "u_since";
     u_half = Gl.uniform gl p "u_half";
     u_now = Gl.uniform gl p "u_now";
     u_atlas = Gl.uniform gl p "u_atlas";
@@ -2579,16 +2585,20 @@ let layout t (cam : Camera.t) =
 let behind_tilted t (cam : Camera.t) =
   Camera.tilted cam
   && (cam.cx <>. t.tilt_x || cam.cy <>. t.tilt_y
-     || cam.pitch <>. t.tilt_pitch || t.tilt_recent)
+     || cam.pitch <>. t.tilt_pitch || cam.bearing <>. t.layout_bearing
+     || cam.zoom <>. t.layout_zoom || t.tilt_recent)
 
 let needs_layout t (cam : Camera.t) =
   t.dirty
   || ((not (Camera.tilted cam)) && t.tilt_pitch >. 0.)
   || behind_tilted t cam
-     && now () -. t.tilt_at >. 120.
-  || cam.bearing <>. t.layout_bearing
-  || cam.zoom <>. t.layout_zoom
-     && (t.has_lines || t.hidden > 0 || is_below t cam)
+     && (now () -. t.tilt_at >. 120.
+        || Float.abs (Camera.difference cam.bearing t.layout_bearing) >. 12.
+        || Float.abs (cam.zoom -. t.layout_zoom) >. 0.1)
+  || (not (Camera.tilted cam))
+     && (cam.bearing <>. t.layout_bearing
+        || cam.zoom <>. t.layout_zoom
+           && (t.has_lines || t.hidden > 0 || is_below t cam))
 
 let contour_gaps t (cam : Camera.t) =
   if not t.enabled then []
@@ -2629,6 +2639,10 @@ let draw ?tilt t (cam : Camera.t) =
           (Js.float (cam.cy -. t.ref_y));
         gl##uniform1f t.u_ppu (Js.float (Camera.pixels_per_unit cam *. cam.dpr));
         gl##uniform2f t.u_rot (Js.float cam.cos) (Js.float cam.sin);
+        (let cos, sin =
+           Camera.rotation (Camera.difference t.layout_bearing cam.bearing)
+         in
+         gl##uniform2f t.u_since (Js.float cos) (Js.float sin));
         gl##uniform2f t.u_half (Js.float (w /. 2.)) (Js.float (h /. 2.));
         gl##uniform1f t.u_now (Js.float (now () -. t.base));
         gl##uniform2f t.u_atlas
