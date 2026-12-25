@@ -35,8 +35,8 @@
 # on Monaco's chunked map) web/test/context.mjs (a lost WebGL context) and
 # web/test/clock.mjs (the frames at the ticks of a worker).
 # The pages are drawn in software GL, the same everywhere; these two on the GPU when there
-# is one (OSM_NG_GL forces either for all). The pages in two browsers (SMOKE_BROWSERS=1:
-# one) when the limit of cdp.mjs allows the second. NO_BUILD=1: see build.sh.
+# is one (OSM_NG_GL forces either for all). The pages in two browsers, three on the GPU
+# (SMOKE_BROWSERS=N), when the limit of cdp.mjs allows them. NO_BUILD=1: see build.sh.
 # Prints SKIP and exits 0 when no headless browser starts.
 #
 #   web/test/smoke.sh            (after osmq render-pack ... --out web/data/monaco.pack)
@@ -248,7 +248,7 @@ if os.path.exists(f'{site}/data/luxembourg.map'):
         shots.append({'name': f'luxembourg-near-{dev}-direct', 'query': f'map=data/luxembourg.map&routing=0&view={v}',
                       'width': w, 'height': h, 'dpr': dpr, 'evals': [near_here]})
 json.dump({'base': f'http://127.0.0.1:{port}/', 'out': work, 'tmp': work, 'timeout_ms': 120000, 'shots': shots,
-           'browsers': int(os.environ.get('SMOKE_BROWSERS', '2'))},
+           'browsers': int(os.environ.get('SMOKE_BROWSERS', '3' if os.environ.get('OSM_NG_GL') == 'gpu' else '2'))},
           open(f'{work}/plan.json', 'w'))
 if not shots:
     print('SKIP: no pack in web/data/ (osmq render-pack DB --out web/data/monaco.pack)')
@@ -390,19 +390,19 @@ for r in d['results']:
 sys.exit(1 if failed else 0)
 PY
 code=$?
-# Inertia (flings, wheel easing) through real mouse and touch events, on Monaco.
+# At the same time: inertia (flings, wheel easing) through real mouse and touch events, on
+# Monaco; a lost context, also as on a phone, where the canvas is handed over
+# ({!Frame_clock}); the frames at the ticks of a worker. Their lines in this order.
 if [ -f "$SITE/data/monaco.map" ]; then
-  node web/test/inertia.mjs "http://127.0.0.1:$PORT/"
-  icode=$?
-  if [ $icode -eq 1 ]; then code=1; fi
-  # Also as on a phone, where the canvas is handed over ({!Frame_clock}).
-  for query in "" "frameclock=worker"; do
-    QUERY=$query node web/test/context.mjs "http://127.0.0.1:$PORT/"
-    ccode=$?
-    if [ $ccode -eq 1 ]; then code=1; fi
+  url="http://127.0.0.1:$PORT/"
+  node web/test/inertia.mjs "$url" > "$WORK/inertia.txt" 2>&1 & inertia=$!
+  QUERY= node web/test/context.mjs "$url" > "$WORK/context.txt" 2>&1 & context=$!
+  QUERY=frameclock=worker node web/test/context.mjs "$url" > "$WORK/worker.txt" 2>&1 & worker=$!
+  node web/test/clock.mjs "$url" > "$WORK/clock.txt" 2>&1 & clock=$!
+  for test in "$inertia inertia" "$context context" "$worker worker" "$clock clock"; do
+    wait "${test% *}"
+    if [ $? -eq 1 ]; then code=1; fi
+    cat "$WORK/${test#* }.txt"
   done
-  node web/test/clock.mjs "http://127.0.0.1:$PORT/"
-  kcode=$?
-  if [ $kcode -eq 1 ]; then code=1; fi
 fi
 exit $code

@@ -29,7 +29,8 @@
 # GL: OSM_NG_GL if set, else the GPU when the browser starts with it, else SwiftShader.
 #
 #   web/test/chunks.sh       (SHOTS=1 also writes the screenshots of web/screenshots/, or of SHOTS_DIR;
-#                             ONLY=order,path runs only the suites of those kinds)
+#                             ONLY=order,path runs only the suites of those kinds;
+#                             CHUNKS_BROWSERS=1 runs them in turn in one browser, not in two)
 set -e
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}  # dune build directory (env OSM_NG_BUILD_DIR)
 cd "$(dirname "$0")/../.."
@@ -176,6 +177,7 @@ if only:
 plan = {'base': f'http://127.0.0.1:{port}/', 'slow_base': f'http://127.0.0.1:{slow}/', 'tmp': work,
         'out': os.environ.get('SHOTS_DIR', 'web/screenshots') if shots else None, 'gl': [gl] if gl else ['gpu', 'swiftshader'], 'suites': suites,
         'results': f'{work}/results.json'}
+plan['browsers'] = int(os.environ.get('CHUNKS_BROWSERS', '2'))
 json.dump(plan, open(f'{work}/plan.json', 'w'))
 if not suites and not os.path.exists(f'{work}/outdated'):
     print('SKIP: no chunked map in web/data/ (osmq render-chunks DB --out web/data)')

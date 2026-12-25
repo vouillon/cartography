@@ -3582,8 +3582,9 @@ A Luxembourg region at z14 around the centre: 55 map and 324 routing chunks, 15.
 downloaded in 1.6 s locally. `navigator.storage.persist()` is asked; headless Chrome
 answers false (no site engagement), so the store is "best effort" there.
 
-Tests: `web/test/offline.sh` (driver `offline.mjs`) runs up to four checks at a time
-(`JOBS=N`; half the cores at most, fewer when memory is short or the machine is busy),
+Tests: `web/test/offline.sh` (driver `offline.mjs`) runs up to six checks at a time
+(`JOBS=N`; three quarters of the cores at most, four when the machine is busy, fewer when
+memory is short),
 each in a process with a server, a site and browser profiles of its own under
 `_build-offline/run` (OPFS lives in the profile; never `/tmp`); (h) and (i) are cut in four
 parts, which repeat the cases that they compare with. `JOBS=1` runs all in turn, which the

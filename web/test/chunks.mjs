@@ -100,6 +100,7 @@
 // colours that both renderers must show there (e.g. sea and land).
 // Prints a report; exit 1 on failure, 2 without a browser.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { loadavg as osLoad } from 'node:os';
 import { join } from 'node:path';
@@ -107,7 +108,8 @@ import { Cdp, evaluate, openPage, sleep, start, stop } from './cdp.mjs';
 
 const plan = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 const failures = [];
-const report = [];
+const lines = new AsyncLocalStorage(); // the lines of the suite that runs
+const report = { push: (l) => lines.getStore().push(l) };
 const fail = (msg) => { failures.push(msg); report.push(`  FAIL ${msg}`); };
 const note = (msg) => report.push(`  ${msg}`);
 const loadavg = () => osLoad().map((l) => l.toFixed(1)).join(' ');
@@ -704,25 +706,33 @@ for (const gl of plan.gl) {
 }
 if (!browser) { console.log(`SKIP: no headless browser with WebGL2: ${JSON.stringify(tried)}`); process.exit(2); }
 const results = {};
+const run = (cdp, su) => ({ equivalence, path, compare: compareAny, tiers, dashes, patterns, offsets, order, fallback })[su.kind](cdp, su);
+// Two browsers at the same time (CHUNKS_BROWSERS=1: one), each suite in one of them with
+// lines of its own in the report; then, alone, those that measure frames.
+const reports = plan.suites.map(() => []);
+const others = [];
 try {
   const version = await browser.cdp.send('Browser.getVersion');
   console.log(`browser: ${version.product}, GL: ${browser.gl}, renderer: ${browser.renderer}`);
-  for (const su of plan.suites) {
-    if (su.kind === 'equivalence') await equivalence(browser.cdp, su);
-    else if (su.kind === 'path') await path(browser.cdp, su);
-    else if (su.kind === 'views') results[su.name || su.map + (su.params ? ':' + su.params : '')] = await views(browser.cdp, su);
-    else if (su.kind === 'compare') await compareAny(browser.cdp, su);
-    else if (su.kind === 'tiers') await tiers(browser.cdp, su);
-    else if (su.kind === 'dashes') await dashes(browser.cdp, su);
-    else if (su.kind === 'patterns') await patterns(browser.cdp, su);
-    else if (su.kind === 'offsets') await offsets(browser.cdp, su);
-    else if (su.kind === 'order') await order(browser.cdp, su);
-    else if (su.kind === 'fallback') await fallback(browser.cdp, su);
+  const cdps = [browser.cdp];
+  for (let i = 1; i < (plan.browsers || 1); i++) {
+    const b = await start(plan, tried, browser.gl, { wait: false });
+    if (!b) break;
+    others.push(b);
+    const cdp = new Cdp(b.ws);
+    await cdp.open();
+    cdps.push(cdp);
   }
+  const queue = plan.suites.map((su, i) => [su, i]).filter(([su]) => su.kind !== 'views');
+  await Promise.all(cdps.map(async (cdp) => {
+    for (let next; (next = queue.shift()); ) await lines.run(reports[next[1]], () => run(cdp, next[0]));
+  }));
+  for (const [i, su] of plan.suites.entries())
+    if (su.kind === 'views') results[su.name || su.map + (su.params ? ':' + su.params : '')] = await lines.run(reports[i], () => views(browser.cdp, su));
 } finally {
-  await stop(browser);
+  for (const b of [browser, ...others]) await stop(b);
 }
-console.log(report.join('\n'));
+console.log(reports.flat().join('\n'));
 if (plan.results) writeFileSync(plan.results, JSON.stringify({ renderer: browser.renderer, results }, null, 2));
 console.log(failures.length ? `FAILED: ${failures.length} problems` : 'ok');
 process.exit(failures.length ? 1 : 0);
