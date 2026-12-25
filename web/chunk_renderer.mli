@@ -212,13 +212,14 @@ type stage =
 val draw :
   ?labels:(unit -> int) ->
   ?relief:Relief.t ->
+  ?cliffs:bool ->
   ?stage:stage ->
   t ->
   Camera.t ->
   chunk list list ->
   Renderer.stats
 (** Clears, then draws each list of chunks in turn (all its layers), then
-    [labels] (which gives its draw calls), then the overlays. With [relief],
+    [labels] (which gives its draw calls), then the overlays. [cliffs]: as for {!Relief.draw}. With [relief],
     landcover from all passes is drawn first, then terrain once, then water and
     the other layers. Consecutive line layers of a class and pass with the same
     paint (a road's one-way and two-way buckets) are drawn chunk by chunk, in

@@ -36,11 +36,20 @@ val update :
   h0:float ->
   ready:(int -> bool) ->
   heights:(int -> Camera.t -> unit) ->
-  picture:(int -> Camera.t -> unit) ->
+  picture:(int -> Camera.t -> float) ->
   bool
 (** Draws again some of the pictures whose heights are [ready], on the canvas, with their heights above [h0] from the
-    third; whether others are still of another view or version. *)
+    third; [picture] returns the interval of its contour lines, for {!draw} to draw them on
+    the steep sides; whether others are still of another view or version. *)
 
 val draw :
-  t -> Camera.t -> views -> Perspective.t -> px_per_metre:float -> haze:float * float * float -> unit
+  t ->
+  Camera.t ->
+  views ->
+  Perspective.t ->
+  h0:float ->
+  px_per_metre:float ->
+  dark:bool ->
+  haze:float * float * float ->
+  unit
 (** The ground. The perspective: of [afar]. *)

@@ -23,6 +23,26 @@ void main() {
    The shader uses the nearest side on each axis, so ramps must not overlap. *)
 let blend_width (b : Dem_stack.blend) = Float.min 128. (12. /. b.scale)
 
+(* How much more light than on flat ground, for a normal turned to the screen. *)
+let light_glsl =
+  {|float light_delta(vec3 n) {
+  // SW, W, NW and N, weighted by the squared slope in each direction.
+  vec4 d = vec4(-0.707107*(n.x+n.y), -n.x, 0.707107*(n.y-n.x), n.y);
+  vec4 w = d*d * vec4(0.85, 1., 1.15, 1.) + 1e-6;
+  const float alt = 0.65;
+  vec4 light = clamp(d*cos(alt) + n.z*sin(alt), 0., 1.);
+  return dot(light, w)/dot(w, vec4(1.)) - sin(alt);
+}
+
+|}
+
+(* The lines over the ground seen tilted take over from those of the pictures between
+   these two slopes. *)
+let cliffs_glsl =
+  {|float cliffs(float slope) { return smoothstep(0.6, 1.0, slope); }
+const vec3 line_ink = vec3(0.54, 0.34, 0.18);
+|}
+
 let surface_glsl =
   {|void weights(float t, out vec4 w, out vec4 dw) {
   float s = 1. - t, t2 = t*t, t3 = t2*t;
@@ -74,13 +94,14 @@ uniform int u_dark;             // dark map
 uniform vec2 u_phase;           // CPU float64: fract(base / vec2(minor, major))
 uniform vec4 u_stepSplit;       // CPU float64: (minorHi, minorLo, majorHi, majorLo)
 uniform int u_hasGaps;
+uniform int u_cliffs;           // without lines on the steep sides
 uniform vec2 u_rot;             // cosine and sine of the bearing
 in vec2 uv;
 in float v_invMetres;
 out vec4 colour;
 
 |}
-  ^ surface_glsl ^ {|// Detail weight and its derivatives in native texels. Only the nearest
+  ^ surface_glsl ^ light_glsl ^ cliffs_glsl ^ {|// Detail weight and its derivatives in native texels. Only the nearest
 // corner can contribute. Two exposed sides multiply their smoothsteps,
 // while a diagonal-only contact must match each adjoining side's ramp.
 vec3 edgeWeight(vec2 pos, int mask, float width) {
@@ -106,12 +127,8 @@ vec3 detailWeight(vec2 pos) {
 }
 
 vec4 shade(vec3 n, float elevation, out float lightDelta) {
-  // SW, W, NW and N, weighted by the squared slope in each direction.
-  vec4 d = vec4(-0.707107*(n.x+n.y), -n.x, 0.707107*(n.y-n.x), n.y);
-  vec4 w = d*d * vec4(0.85, 1., 1.15, 1.) + 1e-6;
   const float alt = 0.65;
-  vec4 light = clamp(d*cos(alt) + n.z*sin(alt), 0., 1.);
-  lightDelta = dot(light, w)/dot(w, vec4(1.)) - sin(alt);
+  lightDelta = light_delta(n);
   float lit = 0.34 * max(0., lightDelta/(1.-sin(alt)));
   float dark = 0.45 * max(0., -lightDelta/sin(alt));
   vec3 shadow = vec3(0.16, 0.20, 0.29);
@@ -200,11 +217,12 @@ void main() {
       float major = line(h0, h.x, grad, worldSlope, 5.*u_style.y, u_phase.y, u_stepSplit.zw, 1.25, vec2(1./6., 1./3.));
       float minor = line(h0, h.x, grad, worldSlope,    u_style.y, u_phase.x, u_stepSplit.xy, 0.80, vec2(1./8., 1./4.));
       float a = major*0.44 + (1.-major)*minor*0.28;
+      if (u_cliffs != 0) a *= 1. - cliffs(worldSlope);
       if (u_hasGaps != 0 && a > 0.) a *= inkMask();
       // Follow the hillshade's light without changing line coverage or gaps.
       // On a dark map brighten both sides: darker ink sinks into the ground.
       float tint = u_dark != 0 ? abs(lightDelta) : lightDelta;
-      vec3 ink = vec3(0.54, 0.34, 0.18) * (1. + 0.7 * tint);
+      vec3 ink = line_ink * (1. + 0.7 * tint);
       colour = vec4(ink*a, a) + (1.-a)*colour;
     }
   }
@@ -324,6 +342,7 @@ type layer = {
   mutable cached : (Camera.t * contour list) option;
   mutable tile_cached : (float * Dem_stack.tile list * contour list) option;
   has_gaps : int WebGL.uniformLocation Js.t;
+  cliffs : int WebGL.uniformLocation Js.t;
   mutable mask_cols : int;
   mutable mask_rows : int;
   mutable mask_buf : Typed_array.float32Array Js.t;
@@ -434,6 +453,7 @@ let make_layer (gl : Gl.ctx) source capacity =
     cached = None;
     tile_cached = None;
     has_gaps = uniform "u_hasGaps";
+    cliffs = uniform "u_cliffs";
     mask_cols = 1;
     mask_rows = 1;
     mask_buf;
@@ -1052,7 +1072,13 @@ let bind_mask (gl : Gl.ctx) l (cam : Camera.t) =
     l.mask_view <- Some ({ cam with cx = cam.cx }, w, h)
   end
 
-let draw t frame ~dark (cam : Camera.t) =
+let interval t (cam : Camera.t) =
+  match t.state with
+  | Loaded l when not (List.is_empty l.visible) ->
+      snd (style (if l.shade > 0 then l.shade else int_of_float cam.zoom))
+  | _ -> 0.
+
+let draw ?(cliffs = true) t frame ~dark (cam : Camera.t) =
   if cam.width <=. 0. || cam.height <=. 0. || cam.dpr <=. 0. then 0
   else
     match t.state with
@@ -1073,6 +1099,7 @@ let draw t frame ~dark (cam : Camera.t) =
         gl##bindVertexArray_ Js.null;
         let has_gaps = not (List.is_empty l.gaps) in
         gl##uniform1i l.has_gaps (if has_gaps then 1 else 0);
+        gl##uniform1i l.cliffs (if cliffs then 0 else 1);
         if has_gaps then bind_mask gl l cam
         else begin
           gl##activeTexture gl##._TEXTURE1;

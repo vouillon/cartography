@@ -10,6 +10,8 @@ type target = {
   th : int;
   mutable drawn : (Camera.t * int) option;
       (** The view from above, and the version of what it shows. *)
+  mutable interval : float;
+      (** Between its contour lines, that are left for {!draw} on the steep sides. *)
 }
 
 type t = {
@@ -52,18 +54,25 @@ uniform vec2 u_rot;    // cosine and sine of the bearing
 uniform vec4 u_far;    // of the view from above: half sizes, ordinate
 out vec2 v_at;         // CSS pixels from the centre of the view
 out float v_away;
+out highp float v_height;
 void main() {
   ivec2 i = ivec2(gl_VertexID %% %d, gl_VertexID / %d);
   vec2 g = u_square.xy + vec2(i - %d) * u_cell;
   vec2 r = abs(g - u_square.zw) / (%d.0 * u_cell);
   g -= vec2(i & 1) * u_cell * smoothstep(0.70, 0.92, max(r.x, r.y));
   v_at = vec2(g.x * u_rot.x - g.y * u_rot.y, g.x * u_rot.y + g.y * u_rot.x);
-  gl_Position = tilted(vec2(v_at.x, v_at.y - u_far.z) / u_far.xy, 0.0);
+  vec2 p = vec2(v_at.x, v_at.y - u_far.z) / u_far.xy;
+  v_height = ground(p);
+  gl_Position = u_tilt * vec4(p, v_height, 1.0);
   v_away = gl_Position.w;
 }
 |}
       (cells + 1) (cells + 1) (cells / 2) (cells / 2)
 
+(* A contour line of the pictures would go up and down with the triangles of a steep side,
+   where the least error of place is a large one of height. There, the lines are those of
+   the heights of the mesh itself. Not where the ground is less steep: the heights are
+   too coarse for it. *)
 let fragment =
   {|#version 300 es
 precision highp float;
@@ -75,9 +84,28 @@ uniform sampler2D u_far2;
 uniform int u_count;
 uniform vec3 u_views[10];  // to the clip space of each picture
 uniform vec4 u_haze;      // colour, distance it takes
+uniform vec4 u_lines[3];   // of the first pictures: interval, phases, pixels of the view for one
+uniform vec4 u_line;       // CSS pixels for a metre, their device pixels, distance of the eye, dark
 in vec2 v_at;
 in float v_away;
+in highp float v_height;
 out vec4 o_colour;
+|} ^ Relief.light_glsl ^ Relief.cliffs_glsl ^ {|
+float line(float interval, float phase, float grad, float width, vec2 crowded) {
+  float density = grad * u_line.y / interval;
+  float fade = 1.0 - smoothstep(crowded.x, crowded.y, density);
+  float from = abs(fract(phase + v_height / interval + 0.5) - 0.5) * interval;
+  float radius = 0.5 * width * u_line.y;
+  return fade * (1.0 - smoothstep(radius - 0.5, radius + 0.5, from / max(grad, 1e-7)));
+}
+// As in the relief
+float lines(vec4 l, float grad) {
+  if (l.x <= 0.0) return 0.0;
+  float wide = l.w * min(1.5, u_line.z / v_away);
+  float major = line(5.0 * l.x, l.z, grad, 1.25 * wide, vec2(1.0 / 6.0, 1.0 / 3.0));
+  float minor = line(l.x, l.y, grad, 0.80 * wide, vec2(1.0 / 8.0, 1.0 / 4.0));
+  return major * 0.44 + (1.0 - major) * minor * 0.28;
+}
 vec3 look(sampler2D s, vec3 vx, vec3 vy, out float inside) {
   vec3 at = vec3(v_at, 1.0);
   vec2 q = vec2(dot(at, vx), dot(at, vy));
@@ -97,6 +125,21 @@ void main() {
   if (u_count < 4) { far1 = far2 = afar; d = e = c; }
   if (e == 0.0) discard;
   vec3 colour = mix(mix(mix(mix(far2, far1, d), afar, c), middle, b), near, a);
+  // The slope, from what changes to the next pixels.
+  vec2 ax = dFdx(v_at), ay = dFdy(v_at);
+  vec2 dh = vec2(dFdx(v_height), dFdy(v_height));
+  float det = ax.x * ay.y - ax.y * ay.x;
+  vec2 slope = vec2(dh.x * ay.y - dh.y * ax.y, dh.y * ax.x - dh.x * ay.x)
+    * u_line.x / (abs(det) < 1e-9 ? 1e-9 : det);
+  float steep = cliffs(length(slope));
+  if (steep > 0.0) {
+    float grad = length(dh);
+    float l = mix(mix(c * lines(u_lines[2], grad), lines(u_lines[1], grad), b),
+                  lines(u_lines[0], grad), a) * steep;
+    float light = light_delta(normalize(vec3(-slope, 1.0)));
+    if (u_line.w > 0.0) light = abs(light);
+    colour = mix(colour, line_ink * (1.0 + 0.7 * light), l);
+  }
   o_colour = vec4(mix(u_haze.rgb, colour, (1.0 - haze) * e), 1.0);
 }
 |}
@@ -358,7 +401,7 @@ let make_pictures t n =
                   : Js.Unsafe.any))
             t.anisotropy;
           gl##texStorage2D gl##._TEXTURE_2D_ levels gl##._RGB8_ w h;
-          { tex; tw = w; th = h; drawn = None })
+          { tex; tw = w; th = h; drawn = None; interval = 0. })
   end
 
 (* Keeps what was just drawn. *)
@@ -474,7 +517,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~h0 ~ready ~heights ~pi
         if i = 0 then t.near_version <- version
       end
     end;
-    picture i wanted.(i);
+    t.pictures.(i).interval <- picture i wanted.(i);
     take t i;
     let c = wanted.(i) in
     t.pictures.(i).drawn <- Some ({ c with cx = c.cx }, version)
@@ -497,7 +540,8 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~h0 ~ready ~heights ~pi
   | l -> List.iter draw l);
   not (List.for_all fresh all)
 
-let draw (t : t) (cam : Camera.t) (v : views) tilt ~px_per_metre ~haze:(r, g, b) =
+let draw (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_metre ~dark
+    ~haze:(r, g, b) =
   let gl = t.gl in
   gl##viewport 0 0 gl##.drawingBufferWidth gl##.drawingBufferHeight;
   gl##disable gl##._BLEND;
@@ -534,10 +578,23 @@ let draw (t : t) (cam : Camera.t) (v : views) tilt ~px_per_metre ~haze:(r, g, b)
       in
       let mx, my = affine cam c in
       three (Printf.sprintf "u_views[%d]" (2 * i)) mx;
-      three (Printf.sprintf "u_views[%d]" ((2 * i) + 1)) my)
+      three (Printf.sprintf "u_views[%d]" ((2 * i) + 1)) my;
+      if i < 3 then
+        let interval = p.interval in
+        let phase every =
+          if interval <=. 0. then 0.
+          else
+            let x = h0 /. (every *. interval) in
+            x -. Float.floor x
+        in
+        four
+          (Printf.sprintf "u_lines[%d]" i)
+          interval (phase 1.) (phase 5.)
+          (Camera.pixels_per_unit cam /. Camera.pixels_per_unit c))
     [ "u_near"; "u_middle"; "u_afar"; "u_far1"; "u_far2" ];
   (* In the mountains, one sees tens of kilometres away. *)
   four "u_haze" r g b (Float.max (45_000. *. px_per_metre) (7. *. d));
+  four "u_line" px_per_metre cam.dpr d (if dark then 1. else 0.);
   gl##bindVertexArray t.vao;
   gl##uniform2f (u "u_rot") (Js.float cam.cos) (Js.float cam.sin);
   let scale = Camera.pixels_per_unit cam in

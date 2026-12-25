@@ -2076,7 +2076,7 @@ let terrain_strength stops zoom =
 
 type stage = All | Ground | Raised of Perspective.t
 
-let draw ?labels ?relief ?(stage = All) t (cam : Camera.t) passes =
+let draw ?labels ?relief ?cliffs ?(stage = All) t (cam : Camera.t) passes =
   let raised_only = match stage with Raised _ -> true | _ -> false in
   let gl = t.gl and m = t.manifest in
   let bw = gl##.drawingBufferWidth and bh = gl##.drawingBufferHeight in
@@ -3789,7 +3789,7 @@ let draw ?labels ?relief ?(stage = All) t (cam : Camera.t) passes =
          above terrain. Composite once even with a fallback tier. *)
       let landcover (l : Map_manifest.layer) = l.z >= 10 && l.z < 20 in
       draw_layers landcover;
-      let n = Relief.draw dem m.frame ~dark:(t.theme == Map_theme.Dark) cam in
+      let n = Relief.draw ?cliffs dem m.frame ~dark:(t.theme == Map_theme.Dark) cam in
       Line_program.invalidate_tex1 t.line;
       current := `None;
       calls := !calls + n;

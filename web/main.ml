@@ -372,9 +372,12 @@ let draw_tilted app tilt r l =
       ~heights:(fun i c ->
         Option.iter (fun d -> Relief.draw_heights d app.frame c ~h0) (relief i))
       ~picture:(fun i c ->
+        (* The view draws the contour lines of the steep sides of the first ones. *)
+        let relief = relief i in
         count
-          (Chunk_renderer.draw ?relief:(relief i) ~stage:Ground r c
-             (Chunk_loader.passes (loader i))))
+          (Chunk_renderer.draw ?relief ~cliffs:(i >= 3) ~stage:Ground r c
+             (Chunk_loader.passes (loader i)));
+        Option.fold ~none:0. ~some:(fun d -> Relief.interval d c) relief)
   in
   let px_per_metre =
     Tree_layer.ground app.frame cam.cy *. Camera.pixels_per_unit cam
@@ -385,7 +388,8 @@ let draw_tilted app tilt r l =
     | Map_theme.Dark -> (0.09, 0.11, 0.15)
     | _ -> (0.80, 0.87, 0.93)
   in
-  Terrain_view.draw tilt.view cam v (place v.afar_box) ~px_per_metre ~haze;
+  Terrain_view.draw tilt.view cam v (place v.afar_box) ~h0 ~px_per_metre
+    ~dark:(app.theme == Map_theme.Dark) ~haze;
   count
     (Chunk_renderer.draw
        ~stage:(Raised (place v.middle_box))
