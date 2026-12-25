@@ -7,7 +7,8 @@
     handed over ([transferControlToOffscreen]). *)
 
 val wanted : unit -> bool
-(** Chrome on Android; [frameclock=worker] or [frameclock=page] in the address
+(** Chrome on Android, but if the ticks of the worker came at 60 a second in the
+    last week too; [frameclock=worker] or [frameclock=page] in the address
     decide otherwise, for the tests. *)
 
 val use_worker : unit -> unit

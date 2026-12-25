@@ -3912,6 +3912,13 @@ page draws, as elsewhere, at its ticks (`Frame_clock`). The worker stops a few t
 last frame. The other browsers use the animation frames of the page; `frameclock=worker` and
 `frameclock=page` in the address choose.
 
+Without the worker, Chrome would draw at 120 while a finger moves on the screen (each touch
+event frees the next frame) or once the page has asked for the full screen with a canvas in it,
+not in an app installed with `"display": "fullscreen"`. Since version 158 it can hold back the
+workers and the canvases handed over as well (`ThrottleOffscreenCanvasTo60Hz`, off by default),
+even during a touch. So when the ticks of the worker come at 60 for 4 s of movement, the next
+visits use the frames of the page, for a week or until another version of the browser.
+
 All that moves with the map is drawn in the canvas: elements of the page would still be shown 60
 times a second, up to two refreshes of the screen away from the map. What is at a point (the
 pin, the location, the favourites, the numbers of the metro, the dot of the profile) is a

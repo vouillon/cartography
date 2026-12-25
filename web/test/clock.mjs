@@ -5,7 +5,7 @@
 // With frameclock=worker, as in Chrome on Android: the same pixels as with the page's
 // frames; then, with a Worker that plays a screen of 120 Hz, a frame at each tick while
 // the map moves, with a pin in view too, no tick once it is still; and the page's
-// frames when the worker cannot be made or fails. Exit 1 on a failure, 2 when no
+// frames when the worker cannot be made or fails, or if its ticks were found to come at 60 Hz. Exit 1 on a failure, 2 when no
 // browser starts.
 
 import { Cdp, evaluate, openPage, sleep, startFast, stop } from './cdp.mjs';
@@ -33,7 +33,7 @@ const FAKE = `(() => { const Real = window.Worker; window.__ticks = 0;
       if (now >= next) {
         window.__ticks++;
         w.onmessage?.({ data: performance.timeOrigin + now });
-        next = Math.max(now + 1000 / 120, performance.now());
+        next = Math.max(now + 1000 / (__MODE === 'slow' ? 60 : 120), performance.now());
         if (--left <= 0) { running = false; return; }
       }
       const c = new MessageChannel(); c.port1.onmessage = step; c.port2.postMessage(0);
@@ -49,9 +49,9 @@ const MOVE = `(async () => { const f0 = __map.stats().frames, t0 = window.__tick
       if (n > 12) { clearInterval(id); done(); } }, 100); });
   return { frames: __map.stats().frames - f0, ticks: (window.__ticks || 0) - t0, ms: performance.now() - at }; })()`;
 
-async function open(cdp, query, mode, hash = '') {
+async function open(cdp, query, mode, hash = '', first = '') {
   const p = await openPage(cdp, `${base}?map=data/monaco.map&routing=0&labels=0&view=7.4225,43.7342,15.4&${query}${hash}`, {
-    width: 400, height: 400, prepare: mode && FAKE.replaceAll('__MODE', `'${mode}'`) });
+    width: 400, height: 400, prepare: mode && first + FAKE.replaceAll('__MODE', `'${mode}'`) });
   if (p.state !== 'ready') throw new Error(`page (${query}): ${p.state}`);
   const ev = (e) => evaluate(cdp, p.sessionId, e);
   await ev('__map.settled(60000)');
@@ -91,6 +91,30 @@ async function tests(cdp) {
   if (!(share(free) > 0.75)) fail('moving: frames are missing');
   if (!(share(pinned) > 0.75)) fail('moving with a pin: frames are missing');
   await q.detach();
+
+  // As Chrome on Android, without frameclock: used, but no more once held to 60.
+  const phone = async (mode) => open(cdp, 'x=1', mode, '', `Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 (Linux; Android 10; K) Chrome/159.0.0.0 Mobile' });`);
+  const held = "localStorage.getItem('osm-ng:clock-held')";
+  for (const [mode, before, after] of [['ticks', true, false], ['slow', true, true], ['slow', false, true]]) {
+    const p = await phone(mode);
+    const used = await p.ev('!!window.__clock');
+    if (used !== before) fail(`Android, ${mode}: the worker ${used ? '' : 'not '}used`);
+    for (let i = 0; i < 6 && before && !(await p.ev(`!!${held}`)); i++) await p.ev(MOVE);
+    const found = await p.ev(`!!${held}`);
+    if (found !== after) fail(`Android, ${mode}: ${found ? '' : 'not '}held to 60 Hz`);
+    else note(`Android, ${mode === 'slow' ? 60 : 120} Hz: worker ${used ? '' : 'not '}used${before ? `, held: ${found}` : ', remembered'}`);
+    if (!before) {
+      // Another version of the browser, and more than a week ago.
+      for (const v of ["Date.now() + ' Another'", "(Date.now() - 8 * 864e5) + ' ' + navigator.userAgent"]) {
+        await p.ev(`localStorage.setItem('osm-ng:clock-held', ${v})`);
+        const q = await phone('ticks');
+        if (!(await q.ev('!!window.__clock'))) fail(`Android: not tried again (${v})`);
+        await q.detach();
+      }
+      await p.ev("localStorage.removeItem('osm-ng:clock-held')");
+    }
+    await p.detach();
+  }
 
   for (const mode of ['none', 'fails']) {
     const p = await open(cdp, 'frameclock=worker', mode);

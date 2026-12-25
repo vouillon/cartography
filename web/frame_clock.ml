@@ -1,5 +1,44 @@
 open Js_of_ocaml
 
+let user_agent () =
+  Js.to_string
+    (Js.Unsafe.get Dom_html.window##.navigator (Js.string "userAgent"))
+
+(* Chrome may hold the frames of the workers too (its feature ThrottleOffscreenCanvasTo60Hz,
+   off by default in December 2026), without exception for a touch: better the frames of the page
+   then, that a touch frees. It is remembered for a week, in that version of the browser:
+   the ticks also come at 60 when the screen is set so. *)
+let key = "osm-ng:clock-held"
+let week = 7. *. 86_400_000.
+let date () = Js.to_float (new%js Js.date_now)##getTime
+
+let storage f =
+  try Js.Optdef.iter Dom_html.window##.localStorage f with _ -> ()
+
+let remember_held held =
+  storage (fun s ->
+      if held then
+        s##setItem (Js.string key)
+          (Js.string (Printf.sprintf "%.0f %s" (date ()) (user_agent ())))
+      else s##removeItem (Js.string key))
+
+let known_held () =
+  let held = ref false in
+  storage (fun s ->
+      Js.Opt.iter
+        (s##getItem (Js.string key))
+        (fun v ->
+          match String.split_on_char ' ' (Js.to_string v) with
+          | at :: agent ->
+              let age =
+                date () -. Option.value (float_of_string_opt at) ~default:0.
+              in
+              held :=
+                age >=. 0. && age <. week
+                && String.equal (String.concat " " agent) (user_agent ())
+          | [] -> ()));
+  !held
+
 let wanted () =
   let has s =
     Js.to_bool
@@ -14,7 +53,7 @@ let wanted () =
   match given with
   | Some "worker" -> true
   | Some "page" -> false
-  | _ -> has "/Android.*Chrome\\//"
+  | _ -> has "/Android.*Chrome\\//" && not (known_held ())
 
 (* The ticks go on for a few frames without a request: to start again takes a message
    to the worker. The time origins of the page and of the worker differ. *)
@@ -32,6 +71,10 @@ type worker = {
   w : Js.Unsafe.any;
   mutable waiting : (float -> unit) list;  (** The last first. *)
   mutable ticks : int;  (** Since the worker was last told to go on. *)
+  mutable last : float;  (** The time of the last tick. *)
+  mutable intervals : int;  (** Those looked at, *)
+  mutable short : int;  (** and those of a screen of more than 80 Hz. *)
+  mutable held : bool option;  (** What was found, and remembered. *)
 }
 
 let worker : worker option ref = ref None
@@ -56,7 +99,29 @@ let request f =
    two frames would be drawn for one refresh. *)
 let late = 11.
 
+(* About 4 s of movement at 60 Hz. *)
+let enough = 240
+
+let watch c ts =
+  let d = ts -. c.last in
+  c.last <- ts;
+  (* Not from one movement to the next. *)
+  if d >. 0. && d <. 40. then begin
+    c.intervals <- c.intervals + 1;
+    if d <. 12.5 then c.short <- c.short + 1;
+    if c.intervals >= enough then begin
+      let held = c.short * 20 < c.intervals in
+      c.intervals <- 0;
+      c.short <- 0;
+      if not (Option.equal Bool.equal c.held (Some held)) then begin
+        c.held <- Some held;
+        remember_held held
+      end
+    end
+  end
+
 let tick c ts =
+  watch c ts;
   c.ticks <- c.ticks + 1;
   let now = Js.to_float Performance.performance##now in
   if now -. ts <. late then begin
@@ -77,7 +142,17 @@ let use_worker () =
   in
   let w = Js.Unsafe.fun_call make [| Js.Unsafe.inject (Js.string source) |] in
   if not (Js.Unsafe.equals w Js.null) then begin
-    let c = { w; waiting = []; ticks = 0 } in
+    let c =
+      {
+        w;
+        waiting = [];
+        ticks = 0;
+        last = 0.;
+        intervals = 0;
+        short = 0;
+        held = None;
+      }
+    in
     let origin =
       Js.to_float
         (Js.Unsafe.get Performance.performance (Js.string "timeOrigin"))
