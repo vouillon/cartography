@@ -2631,6 +2631,91 @@ let test_regressions () =
     (refused (U.repack U.Routing) bad_geom
     && refused (U.repack U.Routing) bad_metric)
     "";
+  (* Planet-scale u32 values (> 2^29 and > 2^30) round-trip bit-identically through
+     Route_unpack.unpack and Route_unpack.repack, while out-of-u32 values are refused. *)
+  let u32_arr a =
+    Bigarray.Array1.of_array Bigarray.int32 Bigarray.c_layout
+      (Array.map Int32.of_int a)
+  in
+  let planet_geom =
+    let ids =
+      Bp32.encode_deltas64
+        [| 600_000_000L; 1_200_000_000L; 600_000_001L; 2_100_000_000L |]
+    in
+    Bytes.unsafe_to_string
+      (Container.to_bytes ~magic:"OSMRGEOM" ~version:Route_pack.plain_version
+         [
+           ("head", Container.U32 (u32_arr [| 0; 4; 8; 100; -50; -60; 50; 60 |]));
+           ("e_mask", Container.Bytes "\x03\x03\x03\x03");
+           ("e_len", Container.Bytes (Bp32.encode [| 10; 20; 30; 40 |]));
+           ("e_id", Container.Bytes ids);
+           ("shape_counts", Container.Bytes (Bp32.encode [| 2; 2; 2; 2 |]));
+           ( "pt_anchors",
+             Container.Bytes (Bp32.encode [| 0; 0; 1; 1; 2; 2; 3; 3 |]) );
+           ( "pt_deltas",
+             Container.Bytes (Bp32.encode [| 1; 1; 2; 2; 3; 3; 4; 4 |]) );
+         ])
+  in
+  let planet_metric =
+    let w_up = [| 0L; 100L; 0xFFFF_FFFEL; 0xFFFF_FFFFL |]
+    and w_down = [| 0xFFFF_FFFFL; 250L; 0L; 0x8000_0000L |]
+    and how_up = [| 0L; 1_200_000_001L; 1_200_000_002L; 3_000_000_002L |]
+    and how_down = [| 0L; 1_200_000_001L; 2_400_000_002L; 3_000_000_002L |] in
+    Bytes.unsafe_to_string
+      (Container.to_bytes ~magic:"OSMRSEPM" ~version:Route_pack.plain_version
+         [
+           ("head", Container.U32 (u32_arr [| 0; 0; 4 |]));
+           ("w_up", Container.Bytes (Bp32.encode_u32 w_up));
+           ("w_down", Container.Bytes (Bp32.encode_u32 w_down));
+           ("how_up", Container.Bytes (Bp32.encode_u32 how_up));
+           ("how_down", Container.Bytes (Bp32.encode_u32 how_down));
+         ])
+  in
+  let planet_piece =
+    Bytes.unsafe_to_string
+      (Container.to_bytes ~magic:"OSMRSEPP" ~version:Route_pack.plain_version
+         [
+           ("head", Container.U32 (u32_arr [| 0; 0; 2; 1 |]));
+           ( "rank",
+             Container.Bytes
+               (Bp32.encode_u32 [| 600_000_000L; 1_500_000_000L |]) );
+           ("up_degree", Container.Bytes (Bp32.encode [| 1; 0 |]));
+           ("up_head", Container.Bytes "\x00");
+           ("e_arc", Container.Bytes (Bp32.encode [| 1 |]));
+           ("e_loop", Container.Bytes (Bp32.encode [||]));
+           ("e_flags", Container.Bytes (Bp32.encode [| 0 |]));
+           ( "e_w:car",
+             Container.Bytes (Bp32.encode_u32 [| 0xFFFF_FFFEL; 0xFFFF_FFFFL |])
+           );
+         ])
+  in
+  let roundtrip s =
+    String.equal (U.repack U.Routing (U.unpack U.Routing s)) s
+  in
+  check "Route_unpack: Planet-scale >2^29 geometry/metric/piece round-trip"
+    (roundtrip planet_geom && roundtrip planet_metric && roundtrip planet_piece)
+    "";
+  let bad_u32_geom =
+    let b = Buffer.create 64 in
+    Buffer.add_uint8 b 0;
+    List.iter (Bp32.put_uleb_int b) [ 0; 1; 2; 0 ];
+    List.iter (fun v -> Bp32.put_uleb_int b (Bp32.zigzag32 v)) [ 0; 0; 0; 0 ];
+    Bp32.put_uleb_int b 0;
+    Bp32.put_uleb128 b 0x1_0000_0000L;
+    Buffer.contents b
+  in
+  let bad_u32_metric =
+    let b = Buffer.create 64 in
+    Buffer.add_uint8 b 2;
+    List.iter (Bp32.put_uleb_int b) [ 0; 0; 1; 0; 0; 1 ];
+    Bp32.put_uleb128 b 0x8000_0000L;
+    Bp32.put_uleb_int b 0;
+    Buffer.contents b
+  in
+  check "Route_unpack.repack: rejects >u32 edge id and >=2^31 how values"
+    (refused (U.repack U.Routing) bad_u32_geom
+    && refused (U.repack U.Routing) bad_u32_metric)
+    "";
   (* Patch_plan.windows: float accumulation avoids 31-bit int overflow. *)
   let big_plan = Plan.create ~steps:1 [ 0; 1 ] in
   (match Plan.next big_plan with

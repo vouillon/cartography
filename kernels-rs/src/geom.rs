@@ -266,7 +266,11 @@ fn ocaml_float_cmp(a: f64, b: f64) -> Ordering {
     let an = a.is_nan();
     let bn = b.is_nan();
     if an {
-        if bn { Ordering::Equal } else { Ordering::Less }
+        if bn {
+            Ordering::Equal
+        } else {
+            Ordering::Less
+        }
     } else if bn {
         Ordering::Greater
     } else if a < b {
@@ -596,7 +600,11 @@ impl EarcutState {
         } else {
             let c = (((x as i64 - self.minx as i64) as f64) * self.grid_inv_x) as usize;
             let max_c = self.grid_g - 1;
-            if c > max_c { max_c } else { c }
+            if c > max_c {
+                max_c
+            } else {
+                c
+            }
         }
     }
 
@@ -607,7 +615,11 @@ impl EarcutState {
         } else {
             let c = (((y as i64 - self.miny as i64) as f64) * self.grid_inv_y) as usize;
             let max_c = self.grid_g - 1;
-            if c > max_c { max_c } else { c }
+            if c > max_c {
+                max_c
+            } else {
+                c
+            }
         }
     }
 
@@ -2097,6 +2109,166 @@ fn try_triangulate_small_single_ring<O: TriOut>(
                     dst.write_tri(3, base_v + 3, base_v + 2, base_v + 1);
                 }
                 return Some(6);
+            }
+        }
+    }
+    if len == 5 {
+        let (x0, y0) = (rxs[0] as i64, rys[0] as i64);
+        let (x4, y4) = (rxs[4] as i64, rys[4] as i64);
+        if !(x4 == x0 && y4 == y0) {
+            let (x1, y1) = (rxs[1] as i64, rys[1] as i64);
+            let (x2, y2) = (rxs[2] as i64, rys[2] as i64);
+            let (x3, y3) = (rxs[3] as i64, rys[3] as i64);
+            let (dx1, dy1) = (x1 - x0, y1 - y0);
+            let (dx2, dy2) = (x2 - x0, y2 - y0);
+            let (dx3, dy3) = (x3 - x0, y3 - y0);
+            let (dx4, dy4) = (x4 - x0, y4 - y0);
+            let m = dx1.unsigned_abs()
+                | dy1.unsigned_abs()
+                | dx2.unsigned_abs()
+                | dy2.unsigned_abs()
+                | dx3.unsigned_abs()
+                | dy3.unsigned_abs()
+                | dx4.unsigned_abs()
+                | dy4.unsigned_abs();
+            if m <= 0x1fff_ffff {
+                let (e0x, e0y) = (dx1, dy1);
+                let (e1x, e1y) = (dx2 - dx1, dy2 - dy1);
+                let (e2x, e2y) = (dx3 - dx2, dy3 - dy2);
+                let (e3x, e3y) = (dx4 - dx3, dy4 - dy3);
+                let (e4x, e4y) = (-dx4, -dy4);
+                let t0 = e4x * e0y - e4y * e0x;
+                let t1 = e0x * e1y - e0y * e1x;
+                let t2 = e1x * e2y - e1y * e2x;
+                let t3 = e2x * e3y - e2y * e3x;
+                let t4 = e3x * e4y - e3y * e4x;
+                let all_pos = t0 > 0 && t1 > 0 && t2 > 0 && t3 > 0 && t4 > 0;
+                let all_neg = !all_pos && t0 < 0 && t1 < 0 && t2 < 0 && t3 < 0 && t4 < 0;
+                if all_pos || all_neg {
+                    let mut rev = 0u32;
+                    let mut first = 0i32;
+                    let mut prev = 0i32;
+                    for ex in [e0x, e1x, e2x, e3x, e4x] {
+                        let s = if ex > 0 {
+                            1
+                        } else if ex < 0 {
+                            -1
+                        } else {
+                            0
+                        };
+                        if s != 0 {
+                            if first == 0 {
+                                first = s;
+                            } else if prev != 0 && s != prev {
+                                rev += 1;
+                            }
+                            prev = s;
+                        }
+                    }
+                    if first != 0 && prev != 0 && first != prev {
+                        rev += 1;
+                    }
+                    if rev <= 2 {
+                        if all_pos {
+                            unsafe {
+                                dst.write_tri(0, base_v + 3, base_v + 4, base_v);
+                                dst.write_tri(3, base_v, base_v + 1, base_v + 2);
+                                dst.write_tri(6, base_v + 2, base_v + 3, base_v);
+                            }
+                        } else {
+                            unsafe {
+                                dst.write_tri(0, base_v + 1, base_v, base_v + 4);
+                                dst.write_tri(3, base_v + 4, base_v + 3, base_v + 2);
+                                dst.write_tri(6, base_v + 2, base_v + 1, base_v + 4);
+                            }
+                        }
+                        return Some(9);
+                    }
+                }
+            }
+        }
+    }
+    if len == 6 {
+        let (x0, y0) = (rxs[0] as i64, rys[0] as i64);
+        let (x5, y5) = (rxs[5] as i64, rys[5] as i64);
+        if !(x5 == x0 && y5 == y0) {
+            let (x1, y1) = (rxs[1] as i64, rys[1] as i64);
+            let (x2, y2) = (rxs[2] as i64, rys[2] as i64);
+            let (x3, y3) = (rxs[3] as i64, rys[3] as i64);
+            let (x4, y4) = (rxs[4] as i64, rys[4] as i64);
+            let (dx1, dy1) = (x1 - x0, y1 - y0);
+            let (dx2, dy2) = (x2 - x0, y2 - y0);
+            let (dx3, dy3) = (x3 - x0, y3 - y0);
+            let (dx4, dy4) = (x4 - x0, y4 - y0);
+            let (dx5, dy5) = (x5 - x0, y5 - y0);
+            let m = dx1.unsigned_abs()
+                | dy1.unsigned_abs()
+                | dx2.unsigned_abs()
+                | dy2.unsigned_abs()
+                | dx3.unsigned_abs()
+                | dy3.unsigned_abs()
+                | dx4.unsigned_abs()
+                | dy4.unsigned_abs()
+                | dx5.unsigned_abs()
+                | dy5.unsigned_abs();
+            if m <= 0x1fff_ffff {
+                let (e0x, e0y) = (dx1, dy1);
+                let (e1x, e1y) = (dx2 - dx1, dy2 - dy1);
+                let (e2x, e2y) = (dx3 - dx2, dy3 - dy2);
+                let (e3x, e3y) = (dx4 - dx3, dy4 - dy3);
+                let (e4x, e4y) = (dx5 - dx4, dy5 - dy4);
+                let (e5x, e5y) = (-dx5, -dy5);
+                let t0 = e5x * e0y - e5y * e0x;
+                let t1 = e0x * e1y - e0y * e1x;
+                let t2 = e1x * e2y - e1y * e2x;
+                let t3 = e2x * e3y - e2y * e3x;
+                let t4 = e3x * e4y - e3y * e4x;
+                let t5 = e4x * e5y - e4y * e5x;
+                let all_pos = t0 > 0 && t1 > 0 && t2 > 0 && t3 > 0 && t4 > 0 && t5 > 0;
+                let all_neg = !all_pos && t0 < 0 && t1 < 0 && t2 < 0 && t3 < 0 && t4 < 0 && t5 < 0;
+                if all_pos || all_neg {
+                    let mut rev = 0u32;
+                    let mut first = 0i32;
+                    let mut prev = 0i32;
+                    for ex in [e0x, e1x, e2x, e3x, e4x, e5x] {
+                        let s = if ex > 0 {
+                            1
+                        } else if ex < 0 {
+                            -1
+                        } else {
+                            0
+                        };
+                        if s != 0 {
+                            if first == 0 {
+                                first = s;
+                            } else if prev != 0 && s != prev {
+                                rev += 1;
+                            }
+                            prev = s;
+                        }
+                    }
+                    if first != 0 && prev != 0 && first != prev {
+                        rev += 1;
+                    }
+                    if rev <= 2 {
+                        if all_pos {
+                            unsafe {
+                                dst.write_tri(0, base_v + 4, base_v + 5, base_v);
+                                dst.write_tri(3, base_v, base_v + 1, base_v + 2);
+                                dst.write_tri(6, base_v + 2, base_v + 3, base_v + 4);
+                                dst.write_tri(9, base_v + 4, base_v, base_v + 2);
+                            }
+                        } else {
+                            unsafe {
+                                dst.write_tri(0, base_v + 1, base_v, base_v + 5);
+                                dst.write_tri(3, base_v + 5, base_v + 4, base_v + 3);
+                                dst.write_tri(6, base_v + 3, base_v + 2, base_v + 1);
+                                dst.write_tri(9, base_v + 1, base_v + 5, base_v + 3);
+                            }
+                        }
+                        return Some(12);
+                    }
+                }
             }
         }
     }
@@ -3789,7 +3961,11 @@ unsafe fn locate_scaled_i32_avx2(xs: &[i32], ys: &[i32], s: i64, px: i64, py: i6
         }
         i += 1;
     }
-    if inside { 2 } else { 0 }
+    if inside {
+        2
+    } else {
+        0
+    }
 }
 
 /// Exact point-in-ring crossing test on scaled (`s` = 1 or 2) `i32` coordinates.
@@ -3825,7 +4001,11 @@ pub unsafe extern "C" fn osmk_locate_scaled_i32(
         ax = bx;
         ay = by;
     }
-    if inside { 2 } else { 0 }
+    if inside {
+        2
+    } else {
+        0
+    }
 }
 
 /// Ring self-intersection on OCaml tagged `int array`s (already deduplicated).
@@ -4407,7 +4587,11 @@ impl SimplifyState {
             }
         } else {
             let d = Self::dist2(xs, ys, p, a, b);
-            if d > tol2 { d } else { -1.0 }
+            if d > tol2 {
+                d
+            } else {
+                -1.0
+            }
         }
     }
 
@@ -4755,7 +4939,11 @@ pub unsafe extern "C" fn osmk_simplify_ring_tagged(
 fn round_div(n: i64, d: i64) -> i64 {
     let q = if n >= 0 { n / d } else { -((-n + d - 1) / d) };
     let r = n - q * d;
-    if 2 * r >= d { q + 1 } else { q }
+    if 2 * r >= d {
+        q + 1
+    } else {
+        q
+    }
 }
 
 const SMALL_INTERP: i64 = 0x8000_0000;
@@ -6621,7 +6809,11 @@ fn locate_ring_tagged(
         ax = bx;
         ay = by;
     }
-    if inside { 2 } else { 0 }
+    if inside {
+        2
+    } else {
+        0
+    }
 }
 
 #[inline(always)]
@@ -8117,7 +8309,11 @@ pub unsafe extern "C" fn osmk_tier_snap_single_i32(
                                 y1 = y;
                             }
                         }
-                        if ok { Some((x0, y0, x1, y1)) } else { None }
+                        if ok {
+                            Some((x0, y0, x1, y1))
+                        } else {
+                            None
+                        }
                     }
                 }
                 #[cfg(not(target_arch = "x86_64"))]
@@ -8164,7 +8360,11 @@ pub unsafe extern "C" fn osmk_tier_snap_single_i32(
                             y1 = y;
                         }
                     }
-                    if ok { Some((x0, y0, x1, y1)) } else { None }
+                    if ok {
+                        Some((x0, y0, x1, y1))
+                    } else {
+                        None
+                    }
                 }
             };
 
@@ -9375,7 +9575,11 @@ pub unsafe extern "C" fn osmk_tri_fast_walk_i32(
                 st.stack.push((i << 32) | k_val);
             }
         }
-        if visited == nt { dir } else { 0 }
+        if visited == nt {
+            dir
+        } else {
+            0
+        }
     })
 }
 
@@ -9455,12 +9659,20 @@ thread_local! {
 
 #[inline(always)]
 fn half_next(h: usize) -> usize {
-    if h % 3 == 2 { h - 2 } else { h + 1 }
+    if h % 3 == 2 {
+        h - 2
+    } else {
+        h + 1
+    }
 }
 
 #[inline(always)]
 fn half_prev(h: usize) -> usize {
-    if h % 3 == 0 { h + 2 } else { h - 1 }
+    if h % 3 == 0 {
+        h + 2
+    } else {
+        h - 1
+    }
 }
 
 #[inline(always)]
@@ -10677,7 +10889,11 @@ mod small_self_intersect_tests {
                     }
                 }
             }
-            if inside { 2 } else { 0 }
+            if inside {
+                2
+            } else {
+                0
+            }
         };
         for case in 0..300 {
             let n = 3 + (next_u64() as usize % 120);

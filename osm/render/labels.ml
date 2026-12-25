@@ -679,20 +679,21 @@ let places (t : Build.tables) =
                      | None -> ()
                      | Some text ->
                          let c = Label_style.classes.(cls) in
-                         Rows.add out (fun o ->
-                             Record.set o Place_row.cls cls;
-                             Record.set o Place_row.priority
-                               (Label_style.place_priority ~cls tags);
-                             Record.set o Place_row.floor_zoom
-                               (Label_style.place_floor_zoom ~cls tags);
-                             Record.set o Place_row.min_zoom
-                               (Label_style.place_min_zoom ~cls tags);
-                             Record.set o Place_row.max_zoom c.max_zoom;
-                             Record.set o Place_row.text text;
-                             Record.set o Place_row.osm_id
-                               (Slice.get osm_id_c row);
-                             Record.set o Place_row.lon (Slice.get lon_c row);
-                             Record.set o Place_row.lat (Slice.get lat_c row))))
+                         let o = Rows.record out in
+                         Record.set_int o Place_row.cls cls;
+                         Record.set_int o Place_row.priority
+                           (Label_style.place_priority ~cls tags);
+                         Record.set_float o Place_row.floor_zoom
+                           (Label_style.place_floor_zoom ~cls tags);
+                         Record.set_float o Place_row.min_zoom
+                           (Label_style.place_min_zoom ~cls tags);
+                         Record.set_float o Place_row.max_zoom c.max_zoom;
+                         Record.set_string o Place_row.text text;
+                         Record.set_int o Place_row.osm_id
+                           (Slice.get osm_id_c row);
+                         Record.set_int o Place_row.lon (Slice.get lon_c row);
+                         Record.set_int o Place_row.lat (Slice.get lat_c row);
+                         Rows.commit out))
     |> Q.select
          [
            Place_row.cls;
@@ -752,15 +753,22 @@ let places (t : Build.tables) =
                 ignore (B.try_destroy px_b : bool);
                 ignore (B.try_destroy py_b : bool))
               (fun () ->
+                let ids_v = Slice.Int.of_slice ids
+                and pr_v = Slice.Int.of_slice pr
+                and fl_v = Slice.Float.of_slice fl
+                and mz_v = Slice.Float.of_slice mz
+                and xz_v = Slice.Float.of_slice xz
+                and lon_v = Slice.Int.of_slice lon_c
+                and lat_v = Slice.Int.of_slice lat_c in
                 for i = 0 to ng - 1 do
-                  A.unsafe_set id_b i (Int64.of_int (Slice.get ids i));
-                  A.unsafe_set pr_b i (Int64.of_int (Slice.get pr i));
-                  A.unsafe_set fl_b i (Slice.get fl i);
-                  A.unsafe_set mz_b i (Slice.get mz i);
-                  A.unsafe_set xz_b i (Slice.get xz i);
-                  A.unsafe_set px_b i (float (Slice.get lon_c i) *. unit_m);
+                  A.unsafe_set id_b i (Int64.of_int (Slice.Int.get ids_v i));
+                  A.unsafe_set pr_b i (Int64.of_int (Slice.Int.get pr_v i));
+                  A.unsafe_set fl_b i (Slice.Float.get fl_v i);
+                  A.unsafe_set mz_b i (Slice.Float.get mz_v i);
+                  A.unsafe_set xz_b i (Slice.Float.get xz_v i);
+                  A.unsafe_set px_b i (float (Slice.Int.get lon_v i) *. unit_m);
                   A.unsafe_set py_b i
-                    (Mercator.y_of_lat (deg (Slice.get lat_c i)))
+                    (Mercator.y_of_lat (deg (Slice.Int.get lat_v i)))
                 done;
                 isolate_core ~n:ng ~ids:id_b ~prio:pr_b ~floor_arr:fl_b
                   ~latest_arr:mz_b ~until_arr:xz_b ~px_arr:px_b ~py_arr:py_b)
@@ -796,17 +804,20 @@ let places (t : Build.tables) =
        ]
   |> Q.flat_map_batch ~at_most_one:true "place_geom" Place_geom.def
        [ u_lon; u_lat ] (fun b out ->
-         let lon_c = Batch.column b u_lon and lat_c = Batch.column b u_lat in
+         let lon_v = Slice.Int.of_slice (Batch.column b u_lon)
+         and lat_v = Slice.Int.of_slice (Batch.column b u_lat) in
          let lons_buf, lats_buf = Domain.DLS.get point_buf_key in
          fun row ->
-           let lon = Slice.get lon_c row and lat = Slice.get lat_c row in
+           let lon = Slice.Int.get lon_v row
+           and lat = Slice.Int.get lat_v row in
            Array.unsafe_set lons_buf 0 lon;
            Array.unsafe_set lats_buf 0 lat;
-           Rows.add out (fun o ->
-               Record.set_int_array o Place_geom.lons lons_buf;
-               Record.set_int_array o Place_geom.lats lats_buf;
-               Record.set o Place_geom.hilbert
-                 (Spatial.Hilbert.of_lon_lat lon lat)))
+           let o = Rows.record out in
+           Record.set_int_array o Place_geom.lons lons_buf;
+           Record.set_int_array o Place_geom.lats lats_buf;
+           Record.set_int o Place_geom.hilbert
+             (Spatial.Hilbert.of_lon_lat lon lat);
+           Rows.commit out)
   |> Q.select
        [
          u_cls;

@@ -1585,7 +1585,51 @@ let slope_piece_tests () =
     ~up:40. ~down:0. ~length:1000.;
   check "a cliff"
     (slope_pieces (fun x -> 5. *. x) [| 0.; 10. |])
-    ~up:4. ~down:0. ~length:10.
+    ~up:4. ~down:0. ~length:10.;
+  (* Antimeridian (+/-180 deg) edge interpolates along the short path across +/-180
+     rather than jumping across longitude 0, and profile_of_edge matches pieces. *)
+  let seen_lons = ref [] in
+  let anti_height ~lon ~lat:_ =
+    seen_lons := lon :: !seen_lons;
+    let d =
+      if lon >= 0 then float (lon - 1_799_990_000)
+      else float (lon + 1_800_010_000)
+    in
+    d *. 0.001
+  in
+  let anti_lons = [| 1_799_990_000; -1_799_990_000 |]
+  and anti_lats = [| 0; 0 |] in
+  let anti_len =
+    Float.to_int
+      (Float.round
+         (10.
+         *. Geo.distance_m anti_lons.(0) anti_lats.(0) anti_lons.(1)
+              anti_lats.(1)))
+  in
+  let anti_pieces =
+    Slope.pieces ~height:anti_height Profile.Ground ~length_dm:anti_len
+      ~lons:anti_lons ~lats:anti_lats
+      ~source:(anti_height ~lon:anti_lons.(0) ~lat:0)
+      ~target:(anti_height ~lon:anti_lons.(1) ~lat:0)
+  in
+  expect "antimeridian samples stay near +/-180"
+    (List.length !seen_lons > 5
+    && List.for_all (fun lon -> abs lon >= 1_799_900_000) !seen_lons);
+  let anti_prof =
+    Slope.profile_of_edge ~height:anti_height Profile.Ground ~length_dm:anti_len
+      ~lons:anti_lons ~lats:anti_lats
+      ~source:(anti_height ~lon:anti_lons.(0) ~lat:0)
+      ~target:(anti_height ~lon:anti_lons.(1) ~lat:0)
+  in
+  expect "profile_of_edge matches pieces (foot fwd/bwd, bike fwd/bwd)"
+    (Slope.time_ds Slope.foot_pace ~backward:false ~speed:45 ~time:1800
+       anti_pieces
+     = Slope.time_ds_of_profile Slope.foot_pace ~backward:false ~speed:45
+         ~time:1800 anti_prof
+    && Slope.time_ds Slope.bicycle_pace ~backward:true ~speed:180 ~time:450
+         anti_pieces
+       = Slope.time_ds_of_profile Slope.bicycle_pace ~backward:true ~speed:180
+           ~time:450 anti_prof)
 
 let bridge_tests () =
   let bridge way source target length_dm =
@@ -1703,7 +1747,53 @@ let dem_tests () =
   for i = 1 to 200 do
     ignore (at noisy (x0 +. float (i * 256)) y0 : float)
   done;
-  expect "same again" (at noisy x0 y0 = first)
+  expect "same again" (at noisy x0 y0 = first);
+  (* Coarse tile caching + multi-domain Dem reader determinism. *)
+  let coarse = terrain ~missing:(fun z _ _ -> z > 9) slope in
+  let pts =
+    Array.init 200 (fun i ->
+        place (x0 +. float (i * 37 mod 1024)) (y0 +. float (i * 53 mod 1024)))
+  in
+  let r1 = Dem.reader coarse in
+  let expected = Array.map (fun (lon, lat) -> r1 ~lon ~lat) pts in
+  let decoded_once = Dem.decoded coarse in
+  expect "coarse zoom-9 tiles cached" (decoded_once <= 9);
+  let results =
+    Array.init 4 (fun _ ->
+        Domain.spawn (fun () ->
+            let r = Dem.reader coarse in
+            Array.map (fun (lon, lat) -> r ~lon ~lat) pts))
+    |> Array.map Domain.join
+  in
+  Array.iter
+    (fun got ->
+      Array.iteri
+        (fun i h ->
+          expect "parallel Dem bit-exact"
+            (Int64.equal (Int64.bits_of_float h)
+               (Int64.bits_of_float expected.(i))))
+        got)
+    results;
+  expect "no redundant coarse decodes on cache hit"
+    (Dem.decoded coarse = decoded_once);
+  (* Malformed turn restriction with >64 members is rejected cleanly without blow-up. *)
+  let huge_members =
+    List.init 70 (fun i -> (Restriction.From, i + 1))
+    @ [ (Restriction.Via_node, 1); (Restriction.To, 100) ]
+  in
+  let huge_edges =
+    List.init 100 (fun i ->
+        {
+          Restriction.way = i + 1;
+          piece = 0;
+          source = 1;
+          target = i + 2;
+          forward = true;
+          backward = true;
+        })
+  in
+  expect "malformed huge restriction returns empty"
+    (Restriction.sequences ~members:huge_members ~edges:huge_edges = [])
 
 (* A pack whose tiles are all flat, which needs no decoder. *)
 let dem_pack_tests () =
@@ -2105,6 +2195,63 @@ let named_manifest_tests () =
         "https://a.b/data/france-20261222";
       files "named, here" s ~manifest:"france.rcells" "./france-20261222")
     [ ([], [||]); ([ ("chunk_parts", f64 [ 400.; 700. ]) ], [| 400.; 700. |]) ];
+  (* Planet-scale c_points >= 2^31 (negative as signed i32) parses as unsigned float. *)
+  let big_points_s =
+    let sizes =
+      Map_format.Container.U32
+        (Array1.of_array int32 c_layout
+           [|
+             0l;
+             0x9502_F900l;
+             0l;
+             1l;
+             0l;
+             0l;
+             0l;
+             0l;
+             0l;
+             0l;
+             0l;
+             0l;
+             50l;
+             0l;
+             1000l;
+             0l;
+           |])
+    in
+    Bytes.to_string
+      (Map_format.Container.to_bytes ~magic:Route_pack.cells_magic
+         ~version:Route_pack.cells_version
+         ([
+            ("frame", f64 [ 0.; 0.; 0.; 0.; 1.; 1.; 1. ]);
+            ("profiles", Bytes "");
+            ("sizes", sizes);
+            ("metric_group", u32 [ 0 ]);
+            ("chunk_kind", Bytes "");
+            ("chunk_offset", f64 []);
+            ("chunk_hash", Bytes "");
+            ("piece_metric_first", u32 [ 0 ]);
+            ("piece_geom_first", u32 [ 0 ]);
+          ]
+         @ List.map ints
+             [
+               "group";
+               "piece_parent";
+               "piece_nodes";
+               "piece_arcs";
+               "piece_chunk";
+               "piece_metric_chunk";
+               "piece_geom_chunk";
+               "chunk_id";
+               "chunk_arg0";
+               "chunk_arg1";
+               "chunk_len";
+             ]))
+  in
+  let big_m = read big_points_s in
+  if big_m.c_points <> 2_500_000_000. then
+    failwith
+      (Printf.sprintf "c_points %.0f, expected 2500000000" big_m.c_points);
   (* With turn restrictions, the same version with a name and without. *)
   let restricted = Route_pack.cells_version in
   let s = manifest ~version:restricted [] in

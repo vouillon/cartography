@@ -2580,7 +2580,11 @@ unsafe fn read_str_id_fast(ptr: *const u8, i: &mut usize, nstrings: i64) -> i32 
         return -1;
     };
     let v = ((raw << 1) as i64) >> 1;
-    if v < 0 || v >= nstrings { -1 } else { v as i32 }
+    if v < 0 || v >= nstrings {
+        -1
+    } else {
+        v as i32
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -8817,41 +8821,47 @@ fn rice_bit_len32(v: u32) -> usize {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn rice_load_block_32_avx2(src_tagged: *const i64, blk: &mut [u32; 32]) -> (u32, u32, bool) {
+unsafe fn rice_load_block_32_avx2(
+    src_tagged: *const i64,
+    blk: &mut [u32; 32],
+) -> (u32, u32, bool, usize) {
     use std::arch::x86_64::*;
     let sign_mask = _mm256_set1_epi64x(i64::MIN);
     let bias_i32 = _mm256_set1_epi64x(0x8000_0000i64);
     let hi32_mask = _mm256_set1_epi64x(-0x1_0000_0000i64);
     let perm_idx = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
-    let mut bad_v = _mm256_setzero_si256();
-    let mut o_v = _mm256_setzero_si256();
-    let mut sum_v = _mm256_setzero_si256();
     let p = src_tagged as *const __m256i;
     let out_p = blk.as_mut_ptr() as *mut __m256i;
-    let mut g = 0usize;
-    while g < 4 {
-        let v0 = unsafe { _mm256_loadu_si256(p.add(2 * g)) };
-        let v1 = unsafe { _mm256_loadu_si256(p.add(2 * g + 1)) };
-        let d0 = _mm256_or_si256(_mm256_srli_epi64::<1>(v0), _mm256_and_si256(v0, sign_mask));
-        let d1 = _mm256_or_si256(_mm256_srli_epi64::<1>(v1), _mm256_and_si256(v1, sign_mask));
-        bad_v = _mm256_or_si256(
-            bad_v,
-            _mm256_and_si256(_mm256_add_epi64(d0, bias_i32), hi32_mask),
-        );
-        bad_v = _mm256_or_si256(
-            bad_v,
-            _mm256_and_si256(_mm256_add_epi64(d1, bias_i32), hi32_mask),
-        );
-        let blended = _mm256_blend_epi32::<0xAA>(d0, _mm256_slli_epi64::<32>(d1));
-        let x32 = _mm256_permutevar8x32_epi32(blended, perm_idx);
-        let z = _mm256_xor_si256(_mm256_slli_epi32::<1>(x32), _mm256_srai_epi32::<31>(x32));
-        unsafe { _mm256_storeu_si256(out_p.add(g), z) };
-        o_v = _mm256_or_si256(o_v, z);
-        sum_v = _mm256_add_epi32(sum_v, _mm256_srli_epi32::<5>(z));
-        g += 1;
+
+    let mut bad_v = _mm256_setzero_si256();
+    macro_rules! load_group {
+        ($g:expr) => {{
+            let v0 = unsafe { _mm256_loadu_si256(p.add(2 * $g)) };
+            let v1 = unsafe { _mm256_loadu_si256(p.add(2 * $g + 1)) };
+            let d0 = _mm256_or_si256(_mm256_srli_epi64::<1>(v0), _mm256_and_si256(v0, sign_mask));
+            let d1 = _mm256_or_si256(_mm256_srli_epi64::<1>(v1), _mm256_and_si256(v1, sign_mask));
+            bad_v = _mm256_or_si256(
+                bad_v,
+                _mm256_and_si256(_mm256_add_epi64(d0, bias_i32), hi32_mask),
+            );
+            bad_v = _mm256_or_si256(
+                bad_v,
+                _mm256_and_si256(_mm256_add_epi64(d1, bias_i32), hi32_mask),
+            );
+            let blended = _mm256_blend_epi32::<0xAA>(d0, _mm256_slli_epi64::<32>(d1));
+            let x32 = _mm256_permutevar8x32_epi32(blended, perm_idx);
+            let z = _mm256_xor_si256(_mm256_slli_epi32::<1>(x32), _mm256_srai_epi32::<31>(x32));
+            unsafe { _mm256_storeu_si256(out_p.add($g), z) };
+            z
+        }};
     }
+    let mut z0 = load_group!(0);
+    let mut z1 = load_group!(1);
+    let mut z2 = load_group!(2);
+    let mut z3 = load_group!(3);
+
     let bad = _mm256_testz_si256(bad_v, bad_v) == 0;
-    // Horizontal OR of o_v
+    let o_v = _mm256_or_si256(_mm256_or_si256(z0, z1), _mm256_or_si256(z2, z3));
     let o128 = _mm_or_si128(
         _mm256_castsi256_si128(o_v),
         _mm256_extracti128_si256::<1>(o_v),
@@ -8859,7 +8869,45 @@ unsafe fn rice_load_block_32_avx2(src_tagged: *const i64, blk: &mut [u32; 32]) -
     let o64 = _mm_or_si128(o128, _mm_srli_si128::<8>(o128));
     let o32 = _mm_or_si128(o64, _mm_srli_si128::<4>(o64));
     let o = _mm_cvtsi128_si32(o32) as u32;
-    // Horizontal sum of sum_v
+    if o == 0 {
+        return (0, 0, bad, 0);
+    }
+    // Small-value fast path (o < 16 => w <= 4, zero escapes for every k in 0..=w):
+    // evaluate all k = 0..=w directly in YMM registers, avoiding cnt/suf histogram work.
+    if o < 16 {
+        let w = rice_bit_len32(o);
+        let mut best = 0usize;
+        let mut best_bits = u32::MAX;
+        let mut k = 0usize;
+        loop {
+            let sum = _mm256_add_epi32(_mm256_add_epi32(z0, z1), _mm256_add_epi32(z2, z3));
+            let s128 = _mm_add_epi32(
+                _mm256_castsi256_si128(sum),
+                _mm256_extracti128_si256::<1>(sum),
+            );
+            let s64 = _mm_add_epi32(s128, _mm_srli_si128::<8>(s128));
+            let s32 = _mm_add_epi32(s64, _mm_srli_si128::<4>(s64));
+            let qsum = _mm_cvtsi128_si32(s32) as u32;
+            let bits = (32 * k + 32) as u32 + qsum;
+            if bits < best_bits {
+                best_bits = bits;
+                best = k;
+            }
+            if k == w {
+                break;
+            }
+            z0 = _mm256_srli_epi32::<1>(z0);
+            z1 = _mm256_srli_epi32::<1>(z1);
+            z2 = _mm256_srli_epi32::<1>(z2);
+            z3 = _mm256_srli_epi32::<1>(z3);
+            k += 1;
+        }
+        return (o, 0, bad, best);
+    }
+    let sum_v = _mm256_add_epi32(
+        _mm256_add_epi32(_mm256_srli_epi32::<5>(z0), _mm256_srli_epi32::<5>(z1)),
+        _mm256_add_epi32(_mm256_srli_epi32::<5>(z2), _mm256_srli_epi32::<5>(z3)),
+    );
     let s128 = _mm_add_epi32(
         _mm256_castsi256_si128(sum_v),
         _mm256_extracti128_si256::<1>(sum_v),
@@ -8867,7 +8915,7 @@ unsafe fn rice_load_block_32_avx2(src_tagged: *const i64, blk: &mut [u32; 32]) -
     let s64 = _mm_add_epi32(s128, _mm_srli_si128::<8>(s128));
     let s32 = _mm_add_epi32(s64, _mm_srli_si128::<4>(s64));
     let sum = _mm_cvtsi128_si32(s32) as u32;
-    (o, sum, bad)
+    (o, sum, bad, usize::MAX)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -9054,22 +9102,20 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
         while first < len {
             let m = 32usize.min(len - first);
             let mut o: u32 = 0;
-            let mut sum: u32 = 0;
-            let mut cnt = [0u32; 38];
             let k = if m == 32 && use_avx2 {
                 #[cfg(target_arch = "x86_64")]
-                let (o_v, sum_v, bad) =
+                let (o_v, sum_v, bad, k_fast) =
                     unsafe { rice_load_block_32_avx2(src_tagged.add(first), &mut blk) };
                 #[cfg(not(target_arch = "x86_64"))]
-                let (o_v, sum_v, bad) = (0u32, 0u32, false);
+                let (o_v, sum_v, bad, k_fast) = (0u32, 0u32, false, usize::MAX);
                 if bad {
                     return -2;
                 }
                 o = o_v;
-                sum = sum_v;
-                if o == 0 {
-                    0
+                if k_fast != usize::MAX {
+                    k_fast
                 } else {
+                    let mut cnt = [0u32; 38];
                     let mut j = 0usize;
                     while j < 32 {
                         cnt[rice_bit_len32(blk[j])] += 1;
@@ -9078,9 +9124,11 @@ pub unsafe extern "C" fn osmk_rice32_encode_zigzag(
                         cnt[rice_bit_len32(blk[j + 3])] += 1;
                         j += 4;
                     }
-                    rice_choose_k(&blk, 32, o, sum, &cnt, true)
+                    rice_choose_k(&blk, 32, o, sum_v, &cnt, true)
                 }
             } else {
+                let mut sum: u32 = 0;
+                let mut cnt = [0u32; 38];
                 let mut bad: i64 = 0;
                 for j in 0..m {
                     let d = unsafe { *src_tagged.add(first + j) } >> 1;

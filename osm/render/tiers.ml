@@ -214,11 +214,13 @@ let areas ?keep ?(heights = false) ?(by_parts = Building_parts.none) table ~keys
          let building = Style.compile_building_bucket ~id ~keys:kc ~values:vc in
          fun row ->
            let c = classify row in
-           if keep c then
-             Rows.add out (fun o ->
-                 Record.set o Cls_out.cls c;
-                 Record.set o Cls_out.bucket
-                   (if heights && Style.is_building c then building row else 0)))
+           if keep c then begin
+             let o = Rows.record out in
+             Record.set_int o Cls_out.cls c;
+             Record.set_int o Cls_out.bucket
+               (if heights && Style.is_building c then building row else 0);
+             Rows.commit out
+           end)
   |> common
        ~cls:(Building_parts.cls by_parts Cls_out.cls)
        ~bucket:(Building_parts.bucket by_parts ~cls:Cls_out.cls Cls_out.bucket)
@@ -544,10 +546,12 @@ let materialize_coarse_polygons db (t : Build.tables) (tiers : tier array) =
                    in
                    fun row ->
                      let c = classify row in
-                     if keep c then
-                       Rows.add out (fun o ->
-                           Record.set o Cls_out.cls c;
-                           Record.set o Cls_out.bucket 0))
+                     if keep c then begin
+                       let o = Rows.record out in
+                       Record.set_int o Cls_out.cls c;
+                       Record.set_int o Cls_out.bucket 0;
+                       Rows.commit out
+                     end)
             |> Q.select
                  [
                    Cls_out.cls;
