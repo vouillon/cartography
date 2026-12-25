@@ -246,8 +246,9 @@ void main() {
   a = u_scale * (a - u_centre);
   b = u_scale * (b - u_centre);
   // Lift only moves points further from the origin, so segments outside a side stay outside.
-  if ((a.x > 1.0 && b.x > 1.0) || (a.x < -1.0 && b.x < -1.0)
-      || (a.y > 1.0 && b.y > 1.0) || (a.y < -1.0 && b.y < -1.0)) {
+  // Not in the view tilted, that sees further than the picture from above.
+  if (u_tilted == 0 && ((a.x > 1.0 && b.x > 1.0) || (a.x < -1.0 && b.x < -1.0)
+      || (a.y > 1.0 && b.y > 1.0) || (a.y < -1.0 && b.y < -1.0))) {
     gl_Position = nowhere;
     return;
   }
@@ -333,8 +334,8 @@ void main() {
   vec2 pb = u_scale * (b - u_centre) * u_half_viewport * k;
   float r = u_half_width + 1.0;
   vec2 lim = u_half_viewport + r;
-  if ((pa.x > lim.x && pb.x > lim.x) || (pa.x < -lim.x && pb.x < -lim.x)
-      || (pa.y > lim.y && pb.y > lim.y) || (pa.y < -lim.y && pb.y < -lim.y)) {
+  if (u_tilted == 0 && ((pa.x > lim.x && pb.x > lim.x) || (pa.x < -lim.x && pb.x < -lim.x)
+      || (pa.y > lim.y && pb.y > lim.y) || (pa.y < -lim.y && pb.y < -lim.y))) {
     gl_Position = nowhere;
     return;
   }
