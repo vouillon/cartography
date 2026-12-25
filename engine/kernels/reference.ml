@@ -3721,3 +3721,5 @@ let pbf_sort_tags ~sdata ~soffs ~ns ~offsets ~keys ~vals =
         done
     end
   end
+
+let zlib_deflate_raw ~fallback s = fallback s

@@ -252,7 +252,7 @@
 (test
  (name test_chunk_patch)
  (modules test_chunk_patch)
- (libraries engine osm_base osm_geometry osm_render map_format unix)
+ (libraries engine engine_kernels osm_base osm_geometry osm_render map_format unix)
  (deps
   (glob_files %{project_root}/data/monaco-latest.osm.pbf)
   (glob_files %{project_root}/data/liechtenstein-latest.osm.pbf))

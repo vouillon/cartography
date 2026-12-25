@@ -5463,7 +5463,8 @@ impl PolylabelState {
             let ay_gt = _mm256_cmp_pd::<_CMP_GT_OQ>(ay, vy);
             let by_gt = _mm256_cmp_pd::<_CMP_GT_OQ>(by, vy);
             let straddle = _mm256_xor_pd(ay_gt, by_gt);
-            if _mm256_movemask_pd(straddle) != 0 {
+            let smask = _mm256_movemask_pd(straddle);
+            if smask != 0 {
                 let x_cross = _mm256_add_pd(
                     _mm256_div_pd(_mm256_mul_pd(dx, _mm256_sub_pd(vy, ay)), dy),
                     ax,
@@ -5716,15 +5717,13 @@ impl PolylabelState {
             let ay_gt = _mm256_cmp_pd::<_CMP_GT_OQ>(ay, vy);
             let by_gt = _mm256_cmp_pd::<_CMP_GT_OQ>(by, vy);
             let straddle = _mm256_xor_pd(ay_gt, by_gt);
-            if _mm256_movemask_pd(straddle) != 0 {
-                let x_cross = _mm256_add_pd(
-                    _mm256_div_pd(_mm256_mul_pd(dx, _mm256_sub_pd(vy, ay)), dy),
-                    ax,
-                );
-                let x_lt = _mm256_cmp_pd::<_CMP_LT_OQ>(vx, x_cross);
-                let hit = _mm256_and_pd(straddle, x_lt);
-                inside_bits ^= _mm256_movemask_pd(hit) as u32;
-            }
+            let x_cross = _mm256_add_pd(
+                _mm256_div_pd(_mm256_mul_pd(dx, _mm256_sub_pd(vy, ay)), dy),
+                ax,
+            );
+            let x_lt = _mm256_cmp_pd::<_CMP_LT_OQ>(vx, x_cross);
+            let hit = _mm256_and_pd(straddle, x_lt);
+            inside_bits ^= _mm256_movemask_pd(hit) as u32;
 
             let len2_s = unsafe { *elen2.add(e) };
             let d2 = if len2_s == 0.0 {
@@ -5737,15 +5736,8 @@ impl PolylabelState {
                     _mm256_mul_pd(_mm256_sub_pd(vx, ax), dx),
                     _mm256_mul_pd(_mm256_sub_pd(vy, ay), dy),
                 );
-                let gt0 = _mm256_cmp_pd::<_CMP_GT_OQ>(num, vzero);
-                let lt1 = _mm256_cmp_pd::<_CMP_LT_OQ>(num, len2);
-                let in_seg = _mm256_and_pd(gt0, lt1);
-                let t = if _mm256_movemask_pd(in_seg) != 0 {
-                    let t0 = _mm256_div_pd(num, len2);
-                    _mm256_max_pd(_mm256_min_pd(t0, vone), vzero)
-                } else {
-                    _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(num, len2), vone)
-                };
+                let t0 = _mm256_div_pd(num, len2);
+                let t = _mm256_max_pd(_mm256_min_pd(t0, vone), vzero);
                 let qx = _mm256_sub_pd(_mm256_add_pd(ax, _mm256_mul_pd(t, dx)), vx);
                 let qy = _mm256_sub_pd(_mm256_add_pd(ay, _mm256_mul_pd(t, dy)), vy);
                 _mm256_add_pd(_mm256_mul_pd(qx, qx), _mm256_mul_pd(qy, qy))
@@ -5827,15 +5819,8 @@ impl PolylabelState {
                         _mm256_mul_pd(_mm256_sub_pd(vx, ax), dx),
                         _mm256_mul_pd(_mm256_sub_pd(vy, ay), dy),
                     );
-                    let gt0 = _mm256_cmp_pd::<_CMP_GT_OQ>(num, vzero);
-                    let lt1 = _mm256_cmp_pd::<_CMP_LT_OQ>(num, len2);
-                    let in_seg = _mm256_and_pd(gt0, lt1);
-                    let t = if _mm256_movemask_pd(in_seg) != 0 {
-                        let t0 = _mm256_div_pd(num, len2);
-                        _mm256_max_pd(_mm256_min_pd(t0, vone), vzero)
-                    } else {
-                        _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(num, len2), vone)
-                    };
+                    let t0 = _mm256_div_pd(num, len2);
+                    let t = _mm256_max_pd(_mm256_min_pd(t0, vone), vzero);
                     let qx = _mm256_sub_pd(_mm256_add_pd(ax, _mm256_mul_pd(t, dx)), vx);
                     let qy = _mm256_sub_pd(_mm256_add_pd(ay, _mm256_mul_pd(t, dy)), vy);
                     _mm256_add_pd(_mm256_mul_pd(qx, qx), _mm256_mul_pd(qy, qy))
@@ -6475,15 +6460,8 @@ impl PolylabelState {
                         _mm256_mul_pd(_mm256_sub_pd(vx, ax), dx),
                         _mm256_mul_pd(_mm256_sub_pd(vy, ay), dy),
                     );
-                    let gt0 = _mm256_cmp_pd::<_CMP_GT_OQ>(num, vzero);
-                    let lt1 = _mm256_cmp_pd::<_CMP_LT_OQ>(num, len2);
-                    let in_seg = _mm256_and_pd(gt0, lt1);
-                    let t = if _mm256_movemask_pd(in_seg) != 0 {
-                        let t0 = _mm256_div_pd(num, len2);
-                        _mm256_max_pd(_mm256_min_pd(t0, vone), vzero)
-                    } else {
-                        _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(num, len2), vone)
-                    };
+                    let t0 = _mm256_div_pd(num, len2);
+                    let t = _mm256_max_pd(_mm256_min_pd(t0, vone), vzero);
                     let qx = _mm256_sub_pd(_mm256_add_pd(ax, _mm256_mul_pd(t, dx)), vx);
                     let qy = _mm256_sub_pd(_mm256_add_pd(ay, _mm256_mul_pd(t, dy)), vy);
                     _mm256_add_pd(_mm256_mul_pd(qx, qx), _mm256_mul_pd(qy, qy))
@@ -6546,15 +6524,8 @@ impl PolylabelState {
                         _mm256_mul_pd(_mm256_sub_pd(vx, ax), dx),
                         _mm256_mul_pd(_mm256_sub_pd(vy, ay), dy),
                     );
-                    let gt0 = _mm256_cmp_pd::<_CMP_GT_OQ>(num, vzero);
-                    let lt1 = _mm256_cmp_pd::<_CMP_LT_OQ>(num, len2);
-                    let in_seg = _mm256_and_pd(gt0, lt1);
-                    let t = if _mm256_movemask_pd(in_seg) != 0 {
-                        let t0 = _mm256_div_pd(num, len2);
-                        _mm256_max_pd(_mm256_min_pd(t0, vone), vzero)
-                    } else {
-                        _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(num, len2), vone)
-                    };
+                    let t0 = _mm256_div_pd(num, len2);
+                    let t = _mm256_max_pd(_mm256_min_pd(t0, vone), vzero);
                     let qx = _mm256_sub_pd(_mm256_add_pd(ax, _mm256_mul_pd(t, dx)), vx);
                     let qy = _mm256_sub_pd(_mm256_add_pd(ay, _mm256_mul_pd(t, dy)), vy);
                     _mm256_add_pd(_mm256_mul_pd(qx, qx), _mm256_mul_pd(qy, qy))
@@ -7005,7 +6976,15 @@ mod tests {
         if std::is_x86_feature_detected!("avx2") {
             let xs4 = [12.25, 45.5, 85.75, -5.0];
             let ys4 = [15.5, 35.25, 75.0, 50.0];
-            let d4 = unsafe { st.signed_distance_4pts_avx2(xs4, ys4) };
+            let x_lo = xs4.iter().copied().fold(f64::INFINITY, f64::min);
+            let x_hi = xs4.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let y_lo = ys4.iter().copied().fold(f64::INFINITY, f64::min);
+            let y_hi = ys4.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let d4 = unsafe {
+                st.signed_distance_4pts_avx2(xs4, ys4, x_lo, x_hi, y_lo, y_hi, u32::MAX, -1.0)
+            }
+            .0
+            .unwrap();
             for k in 0..4 {
                 let sc = st.signed_distance_scalar(xs4[k], ys4[k]);
                 assert_eq!(sc.to_bits(), d4[k].to_bits(), "4pts mismatch lane {k}");

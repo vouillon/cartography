@@ -7,6 +7,7 @@
    runtime detail. */
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <caml/mlvalues.h>
 #include <caml/alloc.h>
@@ -92,6 +93,8 @@ extern int64_t osmk_pbf_fill_ways(const uint8_t *src, uintptr_t src_len,
 extern void osmk_pbf_sort_tags(const uint8_t *sdata, uintptr_t sdata_len, const int32_t *soffs,
                                uintptr_t ns, const int32_t *offsets, uintptr_t n_entities,
                                int32_t *keys, int32_t *vals, uintptr_t total);
+extern uintptr_t osmk_zlib_deflate_raw(const uint8_t *src, uintptr_t len,
+                                       const uint8_t **out_ptr);
 extern void osmk_runs_of_i64(const int64_t *src, uintptr_t len, int64_t *values,
                              int64_t *lengths);
 extern void osmk_runs_of_i32(const int32_t *src, uintptr_t len, int64_t *values,
@@ -3125,4 +3128,28 @@ value caml_osmk_key_index_build_dir_rel_byte(value *argv, int argn)
   (void)argn;
   return caml_osmk_key_index_build_dir_rel(
       argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6]);
+}
+
+value caml_osmk_zlib_deflate_raw(value s)
+{
+  CAMLparam1(s);
+  CAMLlocal1(res);
+  mlsize_t len = caml_string_length(s);
+  const uint8_t *out_ptr = NULL;
+  uintptr_t out_len;
+  if (len >= 4096) {
+    uint8_t *tmp = (uint8_t *)malloc(len);
+    if (tmp == NULL) caml_raise_out_of_memory();
+    memcpy(tmp, String_val(s), len);
+    caml_release_runtime_system();
+    out_len = osmk_zlib_deflate_raw(tmp, (uintptr_t)len, &out_ptr);
+    caml_acquire_runtime_system();
+    free(tmp);
+  } else {
+    out_len = osmk_zlib_deflate_raw((const uint8_t *)String_val(s),
+                                    (uintptr_t)len, &out_ptr);
+  }
+  res = caml_alloc_string(out_len);
+  if (out_len > 0) memcpy((void *)Bytes_val(res), out_ptr, out_len);
+  CAMLreturn(res);
 }

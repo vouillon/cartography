@@ -825,7 +825,7 @@ let places (t : Build.tables) =
 (* The anchor of an area: the pole of inaccessibility of its largest polygon (by the area
    of the outer ring), on projected coordinates; and the area of the whole, square
    Mercator metres. *)
-let area_anchor_n px lats n_verts rings polygons n_polys =
+let area_anchor_n_min ~min_area_m2 px lats n_verts rings polygons n_polys =
   let py = project_y_scratch lats n_verts in
   let ring_area k =
     let a = Array.unsafe_get rings k
@@ -859,32 +859,42 @@ let area_anchor_n px lats n_verts rings polygons n_polys =
       end
     end
   done;
-  if !best < 0 then None
-  else begin
-    let r0 = Array.unsafe_get polygons !best
-    and r1 = Array.unsafe_get polygons (!best + 1) in
-    let v0 = Array.unsafe_get rings r0 and v1 = Array.unsafe_get rings r1 in
-    let x0 = ref max_int
-    and y0 = ref max_int
-    and x1 = ref min_int
-    and y1 = ref min_int in
-    for i = v0 to v1 - 1 do
-      let x = Array.unsafe_get px i and y = Array.unsafe_get py i in
-      if x < !x0 then x0 := x;
-      if x > !x1 then x1 := x;
-      if y < !y0 then y0 := y;
-      if y > !y1 then y1 := y
-    done;
-    (* A precision of 1/200 of the polygon's size: the label is a few pixels wide at
-       any zoom it is drawn at, and big rings cost less. *)
-    let precision =
-      Float.max 1. (float (max (!x1 - !x0) (!y1 - !y0)) /. 200.)
-    in
-    let l =
-      Spatial_geom.Polylabel.polygon_tagged ~precision px py rings ~r0 ~r1
-    in
-    Some (l.x, unproj_y l.y, !total *. unit_m *. unit_m)
-  end
+  if !best < 0 then `Empty
+  else
+    let area = !total *. unit_m *. unit_m in
+    if min_area_m2 >. 0. && area <. min_area_m2 then `Too_small
+    else begin
+      let r0 = Array.unsafe_get polygons !best
+      and r1 = Array.unsafe_get polygons (!best + 1) in
+      let v0 = Array.unsafe_get rings r0 and v1 = Array.unsafe_get rings r1 in
+      let x0 = ref max_int
+      and y0 = ref max_int
+      and x1 = ref min_int
+      and y1 = ref min_int in
+      for i = v0 to v1 - 1 do
+        let x = Array.unsafe_get px i and y = Array.unsafe_get py i in
+        if x < !x0 then x0 := x;
+        if x > !x1 then x1 := x;
+        if y < !y0 then y0 := y;
+        if y > !y1 then y1 := y
+      done;
+      (* A precision of 1/200 of the polygon's size: the label is a few pixels wide at
+         any zoom it is drawn at, and big rings cost less. *)
+      let precision =
+        Float.max 1. (float (max (!x1 - !x0) (!y1 - !y0)) /. 200.)
+      in
+      let l =
+        Spatial_geom.Polylabel.polygon_tagged ~precision px py rings ~r0 ~r1
+      in
+      `Anchor (l.x, unproj_y l.y, area)
+    end
+
+let area_anchor_n px lats n_verts rings polygons n_polys =
+  match
+    area_anchor_n_min ~min_area_m2:0. px lats n_verts rings polygons n_polys
+  with
+  | `Anchor r -> Some r
+  | `Empty | `Too_small -> None
 
 let area_anchor px lats rings polygons =
   area_anchor_n px lats (Array.length lats) rings polygons
@@ -899,11 +909,11 @@ let copy_int_list_into (v : Slice.Int_list.view) row dst =
   done;
   (buf, n)
 
-let area_anchor_views lons_v lats_v rings_v polys_v row =
+let area_anchor_views_min ~min_area_m2 lons_v lats_v rings_v polys_v row =
   let np_raw =
     Slice.Int_list.row_end polys_v row - Slice.Int_list.row_start polys_v row
   in
-  if np_raw < 2 then None
+  if np_raw < 2 then `Empty
   else begin
     let sc = Domain.DLS.get area_scratch_key in
     let px, nv = copy_int_list_into lons_v row sc.px in
@@ -914,8 +924,15 @@ let area_anchor_views lons_v lats_v rings_v polys_v row =
     if nr <= 65_536 && rings != sc.rings then sc.rings <- rings;
     let polys, np = copy_int_list_into polys_v row sc.polys in
     if np <= 65_536 && polys != sc.polys then sc.polys <- polys;
-    area_anchor_n px lats nv rings polys (np - 1)
+    area_anchor_n_min ~min_area_m2 px lats nv rings polys (np - 1)
   end
+
+let area_anchor_views lons_v lats_v rings_v polys_v row =
+  match
+    area_anchor_views_min ~min_area_m2:0. lons_v lats_v rings_v polys_v row
+  with
+  | `Anchor r -> Some r
+  | `Empty | `Too_small -> None
 
 let area_label_of_style =
   Array.init Style.count (fun c ->

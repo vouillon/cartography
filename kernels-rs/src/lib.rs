@@ -7,6 +7,7 @@
 
 mod codec_simd;
 mod csr;
+mod deflate;
 mod geom;
 mod sha256;
 

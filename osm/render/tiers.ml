@@ -643,12 +643,14 @@ let sources_with ?(shared_routes = false) ~filter_tier ?coarse_polygons ?lines
                   in
                   (tbl, cls, E.int 0)
             in
-            Q.scan poly_tbl
-            |> common
-                 ~cls:(Building_parts.cls by_parts poly_cls)
-                 ~bucket:(Building_parts.bucket by_parts ~cls:poly_cls bucket)
-                 ~osm_type:P.osm_type ~osm_id:P.osm_id ~closed:(E.bool true)
-                 ~lons:P.lons ~lats:P.lats ~parts:P.rings ~polygons:P.polygons
+            let poly_q, cls_e, bucket_e =
+              Building_parts.remap_poly by_parts ~cls:poly_cls ~bucket
+                (Q.scan poly_tbl)
+            in
+            poly_q
+            |> common ~cls:cls_e ~bucket:bucket_e ~osm_type:P.osm_type
+                 ~osm_id:P.osm_id ~closed:(E.bool true) ~lons:P.lons
+                 ~lats:P.lats ~parts:P.rings ~polygons:P.polygons
                  ~box:(P.min_lon, P.min_lat, P.max_lon, P.max_lat)
                  ~hilbert:P.hilbert
         | None ->
