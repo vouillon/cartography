@@ -110,3 +110,7 @@ val elevation_at :
   t -> Map_format.Map_pack.frame -> fx:float -> fy:float -> float option
 (** Bilinearly interpolates the elevation in metres at map-frame coordinates
     [(fx, fy)] from the finest resident DEM tile covering it, if available. *)
+
+val max_elevation : t -> float
+(** Maximum elevation in metres across currently resident DEM tiles, or
+    [Float.neg_infinity] when none are resident. *)

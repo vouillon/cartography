@@ -252,9 +252,26 @@ let set_ground app tilt =
   let rises k h0 x y =
     match at x y with Some h -> (h -. h0) *. k | None -> -.h0 *. k
   in
+  let max_ground k h0 =
+    if not app.relief_enabled then 0.
+    else
+      let m = ref Float.neg_infinity in
+      let note d =
+        let h = Relief.max_elevation d in
+        if h >. !m then m := h
+      in
+      Option.iter note app.relief;
+      if Lazy.is_val tilt.middle then note (Lazy.force tilt.middle);
+      Array.iter
+        (fun l -> if Lazy.is_val l then note (snd (Lazy.force l)))
+        tilt.distant;
+      if Float.is_finite !m then Float.max (-.h0 *. k) ((!m -. h0) *. k)
+      else -.h0 *. k
+  in
   let around h0 =
     cam.ground <- rises k h0;
-    cam.flat_ground <- not app.relief_enabled
+    cam.flat_ground <- not app.relief_enabled;
+    cam.max_ground <- max_ground k h0
   in
   let base () = if Float.is_nan app.base then 0. else app.base in
   around (base ());
@@ -347,8 +364,10 @@ let set_ground app tilt =
     app.pitch_kept <- target
   end;
   if not (Camera.tilted cam) then app.base <- Float.nan;
-  cam.ground <- rises (whole *. Camera.rise cam) h0;
+  let k_final = whole *. Camera.rise cam in
+  cam.ground <- rises k_final h0;
   cam.flat_ground <- not app.relief_enabled;
+  cam.max_ground <- max_ground k_final h0;
   (h0, moving)
 
 let tilted_views app =
@@ -2243,7 +2262,7 @@ let bench app n =
   let px = new%js Typed_array.uint8Array 4 in
   let t0 = now () in
   for _ = 1 to n do
-    render app;
+    render ~changed:app.changed app;
     gl##readPixels 0 0 1 1 gl##._RGBA gl##._UNSIGNED_BYTE_ px
   done;
   (now () -. t0) /. float n
@@ -2264,7 +2283,7 @@ let bench_env app =
     labels = Option.map (fun ll () -> Label_layer.stats ll) app.labels;
     render =
       (fun () ->
-        render app;
+        render ~changed:app.changed app;
         app.stats);
     resize =
       (fun () ->
@@ -2586,7 +2605,11 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                    (* M9: what this update changed is drawn (and laid out) by a frame. *)
                    (match app.labels with
                    | Some ll when Label_layer.animating ll -> request app
-                   | _ -> ());
+                   | Some ll -> (
+                       match Label_layer.next_tilt_ms ll with
+                       | Some ms when ms <=. 0. -> request_frame app
+                       | _ -> ())
+                   | None -> ());
                    Js.bool
                      (Option.fold ~none:true ~some:Relief.settled app.relief
                      && Chunk_loader.settled l

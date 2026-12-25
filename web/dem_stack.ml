@@ -22,10 +22,18 @@ type pack = {
   previous : Dem_source.tile list array;
 }
 
-type t = { retain : bool; packs : pack list; lo : int; hi : int; count : int }
+type t = {
+  retain : bool;
+  packs : pack list;
+  lo : int;
+  hi : int;
+  count : int;
+  mutable changes : int;
+}
 
 let levels t = (t.lo, t.hi)
 let count t = t.count
+let changes t = t.changes
 
 let stats t =
   List.fold_left
@@ -93,7 +101,7 @@ let open_packs ~labels ~store ~urls ~on_ready ~on_tile ~on_failure ~on_error =
                    l < h || h < !hi)
                  packs
           in
-          on_ready { retain; packs; lo = !lo; hi = !hi; count = !next })
+          on_ready { retain; packs; lo = !lo; hi = !hi; count = !next; changes = 0 })
     |> Promise.catch (fun _ ->
         on_error "could not mount terrain";
         Promise.resolve ()))
@@ -102,10 +110,7 @@ let find t z x y =
   if z < 0 || z >= 16 then None
   else List.find_map (fun p -> Int_tbl.find_opt p.lookup.(z) (key x y)) t.packs
 
-(* Counts the changes of what {!find} sees. *)
-let changes = ref 0
-
-let prepare ~aside p level left top right bottom ~on_change =
+let prepare ~aside t p level left top right bottom ~on_change =
   if not (Dem_source.paged p.source) then true
   else
     match Dem_source.window ~aside p.source level left top right bottom ~on_change with
@@ -114,7 +119,7 @@ let prepare ~aside p level left top right bottom ~on_change =
         let place = level + (16 * aside) in
         if hits != p.previous.(place) then (
           p.previous.(place) <- hits;
-          if aside = 0 then incr changes;
+          if aside = 0 then t.changes <- t.changes + 1;
           Int_tbl.clear p.lookup.(place);
           List.iter (add ~aside p) hits);
         true
@@ -196,7 +201,7 @@ let window ?(aside = 0) t z left top right bottom ~capacity ~on_change =
           let dz = z - lvl and n = 1 lsl lvl in
           let down v = max 0 ((v lsr dz) - halo)
           and up v = min n (((v - 1) lsr dz) + 1 + halo) in
-          prepare ~aside p lvl (down left) (down top) (up right) (up bottom) ~on_change
+          prepare ~aside t p lvl (down left) (down top) (up right) (up bottom) ~on_change
         in
         let needs_more candidates =
           let missing = ref false in

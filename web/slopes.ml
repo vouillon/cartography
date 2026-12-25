@@ -92,7 +92,7 @@ let corners ~get ~ground groups =
           (* The last point is the first one. *)
           let c = if o = hi - 1 && o > lo + 2 then lo else o in
           rise.(o) <-
-            (if c = both then 1.
+            (if c = both || (both >= 0 && c = lo + 2) then 1.
              else if upper < 0 then (height o -. from) /. run
              else if c < upper then 0.
              else 1.);

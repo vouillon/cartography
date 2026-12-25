@@ -33,6 +33,10 @@ type t = {
   mutable flat_ground : bool;
       (** [true] when {!ground} is identically 0 (no relief), allowing O(1)
           raycasts and horizon occlusion checks. *)
+  mutable max_ground : float;
+      (** Upper bound on {!ground} everywhere in the loaded terrain, Mercator
+          metres; allows {!behind} to skip raymarching when no terrain can
+          exceed the ray. *)
 }
 
 val create : unit -> t

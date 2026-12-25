@@ -245,7 +245,8 @@ type resident = {
   slot : int;
   base : float;
   step : float;
-  samples : Typed_array.uint16Array Js.t;
+  max_h : float;
+  samples : bytes;
   anchors : Typed_array.float32Array Js.t;
   payload : Typed_array.arrayBuffer Js.t option;
 }
@@ -318,6 +319,8 @@ type layer = {
       (** Those looked up last ({!elevation_level_at}), forgotten when a tile comes or
           goes: the names of a tilted view ask for thousands of heights a frame. *)
   mutable places_at : int;  (** [Dem_stack.changes] then. *)
+  mutable max_h : float;
+  mutable max_h_dirty : bool;
   program : WebGL.program Js.t;
   texture : WebGL.texture Js.t;
   mask : WebGL.texture Js.t;
@@ -470,7 +473,9 @@ let make_layer (gl : Gl.ctx) source capacity =
     visible = [];
     place_keys = Array.make (places_side * places_side) 0;
     places = Array.make (places_side * places_side) Unknown;
-    places_at = 0;
+    places_at = Dem_stack.changes source;
+    max_h = Float.neg_infinity;
+    max_h_dirty = true;
     reserve = [];
     level = 0;
     used = 0;
@@ -488,7 +493,8 @@ let make_layer (gl : Gl.ctx) source capacity =
 
 let forget_places l =
   Array.fill l.places 0 (Array.length l.places) Unknown;
-  l.places_at <- !Dem_stack.changes
+  l.places_at <- Dem_stack.changes l.source;
+  l.max_h_dirty <- true
 
 let status l i =
   match Int_tbl.find_opt l.states i with None -> Missing | Some s -> s
@@ -653,6 +659,22 @@ let upload (gl : Gl.ctx) l (d : Dem_source.decoded) =
       l.cached <- None;
       l.tile_cached <- None;
       forget_places l;
+      (* Copy samples once into Wasm bytes so elevation_level_at reads without
+         crossing the Wasm->JS boundary on every sample. *)
+      let samples =
+        Typed_array.Bytes.of_uint8Array
+          (new%js Typed_array.uint8Array_inBuffer
+             d.samples##.buffer d.samples##.byteOffset d.samples##.byteLength)
+      in
+      let max_raw = ref 0 in
+      let n_bytes = Bytes.length samples in
+      let k = ref 0 in
+      while !k + 1 < n_bytes do
+        let v = Bytes.get_uint16_le samples !k in
+        if v > !max_raw then max_raw := v;
+        k := !k + 2
+      done;
+      let max_h = d.base +. (float !max_raw *. d.step) in
       Lru.add l.lru d.index ~bytes:1;
       Int_tbl.replace l.states d.index
         (Resident
@@ -660,7 +682,8 @@ let upload (gl : Gl.ctx) l (d : Dem_source.decoded) =
              slot;
              base = d.base;
              step = d.step;
-             samples = d.samples;
+             max_h;
+             samples;
              anchors = d.labels;
              payload = d.payload;
            })
@@ -1402,7 +1425,7 @@ let elevation_level_at t (frame : Map_pack.frame) ~fx ~fy =
                 | _ -> find_z (z - 1))
             | None -> find_z (z - 1)
         in
-        if l.places_at <> !Dem_stack.changes then forget_places l;
+        if l.places_at <> Dem_stack.changes l.source then forget_places l;
         let slot =
           (cy land (places_side - 1) * places_side) + (cx land (places_side - 1))
         and key = (cy lsl 15) lor cx in
@@ -1426,7 +1449,7 @@ let elevation_level_at t (frame : Map_pack.frame) ~fx ~fy =
             let ix = int_of_float px and iy = int_of_float py in
             let fx_t = px -. float ix and fy_t = py -. float iy in
             let get x y =
-              float (Typed_array.unsafe_get r.samples ((y * 260) + x))
+              float (Bytes.get_uint16_le r.samples (((y * 260) + x) lsl 1))
             in
             let s00 = get ix iy
             and s10 = get (ix + 1) iy
@@ -1440,3 +1463,20 @@ let elevation_level_at t (frame : Map_pack.frame) ~fx ~fy =
 
 let elevation_at t frame ~fx ~fy =
   Option.map fst (elevation_level_at t frame ~fx ~fy)
+
+let max_elevation t =
+  match t.state with
+  | Loaded l ->
+      if l.max_h_dirty then begin
+        let m = ref Float.neg_infinity in
+        Int_tbl.iter
+          (fun _ st ->
+            match st with
+            | Resident r -> if r.max_h >. !m then m := r.max_h
+            | _ -> ())
+          l.states;
+        l.max_h <- !m;
+        l.max_h_dirty <- false
+      end;
+      l.max_h
+  | _ -> Float.neg_infinity

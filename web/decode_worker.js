@@ -222,7 +222,14 @@ function writeTallTextures(plan, pointsView, originY, dst, oTallRows, tallRowsPa
     for (let o = lo; o < hi; o++) {
       const x = xs[o], y = ys[o];
       const p = o === hi - 1 && o > lo + 2 ? lo : o;  // the last point is the first one
-      rise[o] = p === both ? 1 : upper < 0 ? (height(o) - from) / run : p < upper ? 0 : 1;
+      rise[o] =
+        p === both || (both >= 0 && p === lo + 2)
+          ? 1
+          : upper < 0
+            ? (height(o) - from) / run
+            : p < upper
+              ? 0
+              : 1;
       nx[o] = fx;
       ny[o] = fy;
       nz[o] = fz;

@@ -828,10 +828,10 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~contents ~h0
   (* When the map turns, a wider picture under it fills the corners, a little less sharp.
      Nothing is under the last one. *)
   let slack i =
-    if i = 0 then (0.07, 35.)
-    else if i = n - 1 then (0.09, 8.)
-    else if i = 1 then (0.09, 25.)
-    else (0.18, 20.)
+    if i = 0 then (0.14, 35.)
+    else if i = n - 1 then (0.14, 14.)
+    else if i = 1 then (0.15, 25.)
+    else (0.20, 22.)
   in
   let near_enough i (c : Camera.t) (w : Camera.t) =
     let x, y = Camera.offset w (c.cx, c.cy) in
@@ -863,13 +863,13 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~contents ~h0
         let w = wanted.(i) in
         let x, y = Camera.offset w (c.cx, c.cy) in
         let reach =
-          if i = 0 then 0.45 else if i = 1 || i = n - 1 then 0.12 else 0.24
+          if i = 0 then 0.45 else if i = 1 || i = n - 1 then 0.20 else 0.26
         in
         Float.abs (c.zoom -. w.zoom) >. 0.5
         || Float.abs x >. reach *. w.width
         || Float.abs y >. reach *. w.height
         || Float.abs (Camera.difference c.bearing w.bearing)
-           >. if i = 0 then 60. else if i = n - 1 then 15. else 35.
+           >. if i = 0 then 60. else if i = n - 1 then 22. else 35.
   in
   (* Drawn without its relief, the ground would be flat for a moment: rather what was drawn
      before, or what is under it. Not for ever, should the heights never come. *)
@@ -958,8 +958,19 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~contents ~h0
     p.drawn <- Some ({ c with cx = c.cx }, version)
   in
   let all = List.filter can (List.init n (fun i -> n - 1 - i)) in
-  (match List.filter missed all with
-  | [] ->
+  let missed_all = List.filter missed all in
+  let missing, stale =
+    List.partition (fun i -> Option.is_none t.pictures.(i).drawn) missed_all
+  in
+  (match (missing, stale) with
+  | _ :: _, _ ->
+      (* Fill blank pictures at once (initial load or large jump). *)
+      List.iter draw missing
+  | [], i :: _ ->
+      (* At most one stale picture redrawn per frame during motion, so turning
+         or panning never stacks multiple full-scene FBO passes into one hitch. *)
+      draw i
+  | [], [] ->
       let order = [| 0; 1; 0; 2; 0; 1; 3; 2; 0; 1; 4; 2 |] in
       let len = Array.length order in
       let rec next k =
@@ -971,8 +982,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~contents ~h0
             draw i
           end
       in
-      next 0
-  | l -> List.iter draw l);
+      next 0);
   not (List.for_all exact all)
 
 let draw (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_metre ~contrast

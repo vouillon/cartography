@@ -205,6 +205,7 @@ uniform highp vec2 u_range;  // tilted: the lowest and highest heights around, m
 // In the view tilted, off the screen whatever the ground and the height there: known
 // before reading them.
 bool off_screen(vec2 a, vec2 b) {
+  if (u_range.x > u_range.y) return false;
   vec4 up = u_tilt[2] * (u_range.y - u_range.x), low = u_tilt[2] * u_range.x + u_tilt[3];
   vec4 p = u_tilt[0] * a.x + u_tilt[1] * a.y + low, q = u_tilt[0] * b.x + u_tilt[1] * b.y + low;
   // Of each side of the screen, how far inside, at the best height
@@ -315,7 +316,7 @@ out vec4 o_colour;
   ^ {|void main() {
   float low = 1.0 - v_light.y;
   float shade = mix(v_shades.x, v_shades.y, v_light.x) * (1.0 - v_shades.z * low * low);
-  o_colour = paper_fill(vec4(v_colour.rgb * shade, v_colour.a));
+  o_colour = paper_fill(vec4(min(vec3(1.0), v_colour.rgb * shade), v_colour.a));
 }
 |}
 

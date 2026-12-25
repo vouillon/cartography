@@ -2641,8 +2641,12 @@ let draw ?tilt t (cam : Camera.t) =
         gl##uniform2f t.u_rot (Js.float cam.cos) (Js.float cam.sin);
         (let cos, sin =
            Camera.rotation (Camera.difference t.layout_bearing cam.bearing)
+         and k =
+           if Float.is_finite t.layout_zoom then
+             Float.pow 2. (cam.zoom -. t.layout_zoom)
+           else 1.
          in
-         gl##uniform2f t.u_since (Js.float cos) (Js.float sin));
+         gl##uniform2f t.u_since (Js.float (cos *. k)) (Js.float (sin *. k)));
         gl##uniform2f t.u_half (Js.float (w /. 2.)) (Js.float (h /. 2.));
         gl##uniform1f t.u_now (Js.float (now () -. t.base));
         gl##uniform2f t.u_atlas
@@ -2700,7 +2704,9 @@ let shown_current t (cam : Camera.t) =
         | None -> false)
     | _ -> false
 
-let settled t cam = shown_current t cam && not (busy t || fading t)
+let settled t cam =
+  shown_current t cam
+  && not (busy t || fading t || (t.enabled && behind_tilted t cam))
 let complete t cam = shown_current t cam && not (busy t)
 
 let flush_eligible t =

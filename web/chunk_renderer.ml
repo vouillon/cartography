@@ -419,6 +419,7 @@ type multi_draw = {
   depths : Typed_array.float32Array Js.t;
   counts : Typed_array.int32Array Js.t;
   offsets : Typed_array.int32Array Js.t;
+  counts_shadow : int array;
 }
 
 type pattern_program = {
@@ -510,6 +511,7 @@ type tall_runs = {
   y0 : float;
   x1 : float;
   y1 : float;
+  max_height : float;  (** Tallest building in this chunk, true metres. *)
   size : int;  (** Of the textures, bytes. *)
 }
 
@@ -624,6 +626,9 @@ type t = {
       (** Made when needed: [cov_ahead] for the strokes prepared, four in each,
           and one for those that it cannot hold. *)
   mutable cov_idle : int;  (** Frames since the last use. *)
+  mutable cov_checked : bool;
+      (** Completeness of an RGBA8 coverage FBO checked once: avoids a
+          synchronous GPU round-trip on subsequent reallocations. *)
   shore : shore option;
   depth : bool;
   multi_draw : multi_draw option;
@@ -839,6 +844,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
                 depths = new%js Typed_array.float32Array max_multi_batch;
                 counts = new%js Typed_array.int32Array max_multi_batch;
                 offsets = new%js Typed_array.int32Array max_multi_batch;
+                counts_shadow = Array.make max_multi_batch 0;
               }
           with Failure _ -> None)
   in
@@ -1092,6 +1098,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       blend_max;
       cov_targets = Array.make (cov_ahead + 1) None;
       cov_idle = 0;
+      cov_checked = false;
       shore;
       depth;
       multi_draw;
@@ -1787,6 +1794,18 @@ let tall_runs ?pre_rows ?pre_corners t ~origin_y read
           (pick (snd (List.hd found)))
           found
       in
+      let max_height =
+        List.fold_left
+          (fun h (key, _) ->
+            match t.extents.(key) with
+            | Some (_, roof) ->
+                let top =
+                  if roof >. 60. then 60. +. ((roof -. 60.) /. 0.4) else roof
+                in
+                Float.max h top
+            | None -> h)
+          0. found
+      in
       Some
         {
           runs =
@@ -1801,6 +1820,7 @@ let tall_runs ?pre_rows ?pre_corners t ~origin_y read
           y0 = edge Float.min (fun (g : group) -> g.min_y);
           x1 = edge Float.max (fun (g : group) -> g.max_x);
           y1 = edge Float.max (fun (g : group) -> g.max_y);
+          max_height;
           size = (2 * !points) + (4 * !at_corner);
         }
 
@@ -2216,8 +2236,14 @@ let ensure_cov t i bw bh =
       gl##framebufferTexture2D gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_
         gl##._TEXTURE_2D_ tex 0;
       let ok =
-        gl##checkFramebufferStatus gl##._FRAMEBUFFER
-        == gl##._FRAMEBUFFER_COMPLETE_
+        if t.cov_checked then true
+        else
+          let complete =
+            gl##checkFramebufferStatus gl##._FRAMEBUFFER
+            == gl##._FRAMEBUFFER_COMPLETE_
+          in
+          if complete then t.cov_checked <- true;
+          complete
       in
       gl##bindTexture_ gl##._TEXTURE_2D_ Js.null;
       gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
@@ -2238,7 +2264,7 @@ let rest_cov t ~used =
   if used then t.cov_idle <- 0
   else begin
     t.cov_idle <- t.cov_idle + 1;
-    if t.cov_idle = 240 then
+    if t.cov_idle = 600 then
       Array.iteri
         (fun i ct ->
           Option.iter
@@ -2717,12 +2743,12 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground t (cam : Camer
                      && y1 >=. cy -. fill_hh -. near
                      && y0 <=. cy +. fill_hh +. near
                    in
-                   let range = ref (0., 0.) in
+                   let range = ref (1., 0.) in
                    let on_screen () =
                      match (stage, ground) with
                      | Raised p, Some ground ->
                          (* The ground at a few places, and what it may do between
-                            them. No building is higher than 500 metres. *)
+                            them, plus the tallest building of the chunk. *)
                          let low = ref Float.infinity
                          and high = ref Float.neg_infinity in
                          for i = 0 to 4 do
@@ -2745,7 +2771,9 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground t (cam : Camer
                            (2. *. x /. w, 2. *. y /. h)
                          in
                          let low = !low -. more
-                         and high = !high +. more +. (500. *. fst p.raise_) in
+                         and high =
+                           !high +. more +. (r.max_height *. fst p.raise_)
+                         in
                          range := (low, high);
                          Perspective.sees p ~low ~high
                            [ at r.x0 r.y0; at r.x1 r.y0; at r.x0 r.y1; at r.x1 r.y1 ]
@@ -3048,18 +3076,23 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground t (cam : Camer
                                 when gr.index_count > 0 && gr.max_x >=. vx0
                                      && gr.min_x <=. vx1 && gr.max_y >=. vy0
                                      && gr.min_y <=. vy1 ->
-                                  Typed_array.set md.counts j
-                                    (Js.number_of_float (float gr.index_count));
+                                  let cnt = gr.index_count in
+                                  if md.counts_shadow.(j) <> cnt then begin
+                                    md.counts_shadow.(j) <- cnt;
+                                    Typed_array.set md.counts j
+                                      (Js.number_of_float (float cnt))
+                                  end;
                                   Typed_array.set md.offsets j
                                     (Js.number_of_float
                                        (float (size * gr.index_first)));
                                   last_nz := j;
-                                  triangles := !triangles + (gr.index_count / 3)
+                                  triangles := !triangles + (cnt / 3)
                               | _ ->
-                                  Typed_array.set md.counts j
-                                    (Js.number_of_float 0.);
-                                  Typed_array.set md.offsets j
-                                    (Js.number_of_float 0.)
+                                  if md.counts_shadow.(j) <> 0 then begin
+                                    md.counts_shadow.(j) <- 0;
+                                    Typed_array.set md.counts j
+                                      (Js.number_of_float 0.)
+                                  end
                             done;
                             if !last_nz >= 0 then begin
                               gl##bindTexture gl##._TEXTURE_2D_ c.texture;
