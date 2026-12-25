@@ -444,84 +444,135 @@ let direction = function
    longer than the road is wide. *)
 let half_length = 2.
 
+module Crossing_node = struct
+  let def = Table.define "crossing_nodes"
+  let osm_id = Table.int def "osm_id"
+  let lon = Table.int def "lon"
+  let lat = Table.int def "lat"
+end
+
 let striped_nodes (t : Build.tables) =
   let module N = F.Points in
   let nodes = Int_tbl.create 4096 in
-  Q.scan t.points
-  |> Q.select [ N.osm_id; N.lon; N.lat; N.tag_keys; N.tag_values ]
+  let pts =
+    match Build.point_flags t.points with
+    | Some flags ->
+        fst
+          (Table.with_int8_column t.points ~name:"pt_flg" flags ~decode:Fun.id
+             ~keep:(fun f -> f land Build.point_flag_crossing <> 0)
+             ())
+    | None -> t.points
+  in
+  Q.scan pts
+  |> Q.flat_map_batch ~at_most_one:true "crossing_nodes" Crossing_node.def
+       [ N.osm_id; N.lon; N.lat; N.tag_keys; N.tag_values ] (fun b out ->
+         let kc = C.of_slice (Batch.column b N.tag_keys)
+         and vc = C.of_slice (Batch.column b N.tag_values) in
+         let v_crossing = C.find_code vc "crossing"
+         and k_highway = C.find_code kc "highway" in
+         if v_crossing < 0 || k_highway < 0 then fun _ -> ()
+         else
+           let id_c = Slice.Int.of_slice (Batch.column b N.osm_id)
+           and lon_c = Slice.Int.of_slice (Batch.column b N.lon)
+           and lat_c = Slice.Int.of_slice (Batch.column b N.lat) in
+           fun row ->
+             let k0 = C.row_start kc row and k1 = C.row_end kc row in
+             let v0 = C.row_start vc row in
+             let rec any j =
+               j < k1 - k0
+               && (C.code kc (k0 + j) = k_highway
+                   && C.code vc (v0 + j) = v_crossing
+                  || any (j + 1))
+             in
+             if any 0 then
+               let tags =
+                 List.init (k1 - k0) (fun j ->
+                     ( C.get_string kc (C.code kc (k0 + j)),
+                       C.get_string vc (C.code vc (v0 + j)) ))
+               in
+               if striped tags then begin
+                 let o = Rows.record out in
+                 Record.set_int o Crossing_node.osm_id (Slice.Int.get id_c row);
+                 Record.set_int o Crossing_node.lon (Slice.Int.get lon_c row);
+                 Record.set_int o Crossing_node.lat (Slice.Int.get lat_c row);
+                 Rows.commit out
+               end)
   |> Q.iter_batches (fun b ->
-      let kc = C.of_slice (Batch.column b N.tag_keys)
-      and vc = C.of_slice (Batch.column b N.tag_values) in
-      let v_crossing = C.find_code vc "crossing" in
-      if v_crossing >= 0 && C.find_code kc "highway" >= 0 then
-        let id_c = Slice.Int.of_slice (Batch.column b N.osm_id)
-        and lon_c = Slice.Int.of_slice (Batch.column b N.lon)
-        and lat_c = Slice.Int.of_slice (Batch.column b N.lat) in
-        for row = 0 to Batch.length b - 1 do
-          let k0 = C.row_start kc row and k1 = C.row_end kc row in
-          let v0 = C.row_start vc row in
-          let rec any j =
-            j < k1 - k0 && (C.code vc (v0 + j) = v_crossing || any (j + 1))
-          in
-          if any 0 then
-            let tags =
-              List.init (k1 - k0) (fun j ->
-                  ( C.get_string kc (C.code kc (k0 + j)),
-                    C.get_string vc (C.code vc (v0 + j)) ))
-            in
-            if striped tags then
-              let lon = Slice.Int.get lon_c row
-              and lat = Slice.Int.get lat_c row in
-              Int_tbl.replace nodes (place lon lat)
-                { id = Slice.Int.get id_c row; lon; lat; arms = []; width = -1 }
-        done);
+      let id_c = Slice.Int.of_slice (Batch.column b Crossing_node.osm_id)
+      and lon_c = Slice.Int.of_slice (Batch.column b Crossing_node.lon)
+      and lat_c = Slice.Int.of_slice (Batch.column b Crossing_node.lat) in
+      for row = 0 to Batch.length b - 1 do
+        let lon = Slice.Int.get lon_c row and lat = Slice.Int.get lat_c row in
+        Int_tbl.replace nodes (place lon lat)
+          { id = Slice.Int.get id_c row; lon; lat; arms = []; width = -1 }
+      done);
   nodes
 
-let arms (t : Build.tables) nodes =
-  Q.scan t.lines
-  |> Q.flat_map_batch "crossing_arms" Arm.def
-       [ L.tag_keys; L.tag_values; L.lons; L.lats ] (fun b out ->
-         let kc = C.of_slice (Batch.column b L.tag_keys)
-         and vc = C.of_slice (Batch.column b L.tag_values) in
-         let lons_c = Batch.column b L.lons
-         and lats_c = Batch.column b L.lats in
-         let classify = Style.compile_classifier Line ~keys:kc ~values:vc in
-         let layering = Layering.compile ~keys:kc ~values:vc in
-         fun row ->
-           let c = classify row in
-           let width = Style.crossing_bucket c in
-           if width >= 0 && layering.level_row c row = 0 then begin
-             let xs = Array.of_list (Slice.get lons_c row)
-             and ys = Array.of_list (Slice.get lats_c row) in
-             let n = Array.length xs in
-             for i = 0 to n - 1 do
-               let p = place xs.(i) ys.(i) in
-               if Int_tbl.mem nodes p then (
-                 let kx = lon_m ys.(i) in
-                 let arm j =
-                   if j >= 0 && j < n then
-                     let dx = float (xs.(j) - xs.(i)) *. kx
-                     and dy = float (ys.(j) - ys.(i)) *. lat_m in
-                     let l = Float.hypot dx dy in
-                     if l >. 0. then
-                       let unit v =
-                         Float.to_int (Float.round (v /. l *. 1e4))
-                       in
-                       Rows.add out (fun o ->
-                           Record.set o Arm.place p;
-                           Record.set o Arm.dx (unit dx);
-                           Record.set o Arm.dy (unit dy);
-                           Record.set o Arm.bucket width)
-                 in
-                 arm (i - 1);
-                 arm (i + 1))
-             done
-           end)
+let emit_arms nodes out width xs ys row =
+  let x0 = Slice.Int_list.row_start xs row
+  and x1 = Slice.Int_list.row_end xs row
+  and y0 = Slice.Int_list.row_start ys row in
+  let n = x1 - x0 in
+  for i = 0 to n - 1 do
+    let xi = Slice.Int_list.elem xs (x0 + i)
+    and yi = Slice.Int_list.elem ys (y0 + i) in
+    let p = place xi yi in
+    if Int_tbl.mem nodes p then (
+      let kx = lon_m yi in
+      let arm j =
+        if j >= 0 && j < n then
+          let dx = float (Slice.Int_list.elem xs (x0 + j) - xi) *. kx
+          and dy = float (Slice.Int_list.elem ys (y0 + j) - yi) *. lat_m in
+          let l = Float.sqrt ((dx *. dx) +. (dy *. dy)) in
+          if l >. 0. then
+            let unit v = Float.to_int (Float.round (v /. l *. 1e4)) in
+            let o = Rows.record out in
+            Record.set_int o Arm.place p;
+            Record.set_int o Arm.dx (unit dx);
+            Record.set_int o Arm.dy (unit dy);
+            Record.set_int o Arm.bucket width;
+            Rows.commit out
+      in
+      arm (i - 1);
+      arm (i + 1))
+  done
 
-let crossings (t : Build.tables) =
+let arms ~lines (t : Build.tables) nodes =
+  match lines with
+  | Some table ->
+      let module J = Line_merge.Joined in
+      Q.scan table
+      |> Q.flat_map_batch "crossing_arms" Arm.def
+           [ J.cls; J.bucket; J.lons; J.lats ] (fun b out ->
+             let cls_c = Slice.Int.of_slice (Batch.column b J.cls)
+             and bucket_c = Slice.Int.of_slice (Batch.column b J.bucket)
+             and xs = Slice.Int_list.of_slice (Batch.column b J.lons)
+             and ys = Slice.Int_list.of_slice (Batch.column b J.lats) in
+             fun row ->
+               let c = Slice.Int.get cls_c row in
+               let width = Style.crossing_bucket c in
+               if width >= 0 && Slice.Int.get bucket_c row land 3 = 0 then
+                 emit_arms nodes out width xs ys row)
+  | None ->
+      Q.scan t.lines
+      |> Q.flat_map_batch "crossing_arms" Arm.def
+           [ L.tag_keys; L.tag_values; L.lons; L.lats ] (fun b out ->
+             let kc = C.of_slice (Batch.column b L.tag_keys)
+             and vc = C.of_slice (Batch.column b L.tag_values) in
+             let xs = Slice.Int_list.of_slice (Batch.column b L.lons)
+             and ys = Slice.Int_list.of_slice (Batch.column b L.lats) in
+             let classify = Style.compile_classifier Line ~keys:kc ~values:vc in
+             let layering = Layering.compile ~keys:kc ~values:vc in
+             fun row ->
+               let c = classify row in
+               let width = Style.crossing_bucket c in
+               if width >= 0 && layering.level_row c row = 0 then
+                 emit_arms nodes out width xs ys row)
+
+let crossings ~lines (t : Build.tables) =
   let nodes = striped_nodes t in
   if Int_tbl.length nodes > 0 then
-    arms t nodes
+    arms ~lines t nodes
     |> Q.iter_batches (fun b ->
         let get c = Slice.Int.of_slice (Batch.column b c) in
         let place_c = get Arm.place

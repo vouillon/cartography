@@ -221,7 +221,7 @@ let areas ?keep ?(heights = false) ?(by_parts = Building_parts.none) table ~keys
                    (if heights && Style.is_building c then building row else 0)))
   |> common
        ~cls:(Building_parts.cls by_parts Cls_out.cls)
-       ~bucket:(Building_parts.bucket by_parts Cls_out.bucket)
+       ~bucket:(Building_parts.bucket by_parts ~cls:Cls_out.cls Cls_out.bucket)
        ~osm_type ~osm_id ~closed:(E.bool true) ~lons ~lats ~parts:rings
        ~polygons ~box ~hilbert
 
@@ -645,7 +645,7 @@ let sources_with ?(shared_routes = false) ~filter_tier ?coarse_polygons ?lines
             Q.scan poly_tbl
             |> common
                  ~cls:(Building_parts.cls by_parts poly_cls)
-                 ~bucket:(Building_parts.bucket by_parts bucket)
+                 ~bucket:(Building_parts.bucket by_parts ~cls:poly_cls bucket)
                  ~osm_type:P.osm_type ~osm_id:P.osm_id ~closed:(E.bool true)
                  ~lons:P.lons ~lats:P.lats ~parts:P.rings ~polygons:P.polygons
                  ~box:(P.min_lon, P.min_lat, P.max_lon, P.max_lat)
@@ -684,7 +684,10 @@ let sources_with ?(shared_routes = false) ~filter_tier ?coarse_polygons ?lines
      ]
    @
    if detailed then
-     [ made false (Markings.pitches t); made false (Markings.crossings t) ]
+     [
+       made false (Markings.pitches t);
+       made false (Markings.crossings ~lines t);
+     ]
    else [])
   |> List.map (fun q -> (None, q)))
   @

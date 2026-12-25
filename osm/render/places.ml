@@ -57,21 +57,103 @@ type area = {
 let band a y = (y - a.y0) * bins / (a.y1 - a.y0 + 1)
 
 let areas (t : Build.tables) =
+  let poly_len = Table.length t.polygons in
+  let admin_table =
+    if poly_len = 0 then None
+    else
+      match Build.cached_polygon_classes t.polygons with
+      | Some cls_ba ->
+          let c_bnd = Style.index "admin_boundary" in
+          Some
+            (fst
+               (Table.with_int8_column t.polygons ~name:"place_admin" cls_ba
+                  ~decode:Build.poly_decode_style
+                  ~keep:(fun c -> c = c_bnd)
+                  ()))
+      | None ->
+          let mask = Engine_buffer.create Engine_buffer.uint8 poly_len in
+          let hits = ref 0 and row_idx = ref 0 in
+          Q.scan t.polygons
+          |> Q.select [ P.tag_keys; P.tag_values ]
+          |> Q.iter_batches (fun b ->
+              let n = Batch.length b in
+              let kc = Codes.of_slice (Batch.column b P.tag_keys)
+              and vc = Codes.of_slice (Batch.column b P.tag_values) in
+              let k_boundary = Codes.find_code kc "boundary"
+              and k_level = Codes.find_code kc "admin_level"
+              and k_name = Codes.find_code kc "name"
+              and v_admin = Codes.find_code vc "administrative" in
+              if
+                k_boundary >= 0 && k_level >= 0 && k_name >= 0 && v_admin >= 0
+              then
+                let v_4 = Codes.find_code vc "4"
+                and v_6 = Codes.find_code vc "6" in
+                if v_4 >= 0 || v_6 >= 0 then
+                  for row = 0 to n - 1 do
+                    let k0 = Codes.row_start kc row
+                    and k1 = Codes.row_end kc row
+                    and v0 = Codes.row_start vc row in
+                    let is_admin = ref false
+                    and ok_lv = ref false
+                    and has_name = ref false in
+                    for j = 0 to k1 - k0 - 1 do
+                      let k = Codes.code kc (k0 + j) in
+                      if k = k_boundary then begin
+                        if Codes.code vc (v0 + j) = v_admin then
+                          is_admin := true
+                      end
+                      else if k = k_level then begin
+                        let v = Codes.code vc (v0 + j) in
+                        if (v_4 >= 0 && v = v_4) || (v_6 >= 0 && v = v_6) then
+                          ok_lv := true
+                      end
+                      else if k = k_name then has_name := true
+                    done;
+                    let keep =
+                      if !is_admin && !ok_lv && !has_name then begin
+                        incr hits;
+                        1
+                      end
+                      else 0
+                    in
+                    mask.{!row_idx + row} <- keep
+                  done
+                else
+                  for row = 0 to n - 1 do
+                    mask.{!row_idx + row} <- 0
+                  done
+              else
+                for row = 0 to n - 1 do
+                  mask.{!row_idx + row} <- 0
+                done;
+              row_idx := !row_idx + n);
+          if !hits = 0 then None
+          else
+            Some
+              (fst
+                 (Table.with_int8_column t.polygons ~name:"place_admin" mask
+                    ~decode:Fun.id
+                    ~keep:(fun v -> v <> 0)
+                    ()))
+  in
   let found = ref [] in
-  Q.scan t.polygons
-  |> Q.select
-       [
-         P.tag_keys;
-         P.tag_values;
-         P.min_lon;
-         P.min_lat;
-         P.max_lon;
-         P.max_lat;
-         P.lons;
-         P.lats;
-         P.rings;
-       ]
-  |> Q.iter_batches (fun b ->
+  (match admin_table with
+  | None -> ()
+  | Some tbl ->
+      Q.scan tbl
+      |> Q.select
+           [
+             P.tag_keys;
+             P.tag_values;
+             P.min_lon;
+             P.min_lat;
+             P.max_lon;
+             P.max_lat;
+             P.lons;
+             P.lats;
+             P.rings;
+           ]
+      |> Q.iter_batches (fun b ->
       let kc = Codes.of_slice (Batch.column b P.tag_keys)
       and vc = Codes.of_slice (Batch.column b P.tag_values) in
       let int c = Slice.Int.of_slice (Batch.column b c) in
@@ -118,7 +200,7 @@ let areas (t : Build.tables) =
                   found := a :: !found
               | _ -> ())
           | _ -> ()
-        done);
+        done));
   (* The finest first. *)
   List.sort (fun a b -> Int.compare b.level a.level) !found
 
@@ -164,7 +246,16 @@ let population = function
 let extract (t : Build.tables) =
   let areas = areas t in
   let found = ref [] in
-  Q.scan t.points
+  let pts =
+    match Build.point_flags t.points with
+    | Some flags ->
+        fst
+          (Table.with_int8_column t.points ~name:"pt_flg" flags ~decode:Fun.id
+             ~keep:(fun f -> f land Build.point_flag_search_place <> 0)
+             ())
+    | None -> t.points
+  in
+  Q.scan pts
   |> Q.select [ N.lon; N.lat; N.tag_keys; N.tag_values ]
   |> Q.iter_batches (fun b ->
       let kc = Codes.of_slice (Batch.column b N.tag_keys)

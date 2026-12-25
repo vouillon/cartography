@@ -104,6 +104,11 @@ val poly_flag_poi_labelled : int
     non-building, non-landuse area label (suppressing an area POI when named).
 *)
 
+val poly_flag_building_detail : int
+(** Bit 7 ([0x80]) of {!cached_polygon_flags}: polygon with [building:part] or
+    an above-ground building with a sloped/domed roof or glass facade material.
+*)
+
 val poly_decode_building : int -> int
 (** The bucket of a building ({!Map_format.Building_height}) in a byte of
     {!cached_polygon_flags}. *)
@@ -124,6 +129,32 @@ val cached_polygon_flags : Table.t -> Engine_buffer.uint8s option
 
 val clear_polygon_classes : unit -> unit
 (** Releases the cached polygon classification buffer. *)
+
+val point_flag_crossing : int
+(** Bit 0 ([0x01]) of {!point_flags}: node with [highway=crossing]. *)
+
+val point_flag_place : int
+(** Bit 1 ([0x02]) of {!point_flags}: node with [place] or [natural] and
+    [name] or [int_name]. *)
+
+val point_flag_fixed : int
+(** Bit 2 ([0x04]) of {!point_flags}: node with [highway=motorway_junction] or
+    unnamed [addr:housenumber]. *)
+
+val point_flag_maybe_poi : int
+(** Bit 3 ([0x08]) of {!point_flags}: node matching {!Poi_style.compile}. *)
+
+val point_flag_search_place : int
+(** Bit 4 ([0x10]) of {!point_flags}: named node with [place] or [railway]. *)
+
+val point_flags : Table.t -> Engine_buffer.uint8s option
+(** Cached 1-byte-per-row bitmask of [points] populated lazily on first use in a
+    single parallel tags-only scan, allowing {!Markings.crossings},
+    {!Labels.places}, {!Labels.fixed_point_labels}, {!Pois.nodes}, and
+    {!Places.extract} to skip >85% of point rows before decoding tags. *)
+
+val clear_point_flags : unit -> unit
+(** Releases the cached point flags buffer. *)
 
 val fills : tables -> frame:Map_pack.frame -> Q.t
 (** The polygons of classes with a fill: [style_class], [osm_type], [osm_id],

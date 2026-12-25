@@ -169,7 +169,16 @@ let name_of tags = Label_style.text ~cls:(-1) tags
 
 let nodes (t : Build.tables) =
   let module Pt = F.Points in
-  Q.scan t.points
+  let pts =
+    match Build.point_flags t.points with
+    | Some flags ->
+        fst
+          (Table.with_int8_column t.points ~name:"pt_flg" flags ~decode:Fun.id
+             ~keep:(fun f -> f land Build.point_flag_maybe_poi <> 0)
+             ())
+    | None -> t.points
+  in
+  Q.scan pts
   |> Q.flat_map_batch ~at_most_one:true "poi_node" Row.def
        [ Pt.osm_id; Pt.lon; Pt.lat; Pt.tag_keys; Pt.tag_values ] (fun b out ->
          let osm_id_v = Slice.Int.of_slice (Batch.column b Pt.osm_id)

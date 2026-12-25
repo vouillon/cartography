@@ -41,9 +41,8 @@ type route_sign = { cycle : bool; rank : int; sign : string; name : string }
 
 type route_cache = {
   tbl : Table.t;
-  flags : int Int_tbl.t once;
-  signs : (route_sign array * int list Int_tbl.t) once;
-      (** The routes with a sign, and those of each way. *)
+  data : (int Int_tbl.t * (route_sign array * int list Int_tbl.t)) once;
+      (** Fused route flags and route signs from a single [Rel_members] scan. *)
 }
 
 let last_routes : route_cache option Atomic.t = Atomic.make None
@@ -66,137 +65,6 @@ let join_flags a b =
 let network_rank flags ~cycle =
   let bit = if cycle then 1 else 2 in
   if flags land bit = 0 then None else Some ((flags lsr rank_shift bit) land 3)
-
-let compute_route_flags db =
-  let way_flags = Int_tbl.create 4096 in
-  let module RT = Osm_base.Rel_tags in
-  let module RM = Osm_base.Rel_members in
-  if Db.mem db RT.path && Db.mem db RM.path then begin
-    let rel_bits = Int_tbl.create 1024 in
-    let ranks = Int_tbl.create 1024 in
-    Q.scan (RT.table db)
-    |> Q.select [ RT.rel; RT.key; RT.value ]
-    |> Q.iter_batches (fun b ->
-        let n = Batch.length b in
-        let rel_c = Slice.Int.of_slice (Batch.column b RT.rel) in
-        let kc = Slice.String_codes.of_slice (Batch.column b RT.key) in
-        let vc = Slice.String_codes.of_slice (Batch.column b RT.value) in
-        let k_type = Slice.String_codes.find_code kc "type"
-        and k_route = Slice.String_codes.find_code kc "route"
-        and k_state = Slice.String_codes.find_code kc "state"
-        and k_network = Slice.String_codes.find_code kc "network" in
-        let v_route = Slice.String_codes.find_code vc "route"
-        and v_superroute = Slice.String_codes.find_code vc "superroute"
-        and v_bicycle = Slice.String_codes.find_code vc "bicycle"
-        and v_mtb = Slice.String_codes.find_code vc "mtb"
-        and v_hiking = Slice.String_codes.find_code vc "hiking"
-        and v_foot = Slice.String_codes.find_code vc "foot"
-        and v_proposed = Slice.String_codes.find_code vc "proposed" in
-        for i = 0 to n - 1 do
-          let k = Slice.String_codes.code kc i in
-          if k >= 0 && k = k_network then begin
-            let v = Slice.String_codes.(get_string vc (code vc i)) in
-            Int_tbl.replace ranks (Slice.Int.get rel_c i)
-              Route_sign.(rank (network (Some v)))
-          end;
-          let bit =
-            if k >= 0 && k = k_type then
-              let v = Slice.String_codes.code vc i in
-              if v_route >= 0 && v = v_route then 1
-              else if v_superroute >= 0 && v = v_superroute then 16
-              else 0
-            else if k >= 0 && k = k_route then
-              let v = Slice.String_codes.code vc i in
-              if (v_bicycle >= 0 && v = v_bicycle) || (v_mtb >= 0 && v = v_mtb)
-              then 2
-              else if
-                (v_hiking >= 0 && v = v_hiking) || (v_foot >= 0 && v = v_foot)
-              then 4
-              else 0
-            else if k >= 0 && k = k_state then
-              if v_proposed >= 0 && Slice.String_codes.code vc i = v_proposed
-              then 8
-              else 0
-            else 0
-          in
-          if bit <> 0 then
-            let r = Slice.Int.get rel_c i in
-            let prev = Option.value (Int_tbl.find_opt rel_bits r) ~default:0 in
-            Int_tbl.replace rel_bits r (prev lor bit)
-        done);
-    (* A section of a long route has the rank of the route, if wider. *)
-    let bits r = Option.value (Int_tbl.find_opt rel_bits r) ~default:0 in
-    let rank r = Option.value (Int_tbl.find_opt ranks r) ~default:3 in
-    let parts = ref [] in
-    Q.scan (RM.table db)
-    |> Q.select [ RM.rel; RM.member_type; RM.member ]
-    |> Q.iter_batches (fun b ->
-        let rel_c = Slice.Int.of_slice (Batch.column b RM.rel) in
-        let mt_c =
-          Slice.String_codes.of_slice (Batch.column b RM.member_type)
-        in
-        let mem_c = Slice.Int.of_slice (Batch.column b RM.member) in
-        let v_rel = Slice.String_codes.find_code mt_c "relation" in
-        if v_rel >= 0 then
-          for i = 0 to Batch.length b - 1 do
-            if Slice.String_codes.code mt_c i = v_rel then begin
-              let whole = Slice.Int.get rel_c i
-              and part = Slice.Int.get mem_c i in
-              let w = bits whole in
-              if w land 17 <> 0 && w land 8 = 0 && w land bits part land 6 <> 0
-              then parts := (whole, part) :: !parts
-            end
-          done);
-    let rec spread () =
-      let changed =
-        List.fold_left
-          (fun changed (whole, part) ->
-            let r = rank whole in
-            if r < rank part then begin
-              Int_tbl.replace ranks part r;
-              true
-            end
-            else changed)
-          false !parts
-      in
-      if changed then spread ()
-    in
-    spread ();
-    let rel_route = Int_tbl.create 512 in
-    Int_tbl.iter
-      (fun r bits ->
-        if bits land 17 <> 0 && bits land 8 = 0 then
-          let f =
-            (if bits land 2 <> 0 then 1 lor (rank r lsl rank_shift 1) else 0)
-            lor if bits land 4 <> 0 then 2 lor (rank r lsl rank_shift 2) else 0
-          in
-          if f <> 0 then Int_tbl.replace rel_route r f)
-      rel_bits;
-    if Int_tbl.length rel_route > 0 then
-      Q.scan (RM.table db)
-      |> Q.select [ RM.rel; RM.member_type; RM.member ]
-      |> Q.iter_batches (fun b ->
-          let n = Batch.length b in
-          let rel_c = Slice.Int.of_slice (Batch.column b RM.rel) in
-          let mt_c =
-            Slice.String_codes.of_slice (Batch.column b RM.member_type)
-          in
-          let mem_c = Slice.Int.of_slice (Batch.column b RM.member) in
-          let v_way = Slice.String_codes.find_code mt_c "way" in
-          if v_way >= 0 then
-            for i = 0 to n - 1 do
-              if Slice.String_codes.code mt_c i = v_way then
-                match Int_tbl.find_opt rel_route (Slice.Int.get rel_c i) with
-                | None -> ()
-                | Some f ->
-                    let w = Slice.Int.get mem_c i in
-                    let prev =
-                      Option.value (Int_tbl.find_opt way_flags w) ~default:0
-                    in
-                    Int_tbl.replace way_flags w (join_flags prev f)
-            done)
-  end;
-  way_flags
 
 (* The sign of a route from its tags: a hiking route's waymark ([osmc:symbol]), else its
    number; a cycle route's number, else its waymark. The [ref] of a link of a node network
@@ -300,67 +168,129 @@ let with_parents own parents =
       go acc)
     (Option.to_list own) parents
 
-let compute_route_signs db =
+(* Fused route flags and signs: scans [Rel_tags] with dictionary codes first so
+   strings are decoded only for the ~1% active cycle/hiking routes, then scans
+   [Rel_members] once for both parent-rank propagation and way membership. *)
+let compute_routes db =
+  let way_flags = Int_tbl.create 4096 in
+  let way_signs = Int_tbl.create 4096 in
   let module RT = Osm_base.Rel_tags in
   let module RM = Osm_base.Rel_members in
-  let ways = Int_tbl.create 4096 in
-  if not (Db.mem db RT.path && Db.mem db RM.path) then ([||], ways)
+  if not (Db.mem db RT.path && Db.mem db RM.path) then
+    (way_flags, ([||], way_signs))
   else begin
-    let tags = Int_tbl.create 1024 in
+    let rel_bits = Int_tbl.create 1024 in
+    let ranks = Int_tbl.create 1024 in
     Q.scan (RT.table db)
     |> Q.select [ RT.rel; RT.key; RT.value ]
     |> Q.iter_batches (fun b ->
+        let n = Batch.length b in
         let rel_c = Slice.Int.of_slice (Batch.column b RT.rel) in
         let kc = Slice.String_codes.of_slice (Batch.column b RT.key) in
         let vc = Slice.String_codes.of_slice (Batch.column b RT.value) in
-        let keys =
-          List.filter_map
-            (fun k ->
-              let c = Slice.String_codes.find_code kc k in
-              if c < 0 then None else Some (c, k))
-            [
-              "type";
-              "route";
-              "state";
-              "network";
-              "network:type";
-              "ref";
-              "osmc:symbol";
-              "name";
-              "from";
-              "to";
-            ]
-        in
-        for i = 0 to Batch.length b - 1 do
-          let c = Slice.String_codes.code kc i in
-          match List.find_opt (fun (c', _) -> c = c') keys with
-          | None -> ()
-          | Some (_, k) ->
-              let r = Slice.Int.get rel_c i in
+        let k_type = Slice.String_codes.find_code kc "type"
+        and k_route = Slice.String_codes.find_code kc "route"
+        and k_state = Slice.String_codes.find_code kc "state"
+        and k_network = Slice.String_codes.find_code kc "network" in
+        let v_route = Slice.String_codes.find_code vc "route"
+        and v_superroute = Slice.String_codes.find_code vc "superroute"
+        and v_bicycle = Slice.String_codes.find_code vc "bicycle"
+        and v_mtb = Slice.String_codes.find_code vc "mtb"
+        and v_hiking = Slice.String_codes.find_code vc "hiking"
+        and v_foot = Slice.String_codes.find_code vc "foot"
+        and v_proposed = Slice.String_codes.find_code vc "proposed" in
+        for i = 0 to n - 1 do
+          let k = Slice.String_codes.code kc i in
+          if k >= 0 then begin
+            if k = k_network then begin
               let v = Slice.String_codes.(get_string vc (code vc i)) in
-              Int_tbl.replace tags r
-                ((k, v) :: Option.value (Int_tbl.find_opt tags r) ~default:[])
+              Int_tbl.replace ranks (Slice.Int.get rel_c i)
+                Route_sign.(rank (network (Some v)))
+            end;
+            let bit =
+              if k = k_type then
+                let v = Slice.String_codes.code vc i in
+                if v_route >= 0 && v = v_route then 1
+                else if v_superroute >= 0 && v = v_superroute then 16
+                else 0
+              else if k = k_route then
+                let v = Slice.String_codes.code vc i in
+                if
+                  (v_bicycle >= 0 && v = v_bicycle)
+                  || (v_mtb >= 0 && v = v_mtb)
+                then 2
+                else if
+                  (v_hiking >= 0 && v = v_hiking)
+                  || (v_foot >= 0 && v = v_foot)
+                then 4
+                else 0
+              else if k = k_state then
+                if v_proposed >= 0 && Slice.String_codes.code vc i = v_proposed
+                then 8
+                else 0
+              else 0
+            in
+            if bit <> 0 then
+              let r = Slice.Int.get rel_c i in
+              let prev = Option.value (Int_tbl.find_opt rel_bits r) ~default:0 in
+              Int_tbl.replace rel_bits r (prev lor bit)
+          end
         done);
-    let find l k =
-      List.find_map
-        (fun (k', v) -> if String.equal k k' then Some v else None)
-        l
-    in
-    (* 0: a cycle route, 1: a hiking route; its parents must be of the same kind. *)
-    let kind tags =
-      match find tags "route" with
-      | Some ("bicycle" | "mtb") -> 0
-      | Some ("hiking" | "foot") -> 1
-      | _ -> 2
-    in
-    let is_route tags =
-      kind tags < 2
-      && (match find tags "type" with
-         | Some ("route" | "superroute") -> true
-         | _ -> false)
-      && not (Option.equal String.equal (find tags "state") (Some "proposed"))
-    in
-    let members member_type f =
+    let active_bits = Int_tbl.create 512 in
+    Int_tbl.iter
+      (fun r bits ->
+        if bits land 17 <> 0 && bits land 6 <> 0 && bits land 8 = 0 then
+          Int_tbl.replace active_bits r bits)
+      rel_bits;
+    if Int_tbl.length active_bits = 0 then (way_flags, ([||], way_signs))
+    else begin
+      let tags = Int_tbl.create (Int_tbl.length active_bits) in
+      Q.scan (RT.table db)
+      |> Q.select [ RT.rel; RT.key; RT.value ]
+      |> Q.iter_batches (fun b ->
+          let rel_c = Slice.Int.of_slice (Batch.column b RT.rel) in
+          let kc = Slice.String_codes.of_slice (Batch.column b RT.key) in
+          let vc = Slice.String_codes.of_slice (Batch.column b RT.value) in
+          let keys =
+            List.filter_map
+              (fun k ->
+                let c = Slice.String_codes.find_code kc k in
+                if c < 0 then None else Some (c, k))
+              [
+                "type";
+                "route";
+                "state";
+                "network";
+                "network:type";
+                "ref";
+                "osmc:symbol";
+                "name";
+                "from";
+                "to";
+              ]
+          in
+          for i = 0 to Batch.length b - 1 do
+            let r = Slice.Int.get rel_c i in
+            if Int_tbl.mem active_bits r then
+              let c = Slice.String_codes.code kc i in
+              match List.find_opt (fun (c', _) -> c = c') keys with
+              | None -> ()
+              | Some (_, k) ->
+                  let v = Slice.String_codes.(get_string vc (code vc i)) in
+                  Int_tbl.replace tags r
+                    ((k, v)
+                    :: Option.value (Int_tbl.find_opt tags r) ~default:[])
+          done);
+      let bits r = Option.value (Int_tbl.find_opt active_bits r) ~default:0 in
+      let rank r = Option.value (Int_tbl.find_opt ranks r) ~default:3 in
+      let add tbl k x =
+        let l = Option.value (Int_tbl.find_opt tbl k) ~default:[] in
+        if not (List.exists (Int.equal x) l) then
+          Int_tbl.replace tbl k (x :: l)
+      in
+      let parts = ref [] in
+      let parents = Int_tbl.create 256 in
+      let rel_ways = Int_tbl.create 512 in
       Q.scan (RM.table db)
       |> Q.select [ RM.rel; RM.member_type; RM.member ]
       |> Q.iter_batches (fun b ->
@@ -369,78 +299,115 @@ let compute_route_signs db =
             Slice.String_codes.of_slice (Batch.column b RM.member_type)
           in
           let mem_c = Slice.Int.of_slice (Batch.column b RM.member) in
-          let code = Slice.String_codes.find_code mt_c member_type in
-          if code >= 0 then
-            for i = 0 to Batch.length b - 1 do
-              if Slice.String_codes.code mt_c i = code then
-                f (Slice.Int.get rel_c i) (Slice.Int.get mem_c i)
-            done)
-    in
-    let add tbl k x =
-      let l = Option.value (Int_tbl.find_opt tbl k) ~default:[] in
-      if not (List.exists (Int.equal x) l) then Int_tbl.replace tbl k (x :: l)
-    in
-    let parents = Int_tbl.create 1024 in
-    members "relation" (fun r m ->
-        match (Int_tbl.find_opt tags r, Int_tbl.find_opt tags m) with
-        | Some tr, Some tm
-          when is_route tr && is_route tm && kind tr = kind tm ->
-            add parents m r
-        | _ -> ());
-    (* Nearest first, each once: a relation may be its own ancestor. *)
-    let ancestors r =
-      let rec go seen = function
-        | [] -> List.rev seen
-        | level ->
-            let seen, next =
-              List.fold_left
-                (fun acc r ->
-                  List.fold_left
-                    (fun (seen, next) p ->
-                      if p = r || List.exists (Int.equal p) seen then
-                        (seen, next)
-                      else (p :: seen, p :: next))
-                    acc
-                    (List.sort Int.compare
-                       (Option.value (Int_tbl.find_opt parents r) ~default:[])))
-                (seen, []) level
-            in
-            go seen (List.rev next)
+          let v_rel = Slice.String_codes.find_code mt_c "relation"
+          and v_way = Slice.String_codes.find_code mt_c "way" in
+          for i = 0 to Batch.length b - 1 do
+            let r = Slice.Int.get rel_c i in
+            let w = bits r in
+            if w <> 0 then
+              let mt = Slice.String_codes.code mt_c i in
+              if v_rel >= 0 && mt = v_rel then begin
+                let m = Slice.Int.get mem_c i in
+                if w land bits m land 6 <> 0 then begin
+                  parts := (r, m) :: !parts;
+                  add parents m r
+                end
+              end
+              else if v_way >= 0 && mt = v_way then
+                let way = Slice.Int.get mem_c i in
+                Int_tbl.replace rel_ways r
+                  (way
+                  :: Option.value (Int_tbl.find_opt rel_ways r) ~default:[])
+          done);
+      let rec spread () =
+        let changed =
+          List.fold_left
+            (fun changed (whole, part) ->
+              let r = rank whole in
+              if r < rank part then begin
+                Int_tbl.replace ranks part r;
+                true
+              end
+              else changed)
+            false !parts
+        in
+        if changed then spread ()
       in
-      List.filter (fun p -> p <> r) (go [] [ r ])
-    in
-    let routes = Int_tbl.create 1024 in
-    let signs = ref [] and n = ref 0 in
-    Int_tbl.iter
-      (fun r tags' ->
-        if is_route tags' then
-          let sign r = Option.bind (Int_tbl.find_opt tags r) sign_of_tags in
+      spread ();
+      Int_tbl.iter
+        (fun r b ->
+          let f =
+            (if b land 2 <> 0 then 1 lor (rank r lsl rank_shift 1) else 0)
+            lor if b land 4 <> 0 then 2 lor (rank r lsl rank_shift 2) else 0
+          in
+          if f <> 0 then
+            match Int_tbl.find_opt rel_ways r with
+            | None -> ()
+            | Some ws ->
+                List.iter
+                  (fun w ->
+                    let prev =
+                      Option.value (Int_tbl.find_opt way_flags w) ~default:0
+                    in
+                    Int_tbl.replace way_flags w (join_flags prev f))
+                  ws)
+        active_bits;
+      (* Nearest first, each once: a relation may be its own ancestor. *)
+      let ancestors r =
+        let rec go seen = function
+          | [] -> List.rev seen
+          | level ->
+              let seen, next =
+                List.fold_left
+                  (fun acc r ->
+                    List.fold_left
+                      (fun (seen, next) p ->
+                        if p = r || List.exists (Int.equal p) seen then
+                          (seen, next)
+                        else (p :: seen, p :: next))
+                      acc
+                      (List.sort Int.compare
+                         (Option.value (Int_tbl.find_opt parents r) ~default:[])))
+                  (seen, []) level
+              in
+              go seen (List.rev next)
+        in
+        List.filter (fun p -> p <> r) (go [] [ r ])
+      in
+      let own_sign = Int_tbl.create (Int_tbl.length active_bits) in
+      Int_tbl.iter
+        (fun r t -> Option.iter (Int_tbl.replace own_sign r) (sign_of_tags t))
+        tags;
+      let signs = ref [] and n = ref 0 in
+      Int_tbl.iter
+        (fun r _ ->
           match
-            with_parents (sign_of_tags tags')
-              (List.filter_map sign (ancestors r))
+            with_parents (Int_tbl.find_opt own_sign r)
+              (List.filter_map (Int_tbl.find_opt own_sign) (ancestors r))
           with
           | [] -> ()
           | l ->
-              Int_tbl.replace routes r
-                (List.map
-                   (fun s ->
-                     signs := s :: !signs;
-                     incr n;
-                     !n - 1)
-                   l))
-      tags;
-    if !n > 0 then
-      members "way" (fun r w ->
-          match Int_tbl.find_opt routes r with
-          | None -> ()
-          | Some l -> List.iter (add ways w) l);
-    (Array.of_list (List.rev !signs), ways)
+              let idxs =
+                List.map
+                  (fun s ->
+                    signs := s :: !signs;
+                    incr n;
+                    !n - 1)
+                  l
+              in
+              match Int_tbl.find_opt rel_ways r with
+              | None -> ()
+              | Some ws ->
+                  List.iter (fun w -> List.iter (add way_signs w) idxs) ws)
+        active_bits;
+      (way_flags, (Array.of_list (List.rev !signs), way_signs))
+    end
   end
 
 let route_signs (t : tables) =
   match Atomic.get last_routes with
   | Some c when c.tbl == t.lines -> (
-      let signs, ways = force c.signs in
+      let _, (signs, ways) = force c.data in
       if Int_tbl.length ways = 0 then fun _ -> []
       else fun w ->
         match Int_tbl.find_opt ways w with
@@ -465,7 +432,7 @@ let route_signs (t : tables) =
 let route_networks (t : tables) =
   match Atomic.get last_routes with
   | Some c when c.tbl == t.lines ->
-      let tbl = force c.flags in
+      let tbl, _ = force c.data in
       if Int_tbl.length tbl = 0 then fun _ -> 0
       else fun w -> Option.value (Int_tbl.find_opt tbl w) ~default:0
   | _ -> fun _ -> 0
@@ -487,12 +454,7 @@ let tables_of_db db =
   in
   let lines = L.table db in
   Atomic.set last_routes
-    (Some
-       {
-         tbl = lines;
-         flags = once (fun () -> compute_route_flags db);
-         signs = once (fun () -> compute_route_signs db);
-       });
+    (Some { tbl = lines; data = once (fun () -> compute_routes db) });
   {
     points = F.Points.table db;
     polygons = P.table db;
@@ -563,6 +525,9 @@ let poly_flag_poi_labelled = 0x04
 (* Bits 3 to 6: the bucket of a building (Building_height). *)
 let poly_building_shift = 3
 let[@inline] poly_decode_building b = (b lsr poly_building_shift) land 15
+
+(* Bit 7: building:part or building with a modelled roof/glass facade. *)
+let poly_flag_building_detail = 0x80
 let poly_unclassified_code = 0x7f
 
 let poly_area_code_of_style, poly_style_of_area_code, poly_area_count =
@@ -608,6 +573,107 @@ let cached_polygon_flags tbl =
   | _ -> None
 
 let clear_polygon_classes () = Atomic.set last_poly_cls None
+
+let point_flag_crossing = 0x01
+let point_flag_place = 0x02
+let point_flag_fixed = 0x04
+let point_flag_maybe_poi = 0x08
+let point_flag_search_place = 0x10
+
+type point_flags_cache = { tbl : Table.t; flags : Engine_buffer.uint8s }
+
+let last_point_flags : point_flags_cache option Atomic.t = Atomic.make None
+let point_flags_mu = Mutex.create ()
+let clear_point_flags () = Atomic.set last_point_flags None
+
+module Pt_flg = struct
+  let def = Table.define "pt_flg"
+  let flg = Table.int def "flg"
+end
+
+let compute_point_flags tbl =
+  let module Pt = F.Points in
+  let n = Table.length tbl in
+  let out_ba = Engine_buffer.create Engine_buffer.uint8 n in
+  let row_idx = ref 0 in
+  Q.scan tbl
+  |> Q.flat_map_batch ~at_most_one:true "classify_points" Pt_flg.def
+       [ Pt.tag_keys; Pt.tag_values ] (fun b out ->
+         let kc =
+           Slice.String_list_codes.of_slice (Batch.column b Pt.tag_keys)
+         and vc =
+           Slice.String_list_codes.of_slice (Batch.column b Pt.tag_values)
+         in
+         let k_hw = Slice.String_list_codes.find_code kc "highway"
+         and k_place = Slice.String_list_codes.find_code kc "place"
+         and k_nat = Slice.String_list_codes.find_code kc "natural"
+         and k_rw = Slice.String_list_codes.find_code kc "railway"
+         and k_name = Slice.String_list_codes.find_code kc "name"
+         and k_int_name = Slice.String_list_codes.find_code kc "int_name"
+         and k_hn = Slice.String_list_codes.find_code kc "addr:housenumber" in
+         let v_crossing = Slice.String_list_codes.find_code vc "crossing"
+         and v_mj = Slice.String_list_codes.find_code vc "motorway_junction" in
+         let maybe_poi = Poi_style.compile ~keys:kc ~values:vc in
+         fun row ->
+           let k0 = Slice.String_list_codes.row_start kc row
+           and k1 = Slice.String_list_codes.row_end kc row
+           and v0 = Slice.String_list_codes.row_start vc row in
+           let flg = ref 0 in
+           let has_place = ref false
+           and has_nat = ref false
+           and has_rw = ref false
+           and has_name = ref false
+           and has_int_name = ref false
+           and has_hn = ref false in
+           for j = 0 to k1 - k0 - 1 do
+             let k = Slice.String_list_codes.code kc (k0 + j) in
+             if k = k_hw && k_hw >= 0 then begin
+               let v = Slice.String_list_codes.code vc (v0 + j) in
+               if v_crossing >= 0 && v = v_crossing then
+                 flg := !flg lor point_flag_crossing
+               else if v_mj >= 0 && v = v_mj then
+                 flg := !flg lor point_flag_fixed
+             end
+             else if k = k_place && k_place >= 0 then has_place := true
+             else if k = k_nat && k_nat >= 0 then has_nat := true
+             else if k = k_rw && k_rw >= 0 then has_rw := true
+             else if k = k_name && k_name >= 0 then has_name := true
+             else if k = k_int_name && k_int_name >= 0 then has_int_name := true
+             else if k = k_hn && k_hn >= 0 then has_hn := true
+           done;
+           if (!has_place || !has_nat) && (!has_name || !has_int_name) then
+             flg := !flg lor point_flag_place;
+           if !has_hn && not !has_name then flg := !flg lor point_flag_fixed;
+           if maybe_poi row then flg := !flg lor point_flag_maybe_poi;
+           if (!has_place || !has_rw) && !has_name then
+             flg := !flg lor point_flag_search_place;
+           let o = Rows.record out in
+           Record.set_int o Pt_flg.flg !flg;
+           Rows.commit out)
+  |> Q.select [ Pt_flg.flg ]
+  |> Q.iter_batches (fun b ->
+      let fc = Slice.Int.of_slice (Batch.column b Pt_flg.flg) in
+      let len = Batch.length b in
+      for i = 0 to len - 1 do
+        out_ba.{!row_idx + i} <- Slice.Int.get fc i
+      done;
+      row_idx := !row_idx + len);
+  out_ba
+
+let point_flags tbl =
+  match Atomic.get last_point_flags with
+  | Some c when c.tbl == tbl -> Some c.flags
+  | _ ->
+      let n = Table.length tbl in
+      if n <= 0 || n > poly_cls_limit () then None
+      else
+        Mutex.protect point_flags_mu (fun () ->
+            match Atomic.get last_point_flags with
+            | Some c when c.tbl == tbl -> Some c.flags
+            | _ ->
+                let flags = compute_point_flags tbl in
+                Atomic.set last_point_flags (Some { tbl; flags });
+                Some flags)
 
 module Cls_centre = struct
   let def = Table.define "cls_centre"
@@ -658,6 +724,25 @@ let polygon_classes_and_centres t =
          and y1_v = Slice.Int.of_slice (Batch.column b P.max_lat) in
          let k_name = Slice.String_list_codes.find_code kc "name" in
          let k_hn = Slice.String_list_codes.find_code kc "addr:housenumber" in
+         let k_bpart = Slice.String_list_codes.find_code kc "building:part" in
+         let k_roof_shape = Slice.String_list_codes.find_code kc "roof:shape" in
+         let k_bmat =
+           Slice.String_list_codes.find_code kc "building:material"
+         in
+         let k_fmat =
+           Slice.String_list_codes.find_code kc "building:facade:material"
+         in
+         let v_no = Slice.String_list_codes.find_code vc "no" in
+         let v_pyramidal = Slice.String_list_codes.find_code vc "pyramidal" in
+         let v_cone = Slice.String_list_codes.find_code vc "cone" in
+         let v_dome = Slice.String_list_codes.find_code vc "dome" in
+         let v_onion = Slice.String_list_codes.find_code vc "onion" in
+         let v_skillion = Slice.String_list_codes.find_code vc "skillion" in
+         let v_glass = Slice.String_list_codes.find_code vc "glass" in
+         let v_mirror = Slice.String_list_codes.find_code vc "mirror" in
+         let any_bp_key =
+           k_bpart >= 0 || k_roof_shape >= 0 || k_bmat >= 0 || k_fmat >= 0
+         in
          let classify = Style.compile_classifier Area ~keys:kc ~values:vc in
          let maybe_poi = Poi_style.compile ~keys:kc ~values:vc in
          let building = Style.compile_building_bucket ~id ~keys:kc ~values:vc in
@@ -670,24 +755,55 @@ let polygon_classes_and_centres t =
            let want_area_lbl = c >= 0 && Array.unsafe_get area_label_mask c in
            let cls_byte = ref code in
            let flg_byte = ref 0 in
-           if (want_area_lbl && k_name >= 0) || k_hn >= 0 then begin
+           let is_bldg = Style.is_building c in
+           if (want_area_lbl && k_name >= 0) || k_hn >= 0 || any_bp_key then begin
              let k0 = Slice.String_list_codes.row_start kc row
-             and k1 = Slice.String_list_codes.row_end kc row in
-             let has_name = ref false and has_hn = ref false in
-             for j = k0 to k1 - 1 do
-               let k = Slice.String_list_codes.code kc j in
+             and k1 = Slice.String_list_codes.row_end kc row
+             and v0 = Slice.String_list_codes.row_start vc row in
+             let has_name = ref false
+             and has_hn = ref false
+             and is_bp = ref false
+             and has_bldg_detail = ref false in
+             for j = 0 to k1 - k0 - 1 do
+               let k = Slice.String_list_codes.code kc (k0 + j) in
                if k = k_name && k_name >= 0 then has_name := true
                else if k = k_hn && k_hn >= 0 then has_hn := true
+               else if k = k_bpart && k_bpart >= 0 then begin
+                 let v = Slice.String_list_codes.code vc (v0 + j) in
+                 if v <> v_no then is_bp := true
+               end
+               else if is_bldg && k = k_roof_shape && k_roof_shape >= 0 then begin
+                 let v = Slice.String_list_codes.code vc (v0 + j) in
+                 if
+                   (v_pyramidal >= 0 && v = v_pyramidal)
+                   || (v_cone >= 0 && v = v_cone)
+                   || (v_dome >= 0 && v = v_dome)
+                   || (v_onion >= 0 && v = v_onion)
+                   || (v_skillion >= 0 && v = v_skillion)
+                 then has_bldg_detail := true
+               end
+               else if
+                 is_bldg
+                 && ((k = k_bmat && k_bmat >= 0) || (k = k_fmat && k_fmat >= 0))
+               then begin
+                 let v = Slice.String_list_codes.code vc (v0 + j) in
+                 if
+                   (v_glass >= 0 && v = v_glass)
+                   || (v_mirror >= 0 && v = v_mirror)
+                 then has_bldg_detail := true
+               end
              done;
              if want_area_lbl && !has_name then
                cls_byte := !cls_byte lor poly_flag_area_label;
              if !has_hn && not !has_name then
-               flg_byte := !flg_byte lor poly_flag_hn_unnamed
+               flg_byte := !flg_byte lor poly_flag_hn_unnamed;
+             if !is_bp || !has_bldg_detail then
+               flg_byte := !flg_byte lor poly_flag_building_detail
            end;
            if maybe_poi row then flg_byte := !flg_byte lor poly_flag_maybe_poi;
            if c >= 0 && Array.unsafe_get poi_labelled_mask c then
              flg_byte := !flg_byte lor poly_flag_poi_labelled;
-           if Style.is_building c then
+           if is_bldg then
              flg_byte := !flg_byte lor (building row lsl poly_building_shift);
            let packed = !cls_byte lor (!flg_byte lsl 8) in
            let o = Rows.record out in

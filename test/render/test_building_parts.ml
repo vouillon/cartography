@@ -315,7 +315,7 @@ let classes parts =
   in
   let id = E.as_ "id" F.Polygons.osm_id
   and cls = E.as_ "cls" (B.cls parts given)
-  and bucket = E.as_ "bucket" (B.bucket parts (E.int 5)) in
+  and bucket = E.as_ "bucket" (B.bucket parts ~cls:given (E.int 5)) in
   Q.scan tables.polygons
   |> Q.select [ id; cls; bucket ]
   |> Q.iter_batches (fun b ->

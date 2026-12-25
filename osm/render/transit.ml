@@ -170,18 +170,44 @@ let running r =
 
 let ways (t : Build.tables) wanted =
   let shapes = Int_tbl.create 1024 in
-  Q.scan t.lines
-  |> Q.select [ L.osm_id; L.lons; L.lats ]
-  |> Q.iter_batches (fun b ->
-      let id = Slice.Int.of_slice (Batch.column b L.osm_id) in
-      for row = 0 to Batch.length b - 1 do
-        let id = Slice.Int.get id row in
-        if Int_tbl.mem wanted id then
-          let get c = Slice.get_int_array (Batch.column b c) row in
-          let xs = get L.lons and ys = get L.lats in
-          if Array.length xs >= 2 then
-            Int_tbl.replace shapes id (Array.map2 (fun x y -> (x, y)) xs ys)
-      done);
+  let n_lines = Table.length t.lines in
+  if n_lines > 0 && Int_tbl.length wanted > 0 then begin
+    let mask = Engine_buffer.create Engine_buffer.uint8 n_lines in
+    let hits = ref 0 and row_idx = ref 0 in
+    Q.scan t.lines
+    |> Q.select [ L.osm_id ]
+    |> Q.iter_batches (fun b ->
+        let n = Batch.length b in
+        let id = Slice.Int.of_slice (Batch.column b L.osm_id) in
+        for row = 0 to n - 1 do
+          let keep =
+            if Int_tbl.mem wanted (Slice.Int.get id row) then begin
+              incr hits;
+              1
+            end
+            else 0
+          in
+          mask.{!row_idx + row} <- keep
+        done;
+        row_idx := !row_idx + n);
+    if !hits > 0 then
+      let tbl, _ =
+        Table.with_int8_column t.lines ~name:"transit_way" mask ~decode:Fun.id
+          ~keep:(fun v -> v <> 0)
+          ()
+      in
+      Q.scan tbl
+      |> Q.select [ L.osm_id; L.lons; L.lats ]
+      |> Q.iter_batches (fun b ->
+          let id = Slice.Int.of_slice (Batch.column b L.osm_id) in
+          for row = 0 to Batch.length b - 1 do
+            let id = Slice.Int.get id row in
+            let get c = Slice.get_int_array (Batch.column b c) row in
+            let xs = get L.lons and ys = get L.lats in
+            if Array.length xs >= 2 then
+              Int_tbl.replace shapes id (Array.map2 (fun x y -> (x, y)) xs ys)
+          done)
+  end;
   shapes
 
 let same (a, b) (c, d) = a = c && b = d

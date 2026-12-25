@@ -2147,15 +2147,20 @@ let route_class =
   let cycling = classes true and hiking = classes false in
   fun ~cycle rank -> (if cycle then cycling else hiking).(rank)
 
-let has_fill i =
-  List.exists
-    (fun l -> match l.pass with Fill -> true | _ -> false)
-    classes.(i).layers
+let has_fill_arr =
+  Array.init count (fun i ->
+      List.exists
+        (fun l -> match l.pass with Fill -> true | _ -> false)
+        classes.(i).layers)
 
-let has_stroke i =
-  List.exists
-    (fun l -> match l.pass with Fill -> false | _ -> true)
-    classes.(i).layers
+let has_stroke_arr =
+  Array.init count (fun i ->
+      List.exists
+        (fun l -> match l.pass with Fill -> false | _ -> true)
+        classes.(i).layers)
+
+let[@inline] has_fill i = Array.unsafe_get has_fill_arr i
+let[@inline] has_stroke i = Array.unsafe_get has_stroke_arr i
 
 let index name =
   match Array.find_index (fun c -> String.equal c.name name) classes with

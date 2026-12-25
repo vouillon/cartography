@@ -4,6 +4,7 @@ module P = F.Polygons
 module C = Slice.String_list_codes
 module H = Map_format.Building_height
 module Int_tbl = Hashtbl.Make (Int)
+module String_tbl = Hashtbl.Make (String)
 
 type step = {
   cls : int;
@@ -100,8 +101,8 @@ let metres s =
 
 (* [f find shape key] on the polygons with the tag [name], but [no], those that are [near]
    or have one of the [tags]. *)
-let iter (t : Build.tables) name ?(tags = []) ~near f =
-  Q.scan t.polygons
+let iter ~table name ?(tags = []) ~near f =
+  Q.scan table
   |> Q.select
        [
          P.tag_keys;
@@ -125,6 +126,15 @@ let iter (t : Build.tables) name ?(tags = []) ~near f =
         List.filter (fun c -> c >= 0) (List.map (C.find_code kc) tags)
       in
       if k >= 0 then
+        let key_codes = String_tbl.create 16 in
+        let code_of name =
+          match String_tbl.find_opt key_codes name with
+          | Some c -> c
+          | None ->
+              let c = C.find_code kc name in
+              String_tbl.add key_codes name c;
+              c
+        in
         let int c = Slice.Int.of_slice (Batch.column b c) in
         let x0 = int P.min_lon
         and y0 = int P.min_lat
@@ -166,9 +176,9 @@ let iter (t : Build.tables) name ?(tags = []) ~near f =
               in
               if near box || List.exists (fun k -> Option.is_some (find k)) tags
               then
-                let a c = Array.of_list (Slice.get c row) in
+                let a c = Slice.get_int_array c row in
                 f
-                  (fun name -> find (C.find_code kc name))
+                  (fun name -> find (code_of name))
                   {
                     box with
                     xs = a lons;
@@ -610,8 +620,18 @@ let find (t : Build.tables) : t =
   let out = Int_tbl.create 1024
   and steps = Int_tbl.create 64
   and cells = Int_tbl.create 1024 in
+  let detail_table =
+    match Build.cached_polygon_flags t.polygons with
+    | Some flags ->
+        fst
+          (Table.with_int8_column t.polygons ~name:"bp_detail" flags
+             ~decode:Fun.id
+             ~keep:(fun f -> f land Build.poly_flag_building_detail <> 0)
+             ())
+    | None -> t.polygons
+  in
   let parts = ref [] in
-  iter t "building:part"
+  iter ~table:detail_table "building:part"
     ~near:(fun _ -> true)
     (fun find shape key ->
       match find "building" with
@@ -648,53 +668,127 @@ let find (t : Build.tables) : t =
   let meets a b =
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
   in
+  let meets_box (b : shape) x0 y0 x1 y1 =
+    x0 <= b.x1 && b.x0 <= x1 && y0 <= b.y1 && b.y0 <= y1
+  in
+  let has_candidate x0 y0 x1 y1 =
+    let i0 = cell x0 and i1 = cell x1 in
+    let j0 = cell y0 and j1 = cell y1 in
+    if
+      not
+        (i0 <= i1 && j0 <= j1 && i1 - i0 < 4096 && j1 - j0 < 4096
+        && (i1 - i0 + 1) * (j1 - j0 + 1) <= 4096)
+    then false
+    else
+      let hit = ref false in
+      let i = ref i0 in
+      while (not !hit) && !i <= i1 do
+        let j = ref j0 in
+        while (not !hit) && !j <= j1 do
+          (match Int_tbl.find_opt cells ((!i lsl 24) lxor (!j land 0xffffff)) with
+          | None -> ()
+          | Some l ->
+              if List.exists (fun p -> meets_box p.shape x0 y0 x1 y1) l then
+                hit := true);
+          incr j
+        done;
+        incr i
+      done;
+      !hit
+  in
   let candidates s =
-    let l = ref [] in
-    iter_cells s (fun c ->
-        List.iter
-          (fun p ->
-            if meets p.shape s && not (List.memq p !l) then l := p :: !l)
-          (Option.value (Int_tbl.find_opt cells c) ~default:[]));
-    !l
+    if Int_tbl.length cells = 0 then []
+    else begin
+      let l = ref [] in
+      iter_cells s (fun c ->
+          List.iter
+            (fun p ->
+              if meets p.shape s && not (List.memq p !l) then l := p :: !l)
+            (Option.value (Int_tbl.find_opt cells c) ~default:[]));
+      !l
+    end
+  in
+  let pass2_table =
+    if Int_tbl.length cells = 0 then detail_table
+    else
+      match
+        ( Build.cached_polygon_classes t.polygons,
+          Build.cached_polygon_flags t.polygons )
+      with
+      | Some cls_ba, Some flg_ba ->
+          let n = Table.length t.polygons in
+          let mask = Engine_buffer.create Engine_buffer.uint8 n in
+          let row_idx = ref 0 in
+          Q.scan t.polygons
+          |> Q.select [ P.min_lon; P.min_lat; P.max_lon; P.max_lat ]
+          |> Q.iter_batches (fun b ->
+              let int c = Slice.Int.of_slice (Batch.column b c) in
+              let x0 = int P.min_lon
+              and y0 = int P.min_lat
+              and x1 = int P.max_lon
+              and y1 = int P.max_lat in
+              for r = 0 to Batch.length b - 1 do
+                let idx = !row_idx in
+                incr row_idx;
+                let keep =
+                  if flg_ba.{idx} land Build.poly_flag_building_detail <> 0 then
+                    1
+                  else if
+                    Style.is_building (Build.poly_decode_style cls_ba.{idx})
+                    && has_candidate (Slice.Int.get x0 r) (Slice.Int.get y0 r)
+                         (Slice.Int.get x1 r) (Slice.Int.get y1 r)
+                  then 1
+                  else 0
+                in
+                mask.{idx} <- keep
+              done);
+          fst
+            (Table.with_int8_column t.polygons ~name:"bp_hit" mask
+               ~decode:Fun.id
+               ~keep:(fun v -> v <> 0)
+               ())
+      | _ -> t.polygons
   in
   let buildings = ref [] in
-  iter t "building"
+  iter ~table:pass2_table "building"
     ~tags:[ "roof:shape"; "building:material"; "building:facade:material" ]
-    ~near:(fun box -> not (List.is_empty (candidates box)))
+    ~near:(fun box -> has_candidate box.x0 box.y0 box.x1 box.y1)
     (fun find s key ->
       let near = candidates s in
       let own = height find in
       let n = ref 0 and covered = ref 0 and on = ref [] in
-      for i = 0 to samples - 1 do
-        for j = 0 to samples - 1 do
-          let at a b k = a + ((b - a) * ((2 * k) + 1) / (2 * samples)) in
-          let x = at s.x0 s.x1 i and y = at s.y0 s.y1 j in
-          if inside s x y then begin
-            incr n;
-            match List.filter (fun p -> inside p.shape x y) near with
-            | [] -> ()
-            | over ->
-                incr covered;
-                List.iter
-                  (fun p ->
-                    if Option.is_none p.around then p.around <- own;
-                    if not (List.memq p !on) then on := p :: !on)
-                  over
-          end
-        done
-      done;
-      (* The small ones, between the samples. *)
-      List.iter
-        (fun p ->
-          let b = p.shape in
-          if
-            (not (List.memq p !on))
-            && inside s ((b.x0 + b.x1) / 2) ((b.y0 + b.y1) / 2)
-          then begin
-            on := p :: !on;
-            if Option.is_none p.around then p.around <- own
-          end)
-        near;
+      if not (List.is_empty near) then begin
+        for i = 0 to samples - 1 do
+          for j = 0 to samples - 1 do
+            let at a b k = a + ((b - a) * ((2 * k) + 1) / (2 * samples)) in
+            let x = at s.x0 s.x1 i and y = at s.y0 s.y1 j in
+            if inside s x y then begin
+              incr n;
+              match List.filter (fun p -> inside p.shape x y) near with
+              | [] -> ()
+              | over ->
+                  incr covered;
+                  List.iter
+                    (fun p ->
+                      if Option.is_none p.around then p.around <- own;
+                      if not (List.memq p !on) then on := p :: !on)
+                    over
+            end
+          done
+        done;
+        (* The small ones, between the samples. *)
+        List.iter
+          (fun p ->
+            let b = p.shape in
+            if
+              (not (List.memq p !on))
+              && inside s ((b.x0 + b.x1) / 2) ((b.y0 + b.y1) / 2)
+            then begin
+              on := p :: !on;
+              if Option.is_none p.around then p.around <- own
+            end)
+          near
+      end;
       let whole =
         (* Said by the mapper: all of it is in its parts. *)
         match find "building:part" with
@@ -783,26 +877,48 @@ let find (t : Build.tables) : t =
     !parts;
   { parts = out; steps }
 
-let steps (t : Build.tables) by_parts =
+let steps (_t : Build.tables) by_parts =
   let module M = Markings in
-  Q.scan t.polygons
-  |> Q.flat_map_batch "roof_steps" M.def [ P.osm_type; P.osm_id ] (fun b out ->
-      let types = Batch.column b P.osm_type
-      and ids = Slice.Int.of_slice (Batch.column b P.osm_id) in
-      fun row ->
-        let id = Slice.Int.get ids row in
-        if Int_tbl.length by_parts.steps > 0 then
-          let osm_type = Slice.get types row in
-          match Int_tbl.find_opt by_parts.steps (key osm_type id) with
-          | None -> ()
-          | Some (_, l) ->
-              List.iter
-                (fun { cls; bucket; sx; sy; srings; spolygons } ->
-                  Rows.add out (fun o ->
-                      M.set_feature o ~cls ~bucket ~osm_type ~osm_id:id sx sy
-                        srings;
-                      Record.set_int_array o M.polygons spolygons))
-                l)
+  let entries =
+    Int_tbl.fold (fun k (_, l) acc -> (k, l) :: acc) by_parts.steps []
+    |> List.sort (fun (a, _) (b, _) -> Int.compare a b)
+  in
+  let bounds a =
+    Array.fold_left
+      (fun (lo, hi) x -> ((if x < lo then x else lo), if x > hi then x else hi))
+      (max_int, min_int) a
+  in
+  let rows =
+    List.concat_map
+      (fun (k, l) ->
+        let osm_type = if k land 1 = 1 then "relation" else "way"
+        and osm_id = k lsr 1 in
+        List.map
+          (fun ({ sx; sy; _ } as st) ->
+            let x0, x1 = bounds sx and y0, y1 = bounds sy in
+            (osm_type, osm_id, st, x0, x1, y0, y1))
+          l)
+      entries
+  in
+  let col d f = Table.values d (List.map f rows) in
+  Table.build M.def
+    [
+      col M.cls (fun (_, _, st, _, _, _, _) -> st.cls);
+      col M.bucket (fun (_, _, st, _, _, _, _) -> st.bucket);
+      col M.osm_type (fun (ty, _, _, _, _, _, _) -> ty);
+      col M.osm_id (fun (_, id, _, _, _, _, _) -> id);
+      col M.lons (fun (_, _, st, _, _, _, _) -> Array.to_list st.sx);
+      col M.lats (fun (_, _, st, _, _, _, _) -> Array.to_list st.sy);
+      col M.parts (fun (_, _, st, _, _, _, _) -> Array.to_list st.srings);
+      col M.polygons (fun (_, _, st, _, _, _, _) -> Array.to_list st.spolygons);
+      col M.min_lon (fun (_, _, _, x0, _, _, _) -> x0);
+      col M.min_lat (fun (_, _, _, _, _, y0, _) -> y0);
+      col M.max_lon (fun (_, _, _, _, x1, _, _) -> x1);
+      col M.max_lat (fun (_, _, _, _, _, _, y1) -> y1);
+      col M.hilbert (fun (_, _, _, x0, x1, y0, y1) ->
+          Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2));
+    ]
+  |> Q.scan
 
 (* All the pieces of a roof at one place, that of the roof: they stay in order, in the same
    chunk (but for a cut between them), where the light of each needs its neighbours. *)
@@ -845,12 +961,19 @@ let cls t c =
           | Some (p, _) when is_part.(c) -> p
           | _ -> c)
 
-let bucket t b =
+let bucket t ~cls b =
   if Int_tbl.length t.parts = 0 then b
   else
     E.func "building_parts_bucket" Type.int
-      [ (Type.int, b); (Type.string, P.osm_type); (Type.int, P.osm_id) ]
-      (fun b ty id ->
-        match Int_tbl.find_opt t.parts (key ty id) with
-        | Some (_, bucket) when bucket >= 0 -> bucket
-        | _ -> b)
+      [
+        (Type.int, cls);
+        (Type.int, b);
+        (Type.string, P.osm_type);
+        (Type.int, P.osm_id);
+      ]
+      (fun c b ty id ->
+        if c < 0 || not is_part.(c) then b
+        else
+          match Int_tbl.find_opt t.parts (key ty id) with
+          | Some (_, bucket) when bucket >= 0 -> bucket
+          | _ -> b)

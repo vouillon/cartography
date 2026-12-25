@@ -597,8 +597,17 @@ end
    emitting all label fields directly without a second scan or join. *)
 let places (t : Build.tables) =
   let module Pt = F.Points in
+  let pts =
+    match Build.point_flags t.points with
+    | Some flags ->
+        fst
+          (Table.with_int8_column t.points ~name:"pt_flg" flags ~decode:Fun.id
+             ~keep:(fun f -> f land Build.point_flag_place <> 0)
+             ())
+    | None -> t.points
+  in
   let rows =
-    Q.scan t.points
+    Q.scan pts
     |> Q.flat_map_batch ~at_most_one:true "place_label" Place_row.def
          [ Pt.osm_id; Pt.lon; Pt.lat; Pt.tag_keys; Pt.tag_values ] (fun b out ->
            let osm_id_c = Batch.column b Pt.osm_id in
@@ -1532,8 +1541,17 @@ let fixed_point_labels ?(include_polys = true) (t : Build.tables) =
   let hn_c = Label_style.classes.(housenumber_cls) in
   let mj_c = Label_style.classes.(motorway_junction_cls) in
   let module Pt = F.Points in
+  let pts =
+    match Build.point_flags t.points with
+    | Some flags ->
+        fst
+          (Table.with_int8_column t.points ~name:"pt_flg" flags ~decode:Fun.id
+             ~keep:(fun f -> f land Build.point_flag_fixed <> 0)
+             ())
+    | None -> t.points
+  in
   let nodes =
-    Q.scan t.points
+    Q.scan pts
     |> Q.flat_map_batch ~at_most_one:true "fixed_pt_label" Label.def
          [ Pt.osm_id; Pt.lon; Pt.lat; Pt.tag_keys; Pt.tag_values ] (fun b out ->
            let osm_id_v = Slice.Int.of_slice (Batch.column b Pt.osm_id)
