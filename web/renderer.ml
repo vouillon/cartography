@@ -159,7 +159,6 @@ let draw t (cam : Camera.t) =
     t.pack.batches;
   let oc, os = Overlay.draw t.overlays t.line cam ~ppu ~w ~h in
   gl##bindVertexArray_ Js.null;
-  Gl.check gl "drawing";
   {
     draw_calls = !calls + oc;
     triangles = !triangles;

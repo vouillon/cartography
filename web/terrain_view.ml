@@ -64,7 +64,6 @@ type t = {
   no_kinds : WebGL.texture Js.t;
   mutable buf_w : int;
   mutable buf_h : int;
-  mutable draws : int;
   mutable pictures : target array;
   mutable turn : int;
   height_views : Camera.t option array;
@@ -417,7 +416,7 @@ let create (gl : Gl.ctx) =
               (Js.Unsafe.get e (Js.string "TEXTURE_MAX_ANISOTROPY_EXT") : int))
         in
         Some
-          { gl; program; locs; vao; meshes; heights; heights_fbo; slopes_fbo; half_fbo; half_ds; no_slopes; no_kinds; buf_w = 0; buf_h = 0; draws = 0; pictures = [||]; turn = 0; height_views = Array.make 4 None; cell = 0.; drawn_h0 = Array.make 4 0.; stamps = Array.make 4 (-1); last = None; moved = 0.; waiting = Array.make 5 Float.nan; anisotropy }
+          { gl; program; locs; vao; meshes; heights; heights_fbo; slopes_fbo; half_fbo; half_ds; no_slopes; no_kinds; buf_w = 0; buf_h = 0; pictures = [||]; turn = 0; height_views = Array.make 4 None; cell = 0.; drawn_h0 = Array.make 4 0.; stamps = Array.make 4 (-1); last = None; moved = 0.; waiting = Array.make 5 Float.nan; anisotropy }
       with Failure e ->
         Gl.report e;
         None)
@@ -1146,6 +1145,4 @@ let draw (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_metre ~contrast
   gl##activeTexture gl##._TEXTURE0;
   gl##disable gl##._CULL_FACE_;
   gl##disable gl##._DEPTH_TEST_;
-  gl##enable gl##._BLEND;
-  t.draws <- t.draws + 1;
-  if t.draws land 63 = 1 then Gl.check gl "terrain view"
+  gl##enable gl##._BLEND

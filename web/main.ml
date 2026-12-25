@@ -2796,7 +2796,7 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
   set "errors"
     (f
        (Js.wrap_callback (fun () ->
-            (* The chunked renderer checks every 64 frames only: check now. *)
+            (* Not checked as the map is drawn: check now. *)
             Gl.check app.gl "drawing";
             js_list (Gl.errors ()))));
   set "frameToScreen"

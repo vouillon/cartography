@@ -674,7 +674,6 @@ type t = {
   mutable last_decode_ms : float;
   mutable check_uploads : bool;
   mutable last_check_ms : float;
-  mutable draws : int;
   base_flat_layers : Map_manifest.layer array;
   mutable flat_layers : Map_manifest.layer array;
       (** Sorted by style z: layering off. *)
@@ -1192,7 +1191,6 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       last_decode_ms = 0.;
       check_uploads = false;
       last_check_ms = 0.;
-      draws = 0;
       base_flat_layers = flat_layers;
       flat_layers;
       layered_runs;
@@ -4486,11 +4484,8 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) t (cam : Camera.t)
       gl##activeTexture gl##._TEXTURE0)
     sides;
   gl##bindVertexArray_ Js.null;
-  (* getError waits for the GPU process: a stall of 1 to 5 ms per frame when it is busy
-     (measured on the zoom benchmark, more while label images are uploaded). Checked
-     every 64 frames, and when the errors are read (__map.errors). *)
-  if stage != Ground then t.draws <- t.draws + 1;
-  if stage != Ground && t.draws land 63 = 1 then Gl.check gl "drawing";
+  (* No getError here: it waits for the GPU process, 1 to 5 ms on a computer and up to 90
+     on a phone. The errors are kept by WebGL until they are read (__map.errors). *)
   {
     Renderer.draw_calls = !calls + tc + lc + oc;
     triangles = !triangles;
