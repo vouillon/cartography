@@ -88,10 +88,12 @@ type app = {
   mutable inspect_point : float * float -> unit;
   mutable refresh_inspect : unit -> unit;
   mutable close_inspect : unit -> unit;
-  mutable update_pin : unit -> unit;
+  marks : Marks.t;
+  mutable regions : Region_overlay.t option;  (** Those downloaded. *)
+  mutable put_pin : unit -> unit;
   mutable update_compass : unit -> unit;
   mutable turning : bool;  (** By a gesture in progress. *)
-  mutable update_profile : unit -> unit;
+  mutable put_profile : unit -> unit;
   mutable track : Track.t option;
   mutable transit : Transit_layer.t option;
   mutable close_route : unit -> unit;
@@ -233,16 +235,20 @@ let rec render app =
   if not app.context_lost then begin
     resize app;
     let t0 = now () in
+    Option.iter (fun r -> Region_overlay.prepare r app.cam) app.regions;
     app.stats <- draw_scene app;
-    Location.update_overlay app.location;
+    Option.iter (Region_overlay.draw ~dark:(Marks.dark ())) app.regions;
     app.update_scale ();
     app.update_offline_cta ();
-    app.update_pin ();
     app.update_compass ();
-    app.update_profile ();
+    (* The last above the others. *)
+    Option.iter (fun l -> Transit_layer.update l app.marks) app.transit;
+    Favourites.put app.favourites app.marks;
+    app.put_profile ();
     Option.iter Track.update app.track;
-    Option.iter Transit_layer.update app.transit;
-    Favourites.update app.favourites;
+    Location.put app.location app.marks;
+    app.put_pin ();
+    Marks.draw app.marks;
     let t1 = now () in
     Hud.record_frame app.hud (t1 -. t0);
     let label_anim =
@@ -1209,10 +1215,10 @@ let install_panel app r =
 
   Dom.appendChild summary metrics_row;
   Dom.appendChild summary meta_row;
-  let elevation = Elevation_profile.create app.cam in
+  let elevation = Elevation_profile.create app.cam app.marks in
   Dom.appendChild summary (Elevation_profile.element elevation);
-  app.update_profile <-
-    (fun () -> Elevation_profile.update elevation ~visible:!panel_open);
+  app.put_profile <-
+    (fun () -> Elevation_profile.put elevation ~visible:!panel_open);
   Dom.appendChild summary status_el;
   Dom.appendChild summary actions_row;
 
@@ -2803,8 +2809,25 @@ let install_meta app =
 
 (* ---- Tap-to-inspect feature card ---- *)
 
-let svg_pin =
-  {|<svg viewBox="0 0 26 36" width="26" height="36"><path d="M13 35C13 35 24.5 20.5 24.5 12.8A11.5 11.5 0 0 0 1.5 12.8C1.5 20.5 13 35 13 35Z" fill="#d93025" stroke="#fff" stroke-width="1.5"/><circle cx="13" cy="12.8" r="4.2" fill="#fff"/></svg>|}
+let pin =
+  Marks.image ~left:(-18.) ~top:(-41.) ~right:18. ~bottom:8. (fun c ~dpr ->
+      c##translate (Js.float (-13.)) (Js.float (-35.));
+      let path =
+        Marks.path
+          "M13 35C13 35 24.5 20.5 24.5 12.8A11.5 11.5 0 0 0 1.5 12.8C1.5 20.5 \
+           13 35 13 35Z"
+      in
+      c##.fillStyle := Js.string "#d93025";
+      c##.strokeStyle := Js.string "#fff";
+      c##.lineWidth := Js.float 1.5;
+      Marks.shadow c ~dpr ~dy:1. ~sigma:2. 0.4;
+      Marks.stroke c path;
+      Marks.shadow c ~dpr ~dy:0. ~sigma:0. 0.;
+      Marks.fill c path;
+      Marks.stroke c path;
+      c##.fillStyle := Js.string "#fff";
+      Marks.fill c
+        (Marks.path "M8.8 12.8a4.2 4.2 0 1 0 8.4 0a4.2 4.2 0 1 0 -8.4 0"))
 
 let pretty_style s =
   let strip p s =
@@ -2869,33 +2892,21 @@ let install_inspect app ~toast =
   Dom.appendChild sheet coords_el;
   Dom.appendChild sheet actions;
   Dom.appendChild document##.body sheet;
-  let pin = Dom_html.createDiv document in
-  pin##.id := Js.string "map-pin";
-  pin##.innerHTML := Js.string svg_pin;
-  Dom.appendChild document##.body pin;
   let current : (string * float * float * float * float) option ref =
     ref None
   in
-  let update_pin () =
-    match !current with
-    | None -> pin##.style##.display := Js.string "none"
-    | Some (_, _, _, fx, fy) ->
+  let put_pin () =
+    Option.iter
+      (fun (_, _, _, fx, fy) ->
         let x, y = Camera.to_screen app.cam (fx, fy) in
-        let w = app.cam.width and h = app.cam.height in
-        if x <. -20. || y <. 0. || x >. w +. 20. || y >. h +. 40. then
-          pin##.style##.display := Js.string "none"
-        else begin
-          Frame_clock.page_moves ();
-          pin##.style##.display := Js.string "block";
-          Js.Unsafe.set pin##.style (Js.string "transform")
-            (Js.string (Printf.sprintf "translate(%.1fpx,%.1fpx)" x y))
-        end
+        Marks.put app.marks pin ~x ~y ())
+      !current
   in
-  app.update_pin <- update_pin;
+  app.put_pin <- put_pin;
   let close () =
     current := None;
     Back.set "place" false ignore;
-    update_pin ();
+    Marks.changed app.marks;
     sheet##.className := Js.string ""
   in
   share_btn##.onclick :=
@@ -3083,7 +3094,7 @@ let install_inspect app ~toast =
     app.shrink_panels ();
     Back.set "place" true (fun () -> app.close_inspect ());
     sync_favourite ();
-    update_pin ()
+    Marks.changed app.marks
   in
   let open_place ~cat (p : Favourites.place) =
     open_inspect ~title:p.name ~cat
@@ -3872,6 +3883,9 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
   in
   let toast = make_toast () in
   let app_ref = ref None in
+  let marks =
+    Marks.create gl cam ~request:(fun () -> Option.iter request !app_ref)
+  in
   let location =
     Location.create ~frame ~cam
       ~on_change:(fun () -> Option.iter request !app_ref)
@@ -3964,8 +3978,10 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       inspect_point = ignore;
       refresh_inspect = ignore;
       close_inspect = (fun () -> ());
-      update_pin = ignore;
-      update_profile = ignore;
+      put_pin = ignore;
+      marks;
+      regions = None;
+      put_profile = ignore;
       track = None;
       transit = None;
       close_route = ignore;
@@ -4006,7 +4022,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
           request app));
   app.track <-
     Some
-      (Track.create ~cam ~frame ~overlays ~keep:(persists ())
+      (Track.create ~marks:app.marks ~cam ~frame ~overlays ~keep:(persists ())
          ~fit:(fun ?panel b -> fit_bounds app ?panel b)
          ~lookup:(fun ~fx ~fy ->
            Option.bind app.relief (fun rel ->
@@ -4666,8 +4682,13 @@ let start_map hud url buf ~fetch_ms ~routing =
   (* M8: the manifest's chunks for the offline store, named regions CTA and drawer. *)
   Offline.register_map ~url pages;
   let installed = now () in
+  let overlay =
+    Region_overlay.create gl (Chunk_renderer.line renderer) ~request:(fun () ->
+        request a)
+  in
+  if not Marks.hidden then a.regions <- Some overlay;
   let update_cta, toggle_drawer, here =
-    Offline.install_regions ~on_toast:a.toast
+    Offline.install_regions ~overlay ~on_toast:a.toast
       ~idle:(fun () ->
         Chunk_loader.settled loader
         && (not (Motion.active a.motion))

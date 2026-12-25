@@ -17,8 +17,3 @@ val use_worker : unit -> unit
 val request : (float -> unit) -> unit
 (** Calls the function once at the next frame, with its time as
     [requestAnimationFrame] does. *)
-
-val page_moves : unit -> unit
-(** The frame being drawn also places an element of the page over the map. The
-    next one is an animation frame of the page: what is drawn then is shown
-    together with the elements, else up to two refreshes of the screen apart. *)

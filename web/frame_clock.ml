@@ -32,7 +32,6 @@ type worker = {
   w : Js.Unsafe.any;
   mutable waiting : (float -> unit) list;  (** The last first. *)
   mutable ticks : int;  (** Since the worker was last told to go on. *)
-  mutable with_page : bool;  (** The last frame moved elements of the page. *)
 }
 
 let worker : worker option ref = ref None
@@ -49,15 +48,9 @@ let go_on c =
 let request f =
   match !worker with
   | None -> of_page f
-  | Some c when c.with_page ->
-      of_page (fun ts ->
-          c.with_page <- false;
-          f ts)
   | Some c ->
       if List.is_empty c.waiting && c.ticks >= 4 then go_on c;
       c.waiting <- f :: c.waiting
-
-let page_moves () = Option.iter (fun c -> c.with_page <- true) !worker
 
 (* A tick that waited for the end of a long frame is left out: another follows, and
    two frames would be drawn for one refresh. *)
@@ -69,7 +62,6 @@ let tick c ts =
   if now -. ts <. late then begin
     let l = List.rev c.waiting in
     c.waiting <- [];
-    if not (List.is_empty l) then c.with_page <- false;
     List.iter (fun f -> f ts) l
   end;
   if (not (List.is_empty c.waiting)) && c.ticks >= 4 then go_on c
@@ -85,7 +77,7 @@ let use_worker () =
   in
   let w = Js.Unsafe.fun_call make [| Js.Unsafe.inject (Js.string source) |] in
   if not (Js.Unsafe.equals w Js.null) then begin
-    let c = { w; waiting = []; ticks = 0; with_page = false } in
+    let c = { w; waiting = []; ticks = 0 } in
     let origin =
       Js.to_float
         (Js.Unsafe.get Performance.performance (Js.string "timeOrigin"))

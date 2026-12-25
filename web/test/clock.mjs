@@ -4,8 +4,8 @@
 //
 // With frameclock=worker, as in Chrome on Android: the same pixels as with the page's
 // frames; then, with a Worker that plays a screen of 120 Hz, a frame at each tick while
-// the map moves, the page's frames with a pin in view, no tick once it is still; and the
-// page's frames when the worker cannot be made or fails. Exit 1 on a failure, 2 when no
+// the map moves, with a pin in view too, no tick once it is still; and the page's
+// frames when the worker cannot be made or fails. Exit 1 on a failure, 2 when no
 // browser starts.
 
 import { Cdp, evaluate, openPage, sleep, startFast, stop } from './cdp.mjs';
@@ -81,12 +81,15 @@ async function tests(cdp) {
   await p.detach();
   const q = await open(cdp, 'frameclock=worker', 'ticks', '#view=7.4225,43.7342,15.4&pin=7.4225,43.7342&name=Here');
   await sleep(500);
-  if (!(await q.ev("getComputedStyle(document.getElementById('map-pin')).display !== 'none'"))) throw new Error('no pin');
+  if (!(await q.ev("document.getElementById('inspect-sheet').className === 'open'"))) throw new Error('no pin');
+  // Its red, 10 px above the point, in the canvas.
+  const red = await q.ev('(() => { const x = __map.readCanvas(), p = atob(x.rgba), i = 4 * ((x.height - 1 - 190) * x.width + 200); return [0, 1, 2].map((k) => p.charCodeAt(i + k)); })()');
+  if (red.some((v, k) => Math.abs(v - [217, 48, 37][k]) > 3)) fail(`the pin: ${red}`);
   const pinned = await q.ev(MOVE);
   const share = (r) => r.frames / r.ticks;
-  note(`frames a tick: ${share(free).toFixed(2)} (${free.frames} of ${free.ticks}), with a pin ${pinned.frames} frames for ${pinned.ticks} ticks; still: none`);
+  note(`frames a tick: ${share(free).toFixed(2)} (${free.frames} of ${free.ticks}), with a pin ${share(pinned).toFixed(2)} (${pinned.frames} of ${pinned.ticks}); still: none`);
   if (!(share(free) > 0.75)) fail('moving: frames are missing');
-  if (pinned.ticks > 20 || !(pinned.frames > 10)) fail('with a pin: not the frames of the page');
+  if (!(share(pinned) > 0.75)) fail('moving with a pin: frames are missing');
   await q.detach();
 
   for (const mode of ['none', 'fails']) {

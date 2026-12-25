@@ -1144,6 +1144,7 @@ let decoder_name t =
   | Via_bytes -> "bytes"
   | Wasm _ -> "wasm"
 
+let line t = t.line
 let overlays t = t.overlays
 let trees t = t.trees
 let set_kinds t k = t.kinds <- k

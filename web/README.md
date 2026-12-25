@@ -551,7 +551,7 @@ downloaded or the button is closed.
 ## Downloaded regions on the map
 
 Regions kept for offline use are tinted and outlined up to z8.5, fading out by z9.5
-(`region_overlay.ml`). A named region shows its boundary from `NAME.regions.json`, which
+(`region_overlay.ml`), once where they overlap. A named region shows its boundary from `NAME.regions.json`, which
 the service worker keeps for offline reloads; other downloads show their box.
 
 ## Shaded relief and contours (regional prototype)
@@ -3912,17 +3912,14 @@ page draws, as elsewhere, at its ticks (`Frame_clock`). The worker stops a few t
 last frame. The other browsers use the animation frames of the page; `frameclock=worker` and
 `frameclock=page` in the address choose.
 
-The elements of the page over the map (the pin, the location, the favourites, the numbers of
-the metro, the dot of the profile, the outlines of the regions) are still shown 60 times a
-second, and at another time than the canvas. While one is in view, the map is drawn in the
-animation frames of the page (`Frame_clock.page_moves`), at 60, but for a touch. Two bars that
-move together, one of the canvas and one of the page, filmed on the Pixel 8a, are then at the
-same place; at the ticks of the worker they are up to one refresh apart, and at every other
-tick up to two. Not so in Chrome on a computer, where what is drawn in the page's frames on a
-canvas handed over comes a frame late.
+All that moves with the map is drawn in the canvas: elements of the page would still be shown 60
+times a second, up to two refreshes of the screen away from the map. What is at a point (the
+pin, the location, the favourites, the numbers of the metro, the dot of the profile) is a
+picture that the 2D canvas draws once, put above the labels (`Marks`); the downloaded regions
+have a coverage of their own (`Region_overlay`). The page keeps the panels and the buttons.
 
 `web/test/clock.mjs` checks the pixels of a canvas handed over, and, with a worker that plays a
-screen of 120 Hz, a frame at each tick, none with a pin in view (the page's frames then), the
+screen of 120 Hz, a frame at each tick, with a pin in view too, that the pin is drawn, the
 ticks that stop when nothing moves, and the frames of the page when there is no worker.
 
 For a frame to take less than 8.3 ms on the GPU of a phone:

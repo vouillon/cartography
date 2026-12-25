@@ -17,9 +17,6 @@ type t = {
   on_change : unit -> unit;
   on_center : lon:float -> lat:float -> min_zoom:float -> unit;
   on_toast : string -> unit;
-  group : Dom.element Js.t;
-  accuracy_el : Dom.element Js.t;
-  heading_el : Dom.element Js.t;
   mutable button : Dom_html.buttonElement Js.t option;
   mutable fix : fix option;
   mutable compass : float option;
@@ -28,21 +25,8 @@ type t = {
   mutable locating : bool;
   mutable watch_id : int option;
   mutable compass_installed : bool;
-  mutable visible : bool;
   mutable fix_listeners : (fx:float -> fy:float -> unit) list;
 }
-
-let svg_ns = "http://www.w3.org/2000/svg"
-
-let svg_el tag attrs =
-  let el : Dom.element Js.t =
-    Js.Unsafe.meth_call Dom_html.document "createElementNS"
-      [|
-        Js.Unsafe.inject (Js.string svg_ns); Js.Unsafe.inject (Js.string tag);
-      |]
-  in
-  List.iter (fun (k, v) -> el##setAttribute (Js.string k) (Js.string v)) attrs;
-  el
 
 let clamp_lat lat = Float.min 85.05112878 (Float.max (-85.05112878) lat)
 
@@ -90,103 +74,50 @@ let sync_button t =
       btn##setAttribute (Js.string "aria-label") (Js.string title))
     t.button
 
-let create_overlay () =
-  let svg =
-    svg_el "svg" [ ("id", "location-overlay"); ("aria-hidden", "true") ]
-  in
-  let defs = svg_el "defs" [] in
-  let grad =
-    svg_el "radialGradient"
-      [
-        ("id", "loc-cone-grad");
-        ("cx", "0");
-        ("cy", "0");
-        ("r", "52");
-        ("gradientUnits", "userSpaceOnUse");
-      ]
-  in
-  List.iter
-    (fun (off, op) ->
-      Dom.appendChild grad
-        (svg_el "stop"
-           [ ("offset", off); ("stop-color", "#1a73e8"); ("stop-opacity", op) ]))
-    [ ("0%", "0.68"); ("55%", "0.32"); ("100%", "0") ];
-  Dom.appendChild defs grad;
-  let filter =
-    svg_el "filter"
-      [
-        ("id", "loc-dot-shadow");
-        ("x", "-60%");
-        ("y", "-60%");
-        ("width", "220%");
-        ("height", "220%");
-      ]
-  in
-  Dom.appendChild filter
-    (svg_el "feDropShadow"
-       [
-         ("dx", "0");
-         ("dy", "1");
-         ("stdDeviation", "2");
-         ("flood-color", "#000000");
-         ("flood-opacity", "0.32");
-       ]);
-  Dom.appendChild defs filter;
-  Dom.appendChild svg defs;
-  let group = svg_el "g" [ ("id", "loc-group"); ("display", "none") ] in
-  let accuracy_el =
-    svg_el "circle"
-      [
-        ("id", "loc-accuracy");
-        ("cx", "0");
-        ("cy", "0");
-        ("r", "0");
-        ("fill", "rgba(26, 115, 232, 0.14)");
-        ("stroke", "rgba(26, 115, 232, 0.42)");
-        ("stroke-width", "1.5");
-      ]
-  in
-  let heading_el = svg_el "g" [ ("id", "loc-heading"); ("display", "none") ] in
-  (* 68-degree direction cone pointing North (up); rotated clockwise by heading. *)
-  Dom.appendChild heading_el
-    (svg_el "path"
-       [
-         ("d", "M 0 0 L -29.1 -43.1 A 52 52 0 0 1 29.1 -43.1 Z");
-         ("fill", "url(#loc-cone-grad)");
-       ]);
-  let halo =
-    svg_el "circle"
-      [
-        ("cx", "0");
-        ("cy", "0");
-        ("r", "9.5");
-        ("fill", "#ffffff");
-        ("filter", "url(#loc-dot-shadow)");
-      ]
-  in
-  let dot =
-    svg_el "circle"
-      [ ("cx", "0"); ("cy", "0"); ("r", "6.5"); ("fill", "#1a73e8") ]
-  in
-  Dom.appendChild group accuracy_el;
-  Dom.appendChild group heading_el;
-  Dom.appendChild group halo;
-  Dom.appendChild group dot;
-  Dom.appendChild svg group;
-  Dom.appendChild Dom_html.document##.body svg;
-  (group, accuracy_el, heading_el)
+let blue a = { Map_pack.r = 26. /. 255.; g = 115. /. 255.; b = 232. /. 255.; a }
+
+(* A cone of 68 degrees to the north, turned by the heading. *)
+let cone =
+  Marks.image ~left:(-30.) ~top:(-53.) ~right:30. ~bottom:1. (fun c ~dpr:_ ->
+      let f = Js.float in
+      let g =
+        c##createRadialGradient (f 0.) (f 0.) (f 0.) (f 0.) (f 0.) (f 52.)
+      in
+      List.iter
+        (fun (at, a) ->
+          g##addColorStop (f at)
+            (Js.string (Printf.sprintf "rgba(26,115,232,%.2f)" a)))
+        [ (0., 0.68); (0.55, 0.32); (1., 0.) ];
+      c##.fillStyle_gradient := g;
+      let half = 34. *. Float.pi /. 180. and up = -.Float.pi /. 2. in
+      c##beginPath;
+      c##moveTo (f 0.) (f 0.);
+      c##arc (f 0.) (f 0.) (f 52.) (f (up -. half)) (f (up +. half)) Js._false;
+      c##closePath;
+      c##fill)
+
+let dot =
+  Marks.image ~left:(-17.) ~top:(-16.) ~right:17. ~bottom:18. (fun c ~dpr ->
+      let disc r colour =
+        c##beginPath;
+        c##arc (Js.float 0.) (Js.float 0.) (Js.float r) (Js.float 0.)
+          (Js.float (2. *. Float.pi))
+          Js._false;
+        c##.fillStyle := Js.string colour;
+        c##fill
+      in
+      Marks.shadow c ~dpr ~dy:1. ~sigma:2. 0.32;
+      disc 9.5 "#ffffff";
+      Marks.shadow c ~dpr ~dy:0. ~sigma:0. 0.;
+      disc 6.5 "#1a73e8")
 
 let create ~frame ~cam ~on_change ~on_center ~on_toast =
-  let group, accuracy_el, heading_el = create_overlay () in
   {
     frame;
     cam;
     on_change;
     on_center;
     on_toast;
-    group;
-    accuracy_el;
-    heading_el;
     button = None;
     fix = None;
     compass = None;
@@ -195,7 +126,6 @@ let create ~frame ~cam ~on_change ~on_center ~on_toast =
     locating = false;
     watch_id = None;
     compass_installed = false;
-    visible = false;
     fix_listeners = [];
   }
 
@@ -203,64 +133,34 @@ let set_button t btn =
   t.button <- Some btn;
   sync_button t
 
-let update_overlay t =
-  match t.fix with
-  | None ->
-      if t.visible then begin
-        t.group##setAttribute (Js.string "display") (Js.string "none");
-        t.visible <- false
-      end
-  | Some f ->
-      let sx, sy = Camera.to_screen t.cam (f.fx, f.fy) in
-      let raw_r =
-        f.accuracy_m
-        *. Mercator.units_per_metre f.lat
-        *. Camera.pixels_per_unit t.cam
-      in
-      let max_r = Float.max t.cam.width t.cam.height +. 200. in
-      let r_vis =
-        if Float.is_finite raw_r && raw_r >=. 10. then Float.min raw_r max_r
-        else 0.
-      in
-      let margin = Float.max 60. r_vis in
-      if
-        (not (Float.is_finite sx && Float.is_finite sy))
-        || sx +. margin <. 0.
-        || sx -. margin >. t.cam.width
-        || sy +. margin <. 0.
-        || sy -. margin >. t.cam.height
-      then
-        begin if t.visible then begin
-          t.group##setAttribute (Js.string "display") (Js.string "none");
-          t.visible <- false
-        end
-        end
-      else begin
-        Frame_clock.page_moves ();
-        if not t.visible then begin
-          t.group##removeAttribute (Js.string "display");
-          t.visible <- true
-        end;
-        t.group##setAttribute (Js.string "transform")
-          (Js.string (Printf.sprintf "translate(%.2f %.2f)" sx sy));
-        if r_vis >. 0. then begin
-          t.accuracy_el##removeAttribute (Js.string "display");
-          t.accuracy_el##setAttribute
-            (Js.string "r")
-            (Js.string (Printf.sprintf "%.2f" r_vis))
-        end
-        else
-          t.accuracy_el##setAttribute (Js.string "display") (Js.string "none");
-        match effective_heading t with
+let put t marks =
+  Option.iter
+    (fun f ->
+      let x, y = Camera.to_screen t.cam (f.fx, f.fy) in
+      if Float.is_finite x && Float.is_finite y then begin
+        let r =
+          f.accuracy_m
+          *. Mercator.units_per_metre f.lat
+          *. Camera.pixels_per_unit t.cam
+        in
+        let max_r = Float.max t.cam.width t.cam.height +. 200. in
+        let r = Float.min r max_r in
+        if
+          r >=. 10. && x >. -.r && y >. -.r
+          && x <. t.cam.width +. r
+          && y <. t.cam.height +. r
+        then
+          Marks.disc marks ~fill:(blue 0.14) ~stroke:(blue 0.42) ~width:1.5 ~x
+            ~y r;
+        (match effective_heading t with
         | Some deg when Float.is_finite deg ->
-            t.heading_el##removeAttribute (Js.string "display");
-            t.heading_el##setAttribute (Js.string "transform")
-              (Js.string
-                 (Printf.sprintf "rotate(%.1f)"
-                    (norm_deg (deg -. t.cam.bearing))))
-        | _ ->
-            t.heading_el##setAttribute (Js.string "display") (Js.string "none")
-      end
+            Marks.put marks cone
+              ~angle:(norm_deg (deg -. t.cam.bearing))
+              ~x ~y ()
+        | _ -> ());
+        Marks.put marks dot ~x ~y ()
+      end)
+    t.fix
 
 let screen_angle () =
   let v : Js.Unsafe.any =
@@ -525,7 +425,6 @@ let clear t =
   t.following <- false;
   t.locating <- false;
   sync_button t;
-  update_overlay t;
   t.on_change ()
 
 let position t = match t.fix with Some f -> Some (f.fx, f.fy) | None -> None

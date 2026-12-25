@@ -2,7 +2,7 @@ open Js_of_ocaml
 open Map_format
 
 type line = { first : int; count : int; colour : Map_pack.colour }
-type badge = { fx : float; fy : float; el : Dom_html.divElement Js.t }
+type badge = { fx : float; fy : float; image : Marks.image }
 type state = Idle | Loading | Ready
 
 type t = {
@@ -13,13 +13,11 @@ type t = {
   request : unit -> unit;
   toast : string -> unit;
   layer : Overlay.layer;
-  marks : Dom_html.divElement Js.t;
   mutable state : state;
   mutable visible : bool;
   mutable lines : line list;
   mutable badges : badge list;
   mutable width : float;  (** Of the lines as last drawn; 0: hidden. *)
-  mutable badges_shown : bool;
 }
 
 let document = Dom_html.document
@@ -53,17 +51,48 @@ let position t lon lat =
   ( Mercator.x_of_lon (float lon *. 1e-5) -. t.frame.origin_x,
     Mercator.y_of_lat (float lat *. 1e-5) -. t.frame.origin_y )
 
-let badge t text (r, g, b) lon lat =
-  let el = Dom_html.createDiv document in
-  el##.className := Js.string "transit-badge";
-  el##.textContent := Js.some (Js.string text);
-  el##.style##.backgroundColor
-  := Js.string (Printf.sprintf "rgb(%d,%d,%d)" r g b);
-  let luma = (0.299 *. float r) +. (0.587 *. float g) +. (0.114 *. float b) in
-  el##.style##.color := Js.string (if luma >. 150. then "#111" else "#fff");
-  Dom.appendChild t.marks el;
-  let fx, fy = position t lon lat in
-  { fx; fy; el }
+let badge t text (r, g, b) =
+  let label = Js.string text
+  and font = Js.string "700 11px ui-sans-serif, system-ui, sans-serif" in
+  let width =
+    let c = (Dom_html.createCanvas document)##getContext Dom_html._2d_ in
+    c##.font := font;
+    Float.max 20. (Js.to_float (c##measureText label)##.width +. 11.)
+  in
+  let hw = width /. 2. in
+  let image =
+    Marks.image ~left:(-.hw -. 4.) ~top:(-13.) ~right:(hw +. 4.) ~bottom:15.
+      (fun c ~dpr ->
+        let pill inset colour =
+          let r = 9. -. inset in
+          let x = hw -. 9. in
+          let quarter = Float.pi /. 2. in
+          c##beginPath;
+          c##arc (Js.float (-.x)) (Js.float 0.) (Js.float r) (Js.float quarter)
+            (Js.float (3. *. quarter))
+            Js._false;
+          c##arc (Js.float x) (Js.float 0.) (Js.float r) (Js.float (-.quarter))
+            (Js.float quarter) Js._false;
+          c##.fillStyle := Js.string colour;
+          c##fill
+        in
+        Marks.shadow c ~dpr ~dy:1. ~sigma:1. 0.4;
+        pill 0. "#fff";
+        Marks.shadow c ~dpr ~dy:0. ~sigma:0. 0.;
+        pill 1.5 (Printf.sprintf "rgb(%d,%d,%d)" r g b);
+        let luma =
+          (0.299 *. float r) +. (0.587 *. float g) +. (0.114 *. float b)
+        in
+        c##.fillStyle := Js.string (if luma >. 150. then "#111" else "#fff");
+        c##.font := font;
+        c##.textAlign := Js.string "center";
+        c##.textBaseline := Js.string "alphabetic";
+        (* The capitals in the middle. *)
+        c##fillText label (Js.float 0.) (Js.float 4.))
+  in
+  fun lon lat ->
+    let fx, fy = position t lon lat in
+    { fx; fy; image }
 
 let fill t (raw : Js.Unsafe.any) =
   let lines : Js.Unsafe.any Js.js_array Js.t =
@@ -127,9 +156,10 @@ let fill t (raw : Js.Unsafe.any) =
         let n = (Js.string text)##.length in
         if n = 0 || n > 8 then []
         else
+          let badge = badge t text colour in
           List.init
             (Array.length ends / 2)
-            (fun k -> badge t text colour ends.(2 * k) ends.((2 * k) + 1)))
+            (fun k -> badge ends.(2 * k) ends.((2 * k) + 1)))
       lines
 
 let load t =
@@ -177,7 +207,7 @@ let width_at zoom =
     let w = 2. +. ((zoom -. 9.) *. 0.45) in
     Float.round (Float.min 5. w *. 4.) /. 4.
 
-let update t =
+let update t marks =
   let width =
     if t.visible && t.state == Ready then width_at t.cam.zoom else 0.
   in
@@ -201,10 +231,6 @@ let update t =
            t.lines)
   end;
   let shown = width >. 0. && t.cam.zoom >=. 10.5 in
-  if shown || t.badges_shown then begin
-    t.badges_shown <- shown;
-    t.marks##.style##.display := Js.string (if shown then "block" else "none")
-  end;
   if shown then begin
     (* Lines often end at the same place: their numbers go side by side. *)
     let placed = ref [] in
@@ -216,9 +242,7 @@ let update t =
           && x <. t.cam.width +. 40.
           && y <. t.cam.height +. 20.
         in
-        b.el##.style##.display := Js.string (if on then "block" else "none");
         if on then begin
-          Frame_clock.page_moves ();
           let rec free x n =
             if
               n > 0
@@ -231,19 +255,12 @@ let update t =
           in
           let x = free x 12 in
           placed := (x, y) :: !placed;
-          Js.Unsafe.set b.el##.style (Js.string "transform")
-            (Js.string
-               (Printf.sprintf "translate(%.1fpx,%.1fpx) translate(-50%%,-50%%)"
-                  x y))
+          Marks.put marks b.image ~x ~y ()
         end)
       t.badges
   end
 
 let create ~cam ~frame ~overlays ~map_url ~request ~toast =
-  let marks = Dom_html.createDiv document in
-  marks##.id := Js.string "transit-badges";
-  marks##.style##.display := Js.string "none";
-  Dom.appendChild document##.body marks;
   {
     cam;
     frame;
@@ -252,11 +269,9 @@ let create ~cam ~frame ~overlays ~map_url ~request ~toast =
     request;
     toast;
     layer = Overlay.layer overlays ~capacity:1024;
-    marks;
     state = Idle;
     visible = false;
     lines = [];
     badges = [];
     width = 0.;
-    badges_shown = false;
   }
