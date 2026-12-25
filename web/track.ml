@@ -267,29 +267,17 @@ let in_view tr (v : Overlay.view) ~margin =
 let chevron_spacing = 90.
 
 let line_batches t (v : Overlay.view) =
-  let m = 6. /. v.px_per_unit in
   List.concat_map
     (fun { tr; points = first; _ } ->
       if tr.line.points <= 1 || not (in_view tr v ~margin:6.) then []
       else
         let lod = Lazy.force tr.line.lod in
-        let runs =
-          Polyline_lod.runs lod ~min_x:(v.min_x -. m) ~min_y:(v.min_y -. m)
-            ~max_x:(v.max_x +. m) ~max_y:(v.max_y +. m)
-            ~tolerance:(0.3 /. v.px_per_unit)
-        in
-        let batches colour width_px style =
-          List.map
-            (fun (i, count) : Overlay.batch ->
-              { first = first + i; count; colour; width_px; style })
-            runs
-        in
         let r, g, b = rgb tr in
-        batches white 7.5 Stroke
-        @ batches (colour r g b) 4.5 Stroke
-        @
-        if Polyline_lod.length lod *. v.px_per_unit <. chevron_spacing then []
-        else batches { white with a = 0.95 } 5. (Chevrons chevron_spacing))
+        Overlay.line_batches lod ~first v
+          ([ (white, 7.5, Overlay.Stroke); (colour r g b, 4.5, Stroke) ]
+          @
+          if Polyline_lod.length lod *. v.px_per_unit <. chevron_spacing then []
+          else [ ({ white with a = 0.95 }, 5., Chevrons chevron_spacing) ]))
     t.placed
 
 let disc_batches t (v : Overlay.view) =

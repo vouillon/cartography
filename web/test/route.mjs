@@ -221,6 +221,20 @@ async function region(cdp, r, target) {
   }
   const viewEnd = await evaluate(cdp, s, `__map.unproject(${r.width / 2}, ${r.height / 2})`);
   if (Math.abs(viewEnd[0] - view0[0]) > 1e-9 || Math.abs(viewEnd[1] - view0[1]) > 1e-9) fail(`${r.name} ${target}: clicks moved the map`);
+  // From far, a simplified version of the route is drawn (Polyline_lod): its layers, four of
+  // them, had each all its points and more.
+  {
+    const from = await evaluate(cdp, s, `(async () => {
+      const lines = () => { __map.bench(1); return __map.stats().segments; };
+      __map.setView(${r.view[0]}, ${r.view[1]}, 9);
+      await __map.settled?.(120000);
+      const all = lines(), points = __map.routeState().points;
+      __map.clearRoute();
+      return { segments: all - lines(), points }; })()`);
+    if (!(from.segments > 0 && from.segments < from.points)) fail(`${r.name} ${target}: from far, ${from.segments} segments drawn for a route of ${from.points} points`);
+    note(`from far (zoom 9), the route's ${from.points} points: ${from.segments} segments drawn in its 4 layers`);
+    await evaluate(cdp, s, `__map.setView(${r.view.join(', ')}); __map.settled?.(120000)`);
+  }
   // Random queries through the hook.
   if (plan.random) {
     const before = await evaluate(cdp, s, '__map.routeState()');

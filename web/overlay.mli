@@ -49,17 +49,6 @@ val set_lines :
 (** As {!set_points}, with the distances that chevrons need: (from the start,
     length of the line) per point. *)
 
-val set_route :
-  t ->
-  layer ->
-  Typed_array.float32Array Js.t ->
-  points:int ->
-  smooth:bool ->
-  on_align:(unit -> unit) ->
-  int
-(** Upload a route, optionally smoothing it and measuring distances for
-    chevrons. Returns the point count for the drawing batches. *)
-
 val set_ramp : t -> layer -> Typed_array.uint8Array Js.t option -> unit
 (** RGBA colours at equal steps along the line, for the batches of style [Ramp].
 *)
@@ -76,6 +65,31 @@ type view = {
 
 val set_select : layer -> (view -> batch list) -> unit
 (** The batches chosen at each frame, for what it shows. *)
+
+val line_batches :
+  Map_format.Polyline_lod.t ->
+  first:int ->
+  view ->
+  (Map_format.Map_pack.colour * float * style) list ->
+  batch list
+(** For {!set_select}: what the view shows of lines written from point [first]
+    on, simplified as much as cannot be seen, in each of these styles (colour,
+    width in CSS pixels, style), one over the other. *)
+
+val set_route :
+  t ->
+  layer ->
+  Typed_array.float32Array Js.t ->
+  points:int ->
+  smooth:bool ->
+  on_align:(unit -> unit) ->
+  (Map_format.Map_pack.colour * float * style) list ->
+  unit
+(** Uploads a route (its array can be used again), optionally smoothed, with its
+    distances for chevrons, and simplified versions of it: each frame draws what
+    it needs of it, as {!line_batches}, until {!clear_route}. *)
+
+val clear_route : layer -> unit
 
 val endpoint : layer -> int -> (float * float) option
 (** Display position of a marker on the matched curve. *)

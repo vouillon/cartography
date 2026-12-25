@@ -254,22 +254,16 @@ let update_route t =
           true
       | _ -> false
     in
-    let n =
-      Overlay.set_route t.overlays t.route_layer t.poly ~points:t.poly_n ~smooth
-        ~on_align:(fun () -> update_markers t)
-    in
-    let batch colour width_px style : Overlay.batch =
-      { first = 0; count = n; colour; width_px; style }
-    in
-    Overlay.set_batches t.route_layer
+    Overlay.set_route t.overlays t.route_layer t.poly ~points:t.poly_n ~smooth
+      ~on_align:(fun () -> update_markers t)
       [
-        batch route_shadow 9. (Shadow 3.5);
-        batch route_casing 9. Stroke;
-        batch route_inline 5.5 Ramp;
-        batch route_chevron 5.8 (Chevrons 72.);
+        (route_shadow, 9., Shadow 3.5);
+        (route_casing, 9., Stroke);
+        (route_inline, 5.5, Ramp);
+        (route_chevron, 5.8, Chevrons 72.);
       ]
   end
-  else Overlay.set_batches t.route_layer []
+  else Overlay.clear_route t.route_layer
 
 let finish ~notify t =
   update_route t;

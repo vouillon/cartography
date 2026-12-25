@@ -11,6 +11,7 @@ type layer = {
   mutable ramp : WebGL.texture Js.t option;
   mutable batches : batch list;
   mutable select : (view -> batch list) option;
+  mutable lod : Polyline_lod.t option;  (** Of a route. *)
   mutable alignment : Route_alignment.t option;
   mutable on_align : unit -> unit;
 }
@@ -53,6 +54,7 @@ let layer t ~capacity =
       ramp = None;
       batches = [];
       select = None;
+      lod = None;
       alignment = None;
       on_align = ignore;
     }
@@ -90,32 +92,79 @@ let upload_route t l xy distances ~points:n =
         Some (Line_program.storage t.gl ~width:l.width ~capacity:l.capacity));
   Line_program.upload t.gl ~width:l.width distances n
 
-let set_track t l view ~points =
-  let n = 2 * points in
-  let out = new%js Typed_array.float32Array n in
-  let ba a = Bigarray.array1_of_genarray (Typed_array.to_genarray a) in
-  Dash.arc_lengths (ba view) ~first:0 ~count:points (ba out) ~pos:0;
-  l.alignment <- None;
-  upload_route t l view out ~points
+(* Far enough from a line not to be seen on it, in CSS pixels. *)
+let max_error = 0.3
 
-let set_route t l view ~points ~smooth ~on_align =
+(* What a line shows around its points: half its width, a shadow, a chevron. *)
+let line_margin = 12.
+
+let line_batches lod ~first v styles =
+  let m = line_margin /. v.px_per_unit in
+  let runs =
+    Polyline_lod.runs lod ~min_x:(v.min_x -. m) ~min_y:(v.min_y -. m)
+      ~max_x:(v.max_x +. m) ~max_y:(v.max_y +. m)
+      ~tolerance:(max_error /. v.px_per_unit)
+  in
+  List.concat_map
+    (fun (colour, width_px, style) ->
+      List.map
+        (fun (i, count) ->
+          { first = first + i; count; colour; width_px; style })
+        runs)
+    styles
+
+(* The simplified versions of a route are those of the line before it is aligned with the
+   roads of the map: chunks bring these at the last tier only, from zoom 14 on, and the
+   line moves by 2 metres at most, the curves being within 1.1 metres of the same points.
+   With this least tolerance they are drawn below zoom 13.5 (0.3 pixels are 4 metres),
+   where that is a sixth of a pixel; above, the whole line is. *)
+let route_finest = 4.
+
+let show_route t l lod =
+  let points = Polyline_lod.size lod in
+  let xy = new%js Typed_array.float32Array (2 * points)
+  and distances = new%js Typed_array.float32Array (2 * points) in
+  let ba a = Bigarray.array1_of_genarray (Typed_array.to_genarray a) in
+  Polyline_lod.write lod ~xy:(ba xy) ~distances:(ba distances) ~first:0;
+  upload_route t l xy distances ~points;
+  l.lod <- Some lod
+
+let clear_route l =
+  l.lod <- None;
+  l.alignment <- None;
+  l.select <- None
+
+let set_route t l view ~points ~smooth ~on_align styles =
   l.on_align <- on_align;
   l.alignment <- None;
-  let result =
+  let ba a = Bigarray.array1_of_genarray (Typed_array.to_genarray a) in
+  let smoothed =
     if smooth then
       Option.bind t.smoother (fun w -> Tri_wasm.smooth_line w view ~points)
     else None
   in
-  match result with
-  | None ->
-      set_track t l view ~points;
-      points
-  | Some (xy, distances) ->
-      let ba a = Bigarray.array1_of_genarray (Typed_array.to_genarray a) in
-      l.alignment <- Route_alignment.create (ba view) ~points (ba xy);
-      let points = xy##.length / 2 in
-      upload_route t l xy distances ~points;
-      points
+  let xy, arcs, points =
+    match smoothed with
+    | None -> (view, None, points)
+    | Some (xy, arcs) ->
+        l.alignment <- Route_alignment.create (ba view) ~points (ba xy);
+        (xy, Some arcs, xy##.length / 2)
+  in
+  (* Copies: these may be in the decoder's memory, or used again for the next route. *)
+  let copy (a : Typed_array.float32Array Js.t) =
+    ba
+      (new%js Typed_array.float32Array_fromTypedArray
+         (a##subarray 0 (2 * points)))
+  in
+  show_route t l
+    (Polyline_lod.create ~finest:route_finest ?arcs:(Option.map copy arcs)
+       (copy xy) ~points);
+  l.select <-
+    Some
+      (fun v ->
+        match l.lod with
+        | None -> []
+        | Some lod -> line_batches lod ~first:0 v styles)
 
 let set_ramp t l colours =
   let gl = t.gl in
@@ -149,10 +198,7 @@ let set_ramp t l colours =
       l.ramp <- Some tex)
     colours
 
-let set_batches l b =
-  if List.is_empty b then l.alignment <- None;
-  l.batches <- b
-
+let set_batches l b = l.batches <- b
 let set_lines = upload_route
 let set_select l f = l.select <- Some f
 
@@ -172,11 +218,12 @@ let align t iter_chunks =
               if Route_alignment.add_chunk a ~index ~origin_x ~origin_y roads
               then changed := true);
           if !changed then begin
-            let xy, dist = Route_alignment.polyline a in
-            let view = Gl.typed_array Typed_array.Float32 in
-            let count = Bigarray.Array1.dim xy / 2 in
-            upload_route t l (view xy) (view dist) ~points:count;
-            l.batches <- List.map (fun b -> { b with count }) l.batches;
+            let xy, arcs = Route_alignment.polyline a in
+            let points = Bigarray.Array1.dim xy / 2 in
+            Option.iter
+              (fun lod ->
+                show_route t l (Polyline_lod.with_whole lod xy ~arcs ~points))
+              l.lod;
             l.on_align ()
           end)
         l.alignment)
