@@ -180,7 +180,19 @@ val check_sorted_i32 :
   strict:bool ->
   int
 
+val id : t -> int
+(** Unique monotonic identifier for this dictionary (usable as a cache key
+    without pinning the dictionary in memory). *)
+
 val size : t -> int
+
+val payload_bytes : t -> int
+(** Approximate byte size of the strings and end offsets held by the dictionary.
+*)
+
+val snapshot_buffers : t -> chars * int * Engine_buffer.int64s * int
+(** Returns [(data, data_bytes, ends, n)] containing the packed bytes and end
+    offsets of all [n] strings currently in the dictionary. *)
 
 val base_size : t -> int
 (** Number of strings in the base given to {!of_buffers} (0 for {!create}). *)
