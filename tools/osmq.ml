@@ -677,4 +677,5 @@ let () =
              assemble_cmd;
              render_pack_cmd;
            ]
-          @ Index_cmd.cmds @ Routing_pack_cmd.cmds @ Render_chunks_cmd.cmds)))
+          @ Index_cmd.cmds @ Routing_pack_cmd.cmds @ Render_chunks_cmd.cmds
+          @ Build_cmd.cmds)))

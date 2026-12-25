@@ -799,7 +799,7 @@ fn cell_pack_snap_and_route_allocate_only_to_grow() {
                 }
                 if q % 2 == 1 {
                     for c in (1..mf.cell_count()).step_by(2) {
-                        let ch = mf.cells[c].as_ref().unwrap().chunk;
+                        let ch = mf.cell(c).unwrap().chunk;
                         rt.unload(ch);
                     }
                 }

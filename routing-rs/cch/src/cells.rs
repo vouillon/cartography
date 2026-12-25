@@ -49,6 +49,7 @@ use crate::flat::Container;
 use crate::sha256::sha256_128;
 use crate::{Error, INF, INVALID, check_first_out};
 use alloc::borrow::Cow;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -313,18 +314,17 @@ pub struct Manifest {
     pub pages: Vec<PageDir>,
     /// Whether each page in `pages` has been loaded.
     pub page_loaded: Vec<bool>,
-    /// Cell metadata across all groups (`None` until its page is loaded).
-    pub cells: Vec<Option<CellInfo>>,
-    /// Chunk metadata (`None` until the page referencing it is loaded; all
-    /// root chunks `0..root_chunks` are `Some` from open).
-    pub chunks: Vec<Option<ChunkMeta>>,
-    /// Known edge count of each geometry chunk `0..Q` (`INVALID` until a page
-    /// or piece referencing it is loaded).
-    pub geom_edges: Vec<u32>,
+    /// Loaded cell metadata across all groups (sparse: only inline cells or
+    /// cells from loaded `OSMRCPAG` pages are stored).
+    pub cells: BTreeMap<u32, CellInfo>,
+    /// Loaded chunk metadata (sparse: root chunks plus chunks from loaded pages).
+    pub chunks: BTreeMap<u32, ChunkMeta>,
+    /// Known edge count of each geometry chunk `q` (sparse: populated as root
+    /// or page chunk tables referencing `q` are loaded).
+    pub geom_edges: BTreeMap<u32, u32>,
     /// Per geometry chunk `q` and group `g` (`q * G + g`): the part (`0..S`
-    /// piece, `S..S+M` cell) needing it, or [`INVALID`] if not yet known or
-    /// unused by `g`.
-    pub geom_part: Vec<u32>,
+    /// piece, `S..S+M` cell) needing it (sparse).
+    pub geom_part: BTreeMap<u64, u32>,
     /// Ancestor chains of pieces: `anc_chain_first[p]..anc_chain_first[p+1]`
     /// lists `[p, parent(p), ..., root]` for piece `p`.
     pub anc_first: Vec<u32>,
@@ -837,25 +837,27 @@ impl Manifest {
         if root_entries.len() != nrc {
             return Err(Error::BadSection("chunk_id"));
         }
-        let mut chunks = vec![None; nc];
-        let mut geom_edges = vec![INVALID; nq];
+        let mut chunks = BTreeMap::new();
+        let mut geom_edges = BTreeMap::new();
         for (id, meta) in root_entries {
-            if chunks[id as usize].is_some() {
+            if chunks.contains_key(&id) {
                 return Err(Error::Invalid("duplicate root chunk"));
             }
             if let Chunk::Geom(q) = meta.kind {
-                if geom_edges[q as usize] != INVALID && geom_edges[q as usize] != meta.geom_edges {
+                if let Some(&prev) = geom_edges.get(&q)
+                    && prev != meta.geom_edges
+                {
                     return Err(Error::Invalid("inconsistent geom_edges"));
                 }
-                geom_edges[q as usize] = meta.geom_edges;
+                geom_edges.insert(q, meta.geom_edges);
             }
-            chunks[id as usize] = Some(meta);
+            chunks.insert(id, meta);
         }
 
         // Verify piece chunk references exist in root chunks and register geom_part.
-        let mut geom_part = vec![INVALID; nq * ng];
+        let mut geom_part = BTreeMap::new();
         for (p, pi) in pieces.iter().enumerate() {
-            match chunks[pi.chunk as usize] {
+            match chunks.get(&pi.chunk) {
                 Some(m) if m.kind == Chunk::Piece(p as u32) => {}
                 _ => return Err(Error::Invalid("piece chunk mismatch")),
             }
@@ -864,7 +866,7 @@ impl Manifest {
             for k in 0..metrics {
                 if metric_group[k] as usize == g {
                     let mc = pi.metric_chunks[m_idx];
-                    match chunks[mc as usize] {
+                    match chunks.get(&mc) {
                         Some(m) if m.kind == Chunk::PieceMetric(p as u32, k as u32) => {}
                         _ => return Err(Error::Invalid("piece metric chunk mismatch")),
                     }
@@ -873,17 +875,16 @@ impl Manifest {
             }
             let mut edges_sum = 0u64;
             for (&q, &gc) in pi.geoms.iter().zip(&pi.geom_chunks) {
-                match chunks[gc as usize] {
+                match chunks.get(&gc) {
                     Some(m) if m.kind == Chunk::Geom(q) => {
                         edges_sum += m.geom_edges as u64;
                     }
                     _ => return Err(Error::Invalid("piece geom chunk mismatch")),
                 }
-                let slot = &mut geom_part[q as usize * ng + g];
-                if *slot != INVALID {
+                let key = (q as u64) * (ng as u64) + (g as u64);
+                if geom_part.insert(key, p as u32).is_some() {
                     return Err(Error::Invalid("geometry assigned twice in group"));
                 }
-                *slot = p as u32;
             }
             if edges_sum != pi.edges as u64 {
                 return Err(Error::Invalid("piece edge count mismatch"));
@@ -1003,7 +1004,7 @@ impl Manifest {
             pieces,
             pages,
             page_loaded: vec![false; npg],
-            cells: vec![None; nm],
+            cells: BTreeMap::new(),
             chunks,
             geom_edges,
             geom_part,
@@ -1068,7 +1069,7 @@ impl Manifest {
                 return Err(Error::Invalid("cell rank range"));
             }
             if offset > 0
-                && let Some(prev) = &self.cells[c_id - 1]
+                && let Some(prev) = self.cells.get(&((c_id - 1) as u32))
                 && self.cell_group(c_id - 1) == g
                 && ci.rank_begin < prev.rank_end
             {
@@ -1085,29 +1086,31 @@ impl Manifest {
             } else if ci.stats[1] != 0 {
                 return Err(Error::Invalid("cell without parent piece has boundary"));
             }
-            match self.chunks[ci.chunk as usize] {
+            match self.chunks.get(&ci.chunk) {
                 Some(m) if m.kind == Chunk::Cell(c_id as u32) => {}
                 _ => return Err(Error::Invalid("cell chunk mismatch")),
             }
             let mut edges_sum = 0u64;
             for (&q, &gc) in ci.geoms.iter().zip(&ci.geom_chunks) {
-                match self.chunks[gc as usize] {
+                match self.chunks.get(&gc) {
                     Some(m) if m.kind == Chunk::Geom(q) => {
                         edges_sum += m.geom_edges as u64;
                     }
                     _ => return Err(Error::Invalid("cell geom chunk mismatch")),
                 }
-                let slot = &mut self.geom_part[q as usize * ng + g];
+                let key = (q as u64) * (ng as u64) + (g as u64);
                 let expected = (ns + c_id) as u32;
-                if *slot != INVALID && *slot != expected {
+                if let Some(&prev) = self.geom_part.get(&key)
+                    && prev != expected
+                {
                     return Err(Error::Invalid("geometry assigned to two parts in group"));
                 }
-                *slot = expected;
+                self.geom_part.insert(key, expected);
             }
             if edges_sum != ci.stats[3] as u64 {
                 return Err(Error::Invalid("cell edge count mismatch"));
             }
-            self.cells[c_id] = Some(ci);
+            self.cells.insert(c_id as u32, ci);
         }
         Ok(())
     }
@@ -1138,10 +1141,10 @@ impl Manifest {
         }
         let entries = parse_chunk_table(
             &c,
-            self.chunks.len(),
-            self.geom_edges.len(),
+            self.chunk_count(),
+            self.geom_count(),
             self.pieces.len(),
-            self.cells.len(),
+            self.cell_count(),
             self.metrics(),
             self.chunks_bytes(),
             &self.chunk_parts,
@@ -1150,8 +1153,8 @@ impl Manifest {
             &c,
             pd.cell_count as usize,
             self.pieces.len(),
-            self.geom_edges.len(),
-            self.chunks.len(),
+            self.geom_count(),
+            self.chunk_count(),
         )?;
         // Validate page cell ranks match page directory bounds.
         if let (Some(first), Some(last)) = (cells.first(), cells.last())
@@ -1161,7 +1164,7 @@ impl Manifest {
         }
         // Validate chunk table entries against any already-loaded entries.
         for &(id, meta) in &entries {
-            if let Some(existing) = self.chunks[id as usize]
+            if let Some(&existing) = self.chunks.get(&id)
                 && (existing.kind != meta.kind
                     || existing.offset != meta.offset
                     || existing.length != meta.length
@@ -1171,31 +1174,44 @@ impl Manifest {
                 return Err(Error::Invalid("conflicting chunk metadata across pages"));
             }
             if let Chunk::Geom(q) = meta.kind
-                && self.geom_edges[q as usize] != INVALID
-                && self.geom_edges[q as usize] != meta.geom_edges
+                && let Some(&prev) = self.geom_edges.get(&q)
+                && prev != meta.geom_edges
             {
                 return Err(Error::Invalid("conflicting geom_edges across pages"));
             }
         }
         // Commit chunks (transactional: validate cells before marking page loaded).
         let mut added_chunks = Vec::new();
+        let mut added_geoms = Vec::new();
         for (id, meta) in entries {
-            if self.chunks[id as usize].is_none() {
-                self.chunks[id as usize] = Some(meta);
+            if !self.chunks.contains_key(&id) {
+                self.chunks.insert(id, meta);
                 added_chunks.push(id);
             }
-            if let Chunk::Geom(q) = meta.kind {
-                self.geom_edges[q as usize] = meta.geom_edges;
+            if let Chunk::Geom(q) = meta.kind
+                && !self.geom_edges.contains_key(&q)
+            {
+                self.geom_edges.insert(q, meta.geom_edges);
+                added_geoms.push(q);
             }
         }
         if let Err(e) =
             self.install_cells_slice(pd.first_cell as usize, cells, Some(pd.group as usize))
         {
             for id in added_chunks {
-                self.chunks[id as usize] = None;
+                self.chunks.remove(&id);
             }
-            for i in pd.first_cell as usize..(pd.first_cell + pd.cell_count) as usize {
-                self.cells[i] = None;
+            for q in added_geoms {
+                self.geom_edges.remove(&q);
+            }
+            let ng = self.groups() as u64;
+            let g = pd.group as u64;
+            for i in pd.first_cell..(pd.first_cell + pd.cell_count) {
+                if let Some(ci) = self.cells.remove(&i) {
+                    for &q in &ci.geoms {
+                        self.geom_part.remove(&((q as u64) * ng + g));
+                    }
+                }
             }
             return Err(e);
         }
@@ -1220,17 +1236,28 @@ impl Manifest {
 
     /// Total cells across all groups.
     pub fn cell_count(&self) -> usize {
-        self.cells.len()
+        self.sizes[SIZE_CELLS] as usize
+    }
+
+    /// Total geometry chunks across all groups.
+    pub fn geom_count(&self) -> usize {
+        self.sizes[SIZE_GEOMS] as usize
     }
 
     /// Total parts (`pieces + cells`).
     pub fn part_count(&self) -> usize {
-        self.pieces.len() + self.cells.len()
+        self.pieces.len() + self.cell_count()
     }
 
     /// Total chunks in `NAME.rchunks`.
     pub fn chunk_count(&self) -> usize {
-        self.chunks.len()
+        self.sizes[SIZE_CHUNKS] as usize
+    }
+
+    /// Loaded metadata of cell `c` (if inline or its page is loaded).
+    #[inline]
+    pub fn cell(&self, c: usize) -> Option<&CellInfo> {
+        self.cells.get(&(c as u32))
     }
 
     /// Total byte length of `NAME.rchunks`.
@@ -1334,7 +1361,7 @@ impl Manifest {
     /// Chunk metadata of chunk `ch` (if known).
     #[inline]
     pub fn chunk(&self, ch: usize) -> Option<ChunkMeta> {
-        self.chunks.get(ch).copied().flatten()
+        self.chunks.get(&(ch as u32)).copied()
     }
 
     /// Byte range `(start, end)` of chunk `ch`.
@@ -1385,7 +1412,7 @@ impl Manifest {
         let (mut lo, mut hi) = (c0, c1);
         while lo < hi {
             let mid = (lo + hi) / 2;
-            let ci = self.cells[mid].as_ref()?;
+            let ci = self.cell(mid)?;
             if ci.rank_end <= r {
                 lo = mid + 1;
             } else {
@@ -1393,7 +1420,7 @@ impl Manifest {
             }
         }
         if lo < c1
-            && let Some(ci) = &self.cells[lo]
+            && let Some(ci) = self.cell(lo)
             && ci.rank_begin <= r
             && r < ci.rank_end
         {
@@ -1453,8 +1480,8 @@ impl Manifest {
     /// The part of group `g` needing geometry chunk `q`, if known.
     #[inline]
     pub fn geom_part_of(&self, q: usize, g: usize) -> Option<usize> {
-        let p = self.geom_part[q * self.groups() + g];
-        (p != INVALID).then_some(p as usize)
+        let key = (q as u64) * (self.groups() as u64) + (g as u64);
+        self.geom_part.get(&key).map(|&p| p as usize)
     }
 
     /// Geometry chunks (`(geom_id, chunk_id)`) of piece `p`.
@@ -1465,9 +1492,7 @@ impl Manifest {
 
     /// Geometry chunks (`(geom_id, chunk_id)`) of cell `c` (if its page is loaded).
     pub fn cell_geoms(&self, c: usize) -> Option<(&[u32], &[u32])> {
-        self.cells[c]
-            .as_ref()
-            .map(|ci| (&ci.geoms[..], &ci.geom_chunks[..]))
+        self.cell(c).map(|ci| (&ci.geoms[..], &ci.geom_chunks[..]))
     }
 }
 
@@ -1731,13 +1756,13 @@ impl<'a> Geom<'a> {
     pub fn from_bytes(bytes: &'a [u8], id: usize, mf: &Manifest) -> Result<Self, Error> {
         let c = Container::parse(bytes, GEOM_MAGIC, VERSION)?;
         let head = c.u32s("head", Some(GEOM_HEAD))?;
+        if id >= mf.geom_count() {
+            return Err(Error::Invalid("no such geom"));
+        }
         let ne_u32 = *mf
             .geom_edges
-            .get(id)
-            .ok_or(Error::Invalid("no such geom"))?;
-        if ne_u32 == INVALID {
-            return Err(Error::Invalid("geometry metadata not loaded"));
-        }
+            .get(&(id as u32))
+            .ok_or(Error::Invalid("geometry metadata not loaded"))?;
         let ne = ne_u32 as usize;
         let np = head[2] as usize;
         let grid_box = [
@@ -2219,11 +2244,7 @@ impl<'a> Cell<'a> {
     pub fn from_bytes(bytes: &'a [u8], id: usize, mf: &Manifest) -> Result<Self, Error> {
         let c = Container::parse(bytes, CELL_MAGIC, VERSION)?;
         let head = c.u32s("head", Some(6))?;
-        let ci = mf
-            .cells
-            .get(id)
-            .and_then(|x| x.as_ref())
-            .ok_or(Error::Invalid("cell page not loaded"))?;
+        let ci = mf.cell(id).ok_or(Error::Invalid("cell page not loaded"))?;
         let g = mf.cell_group(id);
         let local = id - mf.group_info(g, GROUP_FIRST_CELL) as usize;
         let k = (ci.rank_end - ci.rank_begin) as usize;

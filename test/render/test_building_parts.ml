@@ -523,7 +523,111 @@ let test_steps () =
     && List.exists
          (fun (_, _, _, ring) -> List.length (List.sort_uniq compare ring) = 3)
          faces)
-    (string_of_int (List.length faces))
+    (string_of_int (List.length faces));
+  (* Disk-spilled steps & multi-band partitioning must match default in-memory
+     single-band output identically, including buildings straddling a band cut. *)
+  let ref_bp = B.find tables in
+  let spilled_bp = B.find_with ~band_limit:2 ~step_spill:2 tables in
+  let sort_steps l = List.sort compare l in
+  let roofs_of tbl bp =
+    let acc = ref [] in
+    T.roofs tbl bp T.defaults.(Array.length T.defaults - 1)
+    |> Q.iter_batches (fun b ->
+        let get c i = Slice.get (Batch.column b c) i in
+        for i = 0 to Batch.length b - 1 do
+          acc :=
+            ( get T.Feature.osm_id i,
+              get T.Feature.hilbert i,
+              get T.Feature.cls i,
+              get T.Feature.bucket i )
+            :: !acc
+        done);
+    List.rev !acc
+  in
+  check "steps: disk-spilled find_with matches in-memory find"
+    (sort_steps (steps ref_bp) = sort_steps (steps spilled_bp)
+    && roofs_of tables ref_bp = roofs_of tables spilled_bp)
+    "";
+  (* Multi-band straddling test: parts across three 0.01-deg (100_000) longitude
+     bins, with a building straddling the x = 100_000 band cut. *)
+  let box_row id x0 y0 x1 y1 tags =
+    (id, [ x0; x1; x1; x0 ], [ y0; y0; y1; y1 ], tags)
+  in
+  let band_rows =
+    [
+      (* Building 100 straddles x=100_000 (99_500..100_500), covered by parts 101 & 102 *)
+      box_row 100 99_500 0 100_500 1000
+        [ ("building", "yes"); ("height", "24") ];
+      box_row 101 99_500 0 100_000 1000 [ ("building:part", "yes") ];
+      box_row 102 100_000 0 100_500 1000
+        [
+          ("building:part", "yes");
+          ("roof:shape", "pyramidal");
+          ("roof:height", "6");
+        ];
+      (* Separate building+part in bin x=250_000 *)
+      box_row 103 250_000 0 251_000 1000
+        [
+          ("building", "yes");
+          ("height", "15");
+          ("roof:shape", "pyramidal");
+          ("roof:height", "5");
+        ];
+      box_row 104 250_100 100 250_300 300 [ ("building:part", "yes") ];
+    ]
+  in
+  let band_poly =
+    let xs = List.map (fun (_, x, _, _) -> x) band_rows
+    and ys = List.map (fun (_, _, y, _) -> y) band_rows in
+    let mn = List.map (fun l -> List.fold_left min max_int l)
+    and mx = List.map (fun l -> List.fold_left max min_int l) in
+    Table.build F.Polygons.def
+      [
+        Table.values F.Polygons.osm_type (List.map (fun _ -> "way") band_rows);
+        Table.values F.Polygons.osm_id
+          (List.map (fun (i, _, _, _) -> i) band_rows);
+        Table.values F.Polygons.lons xs;
+        Table.values F.Polygons.lats ys;
+        Table.values F.Polygons.rings (List.map (fun _ -> [ 0; 4 ]) band_rows);
+        Table.values F.Polygons.polygons
+          (List.map (fun _ -> [ 0; 1 ]) band_rows);
+        Table.values F.Polygons.min_lon (mn xs);
+        Table.values F.Polygons.min_lat (mn ys);
+        Table.values F.Polygons.max_lon (mx xs);
+        Table.values F.Polygons.max_lat (mx ys);
+        Table.values F.Polygons.complete (List.map (fun _ -> true) band_rows);
+        Table.values F.Polygons.diagnostics (List.map (fun _ -> "") band_rows);
+        Table.values F.Polygons.hilbert (List.map (fun _ -> 0) band_rows);
+        Table.values F.Polygons.tag_keys
+          (List.map (fun (_, _, _, t) -> List.map fst t) band_rows);
+        Table.values F.Polygons.tag_values
+          (List.map (fun (_, _, _, t) -> List.map snd t) band_rows);
+      ]
+  in
+  let band_tables = { tables with polygons = band_poly } in
+  let bp_one = B.find band_tables in
+  let bp_many = B.find_with ~band_limit:1 ~step_spill:1 band_tables in
+  let cls_of bp =
+    let c0 =
+      E.func "given_band" Type.int
+        [ (Type.int, F.Polygons.osm_id) ]
+        (fun id ->
+          Style.index
+            (if id = 100 || id = 103 then "building" else "building_part"))
+    in
+    Q.scan band_poly
+    |> Q.select
+         [
+           F.Polygons.osm_id;
+           B.cls bp c0 |> E.as_ "c";
+           B.bucket bp ~cls:c0 (E.int 5) |> E.as_ "b";
+         ]
+    |> Q.to_rows
+  in
+  check "steps: multi-band straddling boundary matches single-band find"
+    (cls_of bp_one = cls_of bp_many
+    && roofs_of band_tables bp_one = roofs_of band_tables bp_many)
+    ""
 
 let () =
   test_levels ();
