@@ -164,19 +164,18 @@ let finish_step_writer w =
       flush_disk_block oc buf block_entries blocks;
       Out_channel.close oc;
       w.disk <- None;
+      let cleanup () =
+        match !path_ref with
+        | Some p -> (
+            path_ref := None;
+            try Sys.remove p with _ -> ())
+        | None -> ()
+      in
       let store =
         Disk { path = path_ref; blocks = Array.of_list (List.rev !blocks) }
       in
-      Gc.finalise
-        (function
-          | Disk { path; _ } -> (
-              match !path with
-              | Some p -> (
-                  path := None;
-                  try Sys.remove p with _ -> ())
-              | None -> ())
-          | Mem _ -> ())
-        store;
+      at_exit cleanup;
+      Gc.finalise (fun _ -> cleanup ()) store;
       store
 
 let key osm_type osm_id =
