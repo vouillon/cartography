@@ -222,7 +222,7 @@ let volleyball l w =
 
 let beach_volleyball l w =
   if within 15. 28. l && within 7.5 16. w then
-    Some [ box 16. (Float.min 8. w); across 0. (Float.min 9. w) ]
+    Some [ box (Float.min 16. l) (Float.min 8. w); across 0. (Float.min 9. w) ]
   else None
 
 let padel l w =
@@ -245,7 +245,7 @@ let court ~sport l w =
       match (tennis_courts l w, tennis_courts w l) with
       | (Some _ as c), None -> c
       | None, Some c -> Some (turned c)
-      | (Some _ as c), Some _ when w <. 22. -> c
+      | (Some _ as c), Some _ when w <=. 23. && l >=. 25.5 -> c
       | _ -> None)
   | "soccer" -> soccer l w
   | "basketball" -> basketball l w
@@ -326,8 +326,9 @@ let is v = function Some s -> String.equal s v | None -> false
 let pitches (t : Build.tables) =
   let sport_cls = Style.index "sport" in
   let marking = Style.index "pitch_marking" in
+  let cached = Build.cached_polygon_classes t.polygons in
   let table =
-    match Build.cached_polygon_classes t.polygons with
+    match cached with
     | Some classes ->
         fst
           (Table.with_int8_column t.polygons ~name:"cls" classes
@@ -349,8 +350,20 @@ let pitches (t : Build.tables) =
          and lats_c = Batch.column b P.lats
          and rings_c = Batch.column b P.rings in
          let k_sport = C.find_code kc "sport" in
+         let classify =
+           match cached with
+           | Some _ -> None
+           | None -> Some (Style.compile_classifier Area ~keys:kc ~values:vc)
+         in
          fun row ->
-           if k_sport >= 0 && is "pitch" (find kc vc row "leisure") then
+           if
+             k_sport >= 0
+             && is "pitch" (find kc vc row "leisure")
+             &&
+             match classify with
+             | Some f -> f row = sport_cls
+             | None -> true
+           then
              match (find kc vc row "sport", Slice.get rings_c row) with
              | Some sport, [ _; _ ] -> (
                  let xs = Array.of_list (Slice.get lons_c row)

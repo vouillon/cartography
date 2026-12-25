@@ -2108,9 +2108,13 @@ let test_appear () =
     (near (w 0 2.) 0.
     && near (w 0 2.25) 2.
     && near (w 0 3.) 4.
+    && near (w 1 2.2) 0.
     && w 1 2.35 < w 0 2.35
-    && near (w 1 2.85) 6.)
-    (Printf.sprintf "%g %g %g %g" (w 0 2.25) (w 1 2.35) (w 0 2.35) (w 1 2.85))
+    && near (w 1 2.85) 6.
+    && near (w 3 2.0) 0.
+    && near (w 3 2.1) 4.)
+    (Printf.sprintf "%g %g %g %g %g %g" (w 0 2.25) (w 1 2.2) (w 1 2.35)
+       (w 0 2.35) (w 1 2.85) (w 3 2.0))
 
 let test_policy () =
   let tiers = (synthetic_manifest ~fanout:4 ~counts:[ 1; 1; 1; 1 ]).tiers in

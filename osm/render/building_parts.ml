@@ -77,15 +77,25 @@ let inside s x y =
 let cell v = v asr 14
 
 let iter_cells s f =
-  for i = cell s.x0 to cell s.x1 do
-    for j = cell s.y0 to cell s.y1 do
-      f ((i * 0x1000000) + j)
+  let i0 = cell s.x0 and i1 = cell s.x1 in
+  let j0 = cell s.y0 and j1 = cell s.y1 in
+  if
+    i0 <= i1 && j0 <= j1 && i1 - i0 < 4096 && j1 - j0 < 4096
+    && (i1 - i0 + 1) * (j1 - j0 + 1) <= 4096
+  then
+    for i = i0 to i1 do
+      for j = j0 to j1 do
+        f ((i lsl 24) lxor (j land 0xffffff))
+      done
     done
-  done
 
 let metres s =
+  let s = String.trim s in
   Option.map
-    (fun h -> if String.contains s '\'' then 0.3048 *. h else h)
+    (fun h ->
+      if String.contains s '\'' || String.ends_with ~suffix:"ft" s then
+        0.3048 *. h
+      else h)
     (H.number s)
 
 (* [f find shape key] on the polygons with the tag [name], but [no], those that are [near]
@@ -604,8 +614,10 @@ let find (t : Build.tables) : t =
   iter t "building:part"
     ~near:(fun _ -> true)
     (fun find shape key ->
-      if Option.is_none (find "building") then begin
-        let base =
+      match find "building" with
+      | Some v when not (String.equal v "no") -> ()
+      | None | Some _ ->
+          let base =
           match Option.bind (find "min_height") metres with
           | Some h -> h
           | None -> (
@@ -632,8 +644,7 @@ let find (t : Build.tables) : t =
         parts := p :: !parts;
         iter_cells shape (fun c ->
             Int_tbl.replace cells c
-              (p :: Option.value (Int_tbl.find_opt cells c) ~default:[]))
-      end);
+              (p :: Option.value (Int_tbl.find_opt cells c) ~default:[])));
   let meets a b =
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
   in
@@ -743,6 +754,7 @@ let find (t : Build.tables) : t =
             in
             Float.max (floor +. height)
               H.heights.(min (Array.length H.heights - 1) (H.nearest floor + 1))
+        | None, Some (_, height) when p.whole -> p.base +. 7. +. height
         | _ -> top
       in
       let levels, over = shape_up p ~top in

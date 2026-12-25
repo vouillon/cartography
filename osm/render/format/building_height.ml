@@ -33,6 +33,7 @@ let shade_of_bucket b =
 
 (* The number at the start of [s]. *)
 let number s =
+  let s = String.trim s in
   let n = String.length s in
   let rec stop i =
     if i < n && match s.[i] with '0' .. '9' | '.' -> true | _ -> false then
@@ -47,7 +48,9 @@ let of_tags ~height ~storeys =
   | Some h ->
       let feet =
         match height with
-        | Some s -> String.contains s '\'' || String.ends_with ~suffix:"ft" s
+        | Some s ->
+            let s = String.trim s in
+            String.contains s '\'' || String.ends_with ~suffix:"ft" s
         | None -> false
       in
       level (if feet then 0.3048 *. h else h)

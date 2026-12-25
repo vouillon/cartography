@@ -1148,7 +1148,9 @@ let attempt r i =
         let at =
           if String.equal c.note "" then at
           else
-            let shift = Float.min total c.repeat /. 4. in
+            let shift =
+              (if c.repeat >. 0. then Float.min total c.repeat else total) /. 4.
+            in
             fun s ->
               let before = r.out in
               at s;

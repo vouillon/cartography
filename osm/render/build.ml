@@ -18,13 +18,31 @@ type tables = {
 
 module Int_tbl = Hashtbl.Make (Int)
 
+(* Domain-safe lazy initialization: avoids [CamlinternalLazy.Undefined] under
+   concurrent domain access while remaining lock-free once initialized. *)
+type 'a once = { mu : Mutex.t; value : 'a option Atomic.t; f : unit -> 'a }
+
+let once f = { mu = Mutex.create (); value = Atomic.make None; f }
+
+let force o =
+  match Atomic.get o.value with
+  | Some v -> v
+  | None ->
+      Mutex.protect o.mu (fun () ->
+          match Atomic.get o.value with
+          | Some v -> v
+          | None ->
+              let v = o.f () in
+              Atomic.set o.value (Some v);
+              v)
+
 (* A marked route: whether a cycle route, its network's rank, and its sign. *)
 type route_sign = { cycle : bool; rank : int; sign : string; name : string }
 
 type route_cache = {
   tbl : Table.t;
-  flags : int Int_tbl.t Lazy.t;
-  signs : (route_sign array * int list Int_tbl.t) Lazy.t;
+  flags : int Int_tbl.t once;
+  signs : (route_sign array * int list Int_tbl.t) once;
       (** The routes with a sign, and those of each way. *)
 }
 
@@ -147,7 +165,7 @@ let compute_route_flags db =
     let rel_route = Int_tbl.create 512 in
     Int_tbl.iter
       (fun r bits ->
-        if bits land 1 <> 0 && bits land 8 = 0 then
+        if bits land 17 <> 0 && bits land 8 = 0 then
           let f =
             (if bits land 2 <> 0 then 1 lor (rank r lsl rank_shift 1) else 0)
             lor if bits land 4 <> 0 then 2 lor (rank r lsl rank_shift 2) else 0
@@ -256,7 +274,7 @@ let join_parent c p =
       | Cycle_number _, Cycle_number _ | Hiking_number, Hiking_number ->
           if same_text then whole p.sign else None
       | Colour _, Colour _ when String.equal (mark cs) (mark ps) ->
-          if blank ps && not (blank cs) then Some c
+          if blank ps && not (blank cs) then whole c.sign
           else if blank cs || same_text then whole p.sign
           else None
       (* The waymark is on the section only. *)
@@ -335,6 +353,13 @@ let compute_route_signs db =
       | Some ("hiking" | "foot") -> 1
       | _ -> 2
     in
+    let is_route tags =
+      kind tags < 2
+      && (match find tags "type" with
+         | Some ("route" | "superroute") -> true
+         | _ -> false)
+      && not (Option.equal String.equal (find tags "state") (Some "proposed"))
+    in
     let members member_type f =
       Q.scan (RM.table db)
       |> Q.select [ RM.rel; RM.member_type; RM.member ]
@@ -358,7 +383,8 @@ let compute_route_signs db =
     let parents = Int_tbl.create 1024 in
     members "relation" (fun r m ->
         match (Int_tbl.find_opt tags r, Int_tbl.find_opt tags m) with
-        | Some tr, Some tm when kind tr < 2 && kind tr = kind tm ->
+        | Some tr, Some tm
+          when is_route tr && is_route tm && kind tr = kind tm ->
             add parents m r
         | _ -> ());
     (* Nearest first, each once: a relation may be its own ancestor. *)
@@ -387,26 +413,21 @@ let compute_route_signs db =
     let signs = ref [] and n = ref 0 in
     Int_tbl.iter
       (fun r tags' ->
-        if kind tags' < 2 then
+        if is_route tags' then
           let sign r = Option.bind (Int_tbl.find_opt tags r) sign_of_tags in
-          (* Nothing of a route only proposed, whatever it is part of. *)
-          if
-            not
-              (Option.equal String.equal (find tags' "state") (Some "proposed"))
-          then
-            match
-              with_parents (sign_of_tags tags')
-                (List.filter_map sign (ancestors r))
-            with
-            | [] -> ()
-            | l ->
-                Int_tbl.replace routes r
-                  (List.map
-                     (fun s ->
-                       signs := s :: !signs;
-                       incr n;
-                       !n - 1)
-                     l))
+          match
+            with_parents (sign_of_tags tags')
+              (List.filter_map sign (ancestors r))
+          with
+          | [] -> ()
+          | l ->
+              Int_tbl.replace routes r
+                (List.map
+                   (fun s ->
+                     signs := s :: !signs;
+                     incr n;
+                     !n - 1)
+                   l))
       tags;
     if !n > 0 then
       members "way" (fun r w ->
@@ -419,7 +440,7 @@ let compute_route_signs db =
 let route_signs (t : tables) =
   match Atomic.get last_routes with
   | Some c when c.tbl == t.lines -> (
-      let signs, ways = Lazy.force c.signs in
+      let signs, ways = force c.signs in
       if Int_tbl.length ways = 0 then fun _ -> []
       else fun w ->
         match Int_tbl.find_opt ways w with
@@ -444,7 +465,7 @@ let route_signs (t : tables) =
 let route_networks (t : tables) =
   match Atomic.get last_routes with
   | Some c when c.tbl == t.lines ->
-      let tbl = Lazy.force c.flags in
+      let tbl = force c.flags in
       if Int_tbl.length tbl = 0 then fun _ -> 0
       else fun w -> Option.value (Int_tbl.find_opt tbl w) ~default:0
   | _ -> fun _ -> 0
@@ -469,8 +490,8 @@ let tables_of_db db =
     (Some
        {
          tbl = lines;
-         flags = lazy (compute_route_flags db);
-         signs = lazy (compute_route_signs db);
+         flags = once (fun () -> compute_route_flags db);
+         signs = once (fun () -> compute_route_signs db);
        });
   {
     points = F.Points.table db;
@@ -547,17 +568,22 @@ let poly_unclassified_code = 0x7f
 let poly_area_code_of_style, poly_style_of_area_code, poly_area_count =
   let to_code = Array.make Style.count poly_unclassified_code in
   let from_code = Array.make 128 (-1) in
+  let is_derived_area name =
+    Building_height.has_parts name
+    || (not (String.equal name "building_part"))
+       && List.exists (String.equal name) Building_height.part_classes
+  in
   let n = ref 0 in
   for c = 0 to Style.count - 1 do
     match Style.classes.(c).geometry with
-    | Style.Area ->
+    | Style.Area when not (is_derived_area Style.classes.(c).name) ->
         let k = !n in
         if k < poly_unclassified_code then begin
           to_code.(c) <- k;
           from_code.(k) <- c
         end;
         incr n
-    | Style.Line -> ()
+    | Style.Area | Style.Line -> ()
   done;
   (to_code, from_code, !n)
 
