@@ -244,18 +244,59 @@ let areas (t : Build.tables) =
     let labelled = cat >= 0 && named && is_labelled row in
     if labelled then lc.labelled <- lc.labelled + 1;
     if cat >= 0 && not labelled then
-      match Labels.area_anchor_views lons_v lats_v rings_v polygons_v row with
-      | None -> ()
-      | Some (_, y, area)
+      let bx0 = Slice.Int.get min_lon_v row
+      and by0 = Slice.Int.get min_lat_v row
+      and bx1 = Slice.Int.get max_lon_v row
+      and by1 = Slice.Int.get max_lat_v row in
+      let anchor =
+        if (not named) && cat = parking then begin
+          let min_abs_lat =
+            if by0 <= 0 && by1 >= 0 then 0
+            else max 0 (min (abs by0) (abs by1) - 1)
+          in
+          let c_max =
+            Float.cos (float min_abs_lat *. 1e-7 *. Float.pi /. 180.)
+          in
+          let min_area_m2 =
+            Poi_style.unnamed_parking_m2 *. 0.999999 /. (c_max *. c_max)
+          in
+          let bbox_too_small =
+            by0 > -850_000_000 && by1 < 850_000_000
+            &&
+            let p0 = Slice.Int_list.row_start polygons_v row
+            and p1 = Slice.Int_list.row_end polygons_v row in
+            p1 - p0 >= 2
+            && Slice.Int_list.elem polygons_v (p0 + 1)
+               > Slice.Int_list.elem polygons_v p0
+            &&
+            let max_merc_area =
+              float (bx1 - bx0 + 2)
+              *. Line_merge.unit_m
+              *. (Map_format.Mercator.y_of_lat (float (by1 + 2) *. 1e-7)
+                 -. Map_format.Mercator.y_of_lat (float (by0 - 2) *. 1e-7))
+            in
+            max_merc_area <. min_area_m2
+          in
+          if bbox_too_small then `Too_small
+          else
+            Labels.area_anchor_views_min ~min_area_m2 lons_v lats_v rings_v
+              polygons_v row
+        end
+        else
+          Labels.area_anchor_views_min ~min_area_m2:0. lons_v lats_v rings_v
+            polygons_v row
+      in
+      match anchor with
+      | `Empty -> ()
+      | `Too_small ->
+          let grp = Poi_style.categories.(cat).group in
+          lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
+      | `Anchor (_, y, area)
         when (not named) && cat = parking
              && not (Poi_style.large_parking ~area_m2:area ~lat:y) ->
           let grp = Poi_style.categories.(cat).group in
           lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
-      | Some (x, y, area) ->
-          let bx0 = Slice.Int.get min_lon_v row
-          and by0 = Slice.Int.get min_lat_v row
-          and bx1 = Slice.Int.get max_lon_v row
-          and by1 = Slice.Int.get max_lat_v row in
+      | `Anchor (x, y, area) ->
           let box = (bx0, by0, bx1, by1) in
           let osm_type =
             match Slice.get osm_type_c row with "relation" -> 2 | _ -> 1

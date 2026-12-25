@@ -69,6 +69,7 @@ let sample n =
 
 let test_zlib () =
   let differ = ref 0
+  and rust_differ = ref 0
   and inflate_err = ref 0
   and total = ref 0
   and size = ref 0 in
@@ -76,6 +77,14 @@ let test_zlib () =
     incr total;
     size := !size + String.length s;
     let z = Zlib_deflate.raw s in
+    let z_rust =
+      Engine_kernels.Active.zlib_deflate_raw ~fallback:Zlib_deflate.raw s
+    in
+    if z_rust <> z then begin
+      if !rust_differ = 0 then
+        Printf.printf "     first rust difference: %d bytes\n" (String.length s);
+      incr rust_differ
+    end;
     let z6 = Deflate.deflate_raw ~level:6 s in
     if z <> z6 then begin
       if !differ = 0 then
@@ -134,6 +143,11 @@ let test_zlib () =
        (!size / 1_000_000))
     (!differ = 0)
     (Printf.sprintf "%d differ" !differ);
+  check
+    (Printf.sprintf "zlib level 6 (Rust kernel): exact parity on %d strings"
+       !total)
+    (!rust_differ = 0)
+    (Printf.sprintf "%d differ" !rust_differ);
   check
     (Printf.sprintf "Zlib_inflate: round-trip on %d strings (levels 6 & 9)"
        !total)

@@ -6,6 +6,50 @@ module H = Map_format.Building_height
 module Int_tbl = Hashtbl.Make (Int)
 module String_tbl = Hashtbl.Make (String)
 
+(* Compact read-only open-addressed hash map for non-negative int keys:
+   golden-ratio multiply-shift hash, linear probing, zero allocation on lookup. *)
+module Flat_int_map = struct
+  type t = { keys : int array; vals : int array; mask : int; count : int }
+
+  let empty =
+    { keys = [| min_int |]; vals = [| min_int |]; mask = 0; count = 0 }
+
+  let is_empty m = m.count = 0
+
+  let of_tbl (tbl : int Int_tbl.t) =
+    let n = Int_tbl.length tbl in
+    if n = 0 then empty
+    else
+      let cap =
+        let rec go c = if c >= n * 2 then c else go (c lsl 1) in
+        go 16
+      in
+      let mask = cap - 1 in
+      let keys = Array.make cap min_int and vals = Array.make cap min_int in
+      Int_tbl.iter
+        (fun k v ->
+          let rec ins i =
+            if Array.unsafe_get keys i = min_int then begin
+              Array.unsafe_set keys i k;
+              Array.unsafe_set vals i v
+            end
+            else ins ((i + 1) land mask)
+          in
+          ins (((k * 0x4f1bbcdcbfa53e0b) lsr 31) land mask))
+        tbl;
+      { keys; vals; mask; count = n }
+
+  let[@inline always] find_or m k ~default =
+    let keys = m.keys and mask = m.mask in
+    let rec go i =
+      let ck = Array.unsafe_get keys i in
+      if ck = k then Array.unsafe_get m.vals i
+      else if ck = min_int then default
+      else go ((i + 1) land mask)
+    in
+    go (((k * 0x4f1bbcdcbfa53e0b) lsr 31) land mask)
+end
+
 type step = {
   cls : int;
   bucket : int;
@@ -23,10 +67,10 @@ type step_store =
    places maps feature key -> roof hilbert centre; step_store holds the roof
    steps in memory for small extracts or in a block-indexed temporary file for
    large/Planet builds. *)
-type t = { parts : int Int_tbl.t; places : int Int_tbl.t; steps : step_store }
+type t = { parts : Flat_int_map.t; places : Flat_int_map.t; steps : step_store }
 
 let none =
-  { parts = Int_tbl.create 1; places = Int_tbl.create 1; steps = Mem [||] }
+  { parts = Flat_int_map.empty; places = Flat_int_map.empty; steps = Mem [||] }
 
 let[@inline] pack_part cls bucket =
   if cls < 0 then -1 else (cls lsl 16) lor (bucket land 0xffff)
@@ -211,25 +255,96 @@ type part = {
   mutable carried : bool; (* By its building, drawn too. *)
 }
 
-(* Even-odd over all the rings. *)
+(* Even-odd over all the rings at a single point. *)
 let inside s x y =
   x >= s.x0 && x <= s.x1 && y >= s.y0 && y <= s.y1
   &&
+  let xs = s.xs and ys = s.ys and rings = s.rings in
+  let nr = Array.length rings - 1 in
   let r = ref false in
-  for k = 0 to Array.length s.rings - 2 do
-    let lo = s.rings.(k) and hi = s.rings.(k + 1) - 1 in
-    let j = ref hi in
-    for i = lo to hi do
-      let yi = s.ys.(i) and yj = s.ys.(!j) in
-      if
-        Bool.not (Bool.equal (yi > y) (yj > y))
-        && float (x - s.xs.(i))
-           <. float (s.xs.(!j) - s.xs.(i)) *. float (y - yi) /. float (yj - yi)
-      then r := not !r;
-      j := i
-    done
+  for k = 0 to nr - 1 do
+    let lo = Array.unsafe_get rings k
+    and hi = Array.unsafe_get rings (k + 1) - 1 in
+    if lo <= hi then begin
+      let xj = ref (Array.unsafe_get xs hi)
+      and yj = ref (Array.unsafe_get ys hi) in
+      for i = lo to hi do
+        let xi = Array.unsafe_get xs i and yi = Array.unsafe_get ys i in
+        let yjv = !yj in
+        if yi > y != (yjv > y) then begin
+          let xjv = !xj in
+          let xlo = if xi <= xjv then xi else xjv
+          and xhi = if xi <= xjv then xjv else xi in
+          if x < xlo then r := not !r
+          else if
+            x <= xhi
+            && float (x - xi)
+               <. float (xjv - xi) *. float (y - yi) /. float (yjv - yi)
+          then r := not !r
+        end;
+        xj := xi;
+        yj := yi
+      done
+    end
   done;
   !r
+
+(* Even-odd over all rings for a vertical column of [samples] ascending [y]
+   values [ys.(0..samples-1)] at fixed [x], returning a bitmask (bit j = inside
+   at (x, ys.(j))). Visits each edge once instead of [samples] times and skips
+   edges wholly left of [x] or outside [ys.(0)..ys.(samples-1)]. *)
+let inside_col s x (ys : int array) n_ys =
+  let y_first = Array.unsafe_get ys 0
+  and y_last = Array.unsafe_get ys (n_ys - 1) in
+  if x < s.x0 || x > s.x1 || y_last < s.y0 || y_first > s.y1 then 0
+  else
+    let xs = s.xs and sy = s.ys and rings = s.rings in
+    let nr = Array.length rings - 1 in
+    let mask = ref 0 in
+    for k = 0 to nr - 1 do
+      let lo = Array.unsafe_get rings k
+      and hi = Array.unsafe_get rings (k + 1) - 1 in
+      if lo <= hi then begin
+        let xj = ref (Array.unsafe_get xs hi)
+        and yj = ref (Array.unsafe_get sy hi) in
+        for i = lo to hi do
+          let xi = Array.unsafe_get xs i and yi = Array.unsafe_get sy i in
+          let yjv = !yj in
+          if yi <> yjv then begin
+            let ylo, yhi = if yi < yjv then (yi, yjv) else (yjv, yi) in
+            if yhi > y_first && ylo <= y_last then begin
+              let xjv = !xj in
+              let xlo, xhi = if xi <= xjv then (xi, xjv) else (xjv, xi) in
+              if x < xlo then begin
+                for j = 0 to n_ys - 1 do
+                  let y = Array.unsafe_get ys j in
+                  if y >= ylo && y < yhi then mask := !mask lxor (1 lsl j)
+                done
+              end
+              else if x <= xhi then begin
+                let fx = float (x - xi)
+                and fdx = float (xjv - xi)
+                and fdy = float (yjv - yi) in
+                for j = 0 to n_ys - 1 do
+                  let y = Array.unsafe_get ys j in
+                  if y >= ylo && y < yhi && fx <. fdx *. float (y - yi) /. fdy
+                  then mask := !mask lxor (1 lsl j)
+                done
+              end
+            end
+          end;
+          xj := xi;
+          yj := yi
+        done
+      end
+    done;
+    !mask
+
+let[@inline always] popcount16 m =
+  let m = m - ((m lsr 1) land 0x5555) in
+  let m = (m land 0x3333) + ((m lsr 2) land 0x3333) in
+  let m = (m + (m lsr 4)) land 0x0f0f in
+  (m + (m lsr 8)) land 0x1f
 
 (* Of about 200 m. *)
 let cell v = v asr 14
@@ -1128,28 +1243,38 @@ let find_with ?(band_limit = 250_000) ?(step_spill = 65_536) (t : Build.tables)
                     let own = height find in
                     let n = ref 0 and covered = ref 0 and on = ref [] in
                     if not (List.is_empty near) then begin
+                      let ys = Array.make samples 0 in
+                      for j = 0 to samples - 1 do
+                        Array.unsafe_set ys j
+                          (s.y0
+                          + ((s.y1 - s.y0) * ((2 * j) + 1) / (2 * samples)))
+                      done;
                       for i = 0 to samples - 1 do
-                        for j = 0 to samples - 1 do
-                          let at a b k =
-                            a + ((b - a) * ((2 * k) + 1) / (2 * samples))
-                          in
-                          let x = at s.x0 s.x1 i and y = at s.y0 s.y1 j in
-                          if inside s x y then begin
-                            incr n;
-                            match
-                              List.filter (fun p -> inside p.shape x y) near
-                            with
-                            | [] -> ()
-                            | over ->
-                                incr covered;
-                                List.iter
-                                  (fun p ->
-                                    if Option.is_none p.around then
-                                      p.around <- own;
-                                    if not (List.memq p !on) then on := p :: !on)
-                                  over
-                          end
-                        done
+                        let x =
+                          s.x0 + ((s.x1 - s.x0) * ((2 * i) + 1) / (2 * samples))
+                        in
+                        let s_mask = inside_col s x ys samples in
+                        if s_mask <> 0 then begin
+                          n := !n + popcount16 s_mask;
+                          let cov_mask = ref 0 in
+                          List.iter
+                            (fun p ->
+                              let ps = p.shape in
+                              if x >= ps.x0 && x <= ps.x1 then begin
+                                let pm =
+                                  inside_col ps x ys samples land s_mask
+                                in
+                                if pm <> 0 then begin
+                                  cov_mask := !cov_mask lor pm;
+                                  if Option.is_none p.around then
+                                    p.around <- own;
+                                  if not (List.memq p !on) then on := p :: !on
+                                end
+                              end)
+                            near;
+                          if !cov_mask <> 0 then
+                            covered := !covered + popcount16 !cov_mask
+                        end
                       done;
                       (* The small ones, between the samples. *)
                       List.iter
@@ -1211,7 +1336,11 @@ let find_with ?(band_limit = 250_000) ?(step_spill = 65_536) (t : Build.tables)
           List.iter emit_part !owned_parts)
         bands;
       let steps = finish_step_writer sw in
-      { parts = out; places; steps })
+      {
+        parts = Flat_int_map.of_tbl out;
+        places = Flat_int_map.of_tbl places;
+        steps;
+      })
 
 let find t = find_with t
 
@@ -1306,18 +1435,22 @@ let steps (_t : Build.tables) by_parts =
 
 (* All the pieces of a roof at one place, that of the roof: they stay in order, in the same
    chunk (but for a cut between them), where the light of each needs its neighbours. *)
+let[@inline always] key_bool is_rel osm_id =
+  (osm_id lsl 1) lor if is_rel then 1 else 0
+
 let place by_parts =
   let col c = E.col ~ty:Type.int c in
-  E.func "roof_place" Type.int
-    [
-      (Type.int, col "hilbert");
-      (Type.string, E.col ~ty:Type.string "osm_type");
-      (Type.int, col "osm_id");
-    ]
-    (fun own ty id ->
-      match Int_tbl.find_opt by_parts.places (key ty id) with
-      | Some place -> place
-      | None -> own)
+  if Flat_int_map.is_empty by_parts.places then col "hilbert"
+  else
+    let places = by_parts.places in
+    E.func "roof_place" Type.int
+      [
+        (Type.int, col "hilbert");
+        (Type.bool, E.(col ~ty:Type.string "osm_type" = string "relation"));
+        (Type.int, col "osm_id");
+      ]
+      (fun own is_rel id ->
+        Flat_int_map.find_or places (key_bool is_rel id) ~default:own)
 
 let with_parts =
   Array.init Style.count (fun c ->
@@ -1333,34 +1466,102 @@ let is_part =
 let concerned c = c >= 0 && (is_part.(c) || with_parts.(c) <> c)
 
 let cls t c =
-  if Int_tbl.length t.parts = 0 then c
+  if Flat_int_map.is_empty t.parts then c
   else
+    let parts = t.parts in
     E.func "building_parts_cls" Type.int
-      [ (Type.int, c); (Type.string, P.osm_type); (Type.int, P.osm_id) ]
-      (fun c ty id ->
+      [
+        (Type.int, c);
+        (Type.bool, E.(P.osm_type = string "relation"));
+        (Type.int, P.osm_id);
+      ]
+      (fun c is_rel id ->
         if not (concerned c) then c
         else
-          match Int_tbl.find_opt t.parts (key ty id) with
-          | Some v ->
-              let p = unpack_cls v in
-              if p < 0 then with_parts.(c) else if is_part.(c) then p else c
-          | None -> c)
+          let v =
+            Flat_int_map.find_or parts (key_bool is_rel id) ~default:min_int
+          in
+          if v = min_int then c
+          else
+            let p = unpack_cls v in
+            if p < 0 then with_parts.(c) else if is_part.(c) then p else c)
 
 let bucket t ~cls b =
-  if Int_tbl.length t.parts = 0 then b
+  if Flat_int_map.is_empty t.parts then b
   else
+    let parts = t.parts in
     E.func "building_parts_bucket" Type.int
       [
         (Type.int, cls);
         (Type.int, b);
-        (Type.string, P.osm_type);
+        (Type.bool, E.(P.osm_type = string "relation"));
         (Type.int, P.osm_id);
       ]
-      (fun c b ty id ->
+      (fun c b is_rel id ->
         if c < 0 || not is_part.(c) then b
         else
-          match Int_tbl.find_opt t.parts (key ty id) with
-          | Some v ->
-              let bucket = unpack_bucket v in
-              if bucket >= 0 then bucket else b
-          | None -> b)
+          let v =
+            Flat_int_map.find_or parts (key_bool is_rel id) ~default:min_int
+          in
+          if v = min_int then b
+          else
+            let bucket = unpack_bucket v in
+            if bucket >= 0 then bucket else b)
+
+module Remap_out = struct
+  let def = Table.define "bp_remap_out"
+  let cls = Table.int def "bp_cls"
+  let bucket = Table.int def "bp_bucket"
+end
+
+let remap_poly t ~cls ~bucket q =
+  if Flat_int_map.is_empty t.parts then (q, cls, bucket)
+  else
+    let parts = t.parts in
+    let q' =
+      q
+      |> Q.flat_map_batch ~at_most_one:true "building_parts_remap" Remap_out.def
+           [ cls; bucket; P.osm_type; P.osm_id ] (fun b out ->
+             let cls_v = Slice.Int.of_slice (Batch.column b cls) in
+             let bucket_v = Slice.Int.of_slice (Batch.column b bucket) in
+             let type_c =
+               Slice.String_codes.of_slice (Batch.column b P.osm_type)
+             in
+             let rel_code = Slice.String_codes.find_code type_c "relation" in
+             let id_v = Slice.Int.of_slice (Batch.column b P.osm_id) in
+             fun row ->
+               let c = Slice.Int.get cls_v row
+               and bk = Slice.Int.get bucket_v row in
+               let c', bk' =
+                 if not (concerned c) then (c, bk)
+                 else
+                   let is_rel =
+                     rel_code >= 0
+                     && Slice.String_codes.code type_c row = rel_code
+                   in
+                   let k =
+                     (Slice.Int.get id_v row lsl 1) lor if is_rel then 1 else 0
+                   in
+                   let v = Flat_int_map.find_or parts k ~default:min_int in
+                   if v = min_int then (c, bk)
+                   else
+                     let p = unpack_cls v in
+                     let c' =
+                       if p < 0 then Array.unsafe_get with_parts c
+                       else if Array.unsafe_get is_part c then p
+                       else c
+                     in
+                     let bk' =
+                       if Array.unsafe_get is_part c then
+                         let bb = unpack_bucket v in
+                         if bb >= 0 then bb else bk
+                       else bk
+                     in
+                     (c', bk')
+               in
+               let o = Rows.record out in
+               Record.set_int o Remap_out.cls c';
+               Record.set_int o Remap_out.bucket bk';
+               Rows.commit out)
+    in
+    (q', Remap_out.cls, Remap_out.bucket)

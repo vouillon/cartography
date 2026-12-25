@@ -919,3 +919,8 @@ let pbf_sort_tags ~sdata ~soffs ~ns ~offsets ~keys ~vals =
   match !impl with
   | Ocaml -> Reference.pbf_sort_tags ~sdata ~soffs ~ns ~offsets ~keys ~vals
   | Rust -> Rust.pbf_sort_tags ~sdata ~soffs ~ns ~offsets ~keys ~vals
+
+let zlib_deflate_raw ~fallback s =
+  match !impl with
+  | Ocaml -> Reference.zlib_deflate_raw ~fallback s
+  | Rust -> Rust.zlib_deflate_raw ~fallback s

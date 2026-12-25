@@ -738,6 +738,14 @@ let[@inline] ensure_i64_ba_scratch (cur : Engine_buffer.int64s) need =
     next
   end
 
+let ic_way_f = Map_chunk_v3.info_code Map_chunk.Way ~piece:false
+let ic_way_t = Map_chunk_v3.info_code Map_chunk.Way ~piece:true
+
+let is_route_line_cls =
+  let pitch_marking_cls = Style.index "pitch_marking" in
+  Array.init Style.count (fun cls ->
+      Style.classes.(cls).geometry == Style.Line && cls <> pitch_marking_cls)
+
 let encode_v3_flat_to_bytes ~route_flags ~tier ~quantum
     ~bounds:(bx0, by0, bx1, by1) ~coded_stats (c : v3_chunk_buf) :
     Map_chunk_v3.head * int * bytes =
@@ -772,16 +780,12 @@ let encode_v3_flat_to_bytes ~route_flags ~tier ~quantum
     match route_flags with
     | None -> Bytes.empty
     | Some flags ->
-        let ic_way_f = Map_chunk_v3.info_code Map_chunk.Way ~piece:false
-        and ic_way_t = Map_chunk_v3.info_code Map_chunk.Way ~piece:true
-        and pitch_marking_cls = Style.index "pitch_marking" in
         let masks = Bytes.make nf '\000' and any = ref false in
         for i = 0 to nf - 1 do
           let cls = i32_get cm (o_cls + i) in
           let info = i32_get cm (o_flags + i) lsr 1 in
           if
-            Style.classes.(cls).geometry == Style.Line
-            && cls <> pitch_marking_cls
+            Array.unsafe_get is_route_line_cls cls
             && (info = ic_way_f || info = ic_way_t)
           then begin
             let mask = flags (Int64.to_int c_id.{i}) in
@@ -1847,7 +1851,11 @@ let encode_labels_v2_pieces ?classes ?icons ~tier ~quantum
       }
   in
   let meta = { lbox; n_labels = nl; n_points = n; n_text = !n_text } in
-  (meta, Map_labels.stored_v2 ~body ~deflated:(Map_format.Zlib_deflate.raw body))
+  let deflated =
+    Engine_kernels.Active.zlib_deflate_raw ~fallback:Map_format.Zlib_deflate.raw
+      body
+  in
+  (meta, Map_labels.stored_v2 ~body ~deflated)
 
 (* ---- The cuts of format v3 ---- *)
 
@@ -1895,35 +1903,108 @@ let plan_cuts ~target ~margin (seg : (Batch.t * int * int) list) =
       let length v i =
         Slice.Int_list.row_end v i - Slice.Int_list.row_start v i
       in
-      (* The range of a row's coordinates into [box.(at)] and [box.(at + 2)]. *)
-      let range v at =
-        let least = ref max_int and most = ref min_int in
-        let[@inline always] see x =
-          if x < !least then least := x;
-          if x > !most then most := x
-        in
-        let scan =
-          match Slice.Int_list.elems v with
-          | I32 e ->
-              fun a stop ->
-                for k = a to stop - 1 do
-                  see (Int32.to_int (Bigarray.Array1.unsafe_get e k))
-                done
-          | I64 e ->
-              fun a stop ->
-                for k = a to stop - 1 do
-                  see (Int64.to_int (Bigarray.Array1.unsafe_get e k))
-                done
-        in
-        fun i ->
-          least := max_int;
-          most := min_int;
-          scan (Slice.Int_list.row_start v i) (Slice.Int_list.row_end v i);
-          let empty = !least > !most in
-          box.(at) <- (if empty then infinity else float !least);
-          box.(at + 2) <- (if empty then neg_infinity else float !most)
+      (* Write the row's coordinate range into [box.(0..3)] using register loops
+         (zero closures or ref cells on the 45M+ vertex hot loop). *)
+      let set_box =
+        match (Slice.Int_list.elems v_xs, Slice.Int_list.elems v_ys) with
+        | I32 ex, I32 ey ->
+            fun i ->
+              let ax = Slice.Int_list.row_start v_xs i
+              and bx = Slice.Int_list.row_end v_xs i
+              and ay = Slice.Int_list.row_start v_ys i
+              and by = Slice.Int_list.row_end v_ys i in
+              let nx = bx - ax and ny = by - ay in
+              if nx = ny && nx > 0 then begin
+                let rec go k lx hx ly hy =
+                  if k = nx then begin
+                    Array.unsafe_set box 0 (float lx);
+                    Array.unsafe_set box 1 (float ly);
+                    Array.unsafe_set box 2 (float hx);
+                    Array.unsafe_set box 3 (float hy)
+                  end
+                  else
+                    let x =
+                      Int32.to_int (Bigarray.Array1.unsafe_get ex (ax + k))
+                    and y =
+                      Int32.to_int (Bigarray.Array1.unsafe_get ey (ay + k))
+                    in
+                    go (k + 1)
+                      (if x < lx then x else lx)
+                      (if x > hx then x else hx)
+                      (if y < ly then y else ly)
+                      (if y > hy then y else hy)
+                in
+                let x0 = Int32.to_int (Bigarray.Array1.unsafe_get ex ax)
+                and y0 = Int32.to_int (Bigarray.Array1.unsafe_get ey ay) in
+                go 1 x0 x0 y0 y0
+              end
+              else begin
+                if nx = 0 then begin
+                  Array.unsafe_set box 0 infinity;
+                  Array.unsafe_set box 2 neg_infinity
+                end
+                else begin
+                  let rec gox k lx hx =
+                    if k = bx then begin
+                      Array.unsafe_set box 0 (float lx);
+                      Array.unsafe_set box 2 (float hx)
+                    end
+                    else
+                      let x = Int32.to_int (Bigarray.Array1.unsafe_get ex k) in
+                      gox (k + 1)
+                        (if x < lx then x else lx)
+                        (if x > hx then x else hx)
+                  in
+                  let x0 = Int32.to_int (Bigarray.Array1.unsafe_get ex ax) in
+                  gox (ax + 1) x0 x0
+                end;
+                if ny = 0 then begin
+                  Array.unsafe_set box 1 infinity;
+                  Array.unsafe_set box 3 neg_infinity
+                end
+                else begin
+                  let rec goy k ly hy =
+                    if k = by then begin
+                      Array.unsafe_set box 1 (float ly);
+                      Array.unsafe_set box 3 (float hy)
+                    end
+                    else
+                      let y = Int32.to_int (Bigarray.Array1.unsafe_get ey k) in
+                      goy (k + 1)
+                        (if y < ly then y else ly)
+                        (if y > hy then y else hy)
+                  in
+                  let y0 = Int32.to_int (Bigarray.Array1.unsafe_get ey ay) in
+                  goy (ay + 1) y0 y0
+                end
+              end
+        | _ ->
+            let range v at i =
+              let a = Slice.Int_list.row_start v i
+              and b = Slice.Int_list.row_end v i in
+              if a >= b then begin
+                Array.unsafe_set box at infinity;
+                Array.unsafe_set box (at + 2) neg_infinity
+              end
+              else
+                let rec go k lo hi =
+                  if k = b then begin
+                    Array.unsafe_set box at (float lo);
+                    Array.unsafe_set box (at + 2) (float hi)
+                  end
+                  else
+                    let x = Slice.Int_list.elem v k in
+                    go (k + 1)
+                      (if x < lo then x else lo)
+                      (if x > hi then x else hi)
+                in
+                let x0 = Slice.Int_list.elem v a in
+                go (a + 1) x0 x0
+            in
+            fun i ->
+              range v_xs 0 i;
+              range v_ys 1 i
       in
-      let x_range = range v_xs 0 and y_range = range v_ys 1 in
       for i = lo to lo + len - 1 do
         let cls = Slice.Int.get v_cls i
         and closed = Slice.Bool.get v_closed i in
@@ -1938,8 +2019,7 @@ let plan_cuts ~target ~margin (seg : (Batch.t * int * int) list) =
             | 0 -> fill_indices ~nv ~nr:np ~npoly:(max 0 (length v_polys i - 1))
             | n -> n
         in
-        x_range i;
-        y_range i;
+        set_box i;
         Content_cuts.add cutter ~box
           ~size:(feature_bytes_raw ~points ~np ~nt_indices)
           ~points

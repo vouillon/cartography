@@ -24,6 +24,12 @@ val cls : t -> int E.t -> int E.t
 
 val bucket : t -> cls:int E.t -> int E.t -> int E.t
 
+val remap_poly :
+  t -> cls:int E.t -> bucket:int E.t -> Q.t -> Q.t * int E.t * int E.t
+(** Fused batch remap of polygon [cls] and [bucket] in a single pass without
+    per-row string decoding; returns the original expressions unchanged when [t]
+    has no building parts. *)
+
 val steps : Build.tables -> t -> Q.t
 (** The roofs that are not flat, made of steps over their part: areas with the
     columns of {!Markings}. *)

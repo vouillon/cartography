@@ -165,6 +165,18 @@ val area_anchor_views :
     {!Engine.Slice.Int_list} views into per-domain scratch buffers without
     allocating intermediate arrays. *)
 
+val area_anchor_views_min :
+  min_area_m2:float ->
+  Engine.Slice.Int_list.view ->
+  Engine.Slice.Int_list.view ->
+  Engine.Slice.Int_list.view ->
+  Engine.Slice.Int_list.view ->
+  int ->
+  [ `Empty | `Too_small | `Anchor of int * int * float ]
+(** Like {!area_anchor_views}, returning [`Too_small] before running
+    {!Spatial_geom.Polylabel} when the total area in square Mercator metres is
+    strictly below [min_area_m2]. *)
+
 val margin : float
 val in_tier : Tiers.tier -> min_zoom:float -> max_zoom:float -> bool
 

@@ -5463,7 +5463,8 @@ impl PolylabelState {
             let ay_gt = _mm256_cmp_pd::<_CMP_GT_OQ>(ay, vy);
             let by_gt = _mm256_cmp_pd::<_CMP_GT_OQ>(by, vy);
             let straddle = _mm256_xor_pd(ay_gt, by_gt);
-            if _mm256_movemask_pd(straddle) != 0 {
+            let smask = _mm256_movemask_pd(straddle);
+            if smask != 0 {
                 let x_cross = _mm256_add_pd(
                     _mm256_div_pd(_mm256_mul_pd(dx, _mm256_sub_pd(vy, ay)), dy),
                     ax,
@@ -5689,7 +5690,15 @@ impl PolylabelState {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn signed_distance_4pts_small_avx2(&self, xs4: [f64; 4], ys4: [f64; 4]) -> [f64; 4] {
+    unsafe fn signed_distance_4pts_small_avx2(
+        &self,
+        xs4: [f64; 4],
+        ys4: [f64; 4],
+        x_lo: f64,
+        x_hi: f64,
+        y_lo: f64,
+        y_hi: f64,
+    ) -> [f64; 4] {
         use std::arch::x86_64::*;
         let ne = self.eax.len();
         let eax = self.eax.as_ptr();
@@ -5698,6 +5707,7 @@ impl PolylabelState {
         let edx = self.edx.as_ptr();
         let edy = self.edy.as_ptr();
         let elen2 = self.elen2.as_ptr();
+        let eboxes = self.eboxes.as_ptr();
 
         let vx = unsafe { _mm256_loadu_pd(xs4.as_ptr()) };
         let vy = unsafe { _mm256_loadu_pd(ys4.as_ptr()) };
@@ -5709,21 +5719,35 @@ impl PolylabelState {
         for e in 0..ne {
             let ax = _mm256_set1_pd(unsafe { *eax.add(e) });
             let ay = _mm256_set1_pd(unsafe { *eay.add(e) });
-            let by = _mm256_set1_pd(unsafe { *eby.add(e) });
             let dx = _mm256_set1_pd(unsafe { *edx.add(e) });
             let dy = _mm256_set1_pd(unsafe { *edy.add(e) });
+            let eb = unsafe { *eboxes.add(e) };
 
-            let ay_gt = _mm256_cmp_pd::<_CMP_GT_OQ>(ay, vy);
-            let by_gt = _mm256_cmp_pd::<_CMP_GT_OQ>(by, vy);
-            let straddle = _mm256_xor_pd(ay_gt, by_gt);
-            if _mm256_movemask_pd(straddle) != 0 {
-                let x_cross = _mm256_add_pd(
-                    _mm256_div_pd(_mm256_mul_pd(dx, _mm256_sub_pd(vy, ay)), dy),
-                    ax,
-                );
-                let x_lt = _mm256_cmp_pd::<_CMP_LT_OQ>(vx, x_cross);
-                let hit = _mm256_and_pd(straddle, x_lt);
-                inside_bits ^= _mm256_movemask_pd(hit) as u32;
+            if eb.max_y > y_lo && eb.min_y <= y_hi {
+                let by = _mm256_set1_pd(unsafe { *eby.add(e) });
+                let ay_gt = _mm256_cmp_pd::<_CMP_GT_OQ>(ay, vy);
+                let by_gt = _mm256_cmp_pd::<_CMP_GT_OQ>(by, vy);
+                let straddle = _mm256_xor_pd(ay_gt, by_gt);
+                let smask = _mm256_movemask_pd(straddle) as u32;
+                if smask != 0 {
+                    let mx = (eb.max_x - eb.min_x) * 1e-9 + 1e-6;
+                    if x_hi < eb.min_x - mx {
+                        inside_bits ^= smask;
+                    } else if x_lo <= eb.max_x + mx {
+                        let dx_s = unsafe { *edx.add(e) };
+                        let x_lt = if dx_s == 0.0 {
+                            _mm256_cmp_pd::<_CMP_LT_OQ>(vx, ax)
+                        } else {
+                            let x_cross = _mm256_add_pd(
+                                _mm256_div_pd(_mm256_mul_pd(dx, _mm256_sub_pd(vy, ay)), dy),
+                                ax,
+                            );
+                            _mm256_cmp_pd::<_CMP_LT_OQ>(vx, x_cross)
+                        };
+                        let hit = _mm256_and_pd(straddle, x_lt);
+                        inside_bits ^= _mm256_movemask_pd(hit) as u32;
+                    }
+                }
             }
 
             let len2_s = unsafe { *elen2.add(e) };
@@ -5782,7 +5806,9 @@ impl PolylabelState {
         let ne = self.eax.len();
         if ne < 16 {
             return (
-                Some(unsafe { self.signed_distance_4pts_small_avx2(xs4, ys4) }),
+                Some(unsafe {
+                    self.signed_distance_4pts_small_avx2(xs4, ys4, x_lo, x_hi, y_lo, y_hi)
+                }),
                 0,
             );
         }
@@ -6242,6 +6268,10 @@ impl PolylabelState {
                     self.signed_distance_4pts_small_avx2(
                         [x_lo, x_hi, x_lo, x_hi],
                         [y_lo, y_lo, y_hi, y_hi],
+                        x_lo,
+                        x_hi,
+                        y_lo,
+                        y_hi,
                     )
                 };
                 consider_d(self, &mut best, x_lo, y_lo, h, ds[0], 0);
@@ -7005,7 +7035,15 @@ mod tests {
         if std::is_x86_feature_detected!("avx2") {
             let xs4 = [12.25, 45.5, 85.75, -5.0];
             let ys4 = [15.5, 35.25, 75.0, 50.0];
-            let d4 = unsafe { st.signed_distance_4pts_avx2(xs4, ys4) };
+            let x_lo = xs4.iter().copied().fold(f64::INFINITY, f64::min);
+            let x_hi = xs4.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let y_lo = ys4.iter().copied().fold(f64::INFINITY, f64::min);
+            let y_hi = ys4.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let d4 = unsafe {
+                st.signed_distance_4pts_avx2(xs4, ys4, x_lo, x_hi, y_lo, y_hi, u32::MAX, -1.0)
+            }
+            .0
+            .unwrap();
             for k in 0..4 {
                 let sc = st.signed_distance_scalar(xs4[k], ys4[k]);
                 assert_eq!(sc.to_bits(), d4[k].to_bits(), "4pts mismatch lane {k}");

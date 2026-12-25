@@ -2671,3 +2671,8 @@ let pbf_sort_tags ~sdata ~soffs ~ns ~offsets ~keys ~vals =
     pbf_sort_tags_unsafe sdata (String.length sdata) soffs ns offsets n_entities
       keys vals total
   end
+
+external zlib_deflate_raw_unsafe : string -> string
+  = "caml_osmk_zlib_deflate_raw"
+
+let zlib_deflate_raw ~fallback:_ s = zlib_deflate_raw_unsafe s

@@ -18,6 +18,46 @@ type tables = {
 
 module Int_tbl = Hashtbl.Make (Int)
 
+(* Compact read-only open-addressed hash table for int keys (OSM way IDs >= 0):
+   golden-ratio multiply-shift hash, linear probing, zero allocation on lookup. *)
+module Flat_int_map = struct
+  type 'a t = { keys : int array; vals : 'a array; mask : int; default : 'a }
+
+  let of_tbl (tbl : 'a Int_tbl.t) ~default =
+    let n = Int_tbl.length tbl in
+    if n = 0 then
+      { keys = [| min_int |]; vals = [| default |]; mask = 0; default }
+    else
+      let cap =
+        let rec go c = if c >= n * 2 then c else go (c lsl 1) in
+        go 16
+      in
+      let mask = cap - 1 in
+      let keys = Array.make cap min_int and vals = Array.make cap default in
+      Int_tbl.iter
+        (fun k v ->
+          let rec ins i =
+            if Array.unsafe_get keys i = min_int then begin
+              Array.unsafe_set keys i k;
+              Array.unsafe_set vals i v
+            end
+            else ins ((i + 1) land mask)
+          in
+          ins (((k * 0x4f1bbcdcbfa53e0b) lsr 31) land mask))
+        tbl;
+      { keys; vals; mask; default }
+
+  let[@inline always] find m k =
+    let keys = m.keys and mask = m.mask in
+    let rec go i =
+      let ck = Array.unsafe_get keys i in
+      if ck = k then Array.unsafe_get m.vals i
+      else if ck = min_int then m.default
+      else go ((i + 1) land mask)
+    in
+    go (((k * 0x4f1bbcdcbfa53e0b) lsr 31) land mask)
+end
+
 (* Domain-safe lazy initialization: avoids [CamlinternalLazy.Undefined] under
    concurrent domain access while remaining lock-free once initialized. *)
 type 'a once = { mu : Mutex.t; value : 'a option Atomic.t; f : unit -> 'a }
@@ -413,24 +453,26 @@ let route_signs (t : tables) =
   | Some c when c.tbl == t.lines -> (
       let _, (signs, ways) = force (Atomic.get c.data) in
       if Int_tbl.length ways = 0 then fun _ -> []
-      else fun w ->
-        match Int_tbl.find_opt ways w with
-        | None -> []
-        | Some l ->
-            (* An order of their own: neighbouring ways join when they have the same
-                signs, whatever the order of the relations. *)
-            List.sort_uniq
-              (fun a b ->
-                match Int.compare a.rank b.rank with
-                | 0 -> (
-                    match String.compare a.sign b.sign with
-                    | 0 -> (
-                        match String.compare a.name b.name with
-                        | 0 -> Bool.compare a.cycle b.cycle
-                        | c -> c)
-                    | c -> c)
-                | c -> c)
-              (List.map (fun i -> signs.(i)) l))
+      else
+        let flat = Flat_int_map.of_tbl ways ~default:[] in
+        fun w ->
+          match Flat_int_map.find flat w with
+          | [] -> []
+          | l ->
+              (* An order of their own: neighbouring ways join when they have the same
+                  signs, whatever the order of the relations. *)
+              List.sort_uniq
+                (fun a b ->
+                  match Int.compare a.rank b.rank with
+                  | 0 -> (
+                      match String.compare a.sign b.sign with
+                      | 0 -> (
+                          match String.compare a.name b.name with
+                          | 0 -> Bool.compare a.cycle b.cycle
+                          | c -> c)
+                      | c -> c)
+                  | c -> c)
+                (List.map (fun i -> signs.(i)) l))
   | _ -> fun _ -> []
 
 let route_networks (t : tables) =
@@ -438,7 +480,9 @@ let route_networks (t : tables) =
   | Some c when c.tbl == t.lines ->
       let tbl, _ = force (Atomic.get c.data) in
       if Int_tbl.length tbl = 0 then fun _ -> 0
-      else fun w -> Option.value (Int_tbl.find_opt tbl w) ~default:0
+      else
+        let flat = Flat_int_map.of_tbl tbl ~default:0 in
+        fun w -> Flat_int_map.find flat w
   | _ -> fun _ -> 0
 
 let route_class flags ~cycle =
