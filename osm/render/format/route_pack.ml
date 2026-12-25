@@ -10,6 +10,8 @@ type t = {
   groups : int array;
   time_metric : int array;
   cchs : string array;
+  copies : (int32s * int32s) option array;
+  restrictions : int32s;
   arc_edge : int32s;
   shape_first : int32s;
   shape_xy : float32s;
@@ -17,12 +19,22 @@ type t = {
 }
 
 let magic = "OSMROUTE"
-let version = 3
+let version = 4
+
+(* A container of format [version] or of the one before, without turn restrictions. *)
+let read_container ?older ~magic ~version (src : Container.source) =
+  let head = src.sub_string ~pos:0 ~len:(min src.length 12) in
+  let previous =
+    String.length head = 12
+    && Int32.to_int (String.get_int32_le head 8) = version - 1
+  in
+  let version = if previous then version - 1 else version in
+  Container.read ?older ~magic ~version src
 
 let older =
   "an older routing pack (format 1: one topology for every profile; 2: its \
-   cells); rebuild it with osmq routing-pack (format 3: one topology per \
-   profile group)"
+   cells); rebuild it with osmq routing-pack (format 4: one topology per \
+   profile group, and turn restrictions)"
 
 let fail fmt = Printf.ksprintf (fun s -> raise (Container.Format_error s)) fmt
 
@@ -45,9 +57,21 @@ let to_bytes t =
            (Array1.of_array int32 c_layout
               (Array.map Int32.of_int t.time_metric)) );
      ]
-    @ List.mapi
-        (fun g c -> (Printf.sprintf "cch:%d" g, Container.Bytes c))
-        (Array.to_list t.cchs)
+    @ List.concat
+        (List.mapi
+           (fun g c ->
+             (Printf.sprintf "cch:%d" g, Container.Bytes c)
+             ::
+             (match t.copies.(g) with
+             | None -> []
+             | Some (copy_of, arcs) ->
+                 [
+                   (Printf.sprintf "copy_of:%d" g, Container.U32 copy_of);
+                   (Printf.sprintf "copy_arcs:%d" g, U32 arcs);
+                 ]))
+           (Array.to_list t.cchs))
+    @ (if Array1.dim t.restrictions = 0 then []
+       else [ ("restrictions", Container.U32 t.restrictions) ])
     @ [
         ("arc_edge", Container.U32 t.arc_edge);
         ("shape_first", U32 t.shape_first);
@@ -113,7 +137,7 @@ let time_metric_of c groups =
           t)
 
 let read_header (src : Container.source) =
-  let c = Container.read ~older ~magic ~version src in
+  let c = read_container ~older ~magic ~version src in
   let frame = Map_pack.frame_of_floats (Container.f64s c "frame") in
   let profiles = profiles_of c in
   let groups = groups_of c profiles in
@@ -139,7 +163,10 @@ let read_header (src : Container.source) =
 
 let read (src : Container.source) =
   let h = read_header src in
-  let c = Container.read ~older ~magic ~version src in
+  let c = read_container ~older ~magic ~version src in
+  let u32s_opt name =
+    Option.map (fun _ -> Container.u32s c name) (Container.find c name)
+  in
   let t =
     {
       frame = h.h_frame;
@@ -150,6 +177,18 @@ let read (src : Container.source) =
       cchs =
         Array.init (group_count h.h_groups) (fun g ->
             Container.bytes c (Printf.sprintf "cch:%d" g));
+      copies =
+        Array.init (group_count h.h_groups) (fun g ->
+            match
+              ( u32s_opt (Printf.sprintf "copy_of:%d" g),
+                u32s_opt (Printf.sprintf "copy_arcs:%d" g) )
+            with
+            | None, None -> None
+            | Some copy_of, Some arcs -> Some (copy_of, arcs)
+            | _ -> fail "copy_of:%d: without copy_arcs, or the reverse" g);
+      restrictions =
+        Option.value (u32s_opt "restrictions")
+          ~default:(Array1.create int32 c_layout 0);
       arc_edge = Container.u32s c "arc_edge";
       shape_first = Container.u32s c "shape_first";
       shape_xy = Container.f32s c "shape_xy";
@@ -206,16 +245,16 @@ let parse_groups spec profiles =
     parts;
   if groups.(n) < 0 then Array.sub groups 0 n else groups
 
-(* ---- The pack in cells (format 7) ---- *)
+(* ---- The pack in cells (format 8) ---- *)
 
 let cells_magic = "OSMRCMAN"
 let page_magic = "OSMRCPAG"
-let cells_version = 7
+let cells_version = 8
 let hash_bytes = 16
 
 let cells_older =
   "an older routing pack in cells (formats 2 to 6); rebuild it with osmq \
-   routing-pack --cells, or osmq routing-pack then cch cells (format 7)"
+   routing-pack --cells, or osmq routing-pack then cch cells (format 8)"
 
 type chunk_meta = {
   ck_kind : int;
@@ -387,7 +426,7 @@ let parse_cells_sections c m ~total_chunks =
 
 let read_cells_manifest (src : Container.source) =
   let c =
-    Container.read ~older:cells_older ~magic:cells_magic ~version:cells_version
+    read_container ~older:cells_older ~magic:cells_magic ~version:cells_version
       src
   in
   let frame = Map_pack.frame_of_floats (Container.f64s c "frame") in
@@ -550,10 +589,13 @@ let read_cells_manifest (src : Container.source) =
     c_bytes = src.length;
   }
 
+let read_cells_container ~magic src =
+  read_container ~magic ~version:cells_version src
+
 let load_cells_page m pg (src : Container.source) =
   if pg < 0 || pg >= Array.length m.c_pages then fail "no such page %d" pg;
   let pd = m.c_pages.(pg) in
-  let c = Container.read ~magic:page_magic ~version:cells_version src in
+  let c = read_cells_container ~magic:page_magic src in
   let head = get_u32 c "head" 4 in
   if
     head.(0) <> pg

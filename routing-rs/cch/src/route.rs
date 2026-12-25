@@ -20,7 +20,10 @@
 //!
 //! The route is the cheapest of: the direct one (same edge), then for each
 //! exit (via `v`, then via `u`) and each entry (from `u'`, then `v'`), exit +
-//! CCH distance + entry; the first candidate of least cost wins. Its distance
+//! CCH distance + entry; the first candidate of least cost wins. In a group
+//! that obeys turn restrictions ([`crate::copies`]) an edge can have several
+//! arcs in one direction: each end an arc of the origin's edge arrives at is an
+//! exit, each one an arc of the destination's leaves from an entry. The distance
 //! in decimetres adds the same parts of `length_dm` (with the same fractions)
 //! to the lengths of the arcs of the unpacked path, and so does its travel
 //! time with the weights of the pack's [`Pack::time_metric`]. This is exactly a
@@ -137,17 +140,13 @@ impl<'a> Router<'a> {
             .map(|k| Metric::new(pack.cch(k)))
             .collect();
         let query = pack.cchs.iter().map(Query::new).collect();
-        let max_points = pack
-            .shape_first
-            .windows(2)
-            .map(|w| (w[1] - w[0]) as usize)
-            .max()
-            .unwrap_or(0);
-        let poly_cap = pack.shape_xy.len() / 2 + 2 * max_points + 4;
+        let poly_cap = max_points(&pack);
         Router {
             customized: vec![false; pack.metric_count()],
-            weights: vec![vec![INF; pack.graph.edge_count()]; pack.metric_count()],
-            path: vec![0; pack.graph.edge_count() + 1],
+            weights: (0..pack.metric_count())
+                .map(|k| vec![INF; pack.weights(k).len()])
+                .collect(),
+            path: vec![0; max_arcs(&pack) + 1],
             polyline: vec![0.0; 2 * poly_cap],
             tree,
             metrics,
@@ -168,17 +167,11 @@ impl<'a> Router<'a> {
         let tree = SnapTree::new(&pack);
         let metrics = (0..pack.metric_count()).map(|_| Metric::empty()).collect();
         let query = pack.cchs.iter().map(Query::new).collect();
-        let max_points = pack
-            .shape_first
-            .windows(2)
-            .map(|w| (w[1] - w[0]) as usize)
-            .max()
-            .unwrap_or(0);
-        let poly_cap = pack.shape_xy.len() / 2 + 2 * max_points + 4;
+        let poly_cap = max_points(&pack);
         Router {
             customized: vec![false; pack.metric_count()],
             weights: vec![Vec::new(); pack.metric_count()],
-            path: vec![0; pack.graph.edge_count() + 1],
+            path: vec![0; max_arcs(&pack) + 1],
             polyline: vec![0.0; 2 * poly_cap],
             tree,
             metrics,
@@ -193,8 +186,9 @@ impl<'a> Router<'a> {
         if !self.metrics[k].allocated() {
             self.metrics[k] = Metric::new(self.pack.cch(k));
         }
-        if self.weights[k].len() != self.pack.graph.edge_count() {
-            self.weights[k] = vec![INF; self.pack.graph.edge_count()];
+        let arcs = self.pack.weights(k).len();
+        if self.weights[k].len() != arcs {
+            self.weights[k] = vec![INF; arcs];
         }
     }
 
@@ -217,7 +211,7 @@ impl<'a> Router<'a> {
     /// Bytes allocated by the router beyond the pack's own arrays (estimate).
     pub fn bytes(&self) -> usize {
         (0..self.metrics.len())
-            .map(|k| 16 * self.pack.cch(k).arc_count() + 4 * self.pack.graph.edge_count())
+            .map(|k| 16 * self.pack.cch(k).arc_count() + 4 * self.pack.weights(k).len())
             .sum::<usize>()
             + self
                 .pack
@@ -248,7 +242,8 @@ impl<'a> Router<'a> {
         Ok(())
     }
 
-    /// Customises metric slot `k` with caller weights (one per arc). The
+    /// Customises metric slot `k` with caller weights (one per arc of the
+    /// pack's graph). The
     /// snapping masks stay those of the pack's metric `k`, and so does the
     /// topology: arcs outside its group are not used (their weight is taken
     /// as [`INF`]).
@@ -258,8 +253,19 @@ impl<'a> Router<'a> {
         }
         self.customized[k] = false;
         self.allocate(k);
-        self.metrics[k].customize(self.pack.cch(k), weights)?;
         let cch = self.pack.cch(k);
+        if let Some(c) = &self.pack.copies[self.pack.metric_group[k]] {
+            if weights.len() != self.pack.graph.edge_count() {
+                return Err(Error::Invalid("weights: not one per arc"));
+            }
+            for (d, &a) in self.weights[k].iter_mut().zip(&c.base_arc) {
+                *d = weights[a as usize];
+            }
+            self.metrics[k].customize(cch, &self.weights[k])?;
+            self.customized[k] = true;
+            return Ok(());
+        }
+        self.metrics[k].customize(cch, weights)?;
         for (a, (d, &w)) in self.weights[k].iter_mut().zip(weights).enumerate() {
             *d = if cch.edge_arc[a] == INVALID
                 && cch.edge_dir[a] == crate::topology::DIR_NONE
@@ -350,65 +356,69 @@ impl<'a> Router<'a> {
         };
         let pack = &self.pack;
         let w = &self.weights[k];
-        let weight = |a: u32| if a == INVALID { INF } else { w[a as usize] };
         let (es, et) = (s.snap.edge as usize, t.snap.edge as usize);
-        let ([sf, sb], [tf, tb]) = (pack.edge_arcs[es], pack.edge_arcs[et]);
-        let ([su, sv], [tu, tv]) = (pack.edge_ends[es], pack.edge_ends[et]);
+        let g = pack.metric_group[k];
+        let net = pack.group_graph(g);
+        // The arcs of an edge in one direction, and their weight.
+        let arcs = |e: usize, r: usize| pack.arcs(g, e as u32, r);
+        let weight = |e: usize, r: usize| arcs(e, r).first().map_or(INF, |&a| w[a as usize]);
         // Candidates: (cost, exit or direction, entry).
-        let mut best = (u64::from(INF), 0usize, 0usize);
+        let mut best = (u64::from(INF), (0usize, INVALID), (0usize, INVALID));
         let mut route = Route::default();
         if es == et {
             let c = if t.frac >= s.frac {
-                part(weight(sf), t.frac - s.frac)
+                part(weight(es, 0), t.frac - s.frac)
             } else {
                 INF
             };
             let c2 = if t.frac <= s.frac {
-                part(weight(sb), s.frac - t.frac)
+                part(weight(es, 1), s.frac - t.frac)
             } else {
                 INF
             };
             // Direction 0: along the shape, 1: against it.
             if c != INF && u64::from(c) < best.0 {
-                best = (u64::from(c), 0, 0);
+                best = (u64::from(c), (0, INVALID), best.2);
             }
             if c2 != INF && u64::from(c2) < best.0 {
-                best = (u64::from(c2), 1, 0);
+                best = (u64::from(c2), (1, INVALID), best.2);
             }
             if best.0 < u64::from(INF) {
                 route.kind = Kind::Direct;
             }
         }
-        let exits = [
-            (sv, part(weight(sf), 1.0 - s.frac)),
-            (su, part(weight(sb), s.frac)),
+        // Forwards to the target then backwards to the source; from the source
+        // then from the target.
+        let head = |a: u32| net.head[a as usize];
+        let tail = |a: u32| net.first_out.partition_point(|&f| f <= a) as u32 - 1;
+        let exit_cost = [
+            part(weight(es, 0), 1.0 - s.frac),
+            part(weight(es, 1), s.frac),
         ];
-        let entries = [
-            (tu, part(weight(tf), t.frac)),
-            (tv, part(weight(tb), 1.0 - t.frac)),
+        let entry_cost = [
+            part(weight(et, 0), t.frac),
+            part(weight(et, 1), 1.0 - t.frac),
         ];
         let (cch, metric) = (pack.cch(k), &self.metrics[k]);
-        let query = &mut self.query[pack.metric_group[k]];
+        let query = &mut self.query[g];
         let mut last = (INVALID, INVALID);
-        for (i, &(x, cx)) in exits.iter().enumerate() {
-            if cx == INF {
-                continue;
-            }
-            for (j, &(y, cy)) in entries.iter().enumerate() {
-                if cy == INF {
-                    continue;
-                }
-                let d = query.distance(cch, metric, x, y);
-                route.queries += 1;
-                route.visited += query.visited;
-                last = (x, y);
-                if d == INF {
-                    continue;
-                }
-                let c = u64::from(cx) + u64::from(d) + u64::from(cy);
-                if c < best.0 {
-                    best = (c, i, j);
-                    route.kind = Kind::Graph;
+        for (i, &cx) in exit_cost.iter().enumerate().filter(|c| *c.1 != INF) {
+            for x in distinct(arcs(es, i), head) {
+                for (j, &cy) in entry_cost.iter().enumerate().filter(|c| *c.1 != INF) {
+                    for y in distinct(arcs(et, j), tail) {
+                        let d = query.distance(cch, metric, x, y);
+                        route.queries += 1;
+                        route.visited += query.visited;
+                        last = (x, y);
+                        if d == INF {
+                            continue;
+                        }
+                        let c = u64::from(cx) + u64::from(d) + u64::from(cy);
+                        if c < best.0 {
+                            best = (c, (i, x), (j, y));
+                            route.kind = Kind::Graph;
+                        }
+                    }
                 }
             }
         }
@@ -432,6 +442,8 @@ impl<'a> Router<'a> {
             Some(&w) => u64::from(part(w, x)),
             None => 0,
         };
+        let part_time =
+            |e: usize, r: usize, x: f64| arcs(e, r).first().map_or(0, |&a| time_of(a, x));
         let mut length: u64;
         let mut time: u64;
         let mut out = Poly {
@@ -440,9 +452,9 @@ impl<'a> Router<'a> {
         };
         match route.kind {
             Kind::Direct => {
-                let forward = best.1 == 0;
+                let forward = best.1.0 == 0;
                 length = len(es, (t.frac - s.frac).abs());
-                time = time_of(if forward { sf } else { sb }, (t.frac - s.frac).abs());
+                time = part_time(es, best.1.0, (t.frac - s.frac).abs());
                 out.push(s.snap.x, s.snap.y)?;
                 if forward {
                     for p in s.snap.seg + 1..=t.snap.seg {
@@ -458,8 +470,7 @@ impl<'a> Router<'a> {
                 out.push(t.snap.x, t.snap.y)?;
             }
             _ => {
-                let (x, _) = exits[best.1];
-                let (y, _) = entries[best.2];
+                let ((exit, x), (entry, y)) = (best.1, best.2);
                 if last != (x, y) {
                     query.distance(cch, metric, x, y);
                     route.queries += 1;
@@ -474,15 +485,15 @@ impl<'a> Router<'a> {
                 // Start: from the snapped point to the exit vertex.
                 out.push(s.snap.x, s.snap.y)?;
                 let rs = pack.points(es as u32);
-                if best.1 == 0 {
+                if exit == 0 {
                     length = len(es, 1.0 - s.frac);
-                    time = time_of(sf, 1.0 - s.frac);
+                    time = part_time(es, 0, 1.0 - s.frac);
                     for p in s.snap.seg + 1..rs.end {
                         out.point(pack, p)?;
                     }
                 } else {
                     length = len(es, s.frac);
-                    time = time_of(sb, s.frac);
+                    time = part_time(es, 1, s.frac);
                     let mut p = s.snap.seg + 1;
                     while p > rs.start {
                         p -= 1;
@@ -492,7 +503,7 @@ impl<'a> Router<'a> {
                 // The arcs, each from its second point (the first is the
                 // previous end).
                 for &a in &self.path[..arcs] {
-                    let ae = pack.arc_edge[a as usize];
+                    let ae = pack.edge_of_arc(g, a);
                     let e = ae / 2;
                     length += u64::from(pack.edge_length[e as usize]);
                     time += time_of(a, 1.0);
@@ -511,15 +522,15 @@ impl<'a> Router<'a> {
                 }
                 // End: from the entry vertex to the snapped point.
                 let rt = pack.points(et as u32);
-                if best.2 == 0 {
+                if entry == 0 {
                     length += len(et, t.frac);
-                    time += time_of(tf, t.frac);
+                    time += part_time(et, 0, t.frac);
                     for p in rt.start + 1..=t.snap.seg {
                         out.point(pack, p)?;
                     }
                 } else {
                     length += len(et, 1.0 - t.frac);
-                    time += time_of(tb, 1.0 - t.frac);
+                    time += part_time(et, 1, 1.0 - t.frac);
                     let mut p = rt.end - 1;
                     while p > t.snap.seg + 1 {
                         p -= 1;
@@ -538,6 +549,35 @@ impl<'a> Router<'a> {
         };
         Ok(route)
     }
+}
+
+/// The most arcs of the graph of a group: no path has more.
+fn max_arcs(pack: &Pack) -> usize {
+    let arcs = (0..pack.group_count()).map(|g| pack.group_graph(g).edge_count());
+    arcs.max().unwrap_or(0)
+}
+
+/// The most points of a route: a path passes each vertex once, so each edge
+/// once, but for the edges with several arcs in one direction, each of which
+/// it can use; and the two edges of the ends.
+fn max_points(pack: &Pack) -> usize {
+    let of_edge = |e: u32| pack.points(e).len();
+    let longest = (0..pack.edge_count() as u32)
+        .map(of_edge)
+        .max()
+        .unwrap_or(0);
+    let moved = pack.copies.iter().map(|c| {
+        let c = c.as_ref().map_or(&[][..], |c| c.moved.as_chunks::<3>().0);
+        c.iter().map(|x| of_edge(x[0] / 2)).sum::<usize>()
+    });
+    pack.shape_xy.len() / 2 + moved.max().unwrap_or(0) + 2 * longest + 4
+}
+
+/// The ends `of` some arcs, each once.
+fn distinct(arcs: &[u32], of: impl Fn(u32) -> u32 + Copy) -> impl Iterator<Item = u32> {
+    let new = move |i: usize, x: u32| arcs[..i].iter().all(|&b| of(b) != x);
+    let ends = arcs.iter().enumerate().map(move |(i, &a)| (i, of(a)));
+    ends.filter(move |&(i, x)| new(i, x)).map(|(_, x)| x)
 }
 
 /// Whether arc `a` is a self-loop at a vertex of the topology (in it, but

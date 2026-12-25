@@ -463,6 +463,58 @@ async function cellsBytes(cdp, r) {
   }
 }
 
+// A turn restriction in the cell pack: the car obeys it, the bicycle does not. `turn`: the
+// point before the junction, the junction and the point after it, points of the roads; the
+// route goes from before to after them.
+async function restrictedTurn(cdp, r, target) {
+  const { turn, from, to } = r.cells.restricted;
+  const pack = join(r.data || plan.data, `${r.name}.routing`);
+  const query = `map=data/${r.name}.map&routing=data/${r.name}.rcells&view=${turn[1].join(',')},16` + (target === 'js' ? '&target=js' : '');
+  const page = await openPage(cdp, `${plan.base}?${query}&profile=car`, { width: r.width, height: r.height, timeout_ms: plan.timeout_ms || 120000 });
+  const s = page.sessionId;
+  const what = `${r.name} (cells, ${target}) restricted turn`;
+  if (page.state !== 'ready') {
+    fail(`${what}: page not ready: ${page.state}`);
+    await page.detach();
+    return;
+  }
+  await waitSettled(cdp, s, 0);
+  const inFrame = (p) => evaluate(cdp, s, `(() => { const [x, y] = __map.project(${p[0]}, ${p[1]}); return __map.screenToFrame(x, y); })()`);
+  const [a, v, b] = [await inFrame(turn[0]), await inFrame(turn[1]), await inFrame(turn[2])];
+  const [q0, q1] = [await inFrame(from), await inFrame(to)];
+  const near = (poly, i, p) => i >= 0 && 2 * i < poly.length && Math.hypot(poly[2 * i] - p[0], poly[2 * i + 1] - p[1]) < 1;
+  // The page's own entry for a profile, compared with the native route; whether it turns there.
+  const route = async (profile) => {
+    await evaluate(cdp, s, `(() => { const sel = document.getElementById('profile');
+      const o = Array.from(sel.options).find(o => o.textContent === ${JSON.stringify(profile)});
+      sel.value = o.value; sel.dispatchEvent(new Event('change')); return 0; })()`);
+    await evaluate(cdp, s, `__map.clearRouteLog(); __map.setRoute(${q0[0]}, ${q0[1]}, ${q1[0]}, ${q1[1]}) || 0`);
+    await waitSettled(cdp, s, 1);
+    const log = (await routeLog(cdp, s)).slice(-1);
+    const { ref } = compareLog(pack, log, `${what}, ${profile}`);
+    if (!log.length || log[0][7] !== 0) {
+      fail(`${what}, ${profile}: no route`);
+      return { km: 0, turns: false };
+    }
+    const poly = ref[0].polyline;
+    const points = Array.from({ length: poly.length / 2 }, (_, i) => i);
+    return {
+      km: log[0][9] / 1e4,
+      turns: points.some((i) => near(poly, i - 1, a) && near(poly, i, v) && near(poly, i + 1, b)),
+    };
+  };
+  const car = await route('car');
+  const bicycle = await route('bicycle');
+  if (car.turns) fail(`${what}: the car makes the turn`);
+  if (!bicycle.turns) fail(`${what}: the bicycle does not make the turn`);
+  if (car.km <= bicycle.km) fail(`${what}: the car's route is not longer`);
+  const errors = page.errors.filter(required).concat(await evaluate(cdp, s, '__map.errors()'));
+  if (errors.length) fail(`${what}: errors ${JSON.stringify(errors).slice(0, 500)}`);
+  note(`${what}: car ${car.km.toFixed(3)} km, ${car.turns ? 'makes it' : 'does not make it'}; ` +
+    `bicycle ${bicycle.km.toFixed(3)} km, ${bicycle.turns ? 'makes it' : 'does not make it'}`);
+  await page.detach();
+}
+
 // ---- Main ----
 
 let browser = null;
@@ -493,6 +545,7 @@ try {
   if (!plan.bytesOnly) {
     for (const target of plan.targets) for (const r of plan.regions) if (r.cases.length || plan.random) await region(browser.cdp, r, target);
     for (const target of plan.targets) for (const r of plan.regions) if (r.cells) await cellsRegion(browser.cdp, r, target);
+    for (const target of plan.targets) for (const r of plan.regions) if (r.cells?.restricted) await restrictedTurn(browser.cdp, r, target);
   }
   for (const r of plan.regions) if (r.cells) await cellsBytes(browser.cdp, r);
 } finally {

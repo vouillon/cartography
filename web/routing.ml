@@ -151,7 +151,7 @@ let open_ exports (pack : Typed_array.arrayBuffer Js.t) =
   end;
   t
 
-(* ---- Cell packs (format 7) ---- *)
+(* ---- Cell packs (format 8, or 7) ---- *)
 
 let open_cells ?store exports (manifest : Typed_array.arrayBuffer Js.t)
     ~index_url ~chunks_url =

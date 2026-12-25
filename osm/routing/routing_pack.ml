@@ -646,7 +646,79 @@ let split_group_threads ~total group_arcs =
 
 let default_groups = "car;bicycle,foot,bicycle_fast,bicycle_safe"
 
-let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
+type turns = { arc_edge : string; restrictions : string; copies : string }
+
+(* The vehicle of the restrictions: a group obeys them if it is alone in it. *)
+let restricted_profile = Profile.car.name
+
+(* By way and piece. *)
+module Edge_table = Hashtbl.Make (struct
+  type t = int * int
+
+  let equal (a, b) (c, d) = Int.equal a c && Int.equal b d
+  let hash (a, b) = Int.hash ((a * 1021) + b)
+end)
+
+(* Writes the restrictions as [cch build --restrictions] reads them, the edges numbered as
+   in the pack. *)
+let write_restrictions ~edges ~(edge_rows : Graph_file.int32s) restrictions file
+    =
+  let open Engine in
+  let module R = Route_tables.Restrictions in
+  let all = ref [] and number = Edge_table.create 1024 in
+  Q.scan restrictions
+  |> Q.iter_rows (fun r ->
+      let ways = Row.get r R.ways and pieces = Row.get r R.pieces in
+      let keys = List.combine ways pieces in
+      List.iter (fun key -> Edge_table.replace number key (-1)) keys;
+      all := (Row.get r R.only, keys, Row.get r R.reversed) :: !all);
+  let ne = Array1.dim edge_rows in
+  let edge_of_row row =
+    let lo = ref 0 and hi = ref ne in
+    while !lo < !hi do
+      let mid = (!lo + !hi) lsr 1 in
+      if Int32.to_int edge_rows.{mid} land 0xFFFF_FFFF < row then lo := mid + 1
+      else hi := mid
+    done;
+    if !lo < ne && Int32.to_int edge_rows.{!lo} land 0xFFFF_FFFF = row then !lo
+    else failwith "a turn restriction on an edge that is not in the pack"
+  in
+  let columns = [ col_pos edges "way"; col_pos edges "piece" ] in
+  let ints col =
+    Engine_core.(
+      Slice.Int.of_slice (Slice.of_column (Column.cast Type.Int col)))
+  in
+  if not (List.is_empty !all) then
+    for c = 0 to PT.chunk_count edges - 1 do
+      let cols = PT.read_chunk ~columns edges c in
+      let way = ints cols.(0) and piece = ints cols.(1) in
+      let row0 = PT.chunk_start edges c in
+      for i = 0 to PT.chunk_start edges (c + 1) - row0 - 1 do
+        let key = Engine_core.Slice.Int.(get way i, get piece i) in
+        if Edge_table.mem number key then
+          Edge_table.replace number key (edge_of_row (row0 + i))
+      done
+    done;
+  Out_channel.with_open_bin file (fun oc ->
+      let b = Buffer.create 65_536 in
+      let u32 v = Buffer.add_int32_le b (Int32.of_int v) in
+      List.iter
+        (fun (only, keys, reversed) ->
+          u32 (Bool.to_int only);
+          u32 (List.length keys);
+          List.iter2
+            (fun key reversed ->
+              let e = Edge_table.find number key in
+              if e < 0 then
+                failwith
+                  "a turn restriction on an edge that is not there: extract \
+                   the routing graph again";
+              u32 ((2 * e) + reversed))
+            keys reversed)
+        (List.rev !all);
+      Buffer.output_buffer oc b)
+
+let write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp out =
   let graph_file = tmp ^ ".graph" in
   let arc_edge_file = tmp ^ ".arc_edge" in
   let cch_file g = Printf.sprintf "%s.%d.cch" tmp g in
@@ -674,9 +746,19 @@ let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
   in
   let shape_xy_file = tmp ^ ".shape_xy" in
   let snap_seg_file = tmp ^ ".snap_seg" in
+  let restrictions_file = tmp ^ ".restrictions" in
+  let copies_file g = Printf.sprintf "%s.%d" tmp g in
+  let copy_files g =
+    List.map
+      (fun kind -> (kind, copies_file g ^ "." ^ kind))
+      [ "copy_of"; "copy_arcs" ]
+  in
   let temporary =
     graph_file :: arc_edge_file :: shape_xy_file :: snap_seg_file
-    :: List.init ng cch_file
+    :: restrictions_file
+    :: List.concat_map
+         (fun g -> cch_file g :: List.map snd (copy_files g))
+         (List.init ng Fun.id)
   in
   Fun.protect
     ~finally:(fun () ->
@@ -725,8 +807,29 @@ let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
         | None -> total_est_bytes <= 16 lsl 30
         | Some b -> b >= total_est_bytes
       in
+      Option.iter
+        (fun r -> write_restrictions ~edges ~edge_rows r restrictions_file)
+        restrictions;
+      let restrictions =
+        if Sys.file_exists restrictions_file then
+          Flat_out.file_length restrictions_file
+        else 0
+      in
       let build_group ~threads gi =
-        cch ~threads ~graph:graph_file ~open_:group_profiles.(gi) (cch_file gi)
+        let turns =
+          match group_profiles.(gi) with
+          | [ profile ]
+            when String.equal profile restricted_profile && restrictions > 0 ->
+              Some
+                {
+                  arc_edge = arc_edge_file;
+                  restrictions = restrictions_file;
+                  copies = copies_file gi;
+                }
+          | _ -> None
+        in
+        cch ~threads ~graph:graph_file ~open_:group_profiles.(gi) ~turns
+          (cch_file gi)
       in
       if parallel_groups then begin
         let group_threads =
@@ -785,6 +888,9 @@ let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
             let file name f =
               section name 1 (Flat_out.file_length f) (Flat_out.file f)
             in
+            let words name f =
+              section name 4 (Flat_out.file_length f / 4) (Flat_out.file f)
+            in
             let frame_floats = Map_pack.frame_floats frame in
             (* The sections of {!Map_format.Route_pack.to_bytes}, in its order. *)
             let sections =
@@ -800,8 +906,18 @@ let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
                 section "time_metric" 4 (Array.length time_metric)
                   (Flat_out.ints_u32 time_metric);
               ]
-              @ List.init ng (fun g ->
-                  file (Printf.sprintf "cch:%d" g) (cch_file g))
+              @ List.concat
+                  (List.init ng (fun g ->
+                       file (Printf.sprintf "cch:%d" g) (cch_file g)
+                       :: List.filter_map
+                            (fun (kind, f) ->
+                              if Sys.file_exists f then
+                                Some (words (Printf.sprintf "%s:%d" kind g) f)
+                              else None)
+                            (copy_files g)))
+              @ (if restrictions > 0 then
+                   [ words "restrictions" restrictions_file ]
+                 else [])
               @ [
                   section "arc_edge" 4 n_arcs (Flat_out.file arc_edge_file);
                   section "shape_first" 4 (Array1.dim shape_first)
@@ -883,16 +999,29 @@ let write ~frame ~groups ~cch ~vertices ~edges ~tmp out =
                         }))
           end))
 
-let build ~frame ~groups ~cch ~vertices ~edges =
+let build ?restrictions ~frame ~groups ~cch ~vertices ~edges () =
   let out = Filename.temp_file "osm-ng-routing-pack" ".routing" in
   Fun.protect
     ~finally:(fun () -> try Sys.remove out with Sys_error _ -> ())
     (fun () ->
-      let cch ~threads:_ ~graph ~open_ file =
-        let g = In_channel.with_open_bin graph In_channel.input_all in
-        Out_channel.with_open_bin file (fun oc ->
-            Out_channel.output_string oc (cch g ~open_))
+      let read f = In_channel.with_open_bin f In_channel.input_all in
+      let write_file f s =
+        Out_channel.with_open_bin f (fun oc -> Out_channel.output_string oc s)
       in
-      let stats, _ = write ~frame ~groups ~cch ~vertices ~edges ~tmp:out out in
+      let cch ~threads:_ ~graph ~open_ ~turns file =
+        let restrictions = Option.map (fun t -> read t.restrictions) turns in
+        let topology, copy_of, copy_arcs =
+          cch (read graph) ~open_ ~restrictions
+        in
+        write_file file topology;
+        Option.iter
+          (fun t ->
+            write_file (t.copies ^ ".copy_of") copy_of;
+            write_file (t.copies ^ ".copy_arcs") copy_arcs)
+          turns
+      in
+      let stats, _ =
+        write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp:out out
+      in
       let bytes = In_channel.with_open_bin out In_channel.input_all in
       (Route_pack.read (Map_format.Container.source_of_string bytes), stats))

@@ -77,12 +77,18 @@ if 'liechtenstein' in wanted and os.path.exists(f'{site}/data/liechtenstein.rout
                         {'name': 'balzers-to-ruggell', 'profile': 'foot', 'metric': 2, 'from': [9.4985, 47.0663], 'to': [9.5254, 47.2440]}]})
 # Cell packs: a short route in strict mode (cells fetched around the endpoints), a drag,
 # a long one in hybrid mode (cells fetched while unpacking), then every cell loaded and
-# the random queries.
+# the random queries; then a turn that a relation of OpenStreetMap forbids (`restricted`: the
+# points of the roads before, at and after the junction, and a route through it): the car
+# goes round, the bicycle turns.
 cell_cases = {
     'monaco': {'view': [7.4225, 43.7342, 16], 'short': {'profile': 'foot', 'metric': 2, 'from': [7.4206, 43.7312], 'to': [7.4235, 43.7355]},
-               'drag': [7.4262, 43.7372], 'long': {'metric': 0, 'from': [7.4110, 43.7270], 'to': [7.4370, 43.7490]}},
+               'drag': [7.4262, 43.7372], 'long': {'metric': 0, 'from': [7.4110, 43.7270], 'to': [7.4370, 43.7490]},
+               'restricted': {'turn': [[7.41551, 43.7285719], [7.4155621, 43.7285812], [7.4155172, 43.7286043]],
+                              'from': [7.4153843, 43.7285715], 'to': [7.4154210, 43.7286610]}},
     'liechtenstein': {'view': [9.5210, 47.1410, 15], 'short': {'profile': 'car', 'metric': 0, 'from': [9.5175, 47.1395], 'to': [9.5250, 47.1430]},
-                      'drag': [9.5280, 47.1445], 'long': {'metric': 0, 'from': [9.4985, 47.0663], 'to': [9.5254, 47.2440]}},
+                      'drag': [9.5280, 47.1445], 'long': {'metric': 0, 'from': [9.4985, 47.0663], 'to': [9.5254, 47.2440]},
+                      'restricted': {'turn': [[9.5222669, 47.1365179], [9.5222751, 47.1364146], [9.5223279, 47.1365088]],
+                                     'from': [9.5222673, 47.1365367], 'to': [9.5223316, 47.1365301]}},
     'luxembourg': {'view': [6.1300, 49.6110, 15], 'short': {'profile': 'car', 'metric': 0, 'from': [6.1265, 49.6095], 'to': [6.1345, 49.6130]},
                    'drag': [6.1370, 49.6140], 'long': {'metric': 0, 'from': [5.9800, 49.4950], 'to': [6.1600, 50.1100]}},
 }

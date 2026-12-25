@@ -2961,8 +2961,9 @@ exactly; without it the frame is computed from the geometry tables as `render-pa
 does (same result). The client refuses a routing pack whose origin differs from the map's.
 The pack is streamed to the file as it is built (the graph and the topologies pass
 through `FILE.routing.tmp.*` next to it), so that a country's pack (gigabytes) does not
-sit in memory; `--reuse` takes `routing/vertices` and `routing/edges` as `osmq
-routing-graph` left them instead of extracting the graph again.
+sit in memory; `--reuse` takes `routing/vertices`, `routing/edges` and
+`routing/restrictions` as `osmq routing-graph` left them instead of extracting the graph
+again.
 
 **Updating a pack.** Each build cuts the graph afresh, and a few new roads are enough to
 move cells and separators elsewhere. To keep two successive packs alike where the roads
@@ -3039,6 +3040,31 @@ road costs at most some four times its time, and never less than it: the best cy
 is only what it is, and a detour has to be paid for in minutes. The three profiles are open
 to the same roads, and share a topology.
 
+**Turn restrictions.** The car obeys the relations `type=restriction`
+(`osm/routing/restriction.mli`): `no_*` and `only_*`, via a node or via ways, from the tags
+`restriction:motorcar`, `restriction:motor_vehicle`, `restriction:vehicle` or
+`restriction`, but not those with `except=motorcar` (or `motor_vehicle`, `vehicle`). Several
+`only_*` from the same road at the same junction leave the choice between their exits. Those
+with hours or conditions (`restriction:conditional`) are ignored, as are the relations that
+lack a member. Bicycles and pedestrians obey none: many signs do not concern them, and the
+data seldom says which.
+
+Forbidding the turn alone would send the car past the junction, to turn round in the road and come
+back. So the U-turns by which a car could evade a restriction in less than 5 minutes are
+forbidden too (`EVASION_LIMIT`, `routing-rs/cch-build/src/turns.rs`), except at dead ends,
+where a car has no other way. Elsewhere a route may still make a U-turn at a junction, where it
+gains nothing by it but near the ends of the route.
+
+The road graph does not change: a vertex where what is allowed depends on the road taken to it
+gets copies in the topology of the car (`routing-rs/cch/src/copies.rs`), each with the arcs
+that may follow. A copy has the place of its vertex in the order, which is that of the graph
+without restrictions: a relation added or removed changes the cells around it only. The
+restrictions are in the table `routing/restrictions` and in the section `restrictions` of the
+pack. Roads that they close off entirely, almost always by a mistake in the data, are left
+out of snapping; `cch build` prints how many (`closed off`): a jump of that number between two
+builds is to be looked into. They apply only if the car is alone in its group (the default). Sizes,
+times and the routes that change: `bench/m10-france.md`, "Turn restrictions".
+
 The pack says which metric gives the time of each profile (section `time_metric`): that of
 `bicycle_fast` for all three. The runtime adds its weights along the route found, so that the page
 shows a real travel time and not the cost. A pack without this section (made before it) has
@@ -3058,7 +3084,7 @@ dragging the route with the mouse adds one there. The panel's rows move a stop e
 remove it; markers can be dragged. The route is computed leg by leg with the runtime's two
 points, and the legs between stops that did not change are kept (`route_ui.ml`).
 
-**Cell packs** (`routing=data/NAME.rcells`; M8, format 6 since December 15; `cch
+**Cell packs** (`routing=data/NAME.rcells`; M8, format 8, or 7 without turn restrictions; `cch
 cells PACK.routing NAME`, documented in `routing-rs/cch/src/cells.rs` and
 `osm/render/format/route_pack.mli`). The topology of each profile group is cut into
 cells, with the skeleton T above them. The page fetches by range what a route needs:
@@ -3119,6 +3145,13 @@ the weights compressed. The units are unchanged (0.1 s, 0.1 m), so routes still 
 `cch route`'s on the same monolithic pack. A cell pack cut before phase 2 is refused
 with a message saying to cut it again (`cch cells`); the monolithic pack is unchanged.
 
+Format 8 adds the turn restrictions: a cell or a separator piece lists the arcs of its edges
+that go to or from copies of vertices (`cch::cells::Moved`). Only the manifest and the chunks
+with such a list have the new version number: pages, geometry, and the chunks without
+one are written as in format 7. The page still reads format 7, for the regions already
+downloaded, whose cars turn as before until their update. A page from before format 8 refuses the new
+manifest and has no routing until it is reloaded.
+
 Controls: a click sets the origin, the next the destination, later ones move the
 destination; drag a marker to move it, the route follows at every pointer move; the
 selector (top right) changes the profile (the points are snapped again for it), `clear`
@@ -3131,7 +3164,8 @@ is kept (`localStorage`, `osm-ng:bicycle`).
 
 The routing pack (`osm/render/format/route_pack.mli`, one file): the routing graph
 (`OSMGRAPH`, with `edge:length_dm` and one metric per profile) and one CCH
-topology (`OSMCCH`) per profile group (`osmq routing-pack --groups`, default
+topology (`OSMCCH`; that of the car with copies of vertices, sections `copy_of:0` and
+`copy_arcs:0`) per profile group (`osmq routing-pack --groups`, default
 `car;bicycle,foot,bicycle_fast,bicycle_safe`: the car network alone, the bicycle and foot
 networks together; with `length` in a group, also the metric of the shortest routes, which the
 page does not use) as nested files, the arc -> edge map, the edge shapes in the map's
@@ -3142,7 +3176,8 @@ loads it in place, builds a packed R-tree over the segments (fanout 16, a profil
 node), customises on demand, snaps to the nearest segment of a road open to the profile
 and in the largest strongly connected component of its open arcs (so any two snapped
 points have a route), and routes between mid-edge positions: up to four CCH queries
-(two exits of the origin's edge, two entries of the destination's) plus the direct route
+(two exits of the origin's edge, two entries of the destination's; more next to a turn
+restriction, where an end of an edge has copies) plus the direct route
 along a shared edge, then unpacks the best one and writes the polyline.
 
 Memory: only `rt_alloc` and `rt_open` allocate in the Rust module for a monolithic pack,
@@ -3179,7 +3214,7 @@ on Monaco this sets aside 145 of 2136 car edges, 524 of 5625 bicycle edges and 8
 usable in one direction only from the rest (such a road is never snapped to, even as
 an origin).
 
-Known limits: no turn restrictions; the slopes are those of the terrain around, not of the
+Known limits: turn restrictions with conditions (hours, vehicles) are ignored; the slopes are those of the terrain around, not of the
 road: too steep or too flat where it is cut into the hillside or stands on an embankment,
 some 3 to 5 m too low at the ends of a bridge over a deep valley (up to 15), and the top of
 a short steep bump is cut (a tenth of the height of a hill 800 m long, a quarter if it is a
@@ -3187,7 +3222,8 @@ sharp edge between slopes of 20%); steps and paths with a `sac_scale` take the s
 their speed and of that of the slope; the lights of a junction delay all turns alike;
 barriers are folded onto edges at graph extraction,
 so a barrier at a junction closes all its edges for the profile; a route may make a
-U-turn at a vertex next to an endpoint, never in the middle of an edge; the travel time
+U-turn at a vertex next to an endpoint (unless it evades a turn restriction), never in the
+middle of an edge; the travel time
 of a partial edge is proportional to its length, the delays at its end and its slopes
 included; a click anywhere snaps (no distance
 limit: a click in the sea snaps to the nearest open road or pier); the first click of a
@@ -3238,7 +3274,7 @@ network (`cache: no-cache`: a few bytes when unchanged). If it has not answered 
 250 ms, the page starts from the stored copies; the answer, when it is another version,
 is kept aside for the next visit with a network (`d/ID.next`) and a message says so. The page never
 changes version while open. Their identity is the hash of their bytes
-(SHA-256/128 for a map manifest of version 8 and a `.rcells` of version 7, read from their
+(SHA-256/128 for a map manifest of version 8 and a `.rcells` of version 7 or 8, read from their
 headers; BLAKE2b-128 for older ones, so that a file unchanged since an older store keeps
 its identity). A new
 identity replaces the stored copy (one atomic write) and the previous version's files

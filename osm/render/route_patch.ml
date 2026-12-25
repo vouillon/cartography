@@ -48,9 +48,7 @@ let meta m i =
 
 (* The head of a geometry chunk (cells.rs), found through the first bytes. *)
 let geometry_head s =
-  let c =
-    C.read ~magic:"OSMRGEOM" ~version:R.cells_version (C.source_of_string s)
-  in
+  let c = R.read_cells_container ~magic:"OSMRGEOM" (C.source_of_string s) in
   (c, C.u32s c "head")
 
 let box_of_head (h : C.int32s) =
@@ -67,9 +65,7 @@ let read_box m r i =
   let c = meta m i in
   let start = Build.read r ~offset:c.ck_offset ~length:(min 1024 c.ck_length) in
   let source = { (C.source_of_string start) with length = c.ck_length } in
-  match
-    C.u32s (C.read ~magic:"OSMRGEOM" ~version:R.cells_version source) "head"
-  with
+  match C.u32s (R.read_cells_container ~magic:"OSMRGEOM" source) "head" with
   | h -> box_of_head h
   | exception C.Format_error _ ->
       box_of_head (snd (geometry_head (read_chunk m r i)))

@@ -4,7 +4,7 @@
 //! of the `cch route` reference tool, so the browser and the native runs
 //! execute the same code.
 //!
-//! # Calls (ABI 5, cell pack format 7)
+//! # Calls (ABI 5, cell pack format 8 or 7)
 //!
 //! | function | grows memory | returns |
 //! | :-- | :-- | :-- |
@@ -19,7 +19,7 @@
 //! | `rt_customize_weights(handle, metric, ptr, count) -> status` | no | monolithic only: customises with caller weights |
 //! | `rt_snap(handle, slot, metric, x, y, max_dist) -> status` | cells: yes | snaps `(x, y)` into slot 0 or 1; on cells returns `NEEDS_DATA` with needed pages/chunks at `rt_cells_needed` |
 //! | `rt_route(handle, metric, flags) -> status` | cells: yes | routes slot 0 to slot 1; on cells lazily customises cells and returns `NEEDS_DATA` with needed pages/chunks at `rt_cells_needed` |
-//! | `rt_cells_open(ptr, len) -> handle` | yes | opens a format-7 root manifest (`NAME.rcells`) |
+//! | `rt_cells_open(ptr, len) -> handle` | yes | opens a root manifest (format 8 or 7) (`NAME.rcells`) |
 //! | `rt_cells_load_page(handle, page, ptr, len, verified) -> status` | yes | loads `OSMRCPAG` page `page` from `NAME.rcellsidx` (`verified != 0` skips Rust SHA-256) |
 //! | `rt_cells_load(handle, chunk, ptr, len, verified) -> status` | yes | loads chunk `chunk` from `NAME.rchunks` (`verified != 0` skips Rust SHA-256) |
 //! | `rt_cells_unload(handle, chunk) -> status` | no | unloads chunk `chunk` |
@@ -34,7 +34,7 @@ use alloc::boxed::Box;
 use core::sync::atomic::{AtomicI32, Ordering};
 
 /// Version of this interface, in `out[OUT_VERSION]`. 5: [`OUT_TIME`]; 4: cell
-/// pack format 7 (path-wise precomputed separator pieces, paged manifest index,
+/// pack format 8 or 7 (path-wise precomputed separator pieces, paged manifest index,
 /// SHA-256/128, unified `NEED_PAGE`/`NEED_CHUNK` list).
 pub const ABI_VERSION: u32 = 5;
 
@@ -302,7 +302,7 @@ fn open_handle(engine: Engine) -> *mut Handle {
     Box::into_raw(h)
 }
 
-/// Opens a format-7 cell pack's root manifest held in an [`rt_alloc`] buffer,
+/// Opens a cell pack's root manifest held in an [`rt_alloc`] buffer,
 /// taking ownership of it.
 ///
 /// # Safety

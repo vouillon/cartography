@@ -320,6 +320,7 @@ let routing_graph dir out explain drop dem =
                 ( "edges",
                   Extract.edges ?heights ~ways:r.ways ~points:r.points
                     ~vertices:r.vertices () );
+                ("restrictions", Extract.restrictions base ~edges:r.edges);
               ];
           (* routing/points (the way nodes with their cuts) only feeds the edges. *)
           if drop then drop_tables db [ Route_tables.Points.path ];
@@ -358,8 +359,8 @@ let routing_graph_cmd =
     (Cmd.info "routing-graph"
        ~doc:
          "Extract the routing graph from the base tables into routing/ways, \
-          routing/points, routing/vertices and routing/edges; optionally \
-          export it.")
+          routing/points, routing/vertices, routing/edges and \
+          routing/restrictions; optionally export it.")
     Term.(
       const (fun () -> routing_graph)
       $ engine_options $ db_arg ~pos:0 $ out $ explain $ drop_opt

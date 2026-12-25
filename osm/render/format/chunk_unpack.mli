@@ -19,7 +19,7 @@ type kind =
       (** The tail of a chunk of format 3, its metadata. A region downloaded
           does not have them: no patch is made of them. *)
   | Routing
-      (** A chunk of the routing cell pack, format 7 ({!Route_unpack}). Its
+      (** A chunk of the routing cell pack, format 8 or 7 ({!Route_unpack}). Its
           index pages are {!Raw}. *)
 
 val code : kind -> int

@@ -1,4 +1,4 @@
-//! A native model of the browser's fetching of a format-7 cell pack
+//! A native model of the browser's fetching of a cell pack
 //! (`web/routing.ml` and `web/route_ui.ml`): byte ranges merged when at most
 //! `gap` bytes apart, fetching manifest index pages from `NAME.rcellsidx` and
 //! chunks (geometry, separator pieces, precomputed piece metrics, cells) from

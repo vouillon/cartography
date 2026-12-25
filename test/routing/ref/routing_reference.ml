@@ -1269,7 +1269,205 @@ let of_elements ?height ~nodes ~ways () =
     edges;
   { vertices = List.rev !vertices; edges }
 
+(* ---------- Turn restrictions ---------- *)
+
+type relation = {
+  rid : int;
+  rtags : (string * string) list;
+  members : (string * int * string) list; (* node, way or relation; id; role *)
+}
+
+(* An edge as it is driven: its way and the points from its start to its end. *)
+type driven = int * (int * int) list
+type restriction = { relation : int; only : bool; turn : driven list }
+
+let car_restriction tags =
+  let vehicles = [ "motorcar"; "motor_vehicle"; "vehicle" ] in
+  let value =
+    match
+      List.filter (has_key tags)
+        [
+          "restriction:motorcar";
+          "restriction:motor_vehicle";
+          "restriction:vehicle";
+          "restriction";
+        ]
+    with
+    | [] -> ""
+    | k :: _ -> Option.get (tag tags k)
+  in
+  let except =
+    match tag tags "except" with
+    | None -> []
+    | Some v ->
+        String.map (fun c -> if c = ',' then ';' else c) v
+        |> String.split_on_char ';' |> List.map String.trim
+  in
+  let has prefix =
+    String.length value >= String.length prefix
+    && String.sub value 0 (String.length prefix) = prefix
+  in
+  if tag tags "type" <> Some "restriction" then None
+  else if List.exists (fun v -> List.mem v except) vehicles then None
+  else if has "no_" then Some false
+  else if has "only_" then Some true
+  else None
+
+let turn_restrictions ~relations (g : graph) =
+  let edges_of = Hashtbl.create 1024 in
+  List.iter (fun e -> Hashtbl.add edges_of e.way e) (List.rev g.edges);
+  (* The edges of a way in its order, each both ways: (number, against?, from, to, open to
+     cars, as driven). *)
+  let directed way =
+    Hashtbl.find_all edges_of way
+    |> List.mapi (fun i e ->
+        let along, against = e.times.(0) in
+        [
+          (i, false, e.source, e.target, along <> None, (way, e.shape));
+          (i, true, e.target, e.source, against <> None, (way, List.rev e.shape));
+        ])
+    |> List.concat
+  in
+  let from_ (_, _, a, _, _, _) = a
+  and to_ (_, _, _, b, _, _) = b
+  and is_open (_, _, _, _, o, _) = o
+  and driven (_, _, _, _, _, d) = d
+  and name (i, r, _, _, _, (way, _)) = (way, i, r) in
+  (* The shortest path from one node to another by some ways: every path of one edge, then
+     of two, ..., the first by name if there are several. *)
+  let path ways a b =
+    let steps = List.filter is_open (List.concat_map directed ways) in
+    let rec go seen paths =
+      let longer =
+        List.concat_map
+          (fun p ->
+            let at = match p with [] -> a | s :: _ -> to_ s in
+            List.filter
+              (fun s -> from_ s = at && not (List.mem (to_ s) seen))
+              steps
+            |> List.map (fun s -> s :: p))
+          paths
+        |> List.sort (fun p q ->
+            compare (List.rev_map name p) (List.rev_map name q))
+      in
+      let arrived = List.filter (fun p -> to_ (List.hd p) = b) longer in
+      match (arrived, longer) with
+      | p :: _, _ -> Some (List.rev p)
+      | [], [] -> None
+      | [], _ ->
+          (* The first path to each node is enough. *)
+          let ends = List.map (fun p -> to_ (List.hd p)) longer in
+          let first =
+            List.filteri
+              (fun i p ->
+                not
+                  (List.mem
+                     (to_ (List.hd p))
+                     (List.filteri (fun j _ -> j < i) ends)))
+              longer
+          in
+          go (ends @ seen) first
+    in
+    if a = b then None else go [ a ] [ [] ]
+  in
+  let of_relation r =
+    match car_restriction r.rtags with
+    | None -> []
+    | Some only ->
+        let ids kind role =
+          List.filter_map
+            (fun (k, id, ro) -> if k = kind && ro = role then Some id else None)
+            r.members
+        in
+        let from = List.sort_uniq compare (ids "way" "from")
+        and into = List.sort_uniq compare (ids "way" "to")
+        and via = ids "way" "via" in
+        let in_graph w = directed w <> [] in
+        if not (List.for_all in_graph (from @ into @ via)) then []
+        else
+          let turns f t =
+            let arriving = List.filter is_open (directed f)
+            and leaving = List.filter is_open (directed t) in
+            if via = [] then
+              match ids "node" "via" with
+              | [] -> []
+              | v :: _ ->
+                  let passes =
+                    List.length
+                      (List.filter (fun s -> from_ s = v) (directed f))
+                  in
+                  List.concat_map
+                    (fun a ->
+                      List.filter_map
+                        (fun c ->
+                          let i, r, _, _, _, _ = a and j, r', _, _, _, _ = c in
+                          let round = i = j && r <> r' in
+                          if
+                            to_ a = v
+                            && from_ c = v
+                            && (f <> t || passes < 2 || round)
+                          then Some [ a; c ]
+                          else None)
+                        leaving)
+                    arriving
+            else
+              let nodes w = List.map from_ (directed w) in
+              let last = List.nth via (List.length via - 1) in
+              List.concat_map
+                (fun a ->
+                  List.concat_map
+                    (fun c ->
+                      if
+                        List.mem (to_ a) (nodes (List.hd via))
+                        && List.mem (from_ c) (nodes last)
+                      then
+                        match path via (to_ a) (from_ c) with
+                        | None -> []
+                        | Some p -> [ (a :: p) @ [ c ] ]
+                      else [])
+                    leaving)
+                arriving
+          in
+          List.concat_map (fun f -> List.concat_map (turns f) into) from
+          |> List.map (fun p ->
+              { relation = r.rid; only; turn = List.map driven p })
+  in
+  List.concat_map of_relation relations |> List.sort compare
+
 (* ---------- PBF ---------- *)
+
+let relations_of_pbf path =
+  let all = ref [] in
+  Osm_pbf.Reader.with_file path (fun r ->
+      Osm_pbf.Reader.iter ~domains:1 r (fun (b : Osm_pbf.Block.t) ->
+          let str i = Osm_pbf.Block.string b (Int32.to_int i) in
+          let rs = b.relations in
+          for i = 0 to Osm_pbf.Block.relation_count b - 1 do
+            let range (o : (int32, _, _) Bigarray.Array1.t) f =
+              let lo = Int32.to_int o.{i} and hi = Int32.to_int o.{i + 1} in
+              List.init (hi - lo) (fun j -> f (lo + j))
+            in
+            let rtags =
+              range rs.tags.offsets (fun j ->
+                  (str rs.tags.keys.{j}, str rs.tags.values.{j}))
+            in
+            if
+              List.mem_assoc "type" rtags
+              && tag rtags "type" = Some "restriction"
+            then
+              all :=
+                {
+                  rid = Int64.to_int rs.ids.{i};
+                  rtags;
+                  members =
+                    range rs.member_offsets (fun j ->
+                        ( [| "node"; "way"; "relation" |].(rs.member_types.{j}),
+                          Int64.to_int rs.member_ids.{j},
+                          str rs.member_roles.{j} ));
+                }
+                :: !all
+          done));
+  List.rev !all
 
 let of_pbf ?height path =
   let nodes = ref [] and ways = ref [] in

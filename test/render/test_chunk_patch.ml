@@ -929,7 +929,8 @@ let check_chunks name map =
 
 (* ---- Routing chunks ---- *)
 
-(* The four kinds, as routing-rs/cch/src/cells.rs writes them: of [n] vertices, the first
+(* The four kinds, and those with arcs moved by turn restrictions, as
+   routing-rs/cch/src/cells.rs writes them: of [n] vertices, the first
    ones below the others, arcs to 0-3 vertices drawn at random and those that the
    hierarchy implies. *)
 let synthetic_chunks n =
@@ -940,9 +941,8 @@ let synthetic_chunks n =
         (Bigarray.Array1.of_array Bigarray.int32 Bigarray.c_layout
            (Array.of_list (List.map Int32.of_int l))) )
   in
-  let write magic sections =
-    Bytes.to_string
-      (Container.to_bytes ~magic ~version:Route_pack.cells_version sections)
+  let write ?(version = Route_pack.cells_version - 1) magic sections =
+    Bytes.to_string (Container.to_bytes ~magic ~version sections)
   in
   let ints k f = Array.init k (fun _ -> f ()) in
   let some () = if int 4 = 0 then int 300_000 else int 200 in
@@ -966,7 +966,8 @@ let synthetic_chunks n =
         packed "pt_deltas" (ints (2 * (points - n)) (fun () -> int 300));
       ]
   in
-  let part ~drop ~cell =
+  let part ?(moved = false) ~drop ~cell () =
+    let moved = moved && n > 0 in
     let up = Array.make n [] in
     for x = 0 to n - 1 do
       let own =
@@ -1027,17 +1028,36 @@ let synthetic_chunks n =
     in
     let listed = if cell then 12 else n in
     let h = if cell then [ 1; 2; 3; n; listed; ne ] else [ 1; 2; n; ne ] in
+    let counted name per a =
+      let n = Bytes.create 4 in
+      Bytes.set_int32_le n 0 (Int32.of_int (Array.length a / per));
+      (name, Container.Bytes (Bytes.to_string n ^ Bp32.encode a))
+    in
+    let moved_arcs =
+      if not moved then []
+      else
+        let dirs = 1 + int (2 * n) in
+        let count = ints dirs (fun () -> int 3) in
+        let ends = Array.fold_left (fun k c -> k + c + 1) 0 count in
+        [
+          counted "m_dir" 1 (ints dirs (fun () -> int 9));
+          packed "m_count" count;
+          counted "m_ends" 2 (ints (2 * ends) (fun () -> int 12));
+        ]
+    in
     write
+      ~version:(Route_pack.cells_version - if moved then 0 else 1)
       (if cell then "OSMRCELL" else "OSMRSEPP")
       (head h
-      :: packed (if cell then "boundary" else "rank") (ints listed some)
-      :: packed "up_degree" degree :: ("up_head", Bytes svb)
-      :: packed "e_arc" e_arc
-      :: packed "e_loop" (ints loops (fun () -> int n))
-      :: packed "e_flags" (ints ne (fun () -> int 4))
-      :: List.map
-           (fun name -> packed ("e_w:" ^ name) (ints (2 * ne) some))
-           [ "car"; "foot" ])
+       :: packed (if cell then "boundary" else "rank") (ints listed some)
+       :: packed "up_degree" degree :: ("up_head", Bytes svb)
+       :: packed "e_arc" e_arc
+       :: packed "e_loop" (ints loops (fun () -> int n))
+       :: packed "e_flags" (ints ne (fun () -> int 4))
+       :: List.map
+            (fun name -> packed ("e_w:" ^ name) (ints (2 * ne) some))
+            [ "car"; "foot" ]
+      @ moved_arcs)
   in
   let metric =
     let up = ints n some in
@@ -1055,9 +1075,14 @@ let synthetic_chunks n =
       ]
   in
   ( [
-      geometry; part ~drop:false ~cell:false; metric; part ~drop:false ~cell:true;
+      geometry;
+      part ~drop:false ~cell:false ();
+      metric;
+      part ~drop:false ~cell:true ();
+      part ~moved:true ~drop:false ~cell:false ();
+      part ~moved:true ~drop:false ~cell:true ();
     ],
-    part ~drop:true ~cell:true )
+    part ~drop:true ~cell:true () )
 
 let corrupt_routing name chunks =
   let n = Array.length chunks and gave = ref 0 in

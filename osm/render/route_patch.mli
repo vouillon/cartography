@@ -1,7 +1,7 @@
 (** The patches from a build of a routing cell pack ({!Map_format.Route_pack},
-    format 7) to the next one: what [osmq map-patch] writes for them, from the
-    published files alone ([NAME.rcells], [NAME.rcellsidx], [NAME.rchunks] and
-    its parts).
+    format 8 or 7) to the next one: what [osmq map-patch] writes for them, from
+    the published files alone ([NAME.rcells], [NAME.rcellsidx], [NAME.rchunks]
+    and its parts).
 
     The old item that a new one is made from ({!Patch_build} does the rest),
     always a single one: the others may be out of a downloaded region, and what

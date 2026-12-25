@@ -266,7 +266,10 @@ fn check_pack(
             continue;
         };
         let st = counted(&mut t.allocs, || rt.route(k));
-        let expected = ro.cost(&pack, pack.weights(k as usize), s, e);
+        let expected = {
+            let k = k as usize;
+            ro.cost(&pack, pack.metric_group[k], pack.weights(k), s, e)
+        };
         let o = rt.out().to_vec();
         match expected {
             None => {
@@ -703,7 +706,7 @@ fn custom_weights_and_reuse() {
             o[OUT_SNAP + SNAP_LEN + SNAP_FRAC],
         );
         let st = rt.route(1);
-        match ro.cost(&pack, &w, sa, sb) {
+        match ro.cost(&pack, pack.metric_group[1], &w, sa, sb) {
             Some(c) => {
                 assert_eq!((st, rt.out()[OUT_COST]), (OK, c as f64));
                 agree += 1;
@@ -712,7 +715,7 @@ fn custom_weights_and_reuse() {
         }
         assert_eq!(rt.customize(1), OK);
         let st = rt.route(1);
-        match ro.cost(&pack, pack.weights(1), sa, sb) {
+        match ro.cost(&pack, pack.metric_group[1], pack.weights(1), sa, sb) {
             Some(c) => assert_eq!((st, rt.out()[OUT_COST]), (OK, c as f64)),
             None => assert_eq!(st, NOT_FOUND),
         }

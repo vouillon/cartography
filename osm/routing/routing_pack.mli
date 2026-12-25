@@ -25,10 +25,29 @@ type sizes = {
 val default_groups : string
 (** ["car;bicycle,foot,bicycle_fast,bicycle_safe"]. *)
 
+type turns = {
+  arc_edge : string;
+      (** Of the graph: [2 e + r] of each arc, 32-bit little-endian integers. *)
+  restrictions : string;
+      (** The turn restrictions, as [cch build --restrictions] reads them. *)
+  copies : string;
+      (** Prefix of the files to write: the vertex of each copy of a vertex
+          ([copies ^ ".copy_of"]) and the arcs next to them
+          ([copies ^ ".copy_arcs"]), 32-bit integers. *)
+}
+(** The files with which a topology is to obey turn restrictions. *)
+
 val write :
+  ?restrictions:Table.t ->
   frame:Map_format.Map_pack.frame ->
   groups:string ->
-  cch:(threads:int -> graph:string -> open_:string list -> string -> unit) ->
+  cch:
+    (threads:int ->
+    graph:string ->
+    open_:string list ->
+    turns:turns option ->
+    string ->
+    unit) ->
   vertices:Table.t ->
   edges:Table.t ->
   tmp:string ->
@@ -38,9 +57,12 @@ val write :
     [file], streamed: the bytes of {!Map_format.Route_pack.to_bytes} without
     holding the pack in memory. [groups] is the profile group spec
     ({!Map_format.Route_pack.parse_groups}, e.g. {!default_groups}).
-    [cch ~threads ~graph ~open_ out] writes to [out] the OSMCCH file of the
-    topology of the arcs of the OSMGRAPH file [graph] open to some profile of
-    [open_], using at most [threads] worker threads; it is called after the
+    [cch ~threads ~graph ~open_ ~turns out] writes to [out] the OSMCCH file of
+    the topology of the arcs of the OSMGRAPH file [graph] open to some profile
+    of [open_], using at most [threads] worker threads, and the copies of
+    vertices that [turns] asks for. The [restrictions]
+    ({!Route_tables.Restrictions}; default: none) are those of the car: only the
+    topology of a group of the car alone obeys them. [cch] is called after the
     graph is written and released, so that a builder run as another process has
     the memory. When several groups fit within the memory budget on >= 8
     domains, they run concurrently with [threads] split proportionally so total
@@ -53,14 +75,21 @@ val write :
     @raise Failure on a bad group spec. *)
 
 val build :
+  ?restrictions:Table.t ->
   frame:Map_format.Map_pack.frame ->
   groups:string ->
-  cch:(string -> open_:string list -> string) ->
+  cch:
+    (string ->
+    open_:string list ->
+    restrictions:string option ->
+    string * string * string) ->
   vertices:Table.t ->
   edges:Table.t ->
+  unit ->
   Map_format.Route_pack.t * stats
 (** {!write} to a temporary file, read back: for tests and small extracts.
-    [cch graph ~open_] takes and returns the files' contents. *)
+    [cch graph ~open_ ~restrictions] takes and returns the files' contents: the
+    topology, and the two of the copies (used only with [restrictions]). *)
 
 val quantise : float -> float
 (** [quantise v]: the multiple of 0.1 nearest to the frame coordinate [v] (as a

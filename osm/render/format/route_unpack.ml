@@ -2,7 +2,6 @@ open Bigarray
 open Unpacked
 
 let fail fmt = Printf.ksprintf (fun s -> raise (Container.Format_error s)) fmt
-let version = Route_pack.cells_version
 
 (* What an int of the browser holds, there and here; and once signed. *)
 let max_value = (1 lsl 30) - 1
@@ -45,7 +44,7 @@ let bp32 c name count =
 
 let packed name a = (name, Container.Bytes (Bp32.encode a))
 
-let to_string kind head sections =
+let to_string ?(version = Route_pack.cells_version - 1) kind head sections =
   let head =
     Container.U32 (Array1.of_array int32 c_layout (Array.map Int32.of_int head))
   in
@@ -214,6 +213,44 @@ let repack_geometry r =
         :: rest)
   | [] -> assert false
 
+(* ---- The arcs moved by turn restrictions ---- *)
+
+(* Of a piece or a cell of format 8 (cells.rs, Moved): their values as they are. The
+   copies of a vertex are next to it, and an arc is given from the ends of its edge, so
+   that what changes elsewhere moves none of them. *)
+let moved = "m_dir"
+
+let counted c name per =
+  let s = Container.bytes c name in
+  if String.length s < 4 then fail "routing chunk: %s" name;
+  let n = Int32.to_int (String.get_int32_le s 0) in
+  if n < 0 || n > max_count then fail "routing chunk: %d values of %s" n name;
+  Bp32.decode (String.sub s 4 (String.length s - 4)) ~count:(per * n)
+
+let unpack_moved b c =
+  let dir = counted c moved 1 in
+  let count = bp32 c "m_count" (Array.length dir) in
+  let ends = counted c "m_ends" 2 in
+  uleb b (Array.length dir);
+  ulebs b dir;
+  ulebs b count;
+  uleb b (Array.length ends / 2);
+  ulebs b ends
+
+let repack_moved r =
+  let counted name per a =
+    let n = Bytes.create 4 in
+    Bytes.set_int32_le n 0 (Int32.of_int (Array.length a / per));
+    (name, Container.Bytes (Bytes.to_string n ^ Bp32.encode a))
+  in
+  let n = get r in
+  let dir = values r n get in
+  let count = values r n get in
+  let arcs = get r in
+  if arcs > max_count then fail "unpacked chunk: %d arcs moved" arcs;
+  let ends = values r (2 * arcs) get in
+  [ counted moved 1 dir; packed "m_count" count; counted "m_ends" 2 ends ]
+
 (* ---- Pieces and cells ---- *)
 
 (* The upper neighbours known of each vertex in turn, from those of the vertices before
@@ -367,7 +404,7 @@ let unpack_part kind b c =
   ulebs b (bp32 c "e_flags" ne);
   List.iter (fun name -> ulebs b (bp32 c name (2 * ne))) profiles
 
-let repack_part kind r =
+let repack_part ~restricted kind r =
   let h = values r (head_length kind) get in
   let n, ne, listed = shape kind h in
   let count = get r in
@@ -465,12 +502,14 @@ let repack_part kind r =
   let e_loop = values r (ne - straight) get in
   let e_flags = values r ne get in
   let w = List.map (fun name -> packed name (values r (2 * ne) get)) profiles in
-  to_string kind h
+  let moved = if restricted then repack_moved r else [] in
+  let version = Route_pack.cells_version - if restricted then 0 else 1 in
+  to_string ~version kind h
     (packed (list_name kind) list
     :: packed "up_degree" degree
     :: ("up_head", Container.Bytes (svb_encode gaps))
     :: packed "e_arc" e_arc :: packed "e_loop" e_loop
-    :: packed "e_flags" e_flags :: w)
+    :: packed "e_flags" e_flags :: (w @ moved))
 
 (* ---- The metrics of the pieces ---- *)
 
@@ -543,6 +582,10 @@ let repack_metric r =
 
 (* ---- *)
 
+(* Added to the kind of a piece or a cell that has arcs moved; the unpacked form of the
+   others is that of format 7. *)
+let with_moved = 4
+
 let unpack s =
   let kind =
     match
@@ -554,15 +597,18 @@ let unpack s =
     | None -> fail "not a routing chunk"
   in
   let c =
-    Container.read ~magic:magic_of_kind.(kind) ~version
+    Route_pack.read_cells_container ~magic:magic_of_kind.(kind)
       (Container.source_of_string s)
   in
+  let restricted = Option.is_some (Container.find c moved) in
   let b = Buffer.create (2 * String.length s) in
-  Buffer.add_uint8 b kind;
+  Buffer.add_uint8 b (if restricted then kind + with_moved else kind);
   (match kind with
   | 0 -> unpack_geometry b c
   | 2 -> unpack_metric b c
-  | _ -> unpack_part kind b c);
+  | _ ->
+      unpack_part kind b c;
+      if restricted then unpack_moved b c);
   Buffer.contents b
 
 let repack s =
@@ -571,7 +617,8 @@ let repack s =
     match byte r with
     | 0 -> repack_geometry r
     | 2 -> repack_metric r
-    | (1 | 3) as kind -> repack_part kind r
+    | (1 | 3) as kind -> repack_part ~restricted:false kind r
+    | (5 | 7) as kind -> repack_part ~restricted:true (kind - with_moved) r
     | k -> fail "unpacked chunk: a routing chunk of kind %d" k
   in
   finish r;

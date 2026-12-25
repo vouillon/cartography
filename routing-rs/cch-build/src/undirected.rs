@@ -67,12 +67,21 @@ impl SymGraph {
     /// Returns `(sym, vertex, lon, lat)` where `vertex[i]` is the global vertex
     /// id of local node `i` (ascending).
     pub fn from_graph_filtered(g: &Graph, keep: &[bool]) -> (Self, Vec<u32>, Vec<i32>, Vec<i32>) {
-        let gn = g.node_count();
         assert_eq!(keep.len(), g.edge_count());
+        let (sym, vertex) = Self::of_arcs(g, |a| keep[a]);
+        let lon: Vec<i32> = vertex.iter().map(|&u| g.lon[u as usize]).collect();
+        let lat: Vec<i32> = vertex.iter().map(|&u| g.lat[u as usize]).collect();
+        (sym, vertex, lon, lat)
+    }
+
+    /// [`SymGraph::from_graph_filtered`] for the arcs `keep` says, without the
+    /// coordinates.
+    pub fn of_arcs(g: &Graph, keep: impl Fn(usize) -> bool) -> (Self, Vec<u32>) {
+        let gn = g.node_count();
         let mut used = vec![false; gn];
         for u in 0..gn as u32 {
             for e in g.out_edges(u) {
-                if keep[e] {
+                if keep(e) {
                     used[u as usize] = true;
                     used[g.head[e] as usize] = true;
                 }
@@ -88,7 +97,7 @@ impl SymGraph {
         let mut deg = vec![0u32; n + 1];
         for (lu, &u) in vertex.iter().enumerate() {
             for e in g.out_edges(u) {
-                if keep[e] {
+                if keep(e) {
                     let v = g.head[e];
                     if u != v {
                         let lv = local[v as usize] as usize;
@@ -106,7 +115,7 @@ impl SymGraph {
         for (lu, &u) in vertex.iter().enumerate() {
             let lu32 = lu as u32;
             for e in g.out_edges(u) {
-                if keep[e] {
+                if keep(e) {
                     let v = g.head[e];
                     if u != v {
                         let lv = local[v as usize];
@@ -137,9 +146,7 @@ impl SymGraph {
         adj.truncate(w);
         adj.shrink_to_fit();
         drop(deg);
-        let lon: Vec<i32> = vertex.iter().map(|&u| g.lon[u as usize]).collect();
-        let lat: Vec<i32> = vertex.iter().map(|&u| g.lat[u as usize]).collect();
-        (SymGraph { first_out, adj }, vertex, lon, lat)
+        (SymGraph { first_out, adj }, vertex)
     }
 
     /// Number of nodes.

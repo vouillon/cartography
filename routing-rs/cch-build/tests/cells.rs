@@ -1,4 +1,4 @@
-//! Format-7 cell pack tests against the monolithic pack's topologies:
+//! Cell pack tests against the monolithic pack's topologies:
 //!
 //! - The cut: no arc joins two cells; every arc leaving a cell goes up into its
 //!   parent separator piece's ancestor chain.
@@ -7,12 +7,15 @@
 //! - On-demand lazy FFI routing (starting from empty router, fetching only
 //!   pages and chunks reported by `rt_cells_needed`): every snap, cost, length,
 //!   path arc count, and polyline equals the monolithic runtime bit for bit.
-//! - Version rejection, SHA-256/128 tamper rejection, verified-skip flag,
+//! - Turn restrictions: the same with the topology of the car made to obey
+//!   random ones (copies of vertices).
+//! - A manifest of format 7 opens; version rejection, SHA-256/128 tamper rejection, verified-skip flag,
 //!   corrupt geometry / page / piece / piece-metric / cell fuzzing.
 
 use cch_build::cch::cellrt::{CellError, CellRouter, Need};
 use cch_build::cch::cells::{
     Chunk, GROUP_CELLS, GROUP_FIRST_CELL, GROUP_FIRST_PIECE, GROUP_PIECES, HASH_BYTES, Manifest,
+    SIZE_ROOT_CHUNKS,
 };
 use cch_build::cch::pack::Pack;
 use cch_build::cch::{Cch, INF, INVALID, Metric, Query};
@@ -99,17 +102,15 @@ impl Split {
     }
 }
 
-fn mono_path(pack: &Pack, cch: &Cch, q: &mut Query, metric: &Metric) -> Vec<(u32, bool)> {
+fn mono_path(pack: &Pack, k: usize, cch: &Cch, q: &mut Query, metric: &Metric) -> Vec<(u32, bool)> {
     let (mut edges, mut nodes) = (Vec::new(), Vec::new());
     q.path(cch, metric, &mut edges, &mut nodes)
         .expect("monolithic path");
     edges
         .iter()
         .map(|&a| {
-            (
-                pack.arc_edge[a as usize] / 2,
-                pack.arc_edge[a as usize] % 2 == 0,
-            )
+            let d = pack.edge_of_arc(pack.metric_group[k], a);
+            (d / 2, d % 2 == 0)
         })
         .collect()
 }
@@ -177,7 +178,7 @@ fn check_all_loaded(name: &str, pack: &Pack, s: &Split, pairs: usize, seed: u64)
             let dc = r.distance(k, hs, ht);
             assert_eq!(dc, d, "{name}: metric {k}: distance {su} -> {tu}");
             if d != INF && su != tu {
-                let mp = mono_path(pack, cch, &mut q, &metric);
+                let mp = mono_path(pack, k, cch, &mut q, &metric);
                 let cp = r.last_path(k).expect("cell path");
                 assert_eq!(cp, mp, "{name}: metric {k}: path {su} -> {tu}");
             }
@@ -261,7 +262,7 @@ fn check_lazy_unpack(name: &str, pack: &Pack, s: &Split, rounds: usize, pairs: u
                     Ok(p) => {
                         assert_eq!(
                             p,
-                            mono_path(pack, cch, &mut q, &metric),
+                            mono_path(pack, k, cch, &mut q, &metric),
                             "{name}: lazy path {su} -> {tu}"
                         );
                         break;
@@ -326,6 +327,40 @@ fn run_all(name: &str, bytes: &[u8], maxes: &[u32], pairs: usize) {
         let label = format!("{name} {what}");
         check_all_loaded(&label, &pack, &s, pairs, 11);
         check_lazy_unpack(&label, &pack, &s, 2 * pack.metric_count(), pairs / 3, 13);
+    }
+}
+
+/// A synthetic pack with about one turn restriction for three
+/// vertices.
+fn restricted(rng: &mut Rng, seed: u64, n: u32, shuffle: bool) -> synth::Synth {
+    let groups: [&[u32]; 3] = [&synth::GROUPS, &[0, 1, 2, 1, 2], &[0, 1, 1, 1, 0]];
+    let s = synth::pack_restricted(
+        rng,
+        n,
+        1000.0,
+        shuffle,
+        groups[seed as usize % 3],
+        1 + n as usize / 3,
+    );
+    assert!(
+        n < 40 || !s.turned.copy_of.is_empty(),
+        "no copy of a vertex"
+    );
+    s
+}
+
+#[test]
+fn restricted_cells() {
+    for seed in 0..12u64 {
+        let mut rng = Rng::new(seed + 2500);
+        let n = [3, 10, 40, 200, 800, 1500][seed as usize % 6];
+        let s = restricted(&mut rng, seed, n, seed % 2 == 1);
+        run_all(
+            &format!("restricted {seed}"),
+            &s.bytes,
+            &[1, 7, 50, 300, u32::MAX],
+            120,
+        );
     }
 }
 
@@ -562,15 +597,15 @@ fn ffi_lazy_with(
 
 #[test]
 fn ffi_routes_equal_monolithic() {
-    for seed in 0..6u64 {
+    for seed in 0..15u64 {
         let mut rng = Rng::new(seed + 900);
-        let s = synth::pack_grouped(
-            &mut rng,
-            [40, 300, 1200][seed as usize % 3],
-            1000.0,
-            seed % 2 == 0,
-            synth::groups_of_seed(seed),
-        );
+        let n = [40, 300, 1200][seed as usize % 3];
+        let s = if seed < 6 {
+            let groups = synth::groups_of_seed(seed);
+            synth::pack_grouped(&mut rng, n, 1000.0, seed % 2 == 0, groups)
+        } else {
+            restricted(&mut rng, seed / 3, n, seed % 2 == 0)
+        };
         let pack = Pack::from_bytes(&s.bytes).unwrap();
         for (max, page_cells, piece_max_arcs) in [(30, 4, 32), (200, 0, 128)] {
             let cp = split_with(
@@ -632,7 +667,7 @@ fn ffi_routes_equal_monolithic() {
     }
 }
 
-/// Checks version rejection (versions 3..6 refused), SHA-256/128 tamper
+/// Checks version rejection (versions 3..6 and 9 refused), SHA-256/128 tamper
 /// rejection on chunks and pages, and paging vs inline layout.
 #[test]
 fn version_and_sha256_integrity() {
@@ -656,8 +691,21 @@ fn version_and_sha256_integrity() {
     assert!(!mf.pages.is_empty(), "expected paged manifest");
     assert!(!cp.index.is_empty());
 
-    // Old versions 3..6 refused.
-    for v in [3u32, 4, 5, 6] {
+    // Without turn restrictions, only the version of the manifest tells the format
+    // from the one before.
+    for ch in 0..mf.sizes[SIZE_ROOT_CHUNKS] as usize {
+        let (b, _) = mf.range(ch).unwrap();
+        assert_eq!(cp.chunks[b as usize + 8..][..4], 7u32.to_le_bytes());
+    }
+    let mut old = cp.manifest.clone();
+    assert_eq!(old[8..12], 8u32.to_le_bytes());
+    old[8..12].copy_from_slice(&7u32.to_le_bytes());
+    ffi_lazy_with(
+        "format 7", &sy.bytes, &old, &cp.index, &cp.chunks, 60, 5, true,
+    );
+
+    // Old versions 3..6 refused, and later ones.
+    for v in [3u32, 4, 5, 6, 9] {
         let mut old = cp.manifest.clone();
         old[8..12].copy_from_slice(&v.to_le_bytes());
         assert!(
@@ -840,9 +888,13 @@ fn coordinates_past_2_20_metres() {
 fn corrupt_part_chunks() {
     use cch_build::cch::ffi::OK;
     use cch_build::runtime::Runtime;
-    for seed in 0..2u64 {
+    for seed in 0..4u64 {
         let mut rng = Rng::new(seed + 1900);
-        let sy = synth::pack_grouped(&mut rng, 400, 1000.0, false, synth::groups_of_seed(seed));
+        let sy = if seed < 2 {
+            synth::pack_grouped(&mut rng, 400, 1000.0, false, synth::groups_of_seed(seed))
+        } else {
+            restricted(&mut rng, seed, 300, false)
+        };
         let pack = Pack::from_bytes(&sy.bytes).unwrap();
         let cp = split_with(
             &pack,
@@ -919,6 +971,102 @@ fn corrupt_part_chunks() {
             "{refused} of {cases} refused"
         );
     }
+}
+
+/// The lists of moved arcs alone, damaged: an error, or lists that hold (the
+/// arcs exist, in the part, the right way), with which any route ends.
+#[test]
+fn corrupt_moved_arcs() {
+    use cch_build::cch::cells::{Cell, Piece};
+    use cch_build::cch::flat::{Container, Writer};
+    let mut rng = Rng::new(2700);
+    let sy = restricted(&mut rng, 0, 500, false);
+    let pack = Pack::from_bytes(&sy.bytes).unwrap();
+    let cp = split_with(
+        &pack,
+        &CutOptions {
+            max_vertices: 60,
+            max_bytes: u64::MAX,
+            cells: 0,
+            piece_max_arcs: 64,
+            page_cells: 0,
+            ..Default::default()
+        },
+    );
+    let mf = Manifest::from_bytes(&cp.manifest).unwrap();
+    let (mut lists, mut cases, mut refused) = (0, 0, 0);
+    for ch in 0..mf.chunk_count() {
+        let (b, e) = mf.range(ch).unwrap();
+        let (good, len) = boxed(&cp.chunks[b as usize..e as usize]);
+        let good = unsafe { core::slice::from_raw_parts(good.as_ptr() as *const u8, len) };
+        let magic: [u8; 8] = good[..8].try_into().unwrap();
+        let Ok(c) = Container::parse(good, &magic, 8) else {
+            continue;
+        };
+        lists += 1;
+        // The container is made again: only the lists are wrong.
+        let read = |change: &mut dyn FnMut(&str, &mut Vec<u8>) -> bool| {
+            let mut w = Writer::new(&magic, 8);
+            for s in c.sections() {
+                let mut bytes = s.bytes.to_vec();
+                if change(s.name, &mut bytes) {
+                    let count = if bytes.len() == s.bytes.len() {
+                        s.count
+                    } else {
+                        bytes.len()
+                    };
+                    w.raw(s.name, s.dtype, count, &bytes);
+                }
+            }
+            let (buf, len) = boxed(&w.finish());
+            let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const u8, len) };
+            let ok = |moved: &cch_build::cch::cells::Moved, first: &[u32], head: &[u32]| {
+                for (i, &[x, y]) in moved.ends.iter().enumerate() {
+                    let a = moved.arc[i];
+                    if x == y {
+                        assert_eq!(a, INVALID);
+                    } else {
+                        let r = first[x.min(y) as usize]..first[x.min(y) as usize + 1];
+                        assert!(r.contains(&a) && head[a as usize] == x.max(y));
+                    }
+                }
+            };
+            match mf.chunk(ch).unwrap().kind {
+                Chunk::Cell(id) => Cell::from_bytes(bytes, id as usize, &mf)
+                    .map(|x| ok(&x.edges.moved, &x.up_first_out, &x.up_head)),
+                Chunk::Piece(id) => Piece::from_bytes(bytes, id as usize, &mf)
+                    .map(|x| ok(&x.edges.moved, &x.up_first_out, &x.up_head)),
+                kind => panic!("{kind:?} of format 8"),
+            }
+            .is_ok()
+        };
+        assert!(read(&mut |_, _| true));
+        for name in ["m_dir", "m_count", "m_ends"] {
+            assert!(!read(&mut |n, _| n != name), "without {name}");
+            for round in 0..60 {
+                let ok = read(&mut |n, b| {
+                    if n == name {
+                        let i = rng.below_u32(b.len() as u32) as usize;
+                        match round % 6 {
+                            0 => b.truncate(i),
+                            1 => b.push(0),
+                            // The counts, by a little or a lot.
+                            2 if n != "m_count" => b[0] = b[0].wrapping_add(1),
+                            3 if n != "m_count" => b[i % 4] = 255,
+                            _ => b[i] ^= 1 << rng.below_u32(8),
+                        }
+                    }
+                    true
+                });
+                cases += 1;
+                refused += usize::from(!ok);
+            }
+        }
+    }
+    assert!(
+        lists > 5 && refused > cases / 2 && refused < cases,
+        "{refused} of {cases} refused, {lists} lists"
+    );
 }
 
 #[test]

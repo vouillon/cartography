@@ -112,3 +112,30 @@ module Edges : sig
 
   val table : Db.t -> Table.t
 end
+
+module Restrictions : sig
+  (** The turn restrictions of the car: sequences of edges, each open, from the
+      edge before the turn to the one after it ({!Restriction.sequences}).
+      Sorted by [relation], [number]. *)
+
+  val path : string
+  val def : Table.def
+  val relation : int E.t
+
+  val number : int E.t
+  (** Of the sequence among those of the relation, from 0. *)
+
+  val only : bool E.t
+  (** The last edge is the only one allowed after the others, instead of the one
+      forbidden. *)
+
+  val ways : int list E.t
+
+  val pieces : int list E.t
+  (** With [ways], the edges: {!Edges.way}, {!Edges.piece}. *)
+
+  val reversed : int list E.t
+  (** For each edge, 1 if it is followed from target to source, else 0. *)
+
+  val table : Db.t -> Table.t
+end

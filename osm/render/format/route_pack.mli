@@ -1,5 +1,6 @@
-(** The routing pack (M7; format 3, M8: one topology per profile group) and the
-    routing cell pack (format 7, M10 phase 3: path-wise precomputed separator
+(** The routing pack (M7; format 4: one topology per profile group, M8, and turn
+    restrictions; format 3, without the restrictions, is still read) and the
+    routing cell pack (format 8, M10 phase 3: path-wise precomputed separator
     pieces, optional spatial index pages, SHA-256/128 content hashing). *)
 
 type float32s = Container.float32s
@@ -19,6 +20,13 @@ type t = {
           Section [time_metric], optional: without it, every metric is its own.
       *)
   cchs : string array;  (** The OSMCCH file of each group. *)
+  copies : (int32s * int32s) option array;
+      (** Per group, the copies of vertices with which its topology obeys turn
+          restrictions, if any: the vertex of each, and the arcs next to them
+          ([copy_of:<g>], [copy_arcs:<g>]: [routing-rs/cch/src/copies.rs]). *)
+  restrictions : int32s;
+      (** The turn restrictions they are made from
+          ([routing-rs/cch-build/src/turns.rs]); empty without any. *)
   arc_edge : int32s;
   shape_first : int32s;
   shape_xy : float32s;
@@ -54,7 +62,7 @@ val parse_groups : string -> string array -> int array
     ["car;bicycle,foot"]; with the length metric if the spec names [length].
     @raise Failure otherwise. *)
 
-(** {1 The routing pack in cells (format 7, M10 phase 3)}
+(** {1 The routing pack in cells (format 8, M10 phase 3)}
 
     Per profile group, its CCH is cut into self-contained cell chunks
     ([OSMRCELL]) and path-wise precomputed separator pieces ([OSMRSEPP] +
@@ -65,7 +73,14 @@ val parse_groups : string -> string array -> int array
 
 val cells_magic : string
 val page_magic : string
+
 val cells_version : int
+(** 8. Format 7, without turn restrictions, is still read; pages and the chunks
+    that have none are still written so. *)
+
+val read_cells_container : magic:string -> Container.source -> Container.t
+(** A manifest, page or chunk of the pack in cells, of format 8 or 7. *)
+
 val hash_bytes : int
 
 type chunk_meta = {
@@ -145,7 +160,7 @@ type cells_manifest = {
 }
 
 val read_cells_manifest : Container.source -> cells_manifest
-(** Reads a format-7 root manifest ([OSMRCMAN], version 7).
+(** Reads a root manifest ([OSMRCMAN], version 8 or 7).
     @raise Container.Format_error *)
 
 val load_cells_page : cells_manifest -> int -> Container.source -> int list

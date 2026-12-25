@@ -11,7 +11,9 @@
     + [vertices]: the nodes where edges start or end, with dense ids in Hilbert
       order and the busiest road passing through;
     + [edges]: runs of hops between consecutive cuts of a way, with length,
-      per-profile travel times and shape.
+      per-profile travel times and shape;
+    + [restrictions]: the turn restrictions of the car, as sequences of edges
+      ({!Restriction}).
 
     Rules. A way is cut at a node used twice or more by routable ways (counting
     repeats in one way), at its ends, at barrier nodes, and next to nodes
@@ -70,6 +72,9 @@ val edges :
 (** With [heights], the times by bicycle and on foot take the slopes into
     account ({!Slope}). *)
 
+val restrictions : base -> edges:Table.t -> Q.t
+(** {!Route_tables.Restrictions}. *)
+
 (** {1 All stages} *)
 
 type result = {
@@ -77,6 +82,7 @@ type result = {
   points : Table.t;
   vertices : Table.t;
   edges : Table.t;
+  restrictions : Table.t;
 }
 
 val run :
@@ -87,7 +93,12 @@ val run :
   result
 (** Runs the stages in order; [stage name f] wraps each (e.g. to time it). *)
 
-type compact_result = { ways : Table.t; vertices : Table.t; edges : Table.t }
+type compact_result = {
+  ways : Table.t;
+  vertices : Table.t;
+  edges : Table.t;
+  restrictions : Table.t;
+}
 
 val run_compact :
   ?stage:(string -> (unit -> Table.t) -> Table.t) ->
@@ -97,8 +108,8 @@ val run_compact :
   base ->
   compact_result
 (** Compact extraction producing bit-for-bit identical [ways], [vertices], and
-    [edges] without materialising the 115M-row [routing/points] table: collapses
-    each way directly into raw edges (computing shape lists and [length_dm] in
-    one pass), extracts vertices from raw-edge endpoints, and releases/drops the
-    temporary [routing/raw_edges] table via [drop] (if given) as soon as [edges]
-    is built. *)
+    [edges] (then [restrictions] from them) without materialising the 115M-row
+    [routing/points] table: collapses each way directly into raw edges
+    (computing shape lists and [length_dm] in one pass), extracts vertices from
+    raw-edge endpoints, and releases/drops the temporary [routing/raw_edges]
+    table via [drop] (if given) as soon as [edges] is built. *)

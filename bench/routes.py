@@ -6,8 +6,8 @@
         [--roads FILE.geojsonseq] [--modes car,bike,foot]
 
 Compares builds of the same extract (`osmq routing-pack`) before and after a change of the
-metrics; bench/m10-france.md, "Realistic times", "Slopes in the travel times" and "Three
-profiles by bicycle", has its results. The routes by bicycle are given for each profile (the
+metrics; bench/m10-france.md, "Realistic times", "Slopes in the travel times", "Three
+profiles by bicycle" and "Turn restrictions", has its results. The routes by bicycle are given for each profile (the
 only one of an older pack stands for all three). With --dem, also the climb and the descent
 of each route, computed from the pack as the panel of the route does
 (web/elevation_profile.ml), at zoom 12. With --roads, also the share of the distance on busy
@@ -80,6 +80,9 @@ ROUTES = {
         (CAR, "Luxembourg, Gare", "Clervaux"),
         (CAR, "Echternach", "Diekirch"),
         (CAR, "Wiltz", "Vianden"),
+        # Changed by turn restrictions.
+        (CAR, "Clervaux", "Ettelbruck"),
+        (CAR, "Diekirch", "Luxembourg, Gare"),
         (BIKE, "Luxembourg, Gare", "Luxembourg, Kirchberg"),
         (BIKE, "Luxembourg, Gare", "Esch-sur-Alzette"),
         (BIKE, "Ettelbruck", "Diekirch"),
@@ -100,6 +103,12 @@ ROUTES = {
         (CAR, "Gare du Nord", "Place d'Italie"),
         (CAR, "Porte de Vincennes", "Porte d'Orleans"),
         (CAR, "Montparnasse", "Republique"),
+        # Changed by turn restrictions.
+        (CAR, "Hotel de Ville", "Bastille"),
+        (CAR, "Hotel de Ville", "Nation"),
+        (CAR, "Hotel de Ville", "Republique"),
+        (CAR, "Hotel de Ville", "Porte d'Orleans"),
+        (CAR, "Place d'Italie", "Etoile"),
         (BIKE, "Nation", "Etoile"),
         (BIKE, "Bastille", "Republique"),
         (BIKE, "Gare du Nord", "Place d'Italie"),

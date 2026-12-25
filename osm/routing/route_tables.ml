@@ -126,3 +126,15 @@ module Edges = struct
   let lons = Table.list def Type.int "lons"
   let lats = Table.list def Type.int "lats"
 end
+
+module Restrictions = struct
+  let path = "routing/restrictions"
+  let def = Table.define "restrictions"
+  let table db = Db.table db path ~def
+  let relation = Table.int def "relation"
+  let number = Table.int def "number"
+  let only = Table.bool def "only"
+  let ways = Table.list def Type.int "ways"
+  let pieces = Table.list def Type.int "pieces"
+  let reversed = Table.list def Type.int "reversed"
+end

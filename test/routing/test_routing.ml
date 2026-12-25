@@ -101,10 +101,56 @@ let compare_graphs ~name expected actual =
   if dv = [] && de = [] then Ok ()
   else Error (String.concat "\n" ((name ^ ": graphs differ") :: (dv @ de)))
 
+(* The restrictions of a table, their edges as the reference names them. *)
+let restrictions_of_tables ~edges ~restrictions =
+  let open Route_tables in
+  let shapes = Hashtbl.create 1024 in
+  Q.scan edges
+  |> Q.iter_rows (fun r ->
+      Hashtbl.replace shapes
+        (Row.get r Edges.way, Row.get r Edges.piece)
+        (List.combine (Row.get r Edges.lons) (Row.get r Edges.lats)));
+  let all = ref [] in
+  Q.scan restrictions
+  |> Q.iter_rows (fun r ->
+      let turn =
+        List.map2
+          (fun (way, piece) reversed ->
+            let shape = Hashtbl.find shapes (way, piece) in
+            (way, if reversed = 1 then List.rev shape else shape))
+          (List.combine
+             (Row.get r Restrictions.ways)
+             (Row.get r Restrictions.pieces))
+          (Row.get r Restrictions.reversed)
+      in
+      all :=
+        {
+          Ref.relation = Row.get r Restrictions.relation;
+          only = Row.get r Restrictions.only;
+          turn;
+        }
+        :: !all);
+  List.sort compare !all
+
+let show_restriction (r : Ref.restriction) =
+  Printf.sprintf "relation %d %s %s" r.relation
+    (if r.only then "only" else "no")
+    (String.concat " "
+       (List.map
+          (fun (way, shape) ->
+            let x, y = List.hd shape in
+            Printf.sprintf "way %d from (%d, %d)" way x y)
+          r.turn))
+
+let compare_restrictions ~name expected actual =
+  match diff show_restriction expected actual with
+  | [] -> Ok ()
+  | d -> Error (String.concat "\n" ((name ^ ": restrictions differ") :: d))
+
 (* ---- Base tables in memory from elements ---- *)
 
-let base_of_elements ~(nodes : Ref.node list) ~(ways : Ref.way list) :
-    Extract.base =
+let base_of_elements ?(relations = []) ~(nodes : Ref.node list)
+    ~(ways : Ref.way list) () : Extract.base =
   let open Osm_base in
   let nodes = List.sort (fun (a : Ref.node) b -> compare a.id b.id) nodes in
   let ways = List.sort (fun (a : Ref.way) b -> compare a.wid b.wid) ways in
@@ -128,9 +174,16 @@ let base_of_elements ~(nodes : Ref.node list) ~(ways : Ref.way list) :
   (* A relation of signed ways, one of others, and one of a way that is not there. *)
   let members =
     List.mapi
-      (fun i (w : Ref.way) -> ((if w.signed then 1 else 2), i, w.wid))
+      (fun i (w : Ref.way) ->
+        ((if w.signed then 1 else 2), i, w.wid, "way", ""))
       ways
-    @ [ (3, 0, 1_000_000) ]
+    @ [ (3, 0, 1_000_000, "way", "") ]
+    @ List.concat_map
+        (fun (r : Ref.relation) ->
+          List.mapi
+            (fun i (kind, id, role) -> (r.rid, i, id, kind, role))
+            r.members)
+        relations
     |> List.sort compare
   and rel_tags =
     [
@@ -139,6 +192,11 @@ let base_of_elements ~(nodes : Ref.node list) ~(ways : Ref.way list) :
       (2, "route", "hiking");
       (3, "route", "bicycle");
     ]
+    @ List.concat_map
+        (fun (r : Ref.relation) ->
+          List.map (fun (k, v) -> (r.rid, k, v)) r.rtags)
+        relations
+    |> List.sort compare
   in
   let first (a, _, _) = a and second (_, b, _) = b and third (_, _, c) = c in
   {
@@ -186,20 +244,21 @@ let base_of_elements ~(nodes : Ref.node list) ~(ways : Ref.way list) :
       Rel_members.(
         Table.build def ~sorted_by:[ rel; seq ] ~unique:[ rel; seq ]
           [
-            Table.values rel (List.map first members);
-            Table.values seq (List.map second members);
-            Table.values member_type (List.map (fun _ -> "way") members);
-            Table.values member (List.map third members);
-            Table.values role (List.map (fun _ -> "") members);
+            Table.values rel (List.map (fun (r, _, _, _, _) -> r) members);
+            Table.values seq (List.map (fun (_, i, _, _, _) -> i) members);
+            Table.values member_type
+              (List.map (fun (_, _, _, kind, _) -> kind) members);
+            Table.values member (List.map (fun (_, _, id, _, _) -> id) members);
+            Table.values role (List.map (fun (_, _, _, _, r) -> r) members);
           ]);
   }
 
 let extract_tables ~nodes ~ways =
-  Extract.run Extract.in_memory (base_of_elements ~nodes ~ways)
+  Extract.run Extract.in_memory (base_of_elements ~nodes ~ways ())
 
 let extract_elements ?height ~nodes ~ways () =
   let heights = Option.map (fun h () -> h) height in
-  let base = base_of_elements ~nodes ~ways in
+  let base = base_of_elements ~nodes ~ways () in
   let r = Extract.run ?heights Extract.in_memory base in
   let g = of_tables ~vertices:r.vertices ~edges:r.edges in
   let rc = Extract.run_compact ?heights Extract.in_memory base in
@@ -752,7 +811,7 @@ module Map_pack = Map_format.Map_pack
    tested in routing-rs), writes and reads it back, and checks it against the tables:
    arcs to edges and directions, shapes (projected in the frame, ends at the vertices),
    segments (all of them, once, in Hilbert order). *)
-let check_routing_pack ~name ~vertices ~edges =
+let check_routing_pack ~name ~vertices ~edges ~restrictions =
   let lons = ref [] and lats = ref [] in
   Q.scan vertices
   |> Q.iter_rows (fun r ->
@@ -784,12 +843,23 @@ let check_routing_pack ~name ~vertices ~edges =
         units_per_metre = 1.;
       }
   in
+  (* What the builder is given for the car, and a copy of a vertex it gives back. *)
+  let given = ref None
+  and copy_of = "\007\000\000\000"
+  and copy_arcs = "\001\000\000\000\002\000\000\000\003\000\000\000" in
   let pack, stats =
-    Routing_pack.build ~frame ~groups:Routing_pack.default_groups
-      ~cch:(fun g ~open_ ->
-        Printf.sprintf "cch of %d for %s" (String.length g)
-          (String.concat "," open_))
-      ~vertices ~edges
+    Routing_pack.build ~restrictions ~frame ~groups:Routing_pack.default_groups
+      ~cch:(fun g ~open_ ~restrictions ->
+        if restrictions <> None then begin
+          if open_ <> [ "car" ] || !given <> None then
+            failwith "restrictions for another group than the car's";
+          given := restrictions
+        end;
+        ( Printf.sprintf "cch of %d for %s" (String.length g)
+            (String.concat "," open_),
+          copy_of,
+          copy_arcs ))
+      ~vertices ~edges ()
   in
   let back =
     Route_pack.read
@@ -803,16 +873,25 @@ let check_routing_pack ~name ~vertices ~edges =
     Fun.protect
       ~finally:(fun () -> Sys.remove out)
       (fun () ->
-        let cch ~threads:_ ~graph ~open_ file =
+        let cch ~threads:_ ~graph ~open_ ~turns file =
           let g = In_channel.with_open_bin graph In_channel.input_all in
+          Option.iter
+            (fun (t : Routing_pack.turns) ->
+              List.iter
+                (fun (kind, s) ->
+                  Out_channel.with_open_bin (t.copies ^ kind) (fun oc ->
+                      Out_channel.output_string oc s))
+                [ (".copy_of", copy_of); (".copy_arcs", copy_arcs) ])
+            turns;
           Out_channel.with_open_bin file (fun oc ->
               Out_channel.output_string oc
                 (Printf.sprintf "cch of %d for %s" (String.length g)
                    (String.concat "," open_)))
         in
         ignore
-          (Routing_pack.write ~frame ~groups:Routing_pack.default_groups ~cch
-             ~vertices ~edges ~tmp:out out);
+          (Routing_pack.write ~restrictions ~frame
+             ~groups:Routing_pack.default_groups ~cch ~vertices ~edges ~tmp:out
+             out);
         In_channel.with_open_bin out In_channel.input_all)
   in
   let fail fmt =
@@ -849,6 +928,48 @@ let check_routing_pack ~name ~vertices ~edges =
       raise (Failure "the streamed file differs from Route_pack.to_bytes");
     if ne <> Bigarray.Array1.dim g.edge_rows || ne <> stats.edges then
       raise (Failure "edge count");
+    (* The restrictions: their edges numbered as in the pack. *)
+    let ints a = List.init (Bigarray.Array1.dim a) (u32 a) in
+    let expected =
+      let number = Hashtbl.create 64 and row = ref 0 in
+      let e_of_row = Hashtbl.create 64 in
+      for e = 0 to ne - 1 do
+        Hashtbl.replace e_of_row (u32 g.edge_rows e) e
+      done;
+      Q.scan edges
+      |> Q.iter_rows (fun r ->
+          Option.iter
+            (Hashtbl.replace number (Row.get r E.way, Row.get r E.piece))
+            (Hashtbl.find_opt e_of_row !row);
+          incr row);
+      let all = ref [] in
+      let module R = Route_tables.Restrictions in
+      Q.scan restrictions
+      |> Q.iter_rows (fun r ->
+          let edges =
+            List.combine (Row.get r R.ways) (Row.get r R.pieces)
+            |> List.map (Hashtbl.find number)
+            |> List.map2
+                 (fun reversed e -> (2 * e) + reversed)
+                 (Row.get r R.reversed)
+          in
+          all :=
+            (Bool.to_int (Row.get r R.only) :: List.length edges :: edges)
+            :: !all);
+      List.concat (List.rev !all)
+    in
+    if ints back.restrictions <> expected then raise (Failure "restrictions");
+    (match (!given, expected, back.copies) with
+    | None, [], [| None; None |] -> ()
+    | Some s, _ :: _, [| Some (of_, arcs); None |]
+      when List.init
+             (String.length s / 4)
+             (fun i -> Int32.to_int (String.get_int32_le s (4 * i)))
+           = expected
+           && ints of_ = [ 7 ]
+           && ints arcs = [ 1; 2; 3 ] ->
+        ()
+    | _ -> raise (Failure "copies of vertices"));
     (* Arcs: their edge's row has the same ends, in the arc's direction. *)
     let n_arcs = Bigarray.Array1.dim g.head in
     let n_nodes = Bigarray.Array1.dim g.lon in
@@ -1087,9 +1208,99 @@ let gen_elements =
           { Ref.wid = (i * 3) + 1; refs; wtags; signed })
         ways )
 
+(* Relations over the ways, mostly around a node of the first one. *)
+let gen_relations (nodes, ways) =
+  let open G in
+  let way =
+    oneof_weighted
+      [
+        (30, map (fun (w : Ref.way) -> w.wid) (oneof_list ways)); (1, return 2);
+      ]
+  in
+  let kinds =
+    [ "no_left_turn"; "no_u_turn"; "only_straight_on"; "no_entry"; "give_way" ]
+  in
+  let relation rid =
+    let* from =
+      list_size (oneof_weighted [ (8, return 1); (1, int_range 0 2) ]) way
+    in
+    let* to_ =
+      oneof_weighted
+        [
+          (1, return from);
+          ( 6,
+            list_size (oneof_weighted [ (8, return 1); (1, int_range 0 2) ]) way
+          );
+        ]
+    in
+    let refs =
+      List.concat_map
+        (fun (w : Ref.way) -> if List.mem w.wid from then w.refs else [])
+        ways
+    in
+    let node = if refs = [] then int_range 1 25 else oneof_list refs in
+    let* via =
+      oneof_weighted
+        [
+          (5, map (fun n -> [ ("node", n, "via") ]) node);
+          ( 4,
+            map
+              (List.map (fun w -> ("way", w, "via")))
+              (list_size (int_range 1 3) way) );
+          (1, return []);
+        ]
+    in
+    let* key =
+      oneof_weighted
+        [
+          (6, return "restriction");
+          (1, return "restriction:motorcar");
+          (1, return "restriction:hgv");
+          (1, return "restriction:conditional");
+        ]
+    in
+    let* kind = oneof_list kinds and* other = oneof_list kinds in
+    let* more =
+      oneof_weighted
+        [
+          (8, return []);
+          (1, return [ ("except", "bicycle;psv") ]);
+          (1, return [ ("except", "psv; motorcar") ]);
+          (1, return [ ("restriction:vehicle", other) ]);
+        ]
+    in
+    let* type_ =
+      oneof_weighted [ (12, return "restriction"); (1, return "route") ]
+    in
+    let way role w = ("way", w, role) in
+    return
+      {
+        Ref.rid;
+        rtags = List.sort_uniq compare (("type", type_) :: (key, kind) :: more);
+        members =
+          List.map (way "from") from
+          @ via
+          @ List.map (way "to") to_
+          @ List.map
+              (fun (n : Ref.node) -> ("node", n.id, ""))
+              (List.filteri (fun i _ -> i = 0) nodes);
+      }
+  in
+  let* n = int_range 0 12 in
+  flatten_list (List.init n (fun i -> relation (10 + i)))
+
+let gen_with_relations =
+  G.(
+    let* nodes, ways = gen_elements in
+    let* relations = gen_relations (nodes, ways) in
+    return (nodes, ways, relations))
+
+(* Of all the random graphs: they must have some. *)
+let turns_seen = ref 0
+
 let random_test =
   QCheck.Test.make ~name:"random graphs: extraction = reference" ~count:400
-    (QCheck.make gen_elements ~print:(fun (nodes, ways) ->
+    (QCheck.make gen_with_relations ~print:(fun (nodes, ways, relations) ->
          String.concat "\n"
            (List.map
               (fun (n : Ref.node) ->
@@ -1103,10 +1314,37 @@ let random_test =
                    (String.concat " " (List.map string_of_int w.refs))
                    (String.concat "; "
                       (List.map (fun (k, v) -> k ^ "=" ^ v) w.wtags)))
-               ways)))
-    (fun (nodes, ways) ->
+               ways
+           @ List.map
+               (fun (r : Ref.relation) ->
+                 Printf.sprintf "relation %d (%s) [%s]" r.rid
+                   (String.concat "; "
+                      (List.map
+                         (fun (kind, id, role) ->
+                           Printf.sprintf "%s %s %d" role kind id)
+                         r.members))
+                   (String.concat "; "
+                      (List.map (fun (k, v) -> k ^ "=" ^ v) r.rtags)))
+               relations)))
+    (fun (nodes, ways, relations) ->
       let reference = Ref.of_elements ~nodes ~ways () in
-      let r = extract_tables ~nodes ~ways in
+      let base = base_of_elements ~relations ~nodes ~ways () in
+      let r = Extract.run Extract.in_memory base in
+      let rc = Extract.run_compact Extract.in_memory base in
+      let expected = Ref.turn_restrictions ~relations reference in
+      turns_seen := !turns_seen + List.length expected;
+      List.iter
+        (fun (how, edges, restrictions) ->
+          match
+            compare_restrictions ~name:how expected
+              (restrictions_of_tables ~edges ~restrictions)
+          with
+          | Ok () -> ()
+          | Error msg -> QCheck.Test.fail_report msg)
+        [
+          ("in stages", r.edges, r.restrictions);
+          ("compact", rc.edges, rc.restrictions);
+        ];
       match
         compare_graphs ~name:"random" (of_reference reference)
           (of_tables ~vertices:r.vertices ~edges:r.edges)
@@ -1121,7 +1359,7 @@ let random_test =
           | Ok _ -> (
               match
                 check_routing_pack ~name:"random" ~vertices:r.vertices
-                  ~edges:r.edges
+                  ~edges:r.edges ~restrictions:r.restrictions
               with
               | Ok _ -> true
               | Error msg -> QCheck.Test.fail_report msg)))
@@ -1561,6 +1799,39 @@ let check_slopes ~name ~packs db file =
       [ 1; 4 ]
   end
 
+let check_restrictions ~name db file reference (r : Extract.result) =
+  let relations = Ref.relations_of_pbf file in
+  let expected = Ref.turn_restrictions ~relations reference in
+  let check how ~edges ~restrictions =
+    match
+      compare_restrictions ~name expected
+        (restrictions_of_tables ~edges ~restrictions)
+    with
+    | Ok () -> ()
+    | Error msg ->
+        print_endline (how ^ ": " ^ msg);
+        exit 1
+  in
+  check "in stages" ~edges:r.edges ~restrictions:r.restrictions;
+  Fun.protect
+    ~finally:(fun () -> Engine.Config.set_domains 1)
+    (fun () ->
+      List.iter
+        (fun d ->
+          Engine.Config.set_domains d;
+          let r =
+            Extract.run_compact Extract.in_memory (Extract.base_of_db db)
+          in
+          check
+            (Printf.sprintf "compact, %d domains" d)
+            ~edges:r.edges ~restrictions:r.restrictions)
+        [ 1; 4 ]);
+  Printf.printf
+    "ok: %s: %d relations of turn restrictions, %d turns of cars: same as the \
+     reference\n\
+     %!"
+    name (List.length relations) (List.length expected)
+
 let check_file ~packs file =
   let name = Filename.basename file in
   if not (Sys.file_exists file) then
@@ -1580,6 +1851,7 @@ let check_file ~packs file =
         let expected = of_reference reference in
         let c2 = Sys.time () in
         let actual = of_tables ~vertices:r.vertices ~edges:r.edges in
+        check_restrictions ~name db file reference r;
         (* Way nodes of routable ways missing from the extract. *)
         let dangling =
           let open Osm_base in
@@ -1596,7 +1868,8 @@ let check_file ~packs file =
         match
           ( compare_graphs ~name expected actual,
             check_export ~name reference ~vertices:r.vertices ~edges:r.edges,
-            check_routing_pack ~name ~vertices:r.vertices ~edges:r.edges )
+            check_routing_pack ~name ~vertices:r.vertices ~edges:r.edges
+              ~restrictions:r.restrictions )
         with
         | Ok (), Ok arcs, Ok ps ->
             check_slopes ~name ~packs db file;
@@ -1843,4 +2116,9 @@ let () =
       :: random_test :: slopes_random_test :: List.map case_test cases)
   in
   if code <> 0 then exit code;
+  if !turns_seen < 100 then begin
+    Printf.printf "only %d restrictions in the random graphs\n" !turns_seen;
+    exit 1
+  end;
+  Printf.printf "ok: %d turns of the random graphs\n%!" !turns_seen;
   List.iter (check_file ~packs) files

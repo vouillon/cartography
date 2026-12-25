@@ -1,5 +1,5 @@
-(** The chunks of the routing cell pack (format 7, {!Route_pack}) with their
-    coding undone, as {!Chunk_unpack} does those of the map: kind
+(** The chunks of the routing cell pack (format 8 or 7, {!Route_pack}) with
+    their coding undone, as {!Chunk_unpack} does those of the map: kind
     {!Chunk_unpack.Routing}. One kind for the four chunks, which the first byte
     tells apart ([ck_kind] of the manifest): a chunk's number does not say what
     it is, and only the pages of the index do.
@@ -24,7 +24,8 @@
     Nothing but the chunk is needed to unpack it nor to pack it again.
 
     {v
-    kind         u8       0 geometry, 1 piece, 2 metric of a piece, 3 cell
+    kind         u8       0 geometry, 1 piece, 2 metric of a piece, 3 cell; 5 piece,
+                          7 cell, with arcs moved by turn restrictions
 
     Geometry
       head       4 uleb   chunk, edges, points, quantum
@@ -48,6 +49,8 @@
       ends       zigzag   per edge not a loop, from that one
       places     uleb     of its arc among those of its lower end
       e_loop, e_flags, e_w of each profile     uleb
+      moved      uleb     5 and 7: the number of directions, m_dir, m_count, the
+                          number of arcs, m_ends (routing-rs/cch/src/cells.rs)
 
     Metric of a piece
       head       3 uleb   piece, metric, arcs

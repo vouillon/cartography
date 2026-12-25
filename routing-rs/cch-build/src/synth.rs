@@ -4,7 +4,9 @@
 //! (graph, CCH, arc → edge map, shapes, segments).
 
 use crate::OrderConfig;
+use crate::group::{Turns, build_group_restricted};
 use crate::rng::Rng;
+use crate::turns::{Restriction, Turned, write_restrictions};
 use cch::pack::{LENGTH, Parts};
 use cch::{Graph, INF};
 
@@ -31,6 +33,10 @@ pub struct Synth {
     pub bytes: Vec<u8>,
     /// Extent of the points: min x, min y, max x, max y.
     pub extent: [f64; 4],
+    /// The turn restrictions of the car (`2 e + r` of the pack).
+    pub restrictions: Vec<Restriction>,
+    /// What the topology of the car was made with, given restrictions.
+    pub turned: Turned,
 }
 
 fn len_dm(xs: &[(f32, f32)]) -> u32 {
@@ -60,6 +66,62 @@ pub fn pack_grouped(
     size: f64,
     shuffle_segments: bool,
     groups: &[u32],
+) -> Synth {
+    pack_restricted(rng, n, size, shuffle_segments, groups, 0)
+}
+
+/// Random restrictions: `no_` and `only_`, via a vertex or up to three edges,
+/// U-turns too.
+fn random_restrictions(
+    rng: &mut Rng,
+    g: &Graph,
+    arc_edge: &[u32],
+    count: usize,
+) -> Vec<Restriction> {
+    let car = g.attr(PROFILES[0]).expect("car");
+    let open: Vec<u32> = (0..g.edge_count() as u32)
+        .filter(|&a| car[a as usize] != INF)
+        .collect();
+    let mut all = Vec::new();
+    while all.len() < count && !open.is_empty() {
+        let mut path = vec![open[rng.below_u32(open.len() as u32) as usize]];
+        let length = 2 + [0, 0, 0, 1, 1, 2, 3][rng.below_u32(7) as usize];
+        while path.len() < length {
+            let v = g.head[path[path.len() - 1] as usize];
+            let out: Vec<u32> = g
+                .out_edges(v)
+                .map(|a| a as u32)
+                .filter(|&a| car[a as usize] != INF)
+                .collect();
+            if out.is_empty() {
+                break;
+            }
+            path.push(out[rng.below_u32(out.len() as u32) as usize]);
+        }
+        // An arc without a way on is drawn again; all may be such.
+        if path.len() < 2 && rng.below_u32(1000) > 0 {
+            continue;
+        }
+        if path.len() < 2 {
+            break;
+        }
+        all.push(Restriction {
+            only: rng.below_u32(3) == 0,
+            edges: path.iter().map(|&a| arc_edge[a as usize]).collect(),
+        });
+    }
+    all
+}
+
+/// [`pack_grouped`] with `restrictions` turn restrictions for the car, which must
+/// then be alone in its group.
+pub fn pack_restricted(
+    rng: &mut Rng,
+    n: u32,
+    size: f64,
+    shuffle_segments: bool,
+    groups: &[u32],
+    restrictions: usize,
 ) -> Synth {
     // Coordinates on the 0.1 grid, as osmq routing-pack writes them (cell
     // pack format 6), before the lengths are measured.
@@ -189,6 +251,8 @@ pub fn pack_grouped(
         g.set_attr(name, permute(&weights[p])).unwrap();
     }
     let arc_edge = permute(&arc_edge);
+    let restrictions = random_restrictions(rng, &g, &arc_edge, restrictions);
+    let mut turned = Turned::default();
     let ng = groups.iter().max().map_or(0, |&x| x + 1) as usize;
     let cchs: Vec<Vec<u8>> = (0..ng as u32)
         .map(|gr| {
@@ -196,10 +260,16 @@ pub fn pack_grouped(
                 .filter(|&k| groups[k] == gr)
                 .map(|k| PROFILES[k])
                 .collect();
-            crate::group::build_group(&g, &names, &OrderConfig::default())
-                .expect("group")
-                .0
-                .to_bytes()
+            let turns = (names == PROFILES[..1] && !restrictions.is_empty()).then_some(Turns {
+                arc_edge: &arc_edge,
+                restrictions: &restrictions,
+            });
+            let cfg = OrderConfig::default();
+            let built = build_group_restricted(&g, &names, &cfg, None, turns).expect("group");
+            if let Some(t) = built.turned {
+                turned = t;
+            }
+            built.cch.to_bytes()
         })
         .collect();
     let cch_refs: Vec<&[u8]> = cchs.iter().map(|c| &c[..]).collect();
@@ -220,6 +290,8 @@ pub fn pack_grouped(
         groups,
         time_metric: &TIME_METRIC[..groups.len()],
         cchs: &cch_refs,
+        copies: &[(!restrictions.is_empty()).then_some((&*turned.copy_of, &*turned.moved))],
+        restrictions: &write_restrictions(&restrictions),
         arc_edge: &arc_edge,
         shape_first: &shape_first,
         shape_xy: &xy,
@@ -229,5 +301,7 @@ pub fn pack_grouped(
     Synth {
         bytes,
         extent: [0.0, 0.0, size, size],
+        restrictions,
+        turned,
     }
 }

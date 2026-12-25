@@ -12135,3 +12135,86 @@ are the same to the byte in the five extracts built. With the slopes, minutes:
 
 The packs grow by 0.1% (`.rchunks`: Luxembourg 11,556,771 bytes, Paris 18,293,755, Canary
 Islands 19,867,811, Liechtenstein 1,138,646).
+
+## Turn restrictions (December 25, 2026)
+
+The car obeys the relations `type=restriction` (`web/README.md`, "Turn restrictions"), and makes no
+U-turn that would evade one in less than 5 minutes, but at dead ends. The topology of the car
+has copies of the vertices concerned; the graph, the weights and the topology of the bicycle and
+foot group are the same to the byte in the five extracts below.
+
+| | sequences of edges | turns forbidden | U-turns | copies of vertices | arcs, for | roads closed off |
+|---|---|---|---|---|---|---|
+| Luxembourg | 1,591 | 1,727 | 9,248 | 9,760 | 27,720 for 14,818 | 25 |
+| Paris | 681 | 683 | 2,588 | 2,882 | 7,663 for 4,200 | 78 |
+| Canary Islands | 3,986 | 4,423 | 11,753 | 13,126 | 37,635 for 20,965 | 46 |
+| Liechtenstein | 83 | 85 | 733 | 796 | 2,303 for 1,190 | 0 |
+| Monaco | 43 | 49 | 153 | 170 | 421 for 242 | 9 |
+
+A sequence is a turn forbidden or imposed between two roads, or through a way. No route starts or
+ends on the roads closed off.
+
+**Routes that change** (`bench/routes.py --modes car`, the same graph without and with the
+restrictions). Between all the places of that script, 40 routes out of 210 change in Luxembourg,
+11 of 132 in Paris, none of 42 in the Canary Islands; all of them together take 0.06% and 0.3%
+longer.
+
+| from | to | without: km | min | with: km | min |
+|---|---|---|---|---|---|
+| Luxembourg, Gare | Luxembourg, Kirchberg | 6.0 | 13.2 | 6.2 | 13.7 |
+| Luxembourg, Gare | Luxembourg, Limpertsberg | 3.1 | 7.9 | 3.7 | 8.5 |
+| Clervaux | Ettelbruck | 32.3 | 28.7 | 32.3 | 29.1 |
+| Diekirch | Luxembourg, Gare | 46.2 | 34.1 | 46.3 | 34.3 |
+| Hotel de Ville | Bastille | 1.6 | 6.0 | 1.9 | 7.1 |
+| Hotel de Ville | Nation | 4.5 | 13.2 | 4.7 | 14.2 |
+| Hotel de Ville | Republique | 2.9 | 10.3 | 2.5 | 11.0 |
+| Hotel de Ville | Porte d'Orleans | 10.4 | 20.5 | 6.1 | 20.6 |
+| Place d'Italie | Etoile | 7.6 | 25.5 | 7.9 | 25.8 |
+
+**Sizes** of `.rchunks` in bytes, and what a car route fetches (`cch cell-fetch`, manifest and
+index pages included; as many requests as before):
+
+| | without | with | short route | long route |
+|---|---|---|---|---|
+| Luxembourg | 11,556,791 | 11,671,031 (+1.0%) | 285 kB, then 322 | 959, then 1,019 |
+| Paris | 18,293,755 | 18,352,802 (+0.3%) | 375, then 405 | 759, then 798 |
+| Canary Islands | 19,867,811 | 20,033,586 (+0.8%) | 389, then 416 | 946, then 984 |
+| Liechtenstein | 1,138,646 | 1,145,990 (+0.6%) | | |
+
+(the short route of the Canary Islands is itself longer, 3.7 km instead of 2.2). The two
+routes by bicycle in Luxembourg fetch the same bytes.
+
+**Times**, native, one thread, the best of 3 to 11 runs on a busy machine, so approximate:
+snapping both points and the route on the cells, the customisation of all the cells for the car, and the route on the
+monolithic pack.
+
+| | cells: without | with | customisation: without | with | monolithic: without | with |
+|---|---|---|---|---|---|---|
+| Luxembourg | 109 µs | 135 | 5.1 ms | 7.8 | 40 µs | 59 |
+| Paris | 90 | 123 | 6.8 | 7.6 | 50 | 88 |
+| Canary Islands | 254 | 259 | 29.8 | 38.8 | | |
+| Liechtenstein | 112 | 116 | 1.1 | 1.4 | | |
+
+In the page (`web/test/route.sh`, the five profiles together, Monaco and Liechtenstein), the queries on the
+cells take no more time than on cells without restrictions, to within the noise of the machine.
+
+`cch build` of the topology of the car: 0.28 s, then 1.16 s with the restrictions (Luxembourg),
+0.32 and 0.62 s (Paris), 0.91 and 1.99 s (Canary Islands); at most 34 MB, then 43.
+The relations take 0.09 s of the 7.4 s of processor of `osmq routing-graph` for Luxembourg, under its
+peak of memory; 0.17 s for the Canary Islands.
+
+**Updates.** One restriction removed from the pack, then added again, the partition of the build before
+reused (`--previous`): all the cells are kept. Patches with their index:
+
+| restriction | chunks changed, index pages | patches: removed | added |
+|---|---|---|---|
+| Luxembourg, a first one | 1, 1 | 1.2 kB | 1.2 kB |
+| a second one | 1, 1 | 1.2 kB | 1.2 kB |
+| a third one | 12, 4 | 3.1 kB | 3.2 kB |
+| Paris | 16, 5 | 4.0 kB | 4.1 kB |
+
+From format 7 to 8, the same roads (`osmq map-patch`), 39 chunks of 793 change in Luxembourg, and
+their patches take 212 kB instead of 954; in Paris, 39 of 834, 132 kB instead of 927; in
+Liechtenstein, 7 of 87, 18 kB instead of 85. The page updated a region of all of Luxembourg
+stored with cells of version 7 to version 8 (`OFFLINE_PAIR_ROUTING`, older weights too: 0.97 MB of patches
+instead of 4.91 MB), and gave the native routes offline.

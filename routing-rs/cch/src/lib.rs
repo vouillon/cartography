@@ -19,6 +19,7 @@
 //! - [`query`]: elimination-tree query and path unpacking.
 //! - [`pack`]: the routing pack (graph, one CCH topology per profile group,
 //!   edge shapes, snappable segments) that the client loads.
+//! - [`copies`]: turn restrictions: a group's graph with copies of vertices.
 //! - [`snap`]: nearest open road segment (a packed R-tree built at load).
 //! - [`route`]: routing between snapped positions (mid-edge endpoints),
 //!   distance, time and polyline, with no allocation after load.
@@ -56,6 +57,7 @@ extern crate std;
 pub mod bp32;
 pub mod cellrt;
 pub mod cells;
+pub mod copies;
 pub mod customize;
 pub mod ffi;
 pub mod flat;

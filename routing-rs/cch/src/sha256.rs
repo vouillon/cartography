@@ -1,5 +1,5 @@
 //! SHA-256 (FIPS 180-4) and its 128-bit truncation (`SHA-256/128`), used for
-//! the content hashes of routing cell packs (format 7), matching the map
+//! the content hashes of routing cell packs, matching the map
 //! chunks' `SHA-256/128` (`kernels-rs/src/sha256.rs`) and Web Crypto's
 //! `crypto.subtle.digest('SHA-256', ...)` (`web/store_worker.js`).
 //!

@@ -1134,6 +1134,174 @@ let vertices ~ways ~points = vertices_of_raw (raw_edges_of_points ~ways ~points)
 let edges ?heights ~ways ~points ~vertices () =
   edges_of_raw ?heights ~ways ~vertices (raw_edges_of_points ~ways ~points)
 
+(* ---- Turn restrictions ---- *)
+
+module Restriction_out = struct
+  let def = Table.define "restriction_out"
+  let ways = Table.list def Type.int "ways"
+  let pieces = Table.list def Type.int "pieces"
+  let reversed = Table.list def Type.int "reversed"
+end
+
+let restriction_kind =
+  let read = slot_reader Restriction.tag_keys in
+  Agg.udf "only" Type.bool [ Rel_tags.key; Rel_tags.value ] (fun g out ->
+      let kind =
+        read ~keys:(Group.column g Rel_tags.key)
+          ~values:(Group.column g Rel_tags.value) (fun slots ->
+            Restriction.kind_of_tags (fun key ->
+                Option.bind
+                  (Array.find_index (String.equal key) Restriction.tag_keys)
+                  (Array.get slots)))
+      in
+      match kind with
+      | Some only -> Builder.add out only
+      | None -> Builder.add_null out)
+
+(* The members of the restrictions, whose edges only are held in memory. *)
+let restriction_members base =
+  let role =
+    E.func2 "restriction_role" Type.string Type.string Type.int
+      (fun member_type role ->
+        match Restriction.role_of ~member_type ~role with
+        | Some From -> 0
+        | Some To -> 1
+        | Some Via_way -> 2
+        | Some Via_node -> 3
+        | None -> -1)
+      Rel_members.member_type Rel_members.role
+  in
+  Q.scan base.rel_members
+  |> Q.join
+       ~on:[ (Rel_members.rel, Rel_tags.rel) ]
+       (Q.scan base.rel_tags
+       |> Q.filter
+            (E.func1 "restriction_key" Type.string Type.bool
+               (is_one_of Restriction.tag_keys)
+               Rel_tags.key)
+       |> Q.group_by [ Rel_tags.rel ] [ restriction_kind ]
+       |> Q.filter E.(not (is_null (col ~ty:Type.bool "only"))))
+  |> Q.select
+       [
+         Rel_members.rel;
+         Rel_members.seq;
+         Rel_members.member;
+         col "only";
+         role |> as_ "code";
+       ]
+  |> Q.filter E.(col "code" >= int 0)
+
+let restrictions base ~edges =
+  let col_int name = col ~ty:Type.int name
+  and ints name = col ~ty:Type.(list int) name in
+  let members = restriction_members base in
+  let ways = members |> Q.filter E.(col_int "code" < int 3) in
+  let open_ d =
+    E.(to_int (not (is_null (Edges.cost (List.hd Profile.metrics) d))))
+  in
+  let edges =
+    Q.scan edges
+    |> Q.semi_join ~on:[ (Edges.way, Rel_members.member) ] ways
+    |> Q.select
+         [
+           Edges.way;
+           Edges.piece;
+           Edges.source_node;
+           Edges.target_node;
+           open_ Forward |> as_ "forward";
+           open_ Backward |> as_ "backward";
+         ]
+  in
+  let edges_of =
+    ways
+    |> Q.group_by [ Rel_members.rel; Rel_members.member ] []
+    |> Q.join ~on:[ (Rel_members.member, Edges.way) ] edges
+    |> Q.order_by [ Rel_members.rel; Edges.way; Edges.piece ]
+    |> Q.group_by [ Rel_members.rel ]
+         [
+           Agg.list Edges.way |> as_ "way";
+           Agg.list Edges.piece |> as_ "piece";
+           Agg.list Edges.source_node |> as_ "source";
+           Agg.list Edges.target_node |> as_ "target";
+           Agg.list (col_int "forward") |> as_ "open_forward";
+           Agg.list (col_int "backward") |> as_ "open_backward";
+         ]
+  in
+  let only = col ~ty:Type.bool "only" in
+  members
+  |> Q.order_by [ Rel_members.rel; Rel_members.seq ]
+  |> Q.group_by [ Rel_members.rel ]
+       [
+         Agg.first only |> as_ "only";
+         Agg.list (col_int "code") |> as_ "codes";
+         Agg.list Rel_members.member |> as_ "members";
+       ]
+  |> Q.join
+       ~on:[ (Rel_members.rel, Rel_members.rel) ]
+       (edges_of |> Q.alias "edges")
+  |> Q.flat_map ~ordinal:"number" "restriction_sequences" Restriction_out.def
+       [
+         ints "codes";
+         ints "members";
+         ints "way";
+         ints "piece";
+         ints "source";
+         ints "target";
+         ints "open_forward";
+         ints "open_backward";
+       ]
+       (fun row out ->
+         let get name = Row.get_int_array row (ints name) in
+         let role = function
+           | 0 -> Restriction.From
+           | 1 -> To
+           | 2 -> Via_way
+           | _ -> Via_node
+         in
+         let members =
+           List.map2
+             (fun code id -> (role code, id))
+             (Row.get row (ints "codes"))
+             (Row.get row (ints "members"))
+         in
+         let ways = get "way"
+         and pieces = get "piece"
+         and sources = get "source"
+         and targets = get "target"
+         and forward = get "open_forward"
+         and backward = get "open_backward" in
+         let edges =
+           List.init (Array.length ways) (fun i ->
+               {
+                 Restriction.way = ways.(i);
+                 piece = pieces.(i);
+                 source = sources.(i);
+                 target = targets.(i);
+                 forward = forward.(i) = 1;
+                 backward = backward.(i) = 1;
+               })
+         in
+         Restriction.sequences ~members ~edges
+         |> List.iter (fun steps ->
+             Rows.add out (fun r ->
+                 let set column f =
+                   Record.set r column
+                     (List.map (fun (s : Restriction.step) -> f s) steps)
+                 in
+                 set Restriction_out.ways (fun s -> s.edge.way);
+                 set Restriction_out.pieces (fun s -> s.edge.piece);
+                 set Restriction_out.reversed (fun s -> Bool.to_int s.reversed))))
+  |> Q.select
+       [
+         Rel_members.rel |> as_ "relation";
+         col "number";
+         col "only";
+         Restriction_out.ways;
+         Restriction_out.pieces;
+         Restriction_out.reversed;
+       ]
+  |> Q.order_by [ col "relation"; col "number" ]
+
 (* ---- All of it ---- *)
 
 type result = {
@@ -1141,7 +1309,12 @@ type result = {
   points : Table.t;
   vertices : Table.t;
   edges : Table.t;
+  restrictions : Table.t;
 }
+
+let store_restrictions ~stage (store : store) base ~edges =
+  stage "restrictions" (fun () ->
+      store ~path:Restrictions.path Restrictions.def (restrictions base ~edges))
 
 let run ?(stage = fun _ f -> f ()) ?heights (store : store) base =
   let ways =
@@ -1160,9 +1333,15 @@ let run ?(stage = fun _ f -> f ()) ?heights (store : store) base =
         store ~path:Edges.path Edges.def
           (edges ?heights ~ways ~points ~vertices ()))
   in
-  { ways; points; vertices; edges }
+  let restrictions = store_restrictions ~stage store base ~edges in
+  { ways; points; vertices; edges; restrictions }
 
-type compact_result = { ways : Table.t; vertices : Table.t; edges : Table.t }
+type compact_result = {
+  ways : Table.t;
+  vertices : Table.t;
+  edges : Table.t;
+  restrictions : Table.t;
+}
 
 let run_compact ?(stage = fun _ f -> f ()) ?(drop = ignore) ?heights
     (store : store) base =
@@ -1188,4 +1367,7 @@ let run_compact ?(stage = fun _ f -> f ()) ?(drop = ignore) ?heights
             store ~path:Edges.path Edges.def
               (edges_of_raw ?heights ~ways ~vertices (Q.scan raw_edges)))
       in
-      { ways; vertices; edges })
+      (ways, vertices, edges))
+  |> fun (ways, vertices, edges) ->
+  let restrictions = store_restrictions ~stage store base ~edges in
+  { ways; vertices; edges; restrictions }

@@ -52,3 +52,24 @@ val node_blocks : (string * string) list -> bool array
 (** Per profile: whether a node with these tags blocks it. *)
 
 val parse_maxspeed : string -> int option
+
+(** {1 Turn restrictions} *)
+
+type relation = {
+  rid : int;
+  rtags : (string * string) list;
+  members : (string * int * string) list;
+      (** ["node"], ["way"] or ["relation"]; id; role. *)
+}
+
+type driven = int * (int * int) list
+(** An edge as a car follows it: its way, and its points from the first it
+    passes to the last. *)
+
+type restriction = { relation : int; only : bool; turn : driven list }
+
+val turn_restrictions : relations:relation list -> graph -> restriction list
+(** Sorted. *)
+
+val relations_of_pbf : string -> relation list
+(** Those of [type=restriction] of the file. *)

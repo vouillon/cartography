@@ -1,4 +1,4 @@
-//! Routing on a format-7 cell pack ([`crate::cells`]): on-demand manifest index
+//! Routing on a cell pack ([`crate::cells`], format 8 or 7): on-demand manifest index
 //! pages (`OSMRCPAG`), path-wise precomputed separator pieces (`OSMRSEPP` +
 //! per-metric `OSMRSEPM`), self-contained cells (`OSMRCELL`), and shared edge
 //! geometry chunks (`OSMRGEOM`).
@@ -423,7 +423,7 @@ pub enum CellError {
     Need,
 }
 
-/// The routing state over a format-7 cell pack.
+/// The routing state over a cell pack.
 pub struct CellRouter {
     mf: Manifest,
     pieces: Vec<Option<PiecePart>>,
@@ -446,6 +446,9 @@ pub struct CellRouter {
     dist: u32,
     stack: Vec<Step>,
     top: Vec<Step>,
+    /// The vertices or copies where the last route could leave the origin's edge, along
+    /// its shape and against it, and reach the target's.
+    ends: [[Vec<Handle>; 2]; 2],
     path: Vec<PathEdge>,
     polyline: Vec<f32>,
     snap_cand: Vec<(f64, u32)>,
@@ -462,7 +465,7 @@ pub struct CellRouter {
 }
 
 impl CellRouter {
-    /// Opens a format-7 root manifest (`NAME.rcells`).
+    /// Opens a root manifest (`NAME.rcells`).
     pub fn new(buf: Box<[u64]>, len: usize) -> Result<Self, Error> {
         if len > buf.len() * 8 {
             return Err(Error::Truncated);
@@ -473,7 +476,7 @@ impl CellRouter {
         Self::from_bytes(bytes)
     }
 
-    /// Opens a format-7 root manifest directly from a byte slice.
+    /// Opens a root manifest directly from a byte slice.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let mf = Manifest::from_bytes(bytes)?;
         let metrics = mf.metrics();
@@ -518,6 +521,7 @@ impl CellRouter {
             dist: INF,
             stack: Vec::new(),
             top: Vec::new(),
+            ends: Default::default(),
             path: Vec::new(),
             polyline: Vec::new(),
             snap_cand: Vec::new(),
@@ -1353,8 +1357,13 @@ impl CellRouter {
                     }
                     if !is_mid(h) {
                         let e = h & !EDGE;
-                        let src = cp.c.edges.end[2 * e as usize];
-                        let along = (src == st.lo) == st.up;
+                        let along = cp.c.edges.goes_along(
+                            e,
+                            [st.lo, st.hi],
+                            st.up,
+                            wsl,
+                            cp.edge_len[e as usize],
+                        );
                         self.path.push(PathEdge {
                             part: st.part,
                             edge: e,
@@ -1374,7 +1383,7 @@ impl CellRouter {
 
                 // Separator piece step.
                 let p = st.part as usize;
-                let (h, src_if_edge) = {
+                let (h, along) = {
                     let pp = self.piece(p);
                     let pm = self.piece_metrics[p][sl].as_ref().expect("piece metric");
                     let tail_rank = pp.p.rank[st.lo as usize];
@@ -1384,12 +1393,12 @@ impl CellRouter {
                         result = Err(inconsistent);
                         break 'top;
                     };
-                    let src = if h != NO_HOW && !is_mid(h) {
-                        pp.p.edges.end[2 * (h & !EDGE) as usize]
-                    } else {
-                        INVALID
+                    let along = h != NO_HOW && !is_mid(h) && {
+                        let e = h & !EDGE;
+                        let len = pp.edge_len[e as usize];
+                        pp.p.edges.goes_along(e, [st.lo, st.hi], st.up, wsl, len)
                     };
-                    (h, src)
+                    (h, along)
                 };
                 if h == NO_HOW {
                     result = Err(inconsistent);
@@ -1397,7 +1406,6 @@ impl CellRouter {
                 }
                 if !is_mid(h) {
                     let e = h & !EDGE;
-                    let along = (src_if_edge == st.lo) == st.up;
                     self.path.push(PathEdge {
                         part: st.part,
                         edge: e,
@@ -1866,19 +1874,13 @@ impl CellRouter {
             }
         }
 
-        // 3. Extract endpoint edge weights and handles.
-        let edge_info = |e: &CEndpoint| -> (u32, u32, Handle, Handle) {
-            let i = 2 * e.edge as usize;
-            let end = &self.edges(e.part).0.end;
-            (
-                self.edge_weight(wsl, e.part, e.edge, true),
-                self.edge_weight(wsl, e.part, e.edge, false),
-                self.resolve(e.part, end[i]),
-                self.resolve(e.part, end[i + 1]),
-            )
+        // 3. The weights of the endpoints' edges.
+        let weights = |e: &CEndpoint| {
+            let weight = |along| self.edge_weight(wsl, e.part, e.edge, along);
+            (weight(true), weight(false))
         };
-        let (sf, sb, su, sv) = edge_info(&s);
-        let (tf, tb, tu, tv) = edge_info(&t);
+        let (sf, sb) = weights(&s);
+        let (tf, tb) = weights(&t);
 
         let same = s.part == t.part && s.edge == t.edge;
         let mut best = (u64::from(INF), 0usize, 0usize);
@@ -1904,31 +1906,50 @@ impl CellRouter {
                 route.kind = Kind::Direct;
             }
         }
-        let exits = [(sv, part(sf, 1.0 - s.frac)), (su, part(sb, s.frac))];
-        let entries = [(tu, part(tf, t.frac)), (tv, part(tb, 1.0 - t.frac))];
-        let mut last = (NO_HANDLE, NO_HANDLE);
-        for (i, &(x, cx)) in exits.iter().enumerate() {
-            if cx == INF {
-                continue;
-            }
-            for (j, &(y, cy)) in entries.iter().enumerate() {
-                if cy == INF {
+        // The vertices or copies where the arcs of the origin's edge end, along
+        // its shape or not, and those where the arcs of the target's begin.
+        let exits = [(true, part(sf, 1.0 - s.frac)), (false, part(sb, s.frac))];
+        let entries = [(true, part(tf, t.frac)), (false, part(tb, 1.0 - t.frac))];
+        let mut ends = std::mem::take(&mut self.ends);
+        let sides = [(&s, 1, exits), (&t, 0, entries)];
+        for (all, (e, side, ways)) in ends.iter_mut().zip(sides) {
+            for (all, (along, c)) in all.iter_mut().zip(ways) {
+                all.clear();
+                if c == INF {
                     continue;
                 }
-                let d = self.distance(k, x, y);
-                route.queries += 1;
-                route.visited += self.visited;
-                last = (x, y);
-                if d == INF {
-                    continue;
-                }
-                let c = u64::from(cx) + u64::from(d) + u64::from(cy);
-                if c < best.0 {
-                    best = (c, i, j);
-                    route.kind = Kind::Graph;
+                for x in self.edges(e.part).0.arc_ends(e.edge, along) {
+                    let h = self.resolve(e.part, x[side]);
+                    if !all.contains(&h) {
+                        all.push(h);
+                    }
                 }
             }
         }
+        let mut last = (NO_HANDLE, NO_HANDLE);
+        let mut chosen = last;
+        for (i, ((_, cx), xs)) in exits.iter().zip(&ends[0]).enumerate() {
+            for (j, ((_, cy), ys)) in entries.iter().zip(&ends[1]).enumerate() {
+                for &x in xs {
+                    for &y in ys {
+                        let d = self.distance(k, x, y);
+                        route.queries += 1;
+                        route.visited += self.visited;
+                        last = (x, y);
+                        if d == INF {
+                            continue;
+                        }
+                        let c = u64::from(*cx) + u64::from(d) + u64::from(*cy);
+                        if c < best.0 {
+                            best = (c, i, j);
+                            chosen = last;
+                            route.kind = Kind::Graph;
+                        }
+                    }
+                }
+            }
+        }
+        self.ends = ends;
         if best.0 >= u64::from(INF) {
             return Ok(Route {
                 kind: Kind::None,
@@ -1940,9 +1961,8 @@ impl CellRouter {
             return Ok(route);
         }
         if route.kind == Kind::Graph {
-            let (x, _) = exits[best.1];
-            let (y, _) = entries[best.2];
-            if last != (x, y) {
+            let (x, y) = chosen;
+            if last != chosen {
                 self.distance(k, x, y);
                 route.queries += 1;
                 route.visited += self.visited;
@@ -2266,9 +2286,13 @@ fn init_from_edges(
     if s < e.w.len() {
         e.w[s].decode_into(ws)?;
     }
+    // The directions listed, in the order of the edges.
+    let mut listed = 0;
+    let moved = &e.moved;
     for i in 0..e.count() {
         let a = e.arc[i];
-        if a == INVALID {
+        let some = moved.dir.get(listed).is_some_and(|d| d / 2 == i as u32);
+        if a == INVALID && !some {
             continue;
         }
         let low = e.flags[i] & E_SOURCE_LOW != 0;
@@ -2278,13 +2302,26 @@ fn init_from_edges(
             } else {
                 e.weight(s, i, fwd, len[i])
             };
-            let d = if fwd == low { 0 } else { 1 };
-            let cur = w[a as usize][d];
-            if wt < cur
-                || (wt == cur && wt != INF && id[i] < id[(how[a as usize][d] & !EDGE) as usize])
-            {
-                w[a as usize][d] = wt;
-                how[a as usize][d] = EDGE | i as u32;
+            let mut put = |a: u32, d: usize| {
+                if a == INVALID {
+                    return;
+                }
+                let cur = w[a as usize][d];
+                if wt < cur
+                    || (wt == cur && wt != INF && id[i] < id[(how[a as usize][d] & !EDGE) as usize])
+                {
+                    w[a as usize][d] = wt;
+                    how[a as usize][d] = EDGE | i as u32;
+                }
+            };
+            if some && moved.dir.get(listed) == Some(&(2 * i as u32 + u32::from(!fwd))) {
+                for j in moved.first[listed] as usize..moved.first[listed + 1] as usize {
+                    let [x, y] = moved.ends[j];
+                    put(moved.arc[j], usize::from(x > y));
+                }
+                listed += 1;
+            } else {
+                put(a, if fwd == low { 0 } else { 1 });
             }
         }
     }

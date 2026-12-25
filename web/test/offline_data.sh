@@ -5,7 +5,7 @@
 #   maps/luxembourg.{map,mapidx,chunks}, maps/idf/paris.{map,mapidx,chunks}
 #       osmq render-chunks DB --format-v3 (points of interest, dashes: manifest 11);
 #   packs/NAME.routing, packs/NAME.{rcells,rchunks} (NAME: luxembourg, idf, monaco)
-#       osmq routing-pack DB --map MAP (the map's frame), then cch cells (format 6);
+#       osmq routing-pack DB --map MAP (the map's frame), then cch cells;
 #   regen/v{1,2,4}/regen.{map,mapidx,chunks,rcells,rchunks}
 #       Monaco three times: --chunk-kb 16, 8 and 9, manifests cut into pages of 16 chunks
 #       (osmq map-index --page-chunks 16), cells of 64, 32 and 40 kB (v3 is v1 again, made
