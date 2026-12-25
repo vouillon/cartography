@@ -3563,6 +3563,9 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
               in
               let z = if n_opaque > 0 then ndc_z r else 0. in
               match l.kind with
+              (* At the start of a fade, nothing to see on a screen of 8 bits a
+                 channel: a stroke would still take a pass over the whole screen. *)
+              | _ when colour.a <. 1. /. 512. -> ()
               | Triangles ->
                   if
                     not
