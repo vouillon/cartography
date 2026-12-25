@@ -266,6 +266,16 @@ let test_patches () =
          ([ "abcdefgh" ], "");
        ])
     "";
+  check "Chunk_diff.patch_opt skips unmatched and matches patch"
+    (Option.is_none (Chunk_diff.patch_opt ~references:[] "abcdefghijkl")
+    && Option.is_none
+         (Chunk_diff.patch_opt ~references:[ "0123456789" ] "abcdefghijkl")
+    &&
+    let refs = [ "abcdefghijkl"; "mnopqrstuvwx" ] in
+    let target = "mnopqrstuvwxZZabcdefghijkl" in
+    Chunk_diff.patch_opt ~references:refs target
+    = Some (Chunk_diff.patch ~references:refs target))
+    "";
   let references = [ sample 5000; sample 5000 ] in
   let s = edit (String.concat "" references) in
   let patch, used = Chunk_diff.patch ~references s in
@@ -2478,11 +2488,16 @@ let test_regressions () =
       let base = sample 4096 in
       let huge_ref = String.make (P.max_size + 1) 'z' in
       let unrelated = bytes_of 128 (fun i -> ((i * 131) + 17) land 255) in
-      let old_items = [| base; huge_ref; unrelated |] in
+      let sentinel = String.make 8 '\255' in
+      let far_match = String.make 1_000_000 '\254' ^ sentinel in
+      let old_items = [| base; huge_ref; unrelated; far_match |] in
       let edited_a = edit base in
       let edited_b = edit base in
-      let max_chunk = String.init P.max_size (fun i -> Char.chr (i land 255)) in
-      let new_items = [| edited_a; edited_b; max_chunk |] in
+      let max_chunk = String.init P.max_size (fun i -> Char.chr (i mod 251)) in
+      let max_chunk_matched =
+        String.init (P.max_size - 8) (fun i -> Char.chr (i mod 251)) ^ sentinel
+      in
+      let new_items = [| edited_a; edited_b; max_chunk; max_chunk_matched |] in
       let make_side name id items =
         let data = Filename.concat dir name in
         Out_channel.with_open_bin data (fun _ -> ());
@@ -2506,12 +2521,16 @@ let test_regressions () =
           ~class_of:(fun _ -> 0)
           ~once:false
           ~references:(fun ~old:_ _ -> function
-            | 0 -> [ [ 0 ]; [ 1 ] ] | 1 -> [ [ 0 ]; [ 2 ] ] | _ -> [ [ 2 ] ])
+            | 0 -> [ [ 0 ]; [ 1 ] ]
+            | 1 -> [ [ 0 ]; [ 2 ] ]
+            | 2 -> [ [ 2 ] ]
+            | _ -> [ [ 3 ] ])
           ()
       in
       let tot = Patch_build.total res in
       check "Patch_build: oversized/empty candidate sets and max_size payload"
-        (tot.patches = 2 && tot.left = 1
+        (tot.patches = 2 && tot.left = 2
+        && List.assoc_opt "nothing in common" res.reasons = Some 1
         && List.assoc_opt "too large" res.reasons = Some 1)
         (Printf.sprintf "patches=%d left=%d reasons=%s" tot.patches tot.left
            (String.concat ","

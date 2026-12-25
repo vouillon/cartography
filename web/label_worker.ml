@@ -576,30 +576,21 @@ and receive st i (u8 : Typed_array.uint8Array Js.t) =
   (match Map_labels.stored_version src with
   | exception Container.Format_error msg -> failed msg
   | v when v = Map_labels.version_2 -> (
-      match Map_labels.deflated_v2 src with
+      match
+        let n, p = Map_labels.deflated_v2 src in
+        let z = Typed_array.String.of_uint8Array (u8##subarray p u8##.length) in
+        let body = Zlib_inflate.raw ~length:n z in
+        let l =
+          Map_labels.read_body_v2
+            ?icons:(Map_manifest.icons_of_classes st.m)
+            body
+        in
+        Map_manifest.check_labels st.m i l;
+        l
+      with
+      | l -> keep l
       | exception Container.Format_error msg -> failed msg
-      | n, p ->
-          let z = u8##subarray p u8##.length in
-          ignore
-            (Inflate.raw z ~length:n
-            |> Promise.map (fun body ->
-                let t1 = now () in
-                (match
-                   let l =
-                     Map_labels.read_body_v2
-                       ?icons:(Map_manifest.icons_of_classes st.m)
-                       body
-                   in
-                   Map_manifest.check_labels st.m i l;
-                   l
-                 with
-                | l -> keep l
-                | exception Container.Format_error msg -> failed msg
-                | exception e -> failed (Printexc.to_string e));
-                st.fetch_ms <- st.fetch_ms +. (now () -. t1))
-            |> Promise.catch (fun e ->
-                failed ("inflating: " ^ error_text e);
-                Promise.resolve ())))
+      | exception e -> failed (Printexc.to_string e))
   | _ -> (
       match
         let l = Map_labels.read src in

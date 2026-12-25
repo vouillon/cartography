@@ -161,13 +161,13 @@ let make ~old_unpacked ~references side r item =
               else if List.is_empty old then best
               else
                 match
-                  Chunk_diff.patch ~references:(List.map snd old) unpacked
+                  Chunk_diff.patch_opt ~references:(List.map snd old) unpacked
                 with
                 | exception Invalid_argument _ ->
                     saw_large := true;
                     best
-                | _, [] -> best
-                | patch, used -> (
+                | None | Some (_, []) -> best
+                | Some (patch, used) -> (
                     let old = List.map (List.nth old) used in
                     match best with
                     | Some (p, _) when String.length p <= String.length patch ->
