@@ -52,7 +52,8 @@ type image = {
   right : float;
   bottom : float;
   paint : Dom_html.canvasRenderingContext2D Js.t -> dpr:float -> unit;
-  mutable made : (WebGL.texture Js.t * float) option;  (** For that dpr. *)
+  mutable made : (Gl.ctx * WebGL.texture Js.t * float) option;
+      (** For that context and dpr. *)
 }
 
 type item =
@@ -124,6 +125,13 @@ let changed t = t.request ()
 let image ~left ~top ~right ~bottom paint =
   { left; top; right; bottom; paint; made = None }
 
+let free i =
+  match i.made with
+  | None -> ()
+  | Some (gl, tex, _) ->
+      gl##deleteTexture tex;
+      i.made <- None
+
 let shadow (c : Dom_html.canvasRenderingContext2D Js.t) ~dpr ~dy ~sigma a =
   (* In device pixels, whatever the transform. *)
   c##.shadowColor := Js.string (Printf.sprintf "rgba(0,0,0,%.2f)" a);
@@ -150,11 +158,10 @@ let bounds i ~dpr =
     Float.ceil (i.bottom *. dpr) )
 
 let texture t i =
-  let dpr = t.cam.dpr in
+  let gl = t.gl and dpr = t.cam.dpr in
   match i.made with
-  | Some (tex, d) when d =. dpr -> tex
+  | Some (g, tex, d) when g == gl && d =. dpr -> tex
   | made ->
-      let gl = t.gl in
       let l, u, r, b = bounds i ~dpr in
       let canvas = Dom_html.createCanvas Dom_html.document in
       canvas##.width := int_of_float (r -. l);
@@ -164,7 +171,9 @@ let texture t i =
         (Js.float (-.l)) (Js.float (-.u));
       i.paint c ~dpr;
       let tex =
-        match made with Some (tex, _) -> tex | None -> gl##createTexture
+        match made with
+        | Some (g, tex, _) when g == gl -> tex
+        | _ -> gl##createTexture
       in
       gl##activeTexture gl##._TEXTURE0;
       gl##bindTexture gl##._TEXTURE_2D_ tex;
@@ -180,7 +189,7 @@ let texture t i =
       p gl##._TEXTURE_MAG_FILTER_ gl##._LINEAR;
       p gl##._TEXTURE_WRAP_S_ gl##._CLAMP_TO_EDGE_;
       p gl##._TEXTURE_WRAP_T_ gl##._CLAMP_TO_EDGE_;
-      i.made <- Some (tex, dpr);
+      i.made <- Some (gl, tex, dpr);
       tex
 
 let put t i ?(angle = 0.) ~x ~y () =
@@ -194,7 +203,12 @@ let put t i ?(angle = 0.) ~x ~y () =
   then t.items <- Picture (i, angle, x, y) :: t.items
 
 let disc t ~fill ~stroke ~width ~x ~y r =
-  if not hidden then t.items <- Disc { fill; stroke; width; x; y; r } :: t.items
+  let reach = r +. (width /. 2.) +. 1. in
+  if
+    (not hidden) && x >. -.reach && y >. -.reach
+    && x <. t.cam.width +. reach
+    && y <. t.cam.height +. reach
+  then t.items <- Disc { fill; stroke; width; x; y; r } :: t.items
 
 let draw t =
   if not (List.is_empty t.items) then begin

@@ -6,7 +6,7 @@ open Js_of_ocaml
 
 type t
 
-val create : Gl.ctx -> width:int -> grain:string option -> t
+val create : Gl.ctx -> quads:Quads.t -> width:int -> grain:string option -> t
 (** [width]: of the textures of points, a power of 2. [grain]: the GLSL of
     [vec4 paper_fill(vec4)], the grain of the paper. *)
 
@@ -62,6 +62,10 @@ val use : t -> part -> view -> unit
 
 val set_over : t -> Map_format.Map_pack.colour option -> unit
 (** For {!Roofs}, after {!use}: all of this colour instead of theirs. *)
+
+val set_bevel : t -> float -> float -> unit
+(** For {!Roofs}, after {!use}: shift in clip units [(dx, dy)] independent of
+    roof height. Reset to [(0., 0.)] by {!use}. *)
 
 val set_chunk :
   t ->

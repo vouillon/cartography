@@ -12,13 +12,13 @@ let fragment =
 precision highp float;
 uniform mediump sampler2D u_tex;
 uniform vec2 u_step;     // a texel along the pass
-uniform vec2 u_tap[6];   // offset (texels), weight; the first in the middle
+uniform vec2 u_tap[8];   // offset (texels), weight; the first in the middle
 uniform vec2 u_texel;
 out vec4 o_colour;
 void main() {
   vec2 p = gl_FragCoord.xy * u_texel;
   float s = texture(u_tex, p).r * u_tap[0].y;
-  for (int i = 1; i < 6; i++) {
+  for (int i = 1; i < 8; i++) {
     vec2 d = u_step * u_tap[i].x;
     s += (texture(u_tex, p + d).r + texture(u_tex, p - d).r) * u_tap[i].y;
   }
@@ -30,6 +30,7 @@ type target = {
   w : int;
   h : int;
   ms : WebGL.framebuffer Js.t;
+  rb : Js.Unsafe.any;
   a : WebGL.framebuffer Js.t;
   ta : WebGL.texture Js.t;
   b : WebGL.framebuffer Js.t;
@@ -83,7 +84,8 @@ let target t w h =
       Option.iter
         (fun g ->
           List.iter (fun x -> gl##deleteTexture x) [ g.ta; g.tb ];
-          List.iter (fun x -> gl##deleteFramebuffer x) [ g.ms; g.a; g.b ])
+          List.iter (fun x -> gl##deleteFramebuffer x) [ g.ms; g.a; g.b ];
+          ignore (Js.Unsafe.meth_call gl "deleteRenderbuffer" [| g.rb |]))
         prev;
       let a, ta = texture_target gl w h in
       let b, tb = texture_target gl w h in
@@ -98,8 +100,8 @@ let target t w h =
       ignore
         (Js.Unsafe.meth_call gl "framebufferRenderbuffer"
            [| inj gl##._FRAMEBUFFER; inj gl##._COLOR_ATTACHMENT0_; rbt; rb |]);
-      (* Freed with the framebuffer it is attached to. *)
-      let g = { w; h; ms; a; ta; b; tb } in
+      ignore (Js.Unsafe.meth_call gl "bindRenderbuffer" [| rbt; inj Js.null |]);
+      let g = { w; h; ms; rb; a; ta; b; tb } in
       t.target <- Some g;
       g
 
@@ -111,19 +113,19 @@ let start t ~w ~h =
   gl##clearColor (Js.float 0.) (Js.float 0.) (Js.float 0.) (Js.float 0.);
   gl##clear gl##._COLOR_BUFFER_BIT_
 
-(* A Gaussian, its taps two by two between texels. *)
+(* A Gaussian, its taps two by two between texels (radius 14 texels). *)
 let taps sigma =
   let g i = Float.exp (-.float (i * i) /. (2. *. sigma *. sigma)) in
   let total = ref (g 0) in
-  for i = 1 to 10 do
+  for i = 1 to 14 do
     total := !total +. (2. *. g i)
   done;
-  let a = Array.make 12 0. in
+  let a = Array.make 16 0. in
   a.(1) <- g 0 /. !total;
-  for k = 1 to 5 do
+  for k = 1 to 7 do
     let i = (2 * k) - 1 in
     let s = g i +. g (i + 1) in
-    a.(2 * k) <- float i +. (g (i + 1) /. s);
+    a.(2 * k) <- (if s >. 0. then float i +. (g (i + 1) /. s) else float i);
     a.((2 * k) + 1) <- s /. !total
   done;
   a

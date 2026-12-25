@@ -150,6 +150,7 @@ let fill t (raw : Js.Unsafe.any) =
         })
       lines;
   Overlay.set_points t.overlays t.layer xy ~points;
+  List.iter (fun b -> Marks.free b.image) t.badges;
   t.badges <-
     List.concat_map
       (fun (text, colour, ends, _) ->

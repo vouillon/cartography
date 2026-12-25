@@ -839,6 +839,8 @@ let invalidate_tex1 t =
   t.tex1_dirty <- true;
   t.bound_dist <- None
 
+let quads t = t.quads
+
 let use ?solid t ~ppu ~rotation:(cos, sin) ~w ~h =
   let gl = t.gl in
   gl##bindVertexArray t.vao;

@@ -116,13 +116,13 @@ let corners ~get ~ground groups =
                while !i >= 0 do
                  let j = !i in
                  if xs.(j) =. px && ys.(j) =. py then begin
-                   found := true;
                    let x' = nx.(j) and y' = ny.(j) in
                    let b = across.(j) in
                    if
                      a *. b >. 0.
                      && (x *. x') +. (y *. y') >=. round_from *. a *. b
                    then begin
+                     found := true;
                      sx := !sx +. x';
                      sy := !sy +. y';
                      sz := !sz +. nz.(j)

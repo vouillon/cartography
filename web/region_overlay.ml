@@ -115,6 +115,15 @@ let floats l =
     l;
   a
 
+let drop_target t =
+  match t.target with
+  | None -> ()
+  | Some g ->
+      let gl = t.gl in
+      gl##deleteTexture g.tex;
+      gl##deleteFramebuffer g.fbo;
+      t.target <- None
+
 let set_regions t shapes =
   let gl = t.gl in
   (* Each ring as triangles from its first point: a point is in the region when an odd
@@ -180,18 +189,15 @@ let set_regions t shapes =
         style = Stroke;
       };
     ];
+  if List.is_empty t.regions then drop_target t;
   t.request ()
 
 let target t w h =
   match t.target with
   | Some g when g.w = w && g.h = h -> g
-  | prev ->
+  | _ ->
       let gl = t.gl in
-      Option.iter
-        (fun g ->
-          gl##deleteTexture g.tex;
-          gl##deleteFramebuffer g.fbo)
-        prev;
+      drop_target t;
       let tex = gl##createTexture and fbo = gl##createFramebuffer in
       gl##activeTexture gl##._TEXTURE0;
       gl##bindTexture gl##._TEXTURE_2D_ tex;
@@ -208,7 +214,8 @@ let target t w h =
 
 let prepare t (cam : Camera.t) =
   t.ready <- None;
-  if (not (List.is_empty t.regions)) && cam.zoom <. fade_to then begin
+  if List.is_empty t.regions || cam.zoom >=. fade_to then drop_target t
+  else begin
     let gl = t.gl in
     let w = gl##.drawingBufferWidth and h = gl##.drawingBufferHeight in
     let ppu = Camera.pixels_per_unit cam *. cam.dpr in

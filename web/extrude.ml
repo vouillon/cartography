@@ -72,6 +72,7 @@ let roof_vertex ~has_grain ~mask ~shift =
   common ~mask ~shift ^ roof_grain has_grain
   ^ {|
 uniform vec4 u_over;  // instead of its colour, but for a negative alpha
+uniform vec2 u_bevel; // clip-space shift for the sunlit roof edge
 flat out mediump vec4 v_colour;
 void main() {
   vec4 style = style_of(gl_VertexID);
@@ -79,6 +80,7 @@ void main() {
   v_colour = u_over.a < 0.0 ? colour_of(style) : u_over;
   grain(lift);
   gl_Position = placed(u_scale * (point(gl_VertexID) - u_centre), lift);
+  gl_Position.xy += u_bevel * gl_Position.w;
   gl_Position.z += behind(style) * gl_Position.w;
 }
 |}
@@ -129,12 +131,13 @@ out mediump float v_shade;
 void main() {
   vec4 c = corner_of(gl_VertexID);
   vec4 style = style_of(gl_VertexID);
-  float lift = lift_of(style.y);
+  float foot = lift_of(style.x), lift = lift_of(style.y);
   v_colour = colour_of(style);
-  grain(lift);
+  grain(0.5 * (foot + lift));
   vec3 n = normalize(2.0 * c.yzw - 1.0);
   v_shade = max(0.66, 1.0 + u_diffuse * (dot(n, u_light) - u_light.z));
-  gl_Position = placed(u_scale * (point(gl_VertexID) - u_centre), mix(lift_of(style.x), lift, c.x));
+  gl_Position = placed(u_scale * (point(gl_VertexID) - u_centre), mix(foot, lift, c.x));
+  gl_Position.z += behind(style) * gl_Position.w;
 }
 |}
 
@@ -208,6 +211,7 @@ const float at_foot = 1.0;
 // Of the walls in the shade and in the light, more at the foot: of a low one, a high one.
 uniform vec3 u_low;
 uniform vec3 u_high;
+uniform float u_bias;
 flat out mediump vec4 v_colour;
 flat out mediump vec3 v_shades;
 out mediump vec2 v_light;  // of the wall, height on it
@@ -232,7 +236,7 @@ void main() {
   gl_Position = placed((corner & 1) == 1 ? b : a, up ? top((corner & 1) == 1 ? seg + 1 : seg, foot, roof) : foot);
   // Behind the roofs they carry; of two walls at the same place, a tower on the front of
   // its building, the higher one is seen.
-  gl_Position.z += 1e-4 * (1.5 - style.y / 330.0) * gl_Position.w + behind(style) * gl_Position.w;
+  gl_Position.z += u_bias * (1.5 - style.y / 330.0) * gl_Position.w + behind(style) * gl_Position.w;
 }
 |}
 
@@ -284,6 +288,7 @@ let edge_vertex ~mask ~shift =
   common ~mask ~shift ^ segment
   ^ {|
 uniform mediump float u_half_width;
+uniform float u_bias;
 flat out mediump vec4 v_colour;
 out float v_across;
 void main() {
@@ -303,7 +308,7 @@ void main() {
   vec2 p = ((corner & 1) == 1 ? pb + t * u_half_width : pa - t * u_half_width)
          + vec2(-t.y, t.x) * v_across;
   gl_Position = placed(p / (u_half_viewport * k), lift);
-  gl_Position.z -= 1e-4 * gl_Position.w;
+  gl_Position.z += (behind(style) - u_bias) * gl_Position.w;
 }
 |}
 
@@ -312,11 +317,12 @@ let edge_fragment =
 precision mediump float;
 flat in mediump vec4 v_colour;
 uniform mediump float u_half_width;
+uniform mediump float u_opacity;
 in highp float v_across;
 out vec4 o_colour;
 void main() {
   float alpha = clamp(u_half_width + 0.5 - abs(v_across), 0.0, 1.0);
-  o_colour = vec4(v_colour.rgb * 0.82, v_colour.a) * (0.7 * alpha);
+  o_colour = vec4(v_colour.rgb * 0.82, v_colour.a) * (0.7 * alpha * u_opacity);
 }
 |}
 
@@ -435,7 +441,7 @@ let styles_unit = 7
 (* When the shade is drawn, none of them. *)
 let contact_unit = rows_unit
 
-let create gl ~width ~grain =
+let create gl ~quads ~width ~grain =
   let mask = width - 1 and shift = Line_program.width_shift width in
   let has_grain = Option.is_some grain in
   let prog part name vertex fragment =
@@ -493,7 +499,7 @@ let create gl ~width ~grain =
     shade_step = Gl.uniform gl shade "u_step";
     shade_map = Gl.uniform gl shade "u_map";
     contact = Blur.create gl ~name:"blur of buildings";
-    quads = Quads.create gl;
+    quads;
     target = None;
     styles = None;
     none =
@@ -643,7 +649,8 @@ let use t part v =
   and walls () =
     let low, high = walls_shades ~dark:v.dark in
     three "u_low" low;
-    three "u_high" high
+    three "u_high" high;
+    one "u_bias" (Float.max 5e-6 (1e-4 *. grown))
   in
   match part with
   | Contact -> one "u_strength" grown
@@ -657,13 +664,16 @@ let use t part v =
       four "u_colour" (c, c, c, 1.)
   | Roofs ->
       rate ();
-      roof ()
+      roof ();
+      gl##uniform2f (loc "u_bevel") (Js.float 0.) (Js.float 0.)
   | Walls | Slope_walls ->
       rate ();
       walls ()
   | Edges ->
       rate ();
-      one "u_half_width" (0.5 *. dpr)
+      one "u_half_width" (0.5 *. dpr);
+      one "u_opacity" grown;
+      one "u_bias" (Float.max 5e-6 (1e-4 *. grown))
   | Slopes ->
       rate ();
       roof ();
@@ -683,6 +693,11 @@ let set_over t colour =
   t.gl##uniform4f
     (uniform t (prog t Roofs) "u_over")
     (Js.float c.r) (Js.float c.g) (Js.float c.b) (Js.float c.a)
+
+let set_bevel t dx dy =
+  t.gl##uniform2f
+    (uniform t (prog t Roofs) "u_bevel")
+    (Js.float dx) (Js.float dy)
 
 (* [data]: [size] bytes a point. *)
 let bytes_texture (gl : Gl.ctx) ~width ~size ~internal ~format data =
@@ -764,6 +779,7 @@ let make_shade t ~w ~h ~blend_max f =
   gl##viewport 0 0 g.tw g.th;
   gl##clearColor (Js.float 0.) (Js.float 0.) (Js.float 0.) (Js.float 0.);
   gl##clear gl##._COLOR_BUFFER_BIT_;
+  gl##enable gl##._BLEND;
   gl##blendEquation blend_max;
   f ();
   gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
@@ -822,6 +838,8 @@ let draw_shade t v ~contact ~w ~h =
   Line_program.set_colour gl t.shade_colour
     (if v.dark then { r = 0.; g = 0.; b = 0.02; a = 0.55 }
      else { r = 0.20; g = 0.15; b = 0.12; a = 0.34 });
+  gl##enable gl##._BLEND;
+  gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
   gl##drawArrays gl##._TRIANGLES 0 3
 
 let draw_outlines t part ~first ~count =

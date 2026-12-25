@@ -33,6 +33,9 @@ val image :
 (** The function draws in CSS pixels around the origin, which is put at the
     point; the bounds include the shadow. *)
 
+val free : image -> unit
+(** Releases the GPU texture cached for an image, if any. *)
+
 val shadow :
   Dom_html.canvasRenderingContext2D Js.t ->
   dpr:float ->

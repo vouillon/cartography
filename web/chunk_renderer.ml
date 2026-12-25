@@ -1017,6 +1017,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
           Extrude.extent ~cls ~bucket:(key mod m.buckets)
         else None)
   in
+  let line = Line_program.create gl in
   let t =
     {
       id;
@@ -1063,7 +1064,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       tall =
         (if depth then begin
            let ex =
-             Extrude.create gl ~width
+             Extrude.create gl ~quads:(Line_program.quads line) ~width
                ~grain:(if grain then Some paper_grain_glsl else None)
            in
            let locs part =
@@ -1080,7 +1081,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       appear = Appear.create m m.layers;
       routes = Map_theme.theme_routes;
       pattern_band;
-      line = Line_program.create gl;
+      line;
       vao = gl##createVertexArray;
       trees = Tree_layer.create gl m.frame;
       row_codes =
@@ -2153,12 +2154,9 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
       let r = Float.rem x 256. in
       if r <. 0. then r +. 256. else r
     in
-    (* [rise]: of a roof, nearer to the eye, the scale of the ground over its own. Its
-       grain is that of the zoom it is seen at: fixed to it, and as fine as elsewhere. *)
-    fun ?(rise = 1.) (locs : grain_locs) ->
-      let zoom = cam.zoom -. Float.log2 rise and ppu = ppu /. rise in
-      let z0 = Float.floor zoom in
-      let blend = zoom -. z0 in
+    fun (locs : grain_locs) ->
+      let z0 = Float.floor cam.zoom in
+      let blend = cam.zoom -. z0 in
       let ppu0 = Mercator.pixels_per_unit ~zoom:z0 *. 0.32 in
       let ppu1 = ppu0 *. 2. in
       let gx0 = reduce (cam.cx *. ppu0)
@@ -2523,10 +2521,13 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
           grain_px = (fun z -> grain_scale z /. ppu);
         }
       in
-      (* [colour]: instead of those of the roofs; [dx], [dy]: moved, Mercator metres. *)
-      let each ?(view = view) ?colour ?(dx = 0.) ?(dy = 0.) part f =
+      (* [colour]: instead of those of the roofs; [bevel]: clip-space shift. *)
+      let each ?(view = view) ?colour ?bevel part f =
         Extrude.use ex part view;
-        if part == Extrude.Roofs then Extrude.set_over ex colour;
+        if part == Extrude.Roofs then begin
+          Extrude.set_over ex colour;
+          Option.iter (fun (bx, by) -> Extrude.set_bevel ex bx by) bevel
+        end;
         (match (part, grain, slope_grain) with
         | Extrude.Roofs, Some (locs, _), _ -> set_grain locs
         | Walls, Some (_, locs), _ -> set_grain locs
@@ -2543,7 +2544,7 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
           (fun (c, r, spans, cx, cy) ->
             if List.exists (fun s -> concerned s.run) spans then begin
               Extrude.set_chunk ex part ~points:c.texture ~rows:r.rows
-                ~corners:r.corners (cx -. dx) (cy +. dy);
+                ~corners:r.corners cx cy;
               List.iter
                 (fun s ->
                   if concerned s.run then begin
@@ -2556,8 +2557,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
             end)
           raised
       in
-      let roofs ?view ?colour ?dx ?dy ?(part = Extrude.Roofs) () =
-        each ?view ?colour ?dx ?dy part (fun c s ->
+      let roofs ?view ?colour ?bevel ?(part = Extrude.Roofs) () =
+        each ?view ?colour ?bevel part (fun c s ->
             Option.iter
               (fun (buf, ty, size) ->
                 gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
@@ -2607,11 +2608,12 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
         outlines Slope_walls;
         gl##depthMask Js._false;
         (* The sunlit edge of the roofs, as that of the flat ones: what the same roofs
-         moved away from the light do not cover. *)
+         moved away from the light (in screen pixels, tested against the roof depths)
+         do not cover. *)
         if part 'r' && cam.zoom >=. 16.2 then begin
           let bf = Float.min 1. ((cam.zoom -. 16.2) /. 0.8) in
-          let b = 1.6 *. cam.dpr /. ppu in
-          let dx, dy = on_ground (0.85 *. b) b in
+          let b = 1.6 *. cam.dpr in
+          let bx = 2. *. 0.85 *. b /. w and by = -.2. *. b /. h in
           gl##clearStencil 0;
           gl##stencilMask 0xff;
           gl##clear gl##._STENCIL_BUFFER_BIT_;
@@ -2619,11 +2621,9 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
           gl##stencilFunc gl##._ALWAYS 1 0xff;
           gl##stencilOp gl##._KEEP gl##._KEEP gl##._REPLACE;
           gl##colorMask Js._false Js._false Js._false Js._false;
-          gl##disable gl##._DEPTH_TEST_;
-          roofs ~dx ~dy ();
-          gl##enable gl##._DEPTH_TEST_;
-          gl##colorMask Js._true Js._true Js._true Js._true;
           gl##depthFunc gl##._LEQUAL;
+          roofs ~bevel:(bx, by) ();
+          gl##colorMask Js._true Js._true Js._true Js._true;
           gl##stencilFunc gl##._NOTEQUAL 1 0xff;
           roofs
             ~colour:
