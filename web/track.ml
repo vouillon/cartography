@@ -361,14 +361,20 @@ let summary l =
 let set_text (e : #Dom_html.element Js.t) s =
   e##.textContent := Js.some (Js.string s)
 
+(* A file does not tell the activity: on foot if the times say so (under 7 km/h, stops
+   included), else the scale by bike, whose colours start from gentler slopes. *)
+let climb_scale l =
+  let walked = l.seconds >. 0. && l.length_m /. l.seconds <. 7. /. 3.6 in
+  Elevation_profile.climb_scale ~profile:(if walked then "foot" else "bicycle")
+
 let refresh t =
   Option.iter
     (fun { line = l; _ } ->
       let climb =
         if l.points = 0 then []
         else begin
-          Elevation_profile.set_route t.profile ~key:(t.serial, 0, 0.)
-            ~length_m:l.length_m (fun () ->
+          Elevation_profile.set_route t.profile ~scale:(climb_scale l)
+            ~key:(t.serial, 0, 0.) ~length_m:l.length_m (fun () ->
               Elevation_profile.resample l.points (fun i ->
                   let x, y = coord l i in
                   (x, y, l.ele.(i))));

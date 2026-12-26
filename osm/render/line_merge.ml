@@ -1248,7 +1248,7 @@ let places lines =
          Pass1.d_b;
          Pass1.d_br;
        ] (fun b out ->
-         let cell_c = Batch.column b Link.cell in
+         let cell_v = Slice.Int.of_slice (Batch.column b Link.cell) in
          let fm_c = Batch.column b Pass1.f_member
          and fc_c = Batch.column b Pass1.f_chain
          and fs_c = Batch.column b Pass1.f_seq
@@ -1258,28 +1258,33 @@ let places lines =
          and db_c = Batch.column b Pass1.d_b
          and dbr_c = Batch.column b Pass1.d_br in
          fun row ->
-           if Slice.list_length fm_c row > 0 then
-             Rows.add out (fun o ->
-                 Record.set o Pass2_in.key (Slice.get cell_c row);
-                 Record.copy_from o Pass2_in.f_member fm_c row;
-                 Record.copy_from o Pass2_in.f_chain fc_c row;
-                 Record.copy_from o Pass2_in.f_seq fs_c row;
-                 Record.copy_from o Pass2_in.f_reversed fr_c row;
-                 Record.copy_from o Pass2_in.f_cycle fy_c row;
-                 Record.set_int_array o Pass2_in.d_a [||];
-                 Record.set_int_array o Pass2_in.d_b [||];
-                 Record.set_int_array o Pass2_in.d_br [||]);
-           if Slice.list_length da_c row > 0 then
-             Rows.add out (fun o ->
-                 Record.set o Pass2_in.key (-super_of (Slice.get cell_c row) - 2);
-                 Record.set_int_array o Pass2_in.f_member [||];
-                 Record.set_int_array o Pass2_in.f_chain [||];
-                 Record.set_int_array o Pass2_in.f_seq [||];
-                 Record.set_int_array o Pass2_in.f_reversed [||];
-                 Record.set_int_array o Pass2_in.f_cycle [||];
-                 Record.copy_from o Pass2_in.d_a da_c row;
-                 Record.copy_from o Pass2_in.d_b db_c row;
-                 Record.copy_from o Pass2_in.d_br dbr_c row))
+           if Slice.list_length fm_c row > 0 then begin
+             let o = Rows.record out in
+             Record.set_int o Pass2_in.key (Slice.Int.get cell_v row);
+             Record.copy_from o Pass2_in.f_member fm_c row;
+             Record.copy_from o Pass2_in.f_chain fc_c row;
+             Record.copy_from o Pass2_in.f_seq fs_c row;
+             Record.copy_from o Pass2_in.f_reversed fr_c row;
+             Record.copy_from o Pass2_in.f_cycle fy_c row;
+             Record.set_int_array o Pass2_in.d_a [||];
+             Record.set_int_array o Pass2_in.d_b [||];
+             Record.set_int_array o Pass2_in.d_br [||];
+             Rows.commit out
+           end;
+           if Slice.list_length da_c row > 0 then begin
+             let o = Rows.record out in
+             Record.set_int o Pass2_in.key
+               (-super_of (Slice.Int.get cell_v row) - 2);
+             Record.set_int_array o Pass2_in.f_member [||];
+             Record.set_int_array o Pass2_in.f_chain [||];
+             Record.set_int_array o Pass2_in.f_seq [||];
+             Record.set_int_array o Pass2_in.f_reversed [||];
+             Record.set_int_array o Pass2_in.f_cycle [||];
+             Record.copy_from o Pass2_in.d_a da_c row;
+             Record.copy_from o Pass2_in.d_b db_c row;
+             Record.copy_from o Pass2_in.d_br dbr_c row;
+             Rows.commit out
+           end)
   |> Q.group_by
        [ Line.cls; Line.bucket; Line.state; Pass2_in.key ]
        [ super_chains_udf ]
@@ -1294,7 +1299,7 @@ let places lines =
          Pass2.d_a;
          Pass2.d_b;
        ] (fun b out ->
-         let key_c = Batch.column b Pass2_in.key in
+         let key_v = Slice.Int.of_slice (Batch.column b Pass2_in.key) in
          let fm_c = Batch.column b Pass2.f_member
          and fc_c = Batch.column b Pass2.f_chain
          and fs_c = Batch.column b Pass2.f_seq
@@ -1303,26 +1308,30 @@ let places lines =
          and da_c = Batch.column b Pass2.d_a
          and db_c = Batch.column b Pass2.d_b in
          fun row ->
-           if Slice.list_length fm_c row > 0 then
-             Rows.add out (fun o ->
-                 Record.set o Pass3_in.key (Slice.get key_c row);
-                 Record.copy_from o Pass3_in.f_member fm_c row;
-                 Record.copy_from o Pass3_in.f_chain fc_c row;
-                 Record.copy_from o Pass3_in.f_seq fs_c row;
-                 Record.copy_from o Pass3_in.f_reversed fr_c row;
-                 Record.copy_from o Pass3_in.f_cycle fy_c row;
-                 Record.set_int_array o Pass3_in.d_a [||];
-                 Record.set_int_array o Pass3_in.d_b [||]);
-           if Slice.list_length da_c row > 0 then
-             Rows.add out (fun o ->
-                 Record.set o Pass3_in.key (-1);
-                 Record.set_int_array o Pass3_in.f_member [||];
-                 Record.set_int_array o Pass3_in.f_chain [||];
-                 Record.set_int_array o Pass3_in.f_seq [||];
-                 Record.set_int_array o Pass3_in.f_reversed [||];
-                 Record.set_int_array o Pass3_in.f_cycle [||];
-                 Record.copy_from o Pass3_in.d_a da_c row;
-                 Record.copy_from o Pass3_in.d_b db_c row))
+           if Slice.list_length fm_c row > 0 then begin
+             let o = Rows.record out in
+             Record.set_int o Pass3_in.key (Slice.Int.get key_v row);
+             Record.copy_from o Pass3_in.f_member fm_c row;
+             Record.copy_from o Pass3_in.f_chain fc_c row;
+             Record.copy_from o Pass3_in.f_seq fs_c row;
+             Record.copy_from o Pass3_in.f_reversed fr_c row;
+             Record.copy_from o Pass3_in.f_cycle fy_c row;
+             Record.set_int_array o Pass3_in.d_a [||];
+             Record.set_int_array o Pass3_in.d_b [||];
+             Rows.commit out
+           end;
+           if Slice.list_length da_c row > 0 then begin
+             let o = Rows.record out in
+             Record.set_int o Pass3_in.key (-1);
+             Record.set_int_array o Pass3_in.f_member [||];
+             Record.set_int_array o Pass3_in.f_chain [||];
+             Record.set_int_array o Pass3_in.f_seq [||];
+             Record.set_int_array o Pass3_in.f_reversed [||];
+             Record.set_int_array o Pass3_in.f_cycle [||];
+             Record.copy_from o Pass3_in.d_a da_c row;
+             Record.copy_from o Pass3_in.d_b db_c row;
+             Rows.commit out
+           end)
   |> Q.group_by
        [ Line.cls; Line.bucket; Line.state; Pass3_in.key ]
        [ finish_udf ]
@@ -1531,31 +1540,29 @@ let joined_unsorted lines places =
     |> Q.anti_join ~on:[ (Line.osm_id, Place.way) ] (Q.scan places)
     |> Q.flat_map_batch ~at_most_one:true "line_singleton" Singleton_meta.def
          [ Line.osm_id; Line.lons; Line.lats ] (fun b out ->
-           let id_c = Batch.column b Line.osm_id
+           let id_v = Slice.Int.of_slice (Batch.column b Line.osm_id)
            and lons_c = Batch.column b Line.lons
            and lats_c = Batch.column b Line.lats in
+           let single_way = [| 0 |] in
            fun row ->
-             let id = Slice.get id_c row in
-             match
-               ( Slice.int_list_min_max_opt lons_c row,
-                 Slice.int_list_min_max_opt lats_c row )
-             with
+             let id = Slice.Int.get id_v row in
+             Array.unsafe_set single_way 0 id;
+             let o = Rows.record out in
+             Record.set_int_array o Singleton_meta.ways single_way;
+             Record.set_int_array o Singleton_meta.starts single_start;
+             (match
+                ( Slice.int_list_min_max_opt lons_c row,
+                  Slice.int_list_min_max_opt lats_c row )
+              with
              | Some (x0, x1), Some (y0, y1) ->
-                 Rows.add out (fun o ->
-                     Record.set_int_array o Singleton_meta.ways [| id |];
-                     Record.set_int_array o Singleton_meta.starts single_start;
-                     Record.set o Singleton_meta.min_lon x0;
-                     Record.set o Singleton_meta.min_lat y0;
-                     Record.set o Singleton_meta.max_lon x1;
-                     Record.set o Singleton_meta.max_lat y1;
-                     Record.set o Singleton_meta.hilbert
-                       (Spatial.Hilbert.of_lon_lat
-                          ((x0 + x1) / 2)
-                          ((y0 + y1) / 2)))
-             | _ ->
-                 Rows.add out (fun o ->
-                     Record.set_int_array o Singleton_meta.ways [| id |];
-                     Record.set_int_array o Singleton_meta.starts single_start))
+                 Record.set_int o Singleton_meta.min_lon x0;
+                 Record.set_int o Singleton_meta.min_lat y0;
+                 Record.set_int o Singleton_meta.max_lon x1;
+                 Record.set_int o Singleton_meta.max_lat y1;
+                 Record.set_int o Singleton_meta.hilbert
+                   (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2))
+             | _ -> ());
+             Rows.commit out)
     |> Q.select
          [
            Line.osm_id;

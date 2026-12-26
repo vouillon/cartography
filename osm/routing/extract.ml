@@ -33,7 +33,6 @@ let in_memory ~path:_ def q = Q.to_table ~def q
 
 let dir_name = function Profile.Forward -> "fwd" | Profile.Backward -> "bwd"
 let time_name (p : Profile.t) d = p.name ^ "_" ^ dir_name d ^ "_time"
-let speed_name (p : Profile.t) d = p.name ^ "_" ^ dir_name d ^ "_speed"
 
 module Int_tbl = Hashtbl.Make (Int)
 
@@ -778,9 +777,104 @@ let vertices_of_raw raw_edges =
 
 type heights = unit -> lon:int -> lat:int -> float
 
-(* The heights of the vertices inside bridges and tunnels: only these edges are held in
-   memory. *)
+let bit_get (b : bytes) i =
+  (Char.code (Bytes.unsafe_get b (i lsr 3)) lsr (i land 7)) land 1 <> 0
+
+let bit_set (b : bytes) i =
+  let idx = i lsr 3 in
+  Bytes.unsafe_set b idx
+    (Char.unsafe_chr
+       (Char.code (Bytes.unsafe_get b idx) lor (1 lsl (i land 7))))
+
+let dem_tile_key ~lon ~lat =
+  let side = 4096 in
+  let size = float (256 * side) in
+  let phi = float lat *. 1e-7 *. Float.pi /. 180. in
+  let y =
+    size
+    *. (1. -. (Float.log (Float.tan phi +. (1. /. cos phi)) /. Float.pi))
+    /. 2.
+  in
+  let x = size *. ((float lon *. 1e-7) +. 180.) /. 360. in
+  if not (y >=. 0. && y <. size) then -1
+  else
+    let tx = (Float.to_int (Float.floor x) asr 8) land (side - 1)
+    and ty = Float.to_int y lsr 8 in
+    (ty * side) + tx
+
+(* Off-heap in-place heapsort of parallel (node: int64, lon: int32, lat: int32) arrays
+   by node ID, avoiding OCaml heap allocations for millions of bridge endpoints. *)
+let sort_bridge_nodes
+    (nodes : (int64, Bigarray.int64_elt, Bigarray.c_layout) Bigarray.Array1.t)
+    (lons : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t)
+    (lats : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t) n
+    =
+  let module A = Bigarray.Array1 in
+  let[@inline] swap i j =
+    let tn = A.unsafe_get nodes i in
+    A.unsafe_set nodes i (A.unsafe_get nodes j);
+    A.unsafe_set nodes j tn;
+    let tx = A.unsafe_get lons i in
+    A.unsafe_set lons i (A.unsafe_get lons j);
+    A.unsafe_set lons j tx;
+    let ty = A.unsafe_get lats i in
+    A.unsafe_set lats i (A.unsafe_get lats j);
+    A.unsafe_set lats j ty
+  in
+  let sift_down start stop =
+    let root = ref start in
+    let cont = ref true in
+    while !cont do
+      let child = (2 * !root) + 1 in
+      if child >= stop then cont := false
+      else begin
+        let best = ref !root in
+        if
+          Int64.compare (A.unsafe_get nodes !best) (A.unsafe_get nodes child)
+          < 0
+        then best := child;
+        if
+          child + 1 < stop
+          && Int64.compare (A.unsafe_get nodes !best)
+               (A.unsafe_get nodes (child + 1))
+             < 0
+        then best := child + 1;
+        if !best = !root then cont := false
+        else begin
+          swap !root !best;
+          root := !best
+        end
+      end
+    done
+  in
+  for start = (n / 2) - 1 downto 0 do
+    sift_down start n
+  done;
+  for stop = n - 1 downto 1 do
+    swap 0 stop;
+    sift_down 0 stop
+  done
+
+let find_node_i64
+    (nodes : (int64, Bigarray.int64_elt, Bigarray.c_layout) Bigarray.Array1.t)
+    nn key =
+  let module A = Bigarray.Array1 in
+  let lo = ref 0 and hi = ref (nn - 1) and found = ref (-1) in
+  while !lo <= !hi && !found < 0 do
+    let mid = (!lo + !hi) lsr 1 in
+    let c = Int64.compare (A.unsafe_get nodes mid) key in
+    if c = 0 then found := mid
+    else if c < 0 then lo := mid + 1
+    else hi := mid - 1
+  done;
+  !found
+
+(* The heights of the vertices inside bridges and tunnels: held in compact off-heap
+   arrays, 1-edge bridges filtered out before solving, and ground anchor DEM heights
+   evaluated in DEM-tile order in parallel. *)
 let bridge_heights ~(heights : heights) ~ways raw_edges =
+  let module A = Bigarray.Array1 in
+  let module B = Engine_buffer in
   let edges condition =
     raw_edges
     |> Q.join
@@ -788,54 +882,263 @@ let bridge_heights ~(heights : heights) ~ways raw_edges =
          (Q.scan ways |> Q.filter condition |> Q.select [ Ways.way ])
   in
   let bridge = Slope.kind_code Profile.Bridge in
-  let bridges = ref [] in
-  let places = Int_tbl.create 64 in
-  edges E.(Ways.slope = int bridge)
-  |> Q.select
-       [
-         Raw_edges.way;
-         Raw_edges.source_node;
-         Raw_edges.target_node;
-         Raw_edges.src_lon;
-         Raw_edges.src_lat;
-         Raw_edges.dst_lon;
-         Raw_edges.dst_lat;
-         Raw_edges.length_dm;
-       ]
-  |> Q.iter_rows (fun r ->
-      let get c = Row.get r c in
-      let source = get Raw_edges.source_node
-      and target = get Raw_edges.target_node in
-      Int_tbl.replace places source
-        (get Raw_edges.src_lon, get Raw_edges.src_lat);
-      Int_tbl.replace places target
-        (get Raw_edges.dst_lon, get Raw_edges.dst_lat);
-      bridges :=
-        {
-          Slope.way = get Raw_edges.way;
-          source;
-          target;
-          length_dm = get Raw_edges.length_dm;
-        }
-        :: !bridges);
-  let on_ground = Int_tbl.create 64 in
-  if not (List.is_empty !bridges) then
-    edges E.(Ways.slope <> int bridge)
-    |> Q.select [ Raw_edges.source_node; Raw_edges.target_node ]
-    |> Q.iter_rows (fun r ->
-        let see node =
-          if Int_tbl.mem places node then Int_tbl.replace on_ground node ()
-        in
-        see (Row.get r Raw_edges.source_node);
-        see (Row.get r Raw_edges.target_node));
-  let height = heights () in
-  let inside = Int_tbl.create 64 in
-  Slope.between_ends !bridges ~on_ground:(Int_tbl.mem on_ground)
-    ~ground:(fun node ->
-      let lon, lat = Int_tbl.find places node in
-      height ~lon ~lat)
-  |> List.iter (fun (node, h) -> Int_tbl.replace inside node h);
-  inside
+  let cap = ref 1024 in
+  let nb = ref 0 in
+  let b_way = ref (B.create B.int64 !cap) in
+  let b_src = ref (B.create B.int64 !cap) in
+  let b_dst = ref (B.create B.int64 !cap) in
+  let b_slon = ref (B.create B.int32 !cap) in
+  let b_slat = ref (B.create B.int32 !cap) in
+  let b_dlon = ref (B.create B.int32 !cap) in
+  let b_dlat = ref (B.create B.int32 !cap) in
+  let b_len = ref (B.create B.int32 !cap) in
+  let destroy_all () =
+    ignore (B.try_destroy !b_way);
+    ignore (B.try_destroy !b_src);
+    ignore (B.try_destroy !b_dst);
+    ignore (B.try_destroy !b_slon);
+    ignore (B.try_destroy !b_slat);
+    ignore (B.try_destroy !b_dlon);
+    ignore (B.try_destroy !b_dlat);
+    ignore (B.try_destroy !b_len)
+  in
+  let grow () =
+    let ncap = !cap * 2 in
+    let grow_i64 r =
+      let next = B.create B.int64 ncap in
+      A.blit (A.sub !r 0 !nb) (A.sub next 0 !nb);
+      ignore (B.try_destroy !r);
+      r := next
+    in
+    let grow_i32 r =
+      let next = B.create B.int32 ncap in
+      A.blit (A.sub !r 0 !nb) (A.sub next 0 !nb);
+      ignore (B.try_destroy !r);
+      r := next
+    in
+    grow_i64 b_way;
+    grow_i64 b_src;
+    grow_i64 b_dst;
+    grow_i32 b_slon;
+    grow_i32 b_slat;
+    grow_i32 b_dlon;
+    grow_i32 b_dlat;
+    grow_i32 b_len;
+    cap := ncap
+  in
+  Fun.protect ~finally:destroy_all (fun () ->
+      edges E.(Ways.slope = int bridge)
+      |> Q.select
+           [
+             Raw_edges.way;
+             Raw_edges.source_node;
+             Raw_edges.target_node;
+             Raw_edges.src_lon;
+             Raw_edges.src_lat;
+             Raw_edges.dst_lon;
+             Raw_edges.dst_lat;
+             Raw_edges.length_dm;
+           ]
+      |> Q.iter_rows (fun r ->
+          let get c = Row.get r c in
+          if !nb = !cap then grow ();
+          let i = !nb in
+          A.unsafe_set !b_way i (Int64.of_int (get Raw_edges.way));
+          A.unsafe_set !b_src i (Int64.of_int (get Raw_edges.source_node));
+          A.unsafe_set !b_dst i (Int64.of_int (get Raw_edges.target_node));
+          A.unsafe_set !b_slon i (Int32.of_int (get Raw_edges.src_lon));
+          A.unsafe_set !b_slat i (Int32.of_int (get Raw_edges.src_lat));
+          A.unsafe_set !b_dlon i (Int32.of_int (get Raw_edges.dst_lon));
+          A.unsafe_set !b_dlat i (Int32.of_int (get Raw_edges.dst_lat));
+          A.unsafe_set !b_len i (Int32.of_int (get Raw_edges.length_dm));
+          nb := i + 1);
+      let n_edges = !nb in
+      if n_edges = 0 then Int_tbl.create 0
+      else begin
+        let total_ep = 2 * n_edges in
+        let u_node = B.create B.int64 total_ep in
+        let u_lon = B.create B.int32 total_ep in
+        let u_lat = B.create B.int32 total_ep in
+        Fun.protect
+          ~finally:(fun () ->
+            ignore (B.try_destroy u_node);
+            ignore (B.try_destroy u_lon);
+            ignore (B.try_destroy u_lat))
+          (fun () ->
+            for i = 0 to n_edges - 1 do
+              A.unsafe_set u_node (2 * i) (A.unsafe_get !b_src i);
+              A.unsafe_set u_lon (2 * i) (A.unsafe_get !b_slon i);
+              A.unsafe_set u_lat (2 * i) (A.unsafe_get !b_slat i);
+              A.unsafe_set u_node ((2 * i) + 1) (A.unsafe_get !b_dst i);
+              A.unsafe_set u_lon ((2 * i) + 1) (A.unsafe_get !b_dlon i);
+              A.unsafe_set u_lat ((2 * i) + 1) (A.unsafe_get !b_dlat i)
+            done;
+            (* Free per-edge coordinate arrays now that endpoints hold them. *)
+            ignore (B.try_destroy !b_slon);
+            ignore (B.try_destroy !b_slat);
+            ignore (B.try_destroy !b_dlon);
+            ignore (B.try_destroy !b_dlat);
+            b_slon := B.create B.int32 0;
+            b_slat := B.create B.int32 0;
+            b_dlon := B.create B.int32 0;
+            b_dlat := B.create B.int32 0;
+            sort_bridge_nodes u_node u_lon u_lat total_ep;
+            let nn = ref 0 in
+            for i = 0 to total_ep - 1 do
+              let id = A.unsafe_get u_node i in
+              if !nn = 0 || not (Int64.equal id (A.unsafe_get u_node (!nn - 1)))
+              then begin
+                A.unsafe_set u_node !nn id;
+                A.unsafe_set u_lon !nn (A.unsafe_get u_lon i);
+                A.unsafe_set u_lat !nn (A.unsafe_get u_lat i);
+                incr nn
+              end
+            done;
+            let nn = !nn in
+            let min_node = A.unsafe_get u_node 0
+            and max_node = A.unsafe_get u_node (nn - 1) in
+            let on_ground = Bytes.make ((nn + 7) / 8) '\000' in
+            edges E.(Ways.slope <> int bridge)
+            |> Q.select [ Raw_edges.source_node; Raw_edges.target_node ]
+            |> Q.iter_rows (fun r ->
+                let see node =
+                  let n64 = Int64.of_int node in
+                  if
+                    Int64.compare n64 min_node >= 0
+                    && Int64.compare n64 max_node <= 0
+                  then
+                    let idx = find_node_i64 u_node nn n64 in
+                    if idx >= 0 then bit_set on_ground idx
+                in
+                see (Row.get r Raw_edges.source_node);
+                see (Row.get r Raw_edges.target_node));
+            let src_idx = B.create B.int32 n_edges in
+            let dst_idx = B.create B.int32 n_edges in
+            let deg = B.create B.int32 nn in
+            B.unsafe_zero_i32 deg 0 nn;
+            Fun.protect
+              ~finally:(fun () ->
+                ignore (B.try_destroy src_idx);
+                ignore (B.try_destroy dst_idx);
+                ignore (B.try_destroy deg))
+              (fun () ->
+                for i = 0 to n_edges - 1 do
+                  let su = find_node_i64 u_node nn (A.unsafe_get !b_src i)
+                  and dv = find_node_i64 u_node nn (A.unsafe_get !b_dst i) in
+                  A.unsafe_set src_idx i (Int32.of_int su);
+                  A.unsafe_set dst_idx i (Int32.of_int dv);
+                  if su <> dv then begin
+                    A.unsafe_set deg su (Int32.succ (A.unsafe_get deg su));
+                    A.unsafe_set deg dv (Int32.succ (A.unsafe_get deg dv))
+                  end
+                done;
+                (* Only bridge nodes that are on_ground AND have degree >= 2
+                   need an exact same-way pass-through check. *)
+                let passes = Bytes.make ((nn + 7) / 8) '\000' in
+                let multi_ways = Int_tbl.create 64 in
+                let record_way u w =
+                  if
+                    Int32.to_int (A.unsafe_get deg u) >= 2
+                    && bit_get on_ground u
+                  then
+                    match Int_tbl.find_opt multi_ways u with
+                    | None -> Int_tbl.replace multi_ways u [ w ]
+                    | Some ws ->
+                        if List.exists (Int64.equal w) ws then bit_set passes u
+                        else Int_tbl.replace multi_ways u (w :: ws)
+                in
+                for i = 0 to n_edges - 1 do
+                  let su = Int32.to_int (A.unsafe_get src_idx i)
+                  and dv = Int32.to_int (A.unsafe_get dst_idx i) in
+                  if su <> dv then begin
+                    let w = A.unsafe_get !b_way i in
+                    record_way su w;
+                    record_way dv w
+                  end
+                done;
+                Int_tbl.clear multi_ways;
+                let[@inline] is_inside u =
+                  (not (bit_get on_ground u)) || bit_get passes u
+                in
+                let anchor_bits = Bytes.make ((nn + 7) / 8) '\000' in
+                let kept_bridges = ref [] in
+                for i = 0 to n_edges - 1 do
+                  let su = Int32.to_int (A.unsafe_get src_idx i)
+                  and dv = Int32.to_int (A.unsafe_get dst_idx i) in
+                  if su <> dv then begin
+                    let si = is_inside su and di = is_inside dv in
+                    if si || di then begin
+                      if not si then bit_set anchor_bits su;
+                      if not di then bit_set anchor_bits dv;
+                      kept_bridges :=
+                        {
+                          Slope.way = Int64.to_int (A.unsafe_get !b_way i);
+                          source = Int64.to_int (A.unsafe_get !b_src i);
+                          target = Int64.to_int (A.unsafe_get !b_dst i);
+                          length_dm = Int32.to_int (A.unsafe_get !b_len i);
+                        }
+                        :: !kept_bridges
+                    end
+                  end
+                done;
+                if List.is_empty !kept_bridges then Int_tbl.create 0
+                else begin
+                  (* Evaluate DEM heights for ground anchors sorted by DEM tile,
+                     in parallel across domains. *)
+                  let n_anchors = ref 0 in
+                  for u = 0 to nn - 1 do
+                    if bit_get anchor_bits u then incr n_anchors
+                  done;
+                  let anchors = Array.make !n_anchors (0, 0) in
+                  let ai = ref 0 in
+                  for u = 0 to nn - 1 do
+                    if bit_get anchor_bits u then begin
+                      let lon = Int32.to_int (A.unsafe_get u_lon u)
+                      and lat = Int32.to_int (A.unsafe_get u_lat u) in
+                      anchors.(!ai) <- (dem_tile_key ~lon ~lat, u);
+                      incr ai
+                    end
+                  done;
+                  Array.sort (fun (ka, _) (kb, _) -> Int.compare ka kb) anchors;
+                  let anchor_h = Float.Array.make !n_anchors nan in
+                  let na = !n_anchors in
+                  let nd = Engine_pool.Pool.domains () in
+                  if nd > 1 && na >= 256 then begin
+                    let nt = min na (max 1 (4 * nd)) in
+                    Engine_pool.Pool.iter ~n:nt (fun t ->
+                        let lo = t * na / nt and hi = (t + 1) * na / nt in
+                        let height = heights () in
+                        for k = lo to hi - 1 do
+                          let _, u = anchors.(k) in
+                          let lon = Int32.to_int (A.unsafe_get u_lon u)
+                          and lat = Int32.to_int (A.unsafe_get u_lat u) in
+                          Float.Array.unsafe_set anchor_h k (height ~lon ~lat)
+                        done)
+                  end
+                  else begin
+                    let height = heights () in
+                    for k = 0 to na - 1 do
+                      let _, u = anchors.(k) in
+                      let lon = Int32.to_int (A.unsafe_get u_lon u)
+                      and lat = Int32.to_int (A.unsafe_get u_lat u) in
+                      Float.Array.unsafe_set anchor_h k (height ~lon ~lat)
+                    done
+                  end;
+                  let ground_tbl = Int_tbl.create (max 16 na) in
+                  for k = 0 to na - 1 do
+                    let _, u = anchors.(k) in
+                    Int_tbl.replace ground_tbl
+                      (Int64.to_int (A.unsafe_get u_node u))
+                      (Float.Array.unsafe_get anchor_h k)
+                  done;
+                  let inside = Int_tbl.create 64 in
+                  Slope.between_ends !kept_bridges
+                    ~on_ground:(Int_tbl.mem ground_tbl) ~ground:(fun node ->
+                      Int_tbl.find ground_tbl node)
+                  |> List.iter (fun (node, h) -> Int_tbl.replace inside node h);
+                  inside
+                end))
+      end)
 
 module Sloped = struct
   let def = Table.define "sloped"
@@ -851,17 +1154,26 @@ module Sloped = struct
       ]
 end
 
+(* Pack (way_slope: 2 bits, 4 speeds: 12 bits each) into a single int column
+   (50 bits total) to avoid carrying 5 separate columns through the 500M-row sort. *)
+let pack_slope_meta slope s0 s1 s2 s3 =
+  slope land 3
+  lor ((s0 land 0xfff) lsl 2)
+  lor ((s1 land 0xfff) lsl 14)
+  lor ((s2 land 0xfff) lsl 26)
+  lor ((s3 land 0xfff) lsl 38)
+
 (* Replaces the times of the edges by bicycle and on foot. The edges come in the order of
    their sources, so that neighbours read the same tiles. *)
 let with_slopes ~(heights : heights) ~inside q =
   let int name = col ~ty:Type.int name in
   let source_node = int "source_node" and target_node = int "target_node" in
-  let length_dm = int "length_dm" and way_slope = int "way_slope" in
+  let length_dm = int "length_dm" and slope_meta = int "slope_meta" in
   let lons = col ~ty:Type.(list int) "lons"
   and lats = col ~ty:Type.(list int) "lats" in
   let columns =
-    List.map
-      (fun (((p : Profile.t), d), out) ->
+    List.mapi
+      (fun idx (((p : Profile.t), d), out) ->
         let pace =
           if String.equal p.name Profile.foot.name then Slope.foot_pace
           else Slope.bicycle_pace
@@ -869,9 +1181,11 @@ let with_slopes ~(heights : heights) ~inside q =
         let backward =
           match d with Profile.Forward -> false | Profile.Backward -> true
         in
-        (pace, backward, int (time_name p d), int (speed_name p d), out))
+        let shift = 2 + (12 * idx) in
+        (pace, backward, int (time_name p d), shift, out))
       Sloped.times
   in
+  let reader_key = Domain.DLS.new_key heights in
   q
   |> Q.flat_map_batch "slopes" Sloped.def
        (Exprs.of_list
@@ -879,27 +1193,25 @@ let with_slopes ~(heights : heights) ~inside q =
              E.Any source_node;
              E.Any target_node;
              E.Any length_dm;
-             E.Any way_slope;
+             E.Any slope_meta;
              E.Any lons;
              E.Any lats;
            ]
-          @ List.concat_map
-              (fun (_, _, time, speed, _) -> [ E.Any time; E.Any speed ])
-              columns))
+          @ List.map (fun (_, _, time, _, _) -> E.Any time) columns))
        (fun b out ->
          let ints c = Slice.Int.of_slice (Batch.column b c) in
          let sources = ints source_node
          and targets = ints target_node
          and lengths = ints length_dm
-         and kinds = ints way_slope in
+         and metas = ints slope_meta in
          let lons = Batch.column b lons and lats = Batch.column b lats in
          let columns =
            List.map
-             (fun (pace, backward, time, speed, out) ->
-               (pace, backward, ints time, ints speed, out))
+             (fun (pace, backward, time, shift, out) ->
+               (pace, backward, ints time, shift, out))
              columns
          in
-         let height = heights () in
+         let height = Domain.DLS.get reader_key in
          fun row ->
            let o = Rows.record out in
            let open_ =
@@ -908,30 +1220,44 @@ let with_slopes ~(heights : heights) ~inside q =
                columns
            in
            if open_ then begin
-             let lons = Slice.get_int_array lons row
-             and lats = Slice.get_int_array lats row in
-             let vertex node i =
-               match Int_tbl.find_opt inside node with
-               | Some h -> h
-               | None -> height ~lon:lons.(i) ~lat:lats.(i)
-             in
-             let pieces =
-               Slope.pieces ~height
-                 (Slope.kind_of_code (Slice.Int.get kinds row))
-                 ~length_dm:(Slice.Int.get lengths row)
-                 ~lons ~lats
-                 ~source:(vertex (Slice.Int.get sources row) 0)
-                 ~target:
-                   (vertex (Slice.Int.get targets row) (Array.length lons - 1))
-             in
-             List.iter
-               (fun (pace, backward, time, speed, out) ->
-                 if not (Slice.Int.is_null time row) then
-                   Record.set_int o out
-                     (Slope.time_ds pace ~backward
-                        ~speed:(Slice.Int.get speed row)
-                        ~time:(Slice.Int.get time row) pieces))
-               columns
+             let meta = Slice.Int.get metas row in
+             let kind = Slope.kind_of_code (meta land 3) in
+             let length_dm = Slice.Int.get lengths row in
+             if
+               (match kind with Profile.Level -> true | _ -> false)
+               || length_dm = 0
+             then
+               List.iter
+                 (fun (_, _, time, _, out) ->
+                   if not (Slice.Int.is_null time row) then
+                     let t = Slice.Int.get time row in
+                     Record.set_int o out (max (min 1 t) t))
+                 columns
+             else begin
+               let lons = Slice.get_int_array lons row
+               and lats = Slice.get_int_array lats row in
+               let vertex node i =
+                 match Int_tbl.find_opt inside node with
+                 | Some h -> h
+                 | None -> height ~lon:lons.(i) ~lat:lats.(i)
+               in
+               let profile =
+                 Slope.profile_of_edge ~height kind ~length_dm ~lons ~lats
+                   ~source:(vertex (Slice.Int.get sources row) 0)
+                   ~target:
+                     (vertex
+                        (Slice.Int.get targets row)
+                        (Array.length lons - 1))
+               in
+               List.iter
+                 (fun (pace, backward, time, shift, out) ->
+                   if not (Slice.Int.is_null time row) then
+                     let speed = (meta lsr shift) land 0xfff in
+                     Record.set_int o out
+                       (Slope.time_ds_of_profile pace ~backward ~speed
+                          ~time:(Slice.Int.get time row) profile))
+                 columns
+             end
            end;
            Rows.commit out)
 
@@ -1066,90 +1392,107 @@ let edges_of_raw ?heights ?shapes ~ways ~vertices raw_edges =
             @ [ E.Any (col "lons"); E.Any (col "lats") ]))
   in
   let time p d = int (time_name p d) in
-  let costs q =
-    match heights with
-    | None -> costs ~time q
-    | Some heights ->
-        let inside = bridge_heights ~heights ~ways raw_edges in
-        with_slopes ~heights ~inside q
-        |> costs ~time:(fun p d ->
-            match
-              List.find_opt
-                (fun ((p', d'), _) ->
-                  String.equal (time_name p' d') (time_name p d))
-                Sloped.times
-            with
-            | Some (_, c) -> c
-            | None -> time p d)
+  (* What the slopes need, packed into a single int column through the sort. *)
+  let speed_or_zero p d =
+    let s = Ways.speed p d in
+    E.(if_ (is_null s) ~then_:(int 0) ~else_:s)
   in
-  (* What the slopes need, kept through the sort. *)
   let for_slopes =
     if Option.is_none heights then []
     else
-      E.Any (Ways.slope |> as_ "way_slope")
-      :: List.map
-           (fun ((p, d), _) -> E.Any (Ways.speed p d |> as_ (speed_name p d)))
-           Sloped.times
+      [
+        E.Any
+          (E.func "pack_slope_meta" Type.int
+             [
+               (Type.int, Ways.slope);
+               (Type.int, speed_or_zero Profile.bicycle Profile.Forward);
+               (Type.int, speed_or_zero Profile.bicycle Profile.Backward);
+               (Type.int, speed_or_zero Profile.foot Profile.Forward);
+               (Type.int, speed_or_zero Profile.foot Profile.Backward);
+             ]
+             pack_slope_meta
+          |> as_ "slope_meta");
+      ]
   in
-  raw_edges
-  |> Q.join
-       ~on:[ (Raw_edges.way, Ways.way) ]
-       (Q.scan ways
-       |> Q.select
-            (Exprs.of_list
-               (E.Any Ways.way :: E.Any Ways.slope
-               :: E.Any (Ways.stress Forward)
-               :: E.Any (Ways.stress Backward)
-               :: List.concat_map
-                    (fun p -> both_directions (fun d -> E.Any (Ways.speed p d)))
-                    Profile.all)))
-  |> Q.join
-       ~on:[ (Raw_edges.source_node, Vertices.node) ]
-       (Q.scan vertices |> Q.alias "source")
-  |> Q.join
-       ~on:[ (Raw_edges.target_node, Vertices.node) ]
-       (Q.scan vertices |> Q.alias "target")
-  |> (match shapes with
-    | None -> Fun.id
-    | Some shapes ->
-        Q.join
-          ~on:
-            [
-              (Raw_edges.way, Raw_edges.way);
-              (Raw_edges.edge_ord, Raw_edges.edge_ord);
-            ]
-          (Q.scan shapes |> Q.alias "geom"))
-  |> Q.with_column "edge_blocked"
-       (E.func2 "edge_blocked" Type.int Type.int Type.int
-          (fun a b -> ((a lor b) lsr 2) land 7)
-          Raw_edges.src_flags Raw_edges.dst_flags)
-  |> add_profile_blocked
-  |> Q.select
-       (Exprs.of_list
-          ([
-             E.Any (col "source.vertex" |> as_ "source");
-             E.Any (col "target.vertex" |> as_ "target");
-             E.Any Raw_edges.way;
-             E.Any Raw_edges.piece;
-             E.Any Raw_edges.source_node;
-             E.Any Raw_edges.target_node;
-             E.Any Raw_edges.length_dm;
-           ]
-          @ List.concat_map
-              (fun p -> both_directions (fun d -> E.Any (travel_time_raw p d)))
-              Profile.all
-          @ List.concat_map
-              (fun d ->
-                [
-                  E.Any (delay Profile.bicycle d |> as_ (delay_name d));
-                  E.Any (bicycle_crossing d |> as_ (crossing_name d));
-                  E.Any (Ways.stress d |> as_ (stress_name d));
-                ])
-              [ Profile.Forward; Profile.Backward ]
-          @ [ E.Any (lons |> as_ "lons"); E.Any (lats |> as_ "lats") ]
-          @ for_slopes))
-  |> Q.order_by [ col "source"; Raw_edges.way; Raw_edges.piece ]
-  |> costs
+  let joined =
+    raw_edges
+    |> Q.join
+         ~on:[ (Raw_edges.way, Ways.way) ]
+         (Q.scan ways
+         |> Q.select
+              (Exprs.of_list
+                 (E.Any Ways.way :: E.Any Ways.slope
+                 :: E.Any (Ways.stress Forward)
+                 :: E.Any (Ways.stress Backward)
+                 :: List.concat_map
+                      (fun p ->
+                        both_directions (fun d -> E.Any (Ways.speed p d)))
+                      Profile.all)))
+    |> Q.join
+         ~on:[ (Raw_edges.source_node, Vertices.node) ]
+         (Q.scan vertices |> Q.alias "source")
+    |> Q.join
+         ~on:[ (Raw_edges.target_node, Vertices.node) ]
+         (Q.scan vertices |> Q.alias "target")
+    |> (match shapes with
+      | None -> Fun.id
+      | Some shapes ->
+          Q.join
+            ~on:
+              [
+                (Raw_edges.way, Raw_edges.way);
+                (Raw_edges.edge_ord, Raw_edges.edge_ord);
+              ]
+            (Q.scan shapes |> Q.alias "geom"))
+    |> Q.with_column "edge_blocked"
+         (E.func2 "edge_blocked" Type.int Type.int Type.int
+            (fun a b -> ((a lor b) lsr 2) land 7)
+            Raw_edges.src_flags Raw_edges.dst_flags)
+    |> add_profile_blocked
+    |> Q.select
+         (Exprs.of_list
+            ([
+               E.Any (col "source.vertex" |> as_ "source");
+               E.Any (col "target.vertex" |> as_ "target");
+               E.Any Raw_edges.way;
+               E.Any Raw_edges.piece;
+               E.Any Raw_edges.source_node;
+               E.Any Raw_edges.target_node;
+               E.Any Raw_edges.length_dm;
+             ]
+            @ List.concat_map
+                (fun p ->
+                  both_directions (fun d -> E.Any (travel_time_raw p d)))
+                Profile.all
+            @ List.concat_map
+                (fun d ->
+                  [
+                    E.Any (delay Profile.bicycle d |> as_ (delay_name d));
+                    E.Any (bicycle_crossing d |> as_ (crossing_name d));
+                    E.Any (Ways.stress d |> as_ (stress_name d));
+                  ])
+                [ Profile.Forward; Profile.Backward ]
+            @ [ E.Any (lons |> as_ "lons"); E.Any (lats |> as_ "lats") ]
+            @ for_slopes))
+  in
+  match heights with
+  | None ->
+      joined |> costs ~time
+      |> Q.order_by [ col "source"; Raw_edges.way; Raw_edges.piece ]
+  | Some heights ->
+      let inside = bridge_heights ~heights ~ways raw_edges in
+      joined
+      |> Q.order_by [ col "source"; Raw_edges.way; Raw_edges.piece ]
+      |> with_slopes ~heights ~inside
+      |> costs ~time:(fun p d ->
+          match
+            List.find_opt
+              (fun ((p', d'), _) ->
+                String.equal (time_name p' d') (time_name p d))
+              Sloped.times
+          with
+          | Some (_, c) -> c
+          | None -> time p d)
 
 let vertices ~ways ~points = vertices_of_raw (raw_edges_of_points ~ways ~points)
 
@@ -1218,9 +1561,12 @@ let restrictions base ~edges =
   and ints name = col ~ty:Type.(list int) name in
   let members = restriction_members base in
   let ways = members |> Q.filter E.(col_int "code" < int 3) in
-  let open_ d =
-    E.(to_int (not (is_null (Edges.cost (List.hd Profile.metrics) d))))
+  let car_metric =
+    List.find
+      (fun (m : Profile.metric) -> String.equal m.metric Profile.car.name)
+      Profile.metrics
   in
+  let open_ d = E.(to_int (not (is_null (Edges.cost car_metric d)))) in
   let edges =
     Q.scan edges
     |> Q.semi_join ~on:[ (Edges.way, Rel_members.member) ] ways

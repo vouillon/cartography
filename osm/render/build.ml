@@ -540,8 +540,11 @@ let classify_query geometry ~keys ~values q =
          let classify = Style.compile_classifier geometry ~keys:kc ~values:vc in
          fun row ->
            let c = classify row in
-           if c >= 0 then
-             Rows.add out (fun o -> Record.set o Style_out.style_class c))
+           if c >= 0 then begin
+             let o = Rows.record out in
+             Record.set_int o Style_out.style_class c;
+             Rows.commit out
+           end)
 
 let classified table geometry ~keys ~values =
   Q.scan table |> classify_query geometry ~keys ~values
@@ -1102,9 +1105,10 @@ let extent t =
       |> Q.iter_batches (fun b ->
           let len = Batch.length b in
           if len > 0 then begin
-            let lc = Batch.column b lon_col and tc = Batch.column b lat_col in
+            let lc = Slice.Int.of_slice (Batch.column b lon_col)
+            and tc = Slice.Int.of_slice (Batch.column b lat_col) in
             for i = 0 to len - 1 do
-              let x = Slice.get lc i in
+              let x = Slice.Int.get lc i in
               let bx = bucket_of x in
               if bx = b_x0 then begin
                 A.unsafe_set x0_buf !ix0 (Int32.of_int x);
@@ -1114,7 +1118,7 @@ let extent t =
                 A.unsafe_set x1_buf !ix1 (Int32.of_int x);
                 incr ix1
               end;
-              let y = Slice.get tc i in
+              let y = Slice.Int.get tc i in
               let by = bucket_of y in
               if by = b_y0 then begin
                 A.unsafe_set y0_buf !iy0 (Int32.of_int y);

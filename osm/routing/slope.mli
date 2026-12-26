@@ -51,6 +51,27 @@ val time_ds :
 (** [time], that of the edge if flat with its delays, and what the slopes add or
     take: at least 1, unless it was 0. *)
 
+type profile
+
+val profile_of_edge :
+  height:(lon:int -> lat:int -> float) ->
+  Profile.slope ->
+  length_dm:int ->
+  lons:int array ->
+  lats:int array ->
+  source:float ->
+  target:float ->
+  profile
+(** Unboxed equivalent of {!pieces} for hot loops. *)
+
+val time_ds_of_profile :
+  (speed:int -> float -> float) ->
+  backward:bool ->
+  speed:int ->
+  time:int ->
+  profile ->
+  int
+
 (** {1 Heights of the vertices on bridges and in tunnels} *)
 
 type bridge = {

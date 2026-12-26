@@ -15,7 +15,7 @@ let dtype_size = function
   | 1 -> 1
   | 2 -> 2
   | 4 | 5 | 6 -> 4
-  | 7 -> 8
+  | 7 | 8 -> 8
   | d -> invalid_arg (Printf.sprintf "Flat_out: unknown dtype %d" d)
 
 type planned = {
@@ -161,6 +161,13 @@ let int32s (a : (int32, int32_elt, c_layout) Array1.t) oc =
   else
     encoded (Array1.dim a) ~size:4
       (fun b o i -> Bytes.set_int32_le b o (Array1.unsafe_get a i))
+      oc
+
+let int64s (a : (int64, int64_elt, c_layout) Array1.t) oc =
+  if not Sys.big_endian then stream_ba_raw (Array1.dim a) ~size:8 a oc
+  else
+    encoded (Array1.dim a) ~size:8
+      (fun b o i -> Bytes.set_int64_le b o (Array1.unsafe_get a i))
       oc
 
 let int64s_u32 (a : (int64, int64_elt, c_layout) Array1.t) oc =

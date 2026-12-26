@@ -1171,7 +1171,9 @@ pub fn split_into_keeping<W: Write>(
                 .iter()
                 .any(|&k| pack.weights(k)[a as usize] != INF)
     };
-    if let Some(v) = pack.shape_xy.iter().find(|&&v| grid_of(v).is_none()) {
+    if let cch::pack::ShapeCoords::F32(xy) = &pack.shape_xy
+        && let Some(&v) = xy.iter().find(|&&v| grid_of(v).is_none())
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
@@ -1181,7 +1183,7 @@ pub fn split_into_keeping<W: Write>(
         ));
     }
     {
-        let np_pts = pack.shape_xy.len() / 2;
+        let np_pts = pack.point_count();
         let expected_segs = np_pts.saturating_sub(ne);
         assert_eq!(
             pack.snap_seg.len(),
@@ -1189,13 +1191,13 @@ pub fn split_into_keeping<W: Write>(
             "snap_seg leaves out segments: the cell pack snaps to every segment"
         );
         let mut is_end = vec![0u64; np_pts.div_ceil(64)];
-        for &end in &pack.shape_first[1..] {
-            let last = (end - 1) as usize;
+        for e in 1..=ne {
+            let last = (pack.shape_first.get(e) - 1) as usize;
             is_end[last / 64] |= 1u64 << (last % 64);
         }
         let mut seen = vec![0u64; np_pts.div_ceil(64)];
-        for &p in pack.snap_seg.iter() {
-            let pu = p as usize;
+        for i in 0..pack.snap_seg.len() {
+            let pu = pack.snap_seg.get(i) as usize;
             assert!(
                 pu + 1 < np_pts && (is_end[pu / 64] & (1u64 << (pu % 64))) == 0,
                 "snap_seg names an invalid segment"
@@ -1362,20 +1364,21 @@ pub fn split_into_keeping<W: Write>(
     crate::memtrace("geom_edges");
 
     let max_points = (0..ne as u32)
-        .map(|e| pack.points(e).len() as u32)
+        .map(|e| {
+            let r = pack.points(e);
+            (r.end - r.start) as u32
+        })
         .max()
         .unwrap_or(0);
 
     let mask_bytes = cch::cells::mask_bytes(nk);
     let geom_bytes = |q: usize| -> Vec<u8> {
         let es = &geom_edges[q];
-        let grid = |v: f64| grid_of(v as f32).expect("checked");
         let mut b = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
         let mut npts = 0usize;
         for &e in es {
             for p in pack.points(e) {
-                let (x, y) = pack.point(p);
-                let (x, y) = (grid(x), grid(y));
+                let (x, y) = pack.point_grid(p).expect("checked");
                 b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
                 npts += 1;
             }
@@ -1392,11 +1395,10 @@ pub fn split_into_keeping<W: Write>(
             mask.extend_from_slice(&pack.edge_mask[e as usize].to_le_bytes()[..mask_bytes]);
             id.push(e);
             let r = pack.points(e);
-            counts.push(r.len() as u32 - 2);
+            counts.push((r.end - r.start) as u32 - 2);
             let mut first = true;
             for p in r {
-                let (x, y) = pack.point(p);
-                let (x, y) = (grid(x), grid(y));
+                let (x, y) = pack.point_grid(p).expect("checked");
                 let d = [zigzag32(x - px), zigzag32(y - py)];
                 if first {
                     anchors.extend_from_slice(&d);
@@ -1406,8 +1408,7 @@ pub fn split_into_keeping<W: Write>(
                 }
                 (px, py) = (x, y);
             }
-            let (x, y) = pack.point(pack.points(e).start);
-            (px, py) = (grid(x), grid(y));
+            (px, py) = pack.point_grid(pack.points(e).start).expect("checked");
         }
         let mut ids = Vec::new();
         bp32::encode_deltas(&id, &mut ids);
@@ -1448,7 +1449,7 @@ pub fn split_into_keeping<W: Write>(
     let depth = 31 - opt.boxes.max(1).leading_zeros();
     let mut box_first = vec![0u32];
     let mut boxes: Vec<[f32; 4]> = Vec::new();
-    let seg_box_pt = |s: u32| {
+    let seg_box_pt = |s: u64| {
         let (x0, y0) = pack.point(s);
         let (x1, y1) = pack.point(s + 1);
         [
@@ -1582,46 +1583,56 @@ pub fn split_into_keeping<W: Write>(
         };
         let cutg = &cuts[g];
         let cch = &pack.cchs[g];
+        let copies = pack.copies[g].as_ref();
         let lp = part as u32 - first_part[g];
         for &q in &part_geom[part] {
             for &e in &geom_edges[q as usize] {
                 let [fa, ba] = arcs_in(g, e as usize);
-                // The ends of each arc of a direction that has others than
-                // that between its vertices.
+                let fwd_open = open_in(g, fa);
+                let bwd_open = open_in(g, ba);
                 let ends = pack.edge_ends[e as usize];
-                let graph = pack.group_graph(g);
-                let arcs = |r: usize| -> Vec<[u32; 2]> {
-                    let of = |&a: &u32| {
-                        [
-                            graph.first_out.partition_point(|&f| f <= a) as u32 - 1,
-                            graph.head[a as usize],
-                        ]
-                    };
-                    pack.arcs(g, e, r).iter().map(of).collect()
-                };
-                let arcs = [(fa, 0), (ba, 1)].map(|(a, r)| {
-                    let arcs = if open_in(g, a) { arcs(r) } else { Vec::new() };
-                    let plain = [ends[r], ends[1 - r]];
-                    (arcs.clone(), !arcs.is_empty() && arcs[..] != [plain])
-                });
-                // The ends of a plain arc if there is one: between the
-                // vertices themselves there may be none left.
-                let [u, v] = match &arcs {
-                    [(a, true), (b, _)] if ends[0] != ends[1] && (b.is_empty() || arcs[1].1) => {
-                        a[0]
+                // Fast path: groups without copies have no moved arcs (no binary searches
+                // or per-edge heap allocations). Groups with copies read [tail, head]
+                // directly from `copies.moved_ends` in O(1).
+                let (u, v, m0, m1) = match copies {
+                    None => (ends[0], ends[1], None, None),
+                    Some(c) => {
+                        let moved_for = |open: bool, r: usize| -> Option<&[[u32; 3]]> {
+                            if !open {
+                                return None;
+                            }
+                            let sl = c.moved_ends(e, r)?;
+                            let plain = [ends[r], ends[1 - r]];
+                            if !sl.is_empty() && !(sl.len() == 1 && [sl[0][1], sl[0][2]] == plain) {
+                                Some(sl)
+                            } else {
+                                None
+                            }
+                        };
+                        let m0 = moved_for(fwd_open, 0);
+                        let m1 = moved_for(bwd_open, 1);
+                        let [u, v] = match (m0, m1) {
+                            (Some(a), _) if ends[0] != ends[1] && (!bwd_open || m1.is_some()) => {
+                                [a[0][1], a[0][2]]
+                            }
+                            (None, Some(b)) if ends[0] != ends[1] && !fwd_open => {
+                                [b[0][2], b[0][1]]
+                            }
+                            _ => ends,
+                        };
+                        (u, v, m0, m1)
                     }
-                    [(a, _), (b, true)] if ends[0] != ends[1] && a.is_empty() => [b[0][1], b[0][0]],
-                    _ => ends,
                 };
                 let (ru, rv) = (cch.rank[u as usize], cch.rank[v as usize]);
                 let (lu, lv) = (cutg.local(lp, ru), cutg.local(lp, rv));
                 let i = ed.arc.len() as u32;
-                for (r, (arcs, listed)) in arcs.iter().enumerate() {
-                    if *listed {
-                        ed.m_dir.push(2 * i + r as u32);
-                        ed.m_count.push(arcs.len() as u32);
+                for (r, m) in [(0u32, m0), (1u32, m1)] {
+                    if let Some(sl) = m {
+                        ed.m_dir.push(2 * i + r);
+                        ed.m_count.push(sl.len() as u32);
                         let local = |x: u32| cutg.local(lp, cch.rank[x as usize]);
-                        ed.m_ends.extend(arcs.iter().map(|x| x.map(local)));
+                        ed.m_ends
+                            .extend(sl.iter().map(|&[_, a, b]| [local(a), local(b)]));
                     }
                 }
                 let arc = if ru == rv {
@@ -1635,10 +1646,10 @@ pub fn split_into_keeping<W: Write>(
                 if ru < rv {
                     flags |= E_SOURCE_LOW;
                 }
-                if open_in(g, fa) {
+                if fwd_open {
                     flags |= E_FWD;
                 }
-                if open_in(g, ba) {
+                if bwd_open {
                     flags |= E_BWD;
                 }
                 ed.end.extend_from_slice(&[lu, lv]);
@@ -2033,8 +2044,8 @@ pub fn split_into_keeping<W: Write>(
     // Build root manifest (`OSMRCMAN`).
     let mut sizes = vec![0u32; SIZES];
     sizes[SIZE_EDGES] = ne as u32;
-    sizes[SIZE_POINTS] = (pack.shape_xy.len() / 2) as u32;
-    sizes[SIZE_SEGMENTS] = pack.snap_seg.len() as u32;
+    sizes[SIZE_POINTS] = pack.point_count().min(u32::MAX as usize) as u32;
+    sizes[SIZE_SEGMENTS] = pack.snap_seg.len().min(u32::MAX as usize) as u32;
     sizes[SIZE_METRICS] = nk as u32;
     sizes[SIZE_MAX_EDGE_POINTS] = max_points;
     sizes[SIZE_GROUPS] = ng as u32;

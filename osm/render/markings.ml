@@ -375,10 +375,11 @@ let pitches (t : Build.tables) =
                    and ys = Slice.get_int_array lats_c row in
                    match pitch ~sport xs ys with
                    | Some (xs, ys, ps) ->
-                       Rows.add out (fun o ->
-                           set_feature o ~cls:marking ~bucket:0
-                             ~osm_type:(Slice.get type_c row)
-                             ~osm_id:(Slice.Int.get id_c row) xs ys ps)
+                       let o = Rows.record out in
+                       set_feature o ~cls:marking ~bucket:0
+                         ~osm_type:(Slice.get type_c row)
+                         ~osm_id:(Slice.Int.get id_c row) xs ys ps;
+                       Rows.commit out
                    | None -> ())
                | None -> ())
 
@@ -641,7 +642,8 @@ let crossings ~lines (t : Build.tables) =
              let hi = min n (lo + chunk_size) in
              for idx = lo to hi - 1 do
                let id, width, x0, x1, y0, y1 = rows.(idx) in
-               Rows.add out (fun o ->
-                   set_feature o ~cls:crossing ~bucket:width ~osm_type:"node"
-                     ~osm_id:id [| x0; x1 |] [| y0; y1 |] parts_arr)
+               let o = Rows.record out in
+               set_feature o ~cls:crossing ~bucket:width ~osm_type:"node"
+                 ~osm_id:id [| x0; x1 |] [| y0; y1 |] parts_arr;
+               Rows.commit out
              done)

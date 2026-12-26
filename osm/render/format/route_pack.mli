@@ -1,10 +1,12 @@
-(** The routing pack (M7; format 4: one topology per profile group, M8, and turn
-    restrictions; format 3, without the restrictions, is still read) and the
-    routing cell pack (format 9, M10 phase 3: path-wise precomputed separator
-    pieces, optional spatial index pages, SHA-256/128 content hashing). *)
+(** The routing pack (M7; format 5: one topology per profile group, M8, turn
+    restrictions, u64 shape/segment indices, and 0.1 m i32 grid coordinates;
+    formats 3 and 4 are still read) and the routing cell pack (format 9, M10
+    phase 3: path-wise precomputed separator pieces, optional spatial index
+    pages, SHA-256/128 content hashing). *)
 
 type float32s = Container.float32s
 type int32s = Container.int32s
+type int64s = Container.int64s
 
 type t = {
   frame : Map_pack.frame;
@@ -28,13 +30,15 @@ type t = {
       (** The turn restrictions they are made from
           ([routing-rs/cch-build/src/turns.rs]); empty without any. *)
   arc_edge : int32s;
-  shape_first : int32s;
-  shape_xy : float32s;
-  snap_seg : int32s;
+  shape_first : int64s;
+  shape_xy : int32s;  (** Exact 0.1 m integer grid coordinates (x, y) pairs. *)
+  snap_seg : int64s;
 }
 
 val magic : string
 val version : int
+val version_v4 : int
+val version_v3 : int
 val to_bytes : t -> bytes
 
 type header = {
@@ -168,7 +172,7 @@ type cells_manifest = {
   c_pieces : int;
   c_cells : int;
   c_edges : int;
-  c_points : int;
+  c_points : float;
   c_max_edge_points : int;
   c_chunks_bytes : float;
   c_chunk_parts : float array;

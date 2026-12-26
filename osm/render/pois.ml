@@ -128,22 +128,23 @@ let[@inline] pack_tile tx ty = ((tx + 0x10000) lsl 17) lor (ty + 0x10000)
 
 let set_row out ~cat ~tile ~is_halo ~named ~text ~osm_type ~osm_id ~lon ~lat
     ~box:(x0, y0, x1, y1) ~area ~detail =
-  Rows.add out (fun o ->
-      Record.set o Row.cat cat;
-      Record.set o Row.tile tile;
-      Record.set o Row.is_halo is_halo;
-      Record.set o Row.named named;
-      Record.set o Row.text text;
-      Record.set o Row.osm_type osm_type;
-      Record.set o Row.osm_id osm_id;
-      Record.set o Row.lon lon;
-      Record.set o Row.lat lat;
-      Record.set o Row.x0 x0;
-      Record.set o Row.y0 y0;
-      Record.set o Row.x1 x1;
-      Record.set o Row.y1 y1;
-      Record.set o Row.area area;
-      Record.set o Row.detail detail)
+  let o = Rows.record out in
+  Record.set_int o Row.cat cat;
+  Record.set_int o Row.tile tile;
+  Record.set_bool o Row.is_halo is_halo;
+  Record.set_bool o Row.named named;
+  Record.set_string o Row.text text;
+  Record.set_int o Row.osm_type osm_type;
+  Record.set_int o Row.osm_id osm_id;
+  Record.set_int o Row.lon lon;
+  Record.set_int o Row.lat lat;
+  Record.set_int o Row.x0 x0;
+  Record.set_int o Row.y0 y0;
+  Record.set_int o Row.x1 x1;
+  Record.set_int o Row.y1 y1;
+  Record.set_float o Row.area area;
+  Record.set_int o Row.detail detail;
+  Rows.commit out
 
 let row_cols : Exprs.t =
   [
@@ -373,7 +374,7 @@ let areas (t : Build.tables) =
              P.tag_keys;
              P.tag_values;
            ] (fun b out ->
-             let flag_c = Batch.column b flag_col in
+             let flag_v = Slice.Int.of_slice (Batch.column b flag_col) in
              let osm_type_c = Batch.column b P.osm_type
              and osm_id_c = Batch.column b P.osm_id in
              let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
@@ -388,7 +389,7 @@ let areas (t : Build.tables) =
              let keys_c = Batch.column b P.tag_keys
              and vals_c = Batch.column b P.tag_values in
              let lc = get_local_counts () in
-             let is_labelled row = Slice.get flag_c row <> 0 in
+             let is_labelled row = Slice.Int.get flag_v row <> 0 in
              fun row ->
                emit_area ~osm_type_c ~osm_id_c ~lons_v ~lats_v ~rings_v
                  ~polygons_v ~min_lon_v ~min_lat_v ~max_lon_v ~max_lat_v ~keys_c

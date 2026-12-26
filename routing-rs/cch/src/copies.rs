@@ -26,6 +26,11 @@ use alloc::borrow::Cow;
 use alloc::vec;
 use alloc::vec::Vec;
 
+/// Bit 31 is reserved for `How` edge tags (`EDGE = 1 << 31`); also used in
+/// `dir_slot[d]` to distinguish moved-direction groups from plain arc ids.
+const EDGE: u32 = 1u32 << 31;
+const MOVED_FLAG: u32 = EDGE;
+
 /// The graph of a group with copies of vertices.
 #[derive(Debug)]
 pub struct Copies<'a> {
@@ -38,9 +43,13 @@ pub struct Copies<'a> {
     pub graph: Graph<'static>,
     /// Arc → arc of the road graph.
     pub base_arc: Vec<u32>,
-    /// `2 e + r` → its arcs in `dir_arcs`; length 2 E + 1.
-    dir_first: Vec<u32>,
-    dir_arcs: Vec<u32>,
+    /// Per direction `d = 2 e + r`: `INVALID` if closed, sole arc id if plain,
+    /// or `MOVED_FLAG | group_idx` if moved.
+    dir_slot: Vec<u32>,
+    /// Start offset of each moved group in both `moved_arcs` and `moved.as_chunks::<3>().0`.
+    moved_first: Vec<u32>,
+    /// Arc ids in `graph` for moved directions only.
+    moved_arcs: Vec<u32>,
 }
 
 impl<'a> Copies<'a> {
@@ -58,7 +67,7 @@ impl<'a> Copies<'a> {
         const BAD: Error = Error::Invalid("copies: arcs that do not match the road graph");
         let (n, m) = (g.node_count(), g.edge_count());
         let total = n + copy_of.len();
-        if total >= INVALID as usize || edges >= (INVALID / 2) as usize || arc_edge.len() != m {
+        if total >= EDGE as usize || edges >= (INVALID / 2) as usize || arc_edge.len() != m {
             return Err(Error::Invalid("copies: sizes"));
         }
         if copy_of.iter().any(|&v| v as usize >= n) {
@@ -74,17 +83,30 @@ impl<'a> Copies<'a> {
         {
             return Err(BAD);
         }
+        // Index every moved direction once in O(|moves|) so the two passes over
+        // `g`'s arcs do O(1) slot lookups instead of billions of binary searches.
+        let mut dir_slot = vec![INVALID; 2 * edges];
+        let mut moved_first: Vec<u32> = Vec::new();
+        let mut pos = 0usize;
+        for chunk in moves.chunk_by(|a, b| a[0] == b[0]) {
+            let gi = moved_first.len();
+            if gi >= (EDGE as usize - 1) {
+                return Err(Error::Invalid("copies: too many arcs"));
+            }
+            dir_slot[chunk[0][0] as usize] = MOVED_FLAG | gi as u32;
+            moved_first.push(pos as u32);
+            pos += chunk.len();
+        }
+        moved_first.push(pos as u32);
+        let num_groups = moved_first.len() - 1;
+
         let vertex = |x: u32| match (x as usize).checked_sub(n) {
             None => x,
             Some(i) => copy_of[i],
         };
-        // The arc of the road graph of each group of moves.
-        let mut arc_of = vec![INVALID; moves.len()];
-        // Arcs of each vertex, then of each direction.
+        let mut group_seen = vec![false; num_groups];
+        let mut seen_groups = 0usize;
         let mut first_out = vec![0u32; total + 1];
-        let mut dir_first = vec![0u32; 2 * edges + 1];
-        let own = |d: u32| moves.partition_point(|x| x[0] < d);
-        let moved_dir = |d: u32| moves.get(own(d)).is_some_and(|x| x[0] == d);
         for u in 0..n as u32 {
             for a in g.out_edges(u) {
                 let d = arc_edge[a];
@@ -94,69 +116,74 @@ impl<'a> Copies<'a> {
                 if !open(a) {
                     continue;
                 }
-                let mut i = own(d);
-                if !moves.get(i).is_some_and(|x| x[0] == d) {
+                let slot = dir_slot[d as usize];
+                if slot == INVALID {
                     first_out[u as usize + 1] += 1;
-                    dir_first[d as usize + 1] += 1;
                     continue;
                 }
-                while let Some(&[_, x, y]) = moves.get(i).filter(|x| x[0] == d) {
-                    if vertex(x) != u || vertex(y) != g.head[a] || arc_of[i] != INVALID {
+                let gi = (slot & !MOVED_FLAG) as usize;
+                if group_seen[gi] {
+                    return Err(BAD);
+                }
+                group_seen[gi] = true;
+                seen_groups += 1;
+                let lo = moved_first[gi] as usize;
+                let hi = moved_first[gi + 1] as usize;
+                for &[_, x, y] in &moves[lo..hi] {
+                    if vertex(x) != u || vertex(y) != g.head[a] {
                         return Err(BAD);
                     }
-                    arc_of[i] = a as u32;
                     first_out[x as usize + 1] += 1;
-                    dir_first[d as usize + 1] += 1;
-                    i += 1;
                 }
             }
         }
-        // An arc that is not in the road graph, or is closed.
-        if arc_of.contains(&INVALID) {
+        drop(group_seen);
+        // A moved direction that is not in the road graph, or is closed.
+        if seen_groups != num_groups {
             return Err(BAD);
         }
-        let sum = |a: &mut [u32]| {
-            let mut s = 0u64;
-            for x in a.iter_mut() {
-                s += u64::from(*x);
-                *x = s as u32;
-            }
-            s
-        };
-        if sum(&mut first_out) >= u64::from(INVALID) || sum(&mut dir_first) >= u64::from(INVALID) {
+        let mut s = 0u64;
+        for x in first_out.iter_mut() {
+            s += u64::from(*x);
+            *x = s as u32;
+        }
+        if s >= u64::from(EDGE) {
             return Err(Error::Invalid("copies: too many arcs"));
         }
         let arcs = first_out[total] as usize;
         let (mut head, mut base_arc) = (vec![0u32; arcs], vec![0u32; arcs]);
         let mut next: Vec<u32> = first_out[..total].to_vec();
-        let mut put = |x: u32, y: u32, a: u32| {
-            let i = next[x as usize] as usize;
-            next[x as usize] += 1;
-            head[i] = y;
-            base_arc[i] = a;
-        };
+        let mut moved_arcs = vec![0u32; moves.len()];
+        let mut moved_next: Vec<u32> = moved_first[..num_groups].to_vec();
         // Those of a vertex or a copy come in the order of the arcs of the
         // road graph.
         for u in 0..n as u32 {
             for a in g.out_edges(u).filter(|&a| open(a)) {
-                let d = arc_edge[a];
-                if !moved_dir(d) {
-                    put(u, g.head[a], a as u32);
-                    continue;
-                }
-                for &[_, x, y] in moves[own(d)..].iter().take_while(|x| x[0] == d) {
-                    put(x, y, a as u32);
+                let d = arc_edge[a] as usize;
+                let slot = dir_slot[d];
+                if slot == INVALID {
+                    let i = next[u as usize] as usize;
+                    next[u as usize] += 1;
+                    head[i] = g.head[a];
+                    base_arc[i] = a as u32;
+                    dir_slot[d] = i as u32;
+                } else {
+                    let gi = (slot & !MOVED_FLAG) as usize;
+                    let lo = moved_first[gi] as usize;
+                    let hi = moved_first[gi + 1] as usize;
+                    for &[_, x, y] in &moves[lo..hi] {
+                        let i = next[x as usize] as usize;
+                        next[x as usize] += 1;
+                        head[i] = y;
+                        base_arc[i] = a as u32;
+                        let mp = moved_next[gi] as usize;
+                        moved_next[gi] += 1;
+                        moved_arcs[mp] = i as u32;
+                    }
                 }
             }
         }
-        drop(next);
-        let mut next: Vec<u32> = dir_first[..2 * edges].to_vec();
-        let mut dir_arcs = vec![0u32; arcs];
-        for (i, &a) in base_arc.iter().enumerate() {
-            let d = arc_edge[a as usize] as usize;
-            dir_arcs[next[d] as usize] = i as u32;
-            next[d] += 1;
-        }
+        drop((next, moved_next));
         Ok(Copies {
             copy_of,
             moved,
@@ -168,8 +195,9 @@ impl<'a> Copies<'a> {
                 attrs: Vec::new(),
             },
             base_arc,
-            dir_first,
-            dir_arcs,
+            dir_slot,
+            moved_first,
+            moved_arcs,
         })
     }
 
@@ -177,7 +205,30 @@ impl<'a> Copies<'a> {
     #[inline]
     pub fn arcs(&self, e: u32, r: usize) -> &[u32] {
         let d = 2 * e as usize + r;
-        &self.dir_arcs[self.dir_first[d] as usize..self.dir_first[d + 1] as usize]
+        let v = self.dir_slot[d];
+        if v == INVALID {
+            &[]
+        } else if v & MOVED_FLAG == 0 {
+            core::slice::from_ref(&self.dir_slot[d])
+        } else {
+            let gi = (v & !MOVED_FLAG) as usize;
+            &self.moved_arcs[self.moved_first[gi] as usize..self.moved_first[gi + 1] as usize]
+        }
+    }
+
+    /// If direction `(e, r)` has entries in `moved`, returns its `[d, tail, head]`
+    /// slice in O(1); otherwise `None` (the direction is either closed or plain).
+    #[inline]
+    pub fn moved_ends(&self, e: u32, r: usize) -> Option<&[[u32; 3]]> {
+        let d = 2 * e as usize + r;
+        let v = self.dir_slot[d];
+        if v == INVALID || v & MOVED_FLAG == 0 {
+            None
+        } else {
+            let gi = (v & !MOVED_FLAG) as usize;
+            let moves = self.moved.as_chunks::<3>().0;
+            Some(&moves[self.moved_first[gi] as usize..self.moved_first[gi + 1] as usize])
+        }
     }
 
     /// The vertex of the road graph of a vertex of [`Copies::graph`].

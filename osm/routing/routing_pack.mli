@@ -71,7 +71,8 @@ val write :
     the end.
 
     Memory: the graph's arrays while it is built (about 70 bytes per arc), then
-    the arcs' edges, the shapes in float32 and one int per snapping segment.
+    the arcs' edges, the shapes in 0.1 m [int32] grid units and one [int64] per
+    snapping segment (streamed out of core above the memory budget).
     @raise Failure on a bad group spec. *)
 
 val build :
@@ -93,8 +94,14 @@ val build :
 
 val quantise : float -> float
 (** [quantise v]: the multiple of 0.1 nearest to the frame coordinate [v] (as a
-    float, before its float32 rounding; 0, never -0): the shapes are on this
-    grid, which the cell pack (format 6) stores as integers. *)
+    float, before its float32 rounding; 0, never -0). *)
+
+val quantise_grid : float -> int32
+(** [quantise_grid v]: the exact integer multiple of 0.1 m nearest to the frame
+    coordinate [v], as stored in [OSMROUTE] v5 [shape_xy] and [OSMRGEOM] cell
+    geometry chunks.
+    @raise Invalid_argument if [v] is non-finite or outside [int32] grid range.
+*)
 
 val hilbert_order : float array -> float array -> int array
 (** [hilbert_order xs ys]: the indices of the points sorted by the key of an

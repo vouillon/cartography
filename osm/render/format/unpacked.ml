@@ -25,12 +25,25 @@ let get r =
     v
   end
 
+let get64 r =
+  let c = byte r in
+  if c < 128 then Int64.of_int c
+  else begin
+    let pos = ref (r.pos - 1) in
+    let v =
+      try Bp32.get_uleb128 r.s ~pos
+      with Bp32.Format_error msg -> fail "unpacked chunk: %s" msg
+    in
+    r.pos <- !pos;
+    v
+  end
+
 let min_int64 = Int64.of_int min_int
 let max_int64 = Int64.of_int max_int
 
-let signed r =
+let signed64 r =
   let c = byte r in
-  if c < 128 then Bp32.unzigzag32 c
+  if c < 128 then Int64.of_int (Bp32.unzigzag32 c)
   else begin
     let pos = ref (r.pos - 1) in
     let u =
@@ -38,15 +51,14 @@ let signed r =
       with Bp32.Format_error msg -> fail "unpacked chunk: %s" msg
     in
     r.pos <- !pos;
-    let v =
-      Int64.logxor
-        (Int64.shift_right_logical u 1)
-        (Int64.neg (Int64.logand u 1L))
-    in
-    if Int64.compare v min_int64 < 0 || Int64.compare v max_int64 > 0 then
-      fail "unpacked chunk: signed value %Ld out of range" v;
-    Int64.to_int v
+    Bp32.unzigzag64 u
   end
+
+let signed r =
+  let v = signed64 r in
+  if Int64.compare v min_int64 < 0 || Int64.compare v max_int64 > 0 then
+    fail "unpacked chunk: signed value %Ld out of range" v;
+  Int64.to_int v
 
 let values r n f =
   if n < 0 || n > left r then

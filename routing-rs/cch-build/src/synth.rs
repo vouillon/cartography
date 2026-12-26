@@ -39,15 +39,18 @@ pub struct Synth {
     pub turned: Turned,
 }
 
-fn len_dm(xs: &[(f32, f32)]) -> u32 {
+fn len_dm(xs: &[(i32, i32)]) -> u32 {
     let l: f64 = xs
         .windows(2)
         .map(|w| {
-            let (dx, dy) = (w[1].0 as f64 - w[0].0 as f64, w[1].1 as f64 - w[0].1 as f64);
+            let (dx, dy) = (
+                (w[1].0 as i64 - w[0].0 as i64) as f64,
+                (w[1].1 as i64 - w[0].1 as i64) as f64,
+            );
             (dx * dx + dy * dy).sqrt()
         })
         .sum();
-    (l * 10.0 + 0.5) as u32
+    (l + 0.5) as u32
 }
 
 /// A random pack of about `n` vertices in a square of `size` metres.
@@ -123,10 +126,10 @@ pub fn pack_restricted(
     groups: &[u32],
     restrictions: usize,
 ) -> Synth {
-    // Coordinates on the 0.1 grid, as osmq routing-pack writes them (cell
-    // pack format 6), before the lengths are measured.
-    let grid = |v: f64| ((v * 10.0).round() / 10.0 + 0.0) as f32;
-    let pts: Vec<(f32, f32)> = (0..n)
+    // Exact 0.1 m integer grid coordinates (as osmq routing-pack writes them in
+    // OSMROUTE v5), before the lengths are measured.
+    let grid = |v: f64| (v * 10.0).round() as i32;
+    let pts: Vec<(i32, i32)> = (0..n)
         .map(|_| {
             (
                 grid(rng.below_u32(1 << 20) as f64 / (1 << 20) as f64 * size),
@@ -138,13 +141,13 @@ pub fn pack_restricted(
     // long ones, parallel edges and loops.
     let mut pairs: Vec<(u32, u32)> = Vec::new();
     for u in 0..n {
-        let mut near: Vec<(f32, u32)> = (0..12)
+        let mut near: Vec<(f64, u32)> = (0..12)
             .map(|_| rng.below_u32(n))
             .filter(|&v| v != u)
             .map(|v| {
                 let (dx, dy) = (
-                    pts[u as usize].0 - pts[v as usize].0,
-                    pts[u as usize].1 - pts[v as usize].1,
+                    pts[u as usize].0 as f64 - pts[v as usize].0 as f64,
+                    pts[u as usize].1 as f64 - pts[v as usize].1 as f64,
                 );
                 (dx * dx + dy * dy, v)
             })
@@ -165,8 +168,8 @@ pub fn pack_restricted(
         }
     }
     // Shapes and arcs.
-    let mut shape_first = vec![0u32];
-    let mut shape: Vec<(f32, f32)> = Vec::new();
+    let mut shape_first = vec![0u64];
+    let mut shape: Vec<(i32, i32)> = Vec::new();
     let mut arcs: Vec<(u32, u32)> = Vec::new();
     let mut arc_edge: Vec<u32> = Vec::new();
     let mut weights: Vec<Vec<u32>> = vec![Vec::new(); PROFILES.len()];
@@ -180,12 +183,11 @@ pub fn pack_restricted(
             rng.below_u32(4)
         };
         for i in 1..=inner {
-            let f = i as f32 / (inner + 1) as f32;
-            let j =
-                |r: &mut Rng| (r.below_u32(2001) as f32 - 1000.0) / 1000.0 * (size as f32 / 200.0);
+            let f = i as f64 / (inner + 1) as f64;
+            let j = |r: &mut Rng| (r.below_u32(2001) as f64 - 1000.0) / 1000.0 * (size / 200.0);
             let p = (
-                grid((a.0 + (b.0 - a.0) * f + j(rng)) as f64),
-                grid((a.1 + (b.1 - a.1) * f + j(rng)) as f64),
+                grid((a.0 as f64 + (b.0 as f64 - a.0 as f64) * f) / 10.0 + j(rng)),
+                grid((a.1 as f64 + (b.1 as f64 - a.1 as f64) * f) / 10.0 + j(rng)),
             );
             s.push(p);
             if rng.below_u32(8) == 0 {
@@ -234,10 +236,10 @@ pub fn pack_restricted(
             }
         }
         shape.extend_from_slice(&s);
-        shape_first.push(shape.len() as u32);
+        shape_first.push(shape.len() as u64);
     }
-    let lon: Vec<i32> = pts.iter().map(|p| p.0 as i32).collect();
-    let lat: Vec<i32> = pts.iter().map(|p| p.1 as i32).collect();
+    let lon: Vec<i32> = pts.iter().map(|p| p.0 / 10).collect();
+    let lat: Vec<i32> = pts.iter().map(|p| p.1 / 10).collect();
     let (mut g, ids) = Graph::from_edges(n as usize, &arcs, lon, lat).expect("graph");
     let permute = |a: &[u32]| {
         let mut out = vec![0u32; a.len()];
@@ -274,7 +276,7 @@ pub fn pack_restricted(
         })
         .collect();
     let cch_refs: Vec<&[u8]> = cchs.iter().map(|c| &c[..]).collect();
-    let mut segs: Vec<u32> = Vec::new();
+    let mut segs: Vec<u64> = Vec::new();
     for e in 0..shape_first.len() - 1 {
         segs.extend(shape_first[e]..shape_first[e + 1] - 1);
     }
@@ -283,7 +285,7 @@ pub fn pack_restricted(
             segs.swap(i, rng.below_u32(i as u32 + 1) as usize);
         }
     }
-    let xy: Vec<f32> = shape.iter().flat_map(|p| [p.0, p.1]).collect();
+    let xy: Vec<i32> = shape.iter().flat_map(|p| [p.0, p.1]).collect();
     let bytes = Parts {
         frame: [0.0, 0.0, 0.0, 0.0, size, size, 1.0, 0.0],
         profiles: &PROFILES,

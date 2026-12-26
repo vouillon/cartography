@@ -3,46 +3,137 @@ module Int_tbl = Hashtbl.Make (Int)
 
 type grid = (float, Bigarray.float32_elt, Bigarray.c_layout) A1.t
 
-(* ---- The last used values ---- *)
+(* ---- O(1) LRU cache with sharded concurrent in-flight deduplication ---- *)
 
 module Recent = struct
-  type 'a entry = { value : 'a; mutable used : int }
-  type 'a t = { size : int; table : 'a entry Int_tbl.t; mutable clock : int }
+  type 'a node = {
+    key : int;
+    value : 'a;
+    mutable prev : 'a node option;
+    mutable next : 'a node option;
+  }
 
-  let create size = { size; table = Int_tbl.create size; clock = 0 }
+  type 'a t = {
+    cap : int;
+    table : 'a node Int_tbl.t;
+    mutable head : 'a node option;
+    mutable tail : 'a node option;
+  }
+
+  let create cap =
+    { cap = max 1 cap; table = Int_tbl.create cap; head = None; tail = None }
+
+  let detach t node =
+    (match node.prev with
+    | None -> t.head <- node.next
+    | Some p -> p.next <- node.next);
+    (match node.next with
+    | None -> t.tail <- node.prev
+    | Some n -> n.prev <- node.prev);
+    node.prev <- None;
+    node.next <- None
+
+  let push_front t node =
+    node.prev <- None;
+    node.next <- t.head;
+    (match t.head with
+    | None -> t.tail <- Some node
+    | Some h -> h.prev <- Some node);
+    t.head <- Some node
+
+  let find_opt t key =
+    match Int_tbl.find_opt t.table key with
+    | None -> None
+    | Some node ->
+        detach t node;
+        push_front t node;
+        Some node.value
+
+  let replace t key value =
+    (match Int_tbl.find_opt t.table key with
+    | None -> ()
+    | Some node ->
+        detach t node;
+        Int_tbl.remove t.table key);
+    while Int_tbl.length t.table >= t.cap do
+      match t.tail with
+      | None -> ()
+      | Some old ->
+          detach t old;
+          Int_tbl.remove t.table old.key
+    done;
+    let node = { key; value; prev = None; next = None } in
+    push_front t node;
+    Int_tbl.replace t.table key node
+end
+
+module Sharded_lru = struct
+  type 'a shard = {
+    lock : Mutex.t;
+    cond : Condition.t;
+    lru : 'a Recent.t;
+    inflight : unit Int_tbl.t;
+  }
+
+  type 'a t = { mask : int; shards : 'a shard array }
+
+  (* [shards] must be a power of two. *)
+  let create ~shards ~total =
+    let per = max 1 ((total + shards - 1) / shards) in
+    {
+      mask = shards - 1;
+      shards =
+        Array.init shards (fun _ ->
+            {
+              lock = Mutex.create ();
+              cond = Condition.create ();
+              lru = Recent.create per;
+              inflight = Int_tbl.create 4;
+            });
+    }
 
   let find t key make =
-    t.clock <- t.clock + 1;
-    match Int_tbl.find_opt t.table key with
-    | Some e ->
-        e.used <- t.clock;
-        e.value
-    | None ->
-        let value = make () in
-        if Int_tbl.length t.table >= t.size then begin
-          let oldest, _ =
-            Int_tbl.fold
-              (fun k e (k', used) ->
-                if e.used < used then (k, e.used) else (k', used))
-              t.table (0, max_int)
-          in
-          Int_tbl.remove t.table oldest
-        end;
-        Int_tbl.replace t.table key { value; used = t.clock };
-        value
+    let s = t.shards.(Int.hash key land t.mask) in
+    let rec lookup () =
+      match Recent.find_opt s.lru key with
+      | Some v -> Some v
+      | None ->
+          if Int_tbl.mem s.inflight key then begin
+            Condition.wait s.cond s.lock;
+            lookup ()
+          end
+          else begin
+            Int_tbl.replace s.inflight key ();
+            None
+          end
+    in
+    match Mutex.protect s.lock lookup with
+    | Some v -> v
+    | None -> (
+        let res = try Ok (make ()) with exn -> Error exn in
+        Mutex.protect s.lock (fun () ->
+            Int_tbl.remove s.inflight key;
+            (match res with
+            | Ok v -> Recent.replace s.lru key v
+            | Error _ -> ());
+            Condition.broadcast s.cond);
+        match res with Ok v -> v | Error exn -> raise exn)
 end
 
 (* ---- Packs ---- *)
 
 type pack = {
-  channels : in_channel array;  (** Of the parts. *)
+  file : string;
   cuts : int array;  (** Where the parts after the first begin. *)
   min_z : int;
   max_z : int;
   pages : string;  (** 32 bytes each: first id, end, first run, runs, key. *)
   leaves : int;
   data : int;
-  recent : string Recent.t;  (** Pages of runs. *)
+  recent : string Sharded_lru.t;  (** Pages of runs. *)
+  ch_lock : Mutex.t;
+  ch_pool : in_channel array Queue.t;
+  mutable all_channels : in_channel array list;
 }
 
 let u32 s i = Int32.to_int (String.get_int32_le s i) land 0xFFFF_FFFF
@@ -56,47 +147,105 @@ let part_path file p =
       (Filename.remove_extension file)
       p (Filename.extension file)
 
+let open_parts_from ?first file cuts =
+  let n = 1 + Array.length cuts in
+  let opened = ref [] in
+  let open_one p =
+    let ic = open_in_bin (part_path file p) in
+    opened := ic :: !opened;
+    ic
+  in
+  try
+    Array.init n (fun p ->
+        if p = 0 then
+          match first with
+          | Some ic ->
+              opened := ic :: !opened;
+              ic
+          | None -> open_one 0
+        else open_one p)
+  with exn ->
+    List.iter close_in_noerr !opened;
+    raise exn
+
+let with_channels p f =
+  let chs =
+    Mutex.protect p.ch_lock (fun () ->
+        if Queue.is_empty p.ch_pool then None else Some (Queue.pop p.ch_pool))
+  in
+  let chs =
+    match chs with
+    | Some c -> c
+    | None ->
+        let c = open_parts_from p.file p.cuts in
+        Mutex.protect p.ch_lock (fun () ->
+            p.all_channels <- c :: p.all_channels);
+        c
+  in
+  Fun.protect
+    ~finally:(fun () ->
+      Mutex.protect p.ch_lock (fun () -> Queue.push chs p.ch_pool))
+    (fun () -> f chs)
+
 let read p ~at ~len =
   let k = ref 0 in
   Array.iteri (fun i cut -> if cut <= at then k := i + 1) p.cuts;
   let base = if !k = 0 then 0 else p.cuts.(!k - 1) in
-  let ic = p.channels.(!k) in
-  LargeFile.seek_in ic (Int64.of_int (at - base));
-  really_input_string ic len
+  with_channels p (fun chs ->
+      let ic = chs.(!k) in
+      LargeFile.seek_in ic (Int64.of_int (at - base));
+      really_input_string ic len)
 
 let open_pack file =
   let fail () = failwith (file ^ ": not a terrain pack (DEMPACK2)") in
   let ic = try open_in_bin file with Sys_error m -> failwith m in
-  match
-    let h = really_input_string ic 64 in
-    if
-      (not (String.starts_with ~prefix:"DEMPACK2" h))
-      || String.get_uint16_le h 10 <> 256
-      || Char.code h.[12] <> 2
-    then fail ();
-    let pages = really_input_string ic (32 * u32 h 16) in
-    let cuts =
-      if Char.code h.[13] land 1 = 0 then [||]
-      else
-        let n = u64 (really_input_string ic 8) 0 in
-        let s = really_input_string ic (8 * n) in
-        Array.init n (fun i -> u64 s (8 * i))
-    in
-    (h, pages, cuts)
-  with
-  | exception End_of_file -> fail ()
-  | h, pages, cuts ->
-      let part i = open_in_bin (part_path file (i + 1)) in
-      {
-        channels = Array.append [| ic |] (Array.init (Array.length cuts) part);
-        cuts;
-        min_z = Char.code h.[8];
-        max_z = Char.code h.[9];
-        pages;
-        leaves = u64 h 24;
-        data = u64 h 32;
-        recent = Recent.create 64;
-      }
+  let h, pages, cuts =
+    try
+      let h = really_input_string ic 64 in
+      if
+        (not (String.starts_with ~prefix:"DEMPACK2" h))
+        || String.get_uint16_le h 10 <> 256
+        || Char.code h.[12] <> 2
+      then fail ();
+      let pages = really_input_string ic (32 * u32 h 16) in
+      let cuts =
+        if Char.code h.[13] land 1 = 0 then [||]
+        else
+          let n = u64 (really_input_string ic 8) 0 in
+          let s = really_input_string ic (8 * n) in
+          Array.init n (fun i -> u64 s (8 * i))
+      in
+      (h, pages, cuts)
+    with
+    | End_of_file ->
+        close_in_noerr ic;
+        fail ()
+    | exn ->
+        close_in_noerr ic;
+        raise exn
+  in
+  let channels = open_parts_from ~first:ic file cuts in
+  let ch_pool = Queue.create () in
+  Queue.push channels ch_pool;
+  {
+    file;
+    cuts;
+    min_z = Char.code h.[8];
+    max_z = Char.code h.[9];
+    pages;
+    leaves = u64 h 24;
+    data = u64 h 32;
+    recent = Sharded_lru.create ~shards:8 ~total:256;
+    ch_lock = Mutex.create ();
+    ch_pool;
+    all_channels = [ channels ];
+  }
+
+let close_pack p =
+  Mutex.protect p.ch_lock (fun () ->
+      List.iter (Array.iter close_in_noerr) p.all_channels;
+      p.all_channels <- [];
+      Queue.clear p.ch_pool)
 
 (* The tiles of all zooms in one numbering, along a Hilbert curve ([tile_id] in
    dempack.py). *)
@@ -135,7 +284,7 @@ let find_tile p ~z ~x ~y =
     else
       let runs = u32 p.pages ((32 * page) + 12) in
       let leaf =
-        Recent.find p.recent page (fun () ->
+        Sharded_lru.find p.recent page (fun () ->
             read p
               ~at:(p.leaves + (36 * u32 p.pages ((32 * page) + 8)))
               ~len:(36 * runs))
@@ -161,9 +310,9 @@ type t = {
   tile : z:int -> x:int -> y:int -> grid option;
   close : unit -> unit;
   decoded : int Atomic.t;
-  raw : grid option Recent.t;
-  smooth : grid option Recent.t;
-  lock : Mutex.t;
+  coarse : grid option Sharded_lru.t;
+  raw : grid option Sharded_lru.t;
+  smooth : grid option Sharded_lru.t;
 }
 
 let zoom = 12
@@ -186,9 +335,9 @@ let make ~close ~decoded tile =
     tile;
     close;
     decoded;
-    raw = Recent.create 64;
-    smooth = Recent.create 128;
-    lock = Mutex.create ();
+    coarse = Sharded_lru.create ~shards:8 ~total:256;
+    raw = Sharded_lru.create ~shards:32 ~total:1024;
+    smooth = Sharded_lru.create ~shards:32 ~total:2048;
   }
 
 let of_tiles f =
@@ -208,15 +357,47 @@ let default_tool () =
       if Sys.file_exists local then local else "dem"
 
 let open_packs ?tool files =
-  let packs = List.map open_pack files in
+  let packs =
+    let opened = ref [] in
+    try
+      List.map
+        (fun file ->
+          let p = open_pack file in
+          opened := p :: !opened;
+          p)
+        files
+    with exn ->
+      List.iter close_pack !opened;
+      raise exn
+  in
   let tool = match tool with Some t -> t | None -> default_tool () in
   let decoded = Atomic.make 0 in
-  let filter =
-    lazy (Unix.open_process_args tool [| tool; "--decode-stream" |])
+  let worker_lock = Mutex.create () in
+  let worker_pool : (in_channel * out_channel * bytes) Queue.t =
+    Queue.create ()
   in
-  let bytes = Bytes.create (4 * n * n) in
+  let all_workers = ref [] in
+  let acquire_worker () =
+    match
+      Mutex.protect worker_lock (fun () ->
+          if Queue.is_empty worker_pool then None
+          else Some (Queue.pop worker_pool))
+    with
+    | Some w -> w
+    | None ->
+        let ic, oc =
+          Unix.open_process_args tool [| tool; "--decode-stream" |]
+        in
+        let bytes = Bytes.create (4 * n * n) in
+        Mutex.protect worker_lock (fun () ->
+            all_workers := (ic, oc) :: !all_workers);
+        (ic, oc, bytes)
+  in
+  let release_worker w =
+    Mutex.protect worker_lock (fun () -> Queue.push w worker_pool)
+  in
   let decode blob =
-    let ic, oc = Lazy.force filter in
+    let ((ic, oc, bytes) as w) = acquire_worker () in
     try
       let len = Bytes.create 4 in
       Bytes.set_int32_le len 0 (Int32.of_int (String.length blob));
@@ -225,8 +406,12 @@ let open_packs ?tool files =
       flush oc;
       really_input ic bytes 0 (Bytes.length bytes);
       Atomic.incr decoded;
-      grid n (fun i j ->
-          Int32.float_of_bits (Bytes.get_int32_le bytes (4 * ((j * n) + i))))
+      let g =
+        grid n (fun i j ->
+            Int32.float_of_bits (Bytes.get_int32_le bytes (4 * ((j * n) + i))))
+      in
+      release_worker w;
+      g
     with End_of_file | Sys_error _ ->
       failwith
         (tool
@@ -240,9 +425,17 @@ let open_packs ?tool files =
       | Blob b -> decode b)
   in
   let close () =
-    List.iter (fun p -> Array.iter close_in_noerr p.channels) packs;
-    if Lazy.is_val filter then
-      ignore (Unix.close_process (Lazy.force filter) : Unix.process_status)
+    List.iter close_pack packs;
+    let workers =
+      Mutex.protect worker_lock (fun () ->
+          let ws = !all_workers in
+          all_workers := [];
+          Queue.clear worker_pool;
+          ws)
+    in
+    List.iter
+      (fun proc -> ignore (Unix.close_process proc : Unix.process_status))
+      workers
   in
   make ~close ~decoded tile
 
@@ -258,19 +451,27 @@ let bilinear (g : grid) ~row ~x ~y =
     (mix u (at i j) (at (i + 1) j))
     (mix u (at i (j + 1)) (at (i + 1) (j + 1)))
 
+let coarse_tile t ~z ~x ~y =
+  let key = (z lsl 24) lor (y lsl 12) lor x in
+  Sharded_lru.find t.coarse key (fun () -> t.tile ~z ~x ~y)
+
 (* A tile of zoom 12, if needed from a coarser one. *)
 let raw t x y =
   if y < 0 || y >= side then None
   else
     let x = x land (side - 1) in
-    Recent.find t.raw
+    Sharded_lru.find t.raw
       ((y * side) + x)
       (fun () ->
         let rec from z =
           if z < 0 then None
           else
             let d = zoom - z in
-            match t.tile ~z ~x:(x lsr d) ~y:(y lsr d) with
+            let loaded =
+              if d = 0 then t.tile ~z ~x ~y
+              else coarse_tile t ~z ~x:(x lsr d) ~y:(y lsr d)
+            in
+            match loaded with
             | None -> from (z - 1)
             | Some g when d = 0 -> Some g
             | Some g ->
@@ -292,7 +493,7 @@ let smooth_row = 257
 
 (* The samples 0 to 256 of a tile, averaged over what is known around them. *)
 let smoothed t x y =
-  Recent.find t.smooth
+  Sharded_lru.find t.smooth
     ((y * side) + x)
     (fun () ->
       match raw t x y with
@@ -307,7 +508,7 @@ let smoothed t x y =
           let sigma = sigma_m /. metres in
           let r = min 64 (Float.to_int (Float.ceil (2.5 *. sigma))) in
           let kernel =
-            Array.init
+            Float.Array.init
               ((2 * r) + 1)
               (fun k -> exp (-0.5 *. ((float (k - r) /. sigma) ** 2.)))
           in
@@ -337,19 +538,20 @@ let smoothed t x y =
           let line = Float.Array.make rows 0. in
           for j = 0 to rows - 1 do
             for i = 0 to rows - 1 do
-              Float.Array.set line i (sample (i - r) (j - r))
+              Float.Array.unsafe_set line i (sample (i - r) (j - r))
             done;
             for i = 0 to smooth_row - 1 do
               let s = ref 0. and w = ref 0. in
               for k = 0 to 2 * r do
-                let h = Float.Array.get line (i + k) in
+                let h = Float.Array.unsafe_get line (i + k) in
                 if not (Float.is_nan h) then begin
-                  s := !s +. (kernel.(k) *. h);
-                  w := !w +. kernel.(k)
+                  let wk = Float.Array.unsafe_get kernel k in
+                  s := !s +. (wk *. h);
+                  w := !w +. wk
                 end
               done;
-              Float.Array.set sums ((j * smooth_row) + i) !s;
-              Float.Array.set weights ((j * smooth_row) + i) !w
+              Float.Array.unsafe_set sums ((j * smooth_row) + i) !s;
+              Float.Array.unsafe_set weights ((j * smooth_row) + i) !w
             done
           done;
           Some
@@ -357,8 +559,9 @@ let smoothed t x y =
                  let s = ref 0. and w = ref 0. in
                  for k = 0 to 2 * r do
                    let at = ((j + k) * smooth_row) + i in
-                   s := !s +. (kernel.(k) *. Float.Array.get sums at);
-                   w := !w +. (kernel.(k) *. Float.Array.get weights at)
+                   let wk = Float.Array.unsafe_get kernel k in
+                   s := !s +. (wk *. Float.Array.unsafe_get sums at);
+                   w := !w +. (wk *. Float.Array.unsafe_get weights at)
                  done;
                  !s /. !w)))
 
@@ -379,7 +582,7 @@ let reader t =
       and ty = Float.to_int y lsr 8 in
       let k = (ty * side) + tx in
       if k <> !key then begin
-        tile := Mutex.protect t.lock (fun () -> smoothed t tx ty);
+        tile := smoothed t tx ty;
         key := k
       end;
       match !tile with

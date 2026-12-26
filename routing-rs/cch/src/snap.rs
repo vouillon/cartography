@@ -40,9 +40,9 @@ pub trait Segments {
     /// Number of segments.
     fn count(&self) -> usize;
     /// Segment `i`: index of its first point (the second is the next one).
-    fn first_point(&self, i: usize) -> u32;
+    fn first_point(&self, i: usize) -> u64;
     /// Point `p`.
-    fn xy(&self, p: u32) -> (f64, f64);
+    fn xy(&self, p: u64) -> (f64, f64);
     /// Its edge.
     fn edge(&self, i: usize) -> u32;
     /// Metrics that may snap to its edge (bit set).
@@ -56,10 +56,10 @@ impl Segments for Pack<'_> {
     fn count(&self) -> usize {
         self.snap_seg.len()
     }
-    fn first_point(&self, i: usize) -> u32 {
-        self.snap_seg[i]
+    fn first_point(&self, i: usize) -> u64 {
+        self.snap_seg.get(i)
     }
-    fn xy(&self, p: u32) -> (f64, f64) {
+    fn xy(&self, p: u64) -> (f64, f64) {
         self.point(p)
     }
     fn edge(&self, i: usize) -> u32 {
@@ -70,7 +70,10 @@ impl Segments for Pack<'_> {
     }
     fn tie(&self, i: usize) -> u64 {
         let e = self.seg_edge[i];
-        tie(e, self.snap_seg[i] - self.shape_first[e as usize])
+        tie(
+            e,
+            (self.snap_seg.get(i) - self.shape_first.get(e as usize)) as u32,
+        )
     }
 }
 
@@ -103,7 +106,7 @@ pub struct SnapTree {
 pub struct Snap {
     /// Segment: the index of its first point in `shape_xy` (monolithic
     /// pack), its index in its edge (cell pack).
-    pub seg: u32,
+    pub seg: u64,
     /// The segment's tie-breaking key ([`tie`]).
     pub tie: u64,
     /// Its edge (in the pack; in its geometry chunk for a cell pack).

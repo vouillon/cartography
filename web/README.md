@@ -502,7 +502,9 @@ to 1 km) is merged with its neighbour of the closest slope, and the colour of a 
 of its slope from end to end: a short wall in a gentle climb does not show, pointing at the
 chart gives the slope there. The colours are a row of texels stretched along the line drawn,
 by the distances that place the chevrons (`Line_program`, `~ramp`), so that they follow it
-where it is smoothed or moved onto the roads. GPX traces are not coloured.
+where it is smoothed or moved onto the roads. The chart of a GPX trace is coloured too, on
+the scale on foot when its times give less than 7 km/h, stops included, else on that by
+bike; its line on the map keeps the colour of the trace.
 
 ## Search
 

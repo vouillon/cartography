@@ -293,7 +293,7 @@ fn snap_leaf(
             let key = tie(id, k as u32);
             if d2 <= max_d2 && better(d2, key, best) {
                 *best = Some(Snap {
-                    seg: k as u32,
+                    seg: k as u64,
                     tie: key,
                     edge: e,
                     t,
@@ -1739,7 +1739,7 @@ impl CellRouter {
         let r = self
             .geom(best_geom)
             .edges_xy(snap.edge, snap.edge + 1, &mut pts);
-        let frac = Self::fraction(&pts, snap.seg, snap.t);
+        let frac = Self::fraction(&pts, snap.seg as u32, snap.t);
         self.pts = pts;
         r.map_err(|_| CellError::Route(RouteError::Inconsistent))?;
         self.endpoints[slot] = Some(CEndpoint {
@@ -1791,7 +1791,7 @@ impl CellRouter {
         let (s, t) = (self.resolve(e.part, u_local), self.resolve(e.part, v_local));
         (
             edge_id,
-            e.snap.seg,
+            e.snap.seg as u32,
             self.rank_of_opt(s).unwrap_or(INVALID),
             self.rank_of_opt(t).unwrap_or(INVALID),
         )
@@ -2051,15 +2051,17 @@ impl CellRouter {
         out.push(s.snap.x, s.snap.y)?;
         pts.clear();
         gs.edges_xy(es, es + 1, pts).map_err(inconsistent)?;
+        let s_seg = s.snap.seg as u32;
+        let t_seg = t.snap.seg as u32;
         if kind == Kind::Direct {
             length = len(gs, es, (t.frac - s.frac).abs());
             if exit == 0 {
-                for p in s.snap.seg + 1..=t.snap.seg {
+                for p in s_seg + 1..=t_seg {
                     out.point(pts, p)?;
                 }
             } else {
-                let mut p = s.snap.seg;
-                while p > t.snap.seg {
+                let mut p = s_seg;
+                while p > t_seg {
                     out.point(pts, p)?;
                     p -= 1;
                 }
@@ -2069,12 +2071,12 @@ impl CellRouter {
         }
         if exit == 0 {
             length = len(gs, es, 1.0 - s.frac);
-            for p in s.snap.seg + 1..pts.len() as u32 {
+            for p in s_seg + 1..pts.len() as u32 {
                 out.point(pts, p)?;
             }
         } else {
             length = len(gs, es, s.frac);
-            let mut p = s.snap.seg + 1;
+            let mut p = s_seg + 1;
             while p > 0 {
                 p -= 1;
                 out.point(pts, p)?;
@@ -2102,13 +2104,13 @@ impl CellRouter {
         gt.edges_xy(et, et + 1, pts).map_err(inconsistent)?;
         if entry == 0 {
             length += len(gt, et, t.frac);
-            for p in 1..=t.snap.seg {
+            for p in 1..=t_seg {
                 out.point(pts, p)?;
             }
         } else {
             length += len(gt, et, 1.0 - t.frac);
             let mut p = pts.len() as u32 - 1;
-            while p > t.snap.seg + 1 {
+            while p > t_seg + 1 {
                 p -= 1;
                 out.point(pts, p)?;
             }

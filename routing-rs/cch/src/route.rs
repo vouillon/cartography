@@ -281,7 +281,7 @@ impl<'a> Router<'a> {
     }
 
     /// Fraction of edge `e`'s length (along its shape) at `t` on segment `seg`.
-    pub fn fraction(&self, e: u32, seg: u32, t: f64) -> f64 {
+    pub fn fraction(&self, e: u32, seg: u64, t: f64) -> f64 {
         let (mut before, mut at, mut total) = (0.0, 0.0, 0.0);
         let r = self.pack.points(e);
         for k in r.start..r.end - 1 {
@@ -403,9 +403,9 @@ impl<'a> Router<'a> {
         let query = &mut self.query[g];
         let mut last = (INVALID, INVALID);
         for (i, &cx) in exit_cost.iter().enumerate().filter(|c| *c.1 != INF) {
-            for x in distinct(arcs(es, i), head) {
+            for x in distinct(arcs(es, i), head).iter() {
                 for (j, &cy) in entry_cost.iter().enumerate().filter(|c| *c.1 != INF) {
-                    for y in distinct(arcs(et, j), tail) {
+                    for y in distinct(arcs(et, j), tail).iter() {
                         let d = query.distance(cch, metric, x, y);
                         route.queries += 1;
                         route.visited += query.visited;
@@ -561,23 +561,69 @@ fn max_arcs(pack: &Pack) -> usize {
 /// once, but for the edges with several arcs in one direction, each of which
 /// it can use; and the two edges of the ends.
 fn max_points(pack: &Pack) -> usize {
-    let of_edge = |e: u32| pack.points(e).len();
+    let of_edge = |e: u32| {
+        let r = pack.points(e);
+        (r.end - r.start) as usize
+    };
     let longest = (0..pack.edge_count() as u32)
         .map(of_edge)
         .max()
         .unwrap_or(0);
     let moved = pack.copies.iter().map(|c| {
         let c = c.as_ref().map_or(&[][..], |c| c.moved.as_chunks::<3>().0);
-        c.iter().map(|x| of_edge(x[0] / 2)).sum::<usize>()
+        c.iter()
+            .fold(0usize, |acc, x| acc.saturating_add(of_edge(x[0] / 2)))
     });
-    pack.shape_xy.len() / 2 + moved.max().unwrap_or(0) + 2 * longest + 4
+    pack.point_count()
+        .saturating_add(moved.max().unwrap_or(0))
+        .saturating_add(longest.saturating_mul(2))
+        .saturating_add(4)
 }
 
-/// The ends `of` some arcs, each once.
-fn distinct(arcs: &[u32], of: impl Fn(u32) -> u32 + Copy) -> impl Iterator<Item = u32> {
-    let new = move |i: usize, x: u32| arcs[..i].iter().all(|&b| of(b) != x);
-    let ends = arcs.iter().enumerate().map(move |(i, &a)| (i, of(a)));
-    ends.filter(move |&(i, x)| new(i, x)).map(|(_, x)| x)
+/// Stack-backed deduplicated endpoints of `arcs` under `of`, avoiding heap
+/// allocation during routing queries while evaluating `of` once per arc.
+struct Distinct {
+    buf: [u32; 16],
+    len: usize,
+    extra: Vec<u32>,
+}
+
+impl Distinct {
+    fn contains(&self, x: u32) -> bool {
+        self.buf[..self.len].contains(&x) || self.extra.contains(&x)
+    }
+
+    fn push(&mut self, x: u32) {
+        if self.len < self.buf.len() {
+            self.buf[self.len] = x;
+            self.len += 1;
+        } else {
+            self.extra.push(x);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.buf[..self.len]
+            .iter()
+            .chain(self.extra.iter())
+            .copied()
+    }
+}
+
+/// The ends `of` some arcs, each once (evaluating `of` once per arc).
+fn distinct(arcs: &[u32], of: impl Fn(u32) -> u32 + Copy) -> Distinct {
+    let mut out = Distinct {
+        buf: [0; 16],
+        len: 0,
+        extra: Vec::new(),
+    };
+    for &a in arcs {
+        let x = of(a);
+        if !out.contains(x) {
+            out.push(x);
+        }
+    }
+    out
 }
 
 /// Whether arc `a` is a self-loop at a vertex of the topology (in it, but
@@ -608,7 +654,7 @@ impl Poly<'_> {
     }
 
     #[inline]
-    fn point(&mut self, pack: &Pack, p: u32) -> Result<(), RouteError> {
+    fn point(&mut self, pack: &Pack, p: u64) -> Result<(), RouteError> {
         let (x, y) = pack.point(p);
         self.push(x, y)
     }

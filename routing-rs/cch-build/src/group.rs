@@ -179,6 +179,9 @@ pub fn build_group_restricted<T>(
     turns: Option<Turns>,
     on_partition: impl FnOnce(GroupPartition, Option<Stats>) -> T,
 ) -> Result<Built<T>, String> {
+    // Compute the compact `Turned` spec upfront (validating restrictions fast),
+    // but build the expanded `Copies::graph` lazily AFTER ordering + trim so
+    // ordering and `Copies` never overlap in RAM.
     let turned = match turns {
         None => None,
         Some(t) => {
@@ -189,17 +192,16 @@ pub fn build_group_restricted<T>(
             let w = w.ok_or_else(|| format!("no edge attribute {profile}"))?;
             let limit = crate::turns::EVASION_LIMIT;
             let of = crate::turns::copies(g, t.arc_edge, w, t.restrictions, limit, cfg.threads)?;
-            let net = of.graph(g, t.arc_edge, w).map_err(|e| e.to_string())?.graph;
             crate::memtrace("copies");
-            Some((of, net))
+            Some((of, t.arc_edge, w))
         }
     };
-    let net = turned.as_ref().map(|(of, net)| (net, &*of.copy_of));
+    let lazy_net = turned.as_ref().map(|(of, arc_edge, w)| (of, *arc_edge, *w));
     let Some((nodes, previous)) = nodes else {
         let fresh = |sym: &SymGraph, lon: &[i32], lat: &[i32], _: Option<&[u32]>| {
             Ok((nested_dissection(sym, lon, lat, cfg), ()))
         };
-        let (cch, times, ()) = build_group_with(g, names, cfg, net, fresh)?;
+        let (cch, times, ()) = build_group_with(g, names, cfg, lazy_net, fresh)?;
         return Ok(Built {
             cch,
             times,
@@ -241,7 +243,7 @@ pub fn build_group_restricted<T>(
         drop(ids);
         Ok((nd, on_partition(partition, stats)))
     };
-    let (cch, times, partition) = build_group_with(g, names, cfg, net, order)?;
+    let (cch, times, partition) = build_group_with(g, names, cfg, lazy_net, order)?;
     Ok(Built {
         cch,
         times,
@@ -261,10 +263,14 @@ fn with_copies(
     n: usize,
     local: &[u32],
 ) -> NestedDissection {
+    let mut has_copy = vec![0u64; n.div_ceil(64)];
     let mut by_vertex: Vec<(u32, u32)> = copies
         .iter()
         .zip(n as u32..)
-        .map(|(&v, x)| (v, x))
+        .map(|(&v, x)| {
+            has_copy[(v as usize) >> 6] |= 1u64 << (v & 63);
+            (v, x)
+        })
         .collect();
     by_vertex.sort_unstable();
     let mut order = Vec::with_capacity(nd.order.len() + copies.len());
@@ -273,9 +279,11 @@ fn with_copies(
     for &u in &nd.order {
         start.push(order.len() as u32);
         let v = vertex.map_or(u, |vertex| vertex[u as usize]);
-        let first = by_vertex.partition_point(|x| x.0 < v);
-        let copies = by_vertex[first..].iter().take_while(|x| x.0 == v);
-        order.extend(copies.map(|x| local[x.1 as usize]));
+        if (has_copy[(v as usize) >> 6] >> (v & 63)) & 1 != 0 {
+            let first = by_vertex.partition_point(|x| x.0 < v);
+            let copies = by_vertex[first..].iter().take_while(|x| x.0 == v);
+            order.extend(copies.map(|x| local[x.1 as usize]));
+        }
         order.push(local[v as usize]);
     }
     start.push(order.len() as u32);
@@ -296,12 +304,12 @@ fn with_copies(
 
 /// Builds a topology with the order `order` gives for its undirected graph,
 /// the coordinates and the ids (`None`: all) of its vertices; that of `turned`,
-/// the group's graph with copies and the vertex of each copy, if given.
+/// the group's `Turned` spec, if given.
 fn build_group_with<T>(
     g: &Graph,
     names: &[&str],
     cfg: &OrderConfig,
-    turned: Option<(&Graph, &[u32])>,
+    turned: Option<(&crate::turns::Turned, &[u32], &[u32])>,
     order: impl FnOnce(
         &SymGraph,
         &[i32],
@@ -314,7 +322,10 @@ fn build_group_with<T>(
     } else {
         Some(open_arcs(g, names)?)
     };
-    if keep.as_ref().is_some_and(|k| k.iter().all(|&k| k)) {
+    // Only collapse `keep` to `None` when `turned.is_none()` (or there are no
+    // isolated vertices): `SymGraph::of_arcs(net, |_| true)` omits degree-0
+    // vertices whereas `SymGraph::from_graph(g)` keeps them.
+    if turned.is_none() && keep.as_ref().is_some_and(|k| k.iter().all(|&k| k)) {
         keep = None;
     }
     let t0 = Instant::now();
@@ -346,9 +357,11 @@ fn build_group_with<T>(
             let vertex = vertex.as_deref();
             contract(g, keep.as_deref(), vertex, sym, order, tree, cfg.threads)
         }
-        Some((net, copies)) => {
+        Some((of, arc_edge, w)) => {
             drop((sym, keep));
-            let (sym, used) = SymGraph::of_arcs(net, |_| true);
+            let net = of.graph(g, arc_edge, w).map_err(|e| e.to_string())?.graph;
+            let copies = &*of.copy_of;
+            let (sym, used) = SymGraph::of_arcs(&net, |_| true);
             if used.len() != nd.order.len() + copies.len() {
                 return Err("a vertex without a road left".into());
             }
@@ -358,7 +371,7 @@ fn build_group_with<T>(
             }
             let nd = with_copies(nd, vertex.as_deref(), copies, g.node_count(), &local);
             drop((local, vertex));
-            contract(net, None, Some(&used), sym, nd.order, nd.tree, cfg.threads)
+            contract(&net, None, Some(&used), sym, nd.order, nd.tree, cfg.threads)
         }
     };
     crate::memtrace("contract");

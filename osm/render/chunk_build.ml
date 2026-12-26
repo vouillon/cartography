@@ -3728,6 +3728,11 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
                           and c_type = Batch.column b T.osm_type in
                           let c_id = Batch.column b T.osm_id
                           and c_piece = Batch.column b T.piece in
+                          let v_cls = Slice.Int.of_slice c_cls
+                          and v_closed = Slice.Bool.of_slice c_closed
+                          and v_bucket = Slice.Int.of_slice c_bucket
+                          and v_id = Slice.Int.of_slice c_id
+                          and v_piece = Slice.Int.of_slice c_piece in
                           let prepare_slice lo len =
                             let acc = tri_local timer in
                             let feats = Array.make len dummy_feat in
@@ -3749,8 +3754,8 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
                             let has_any_fill = ref false in
                             for k = 0 to len - 1 do
                               let i = lo + k in
-                              let cls = Slice.get c_cls i
-                              and closed = Slice.get c_closed i in
+                              let cls = Slice.Int.get v_cls i
+                              and closed = Slice.Bool.get v_closed i in
                               Array.unsafe_set cls_a k cls;
                               Array.unsafe_set lons_a k
                                 (Slice.get_int_array c_lons i);
@@ -3828,7 +3833,7 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
                             for k = 0 to len - 1 do
                               let i = lo + k in
                               let cls = Array.unsafe_get cls_a k
-                              and closed = Slice.get c_closed i in
+                              and closed = Slice.Bool.get v_closed i in
                               let lons = Array.unsafe_get lons_a k
                               and lats = Array.unsafe_get lats_a k in
                               let parts = Array.unsafe_get parts_a k
@@ -3839,10 +3844,10 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
                               let f =
                                 {
                                   cls;
-                                  bucket = Slice.get c_bucket i;
+                                  bucket = Slice.Int.get v_bucket i;
                                   osm_type = osm_type (Slice.get c_type i);
-                                  osm_id = Slice.get c_id i;
-                                  piece = Slice.get c_piece i > 0;
+                                  osm_id = Slice.Int.get v_id i;
+                                  piece = Slice.Int.get v_piece i > 0;
                                   closed;
                                   xs;
                                   ys;
@@ -3860,8 +3865,7 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
                             done;
                             (feats, fbs, bx0s, by0s, bx1s, by1s)
                           in
-                          let v_lons = Slice.Int_list.of_slice c_lons
-                          and v_closed = Slice.Bool.of_slice c_closed in
+                          let v_lons = Slice.Int_list.of_slice c_lons in
                           let row_weight i =
                             let nv =
                               Slice.Int_list.row_end v_lons i

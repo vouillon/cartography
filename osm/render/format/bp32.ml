@@ -191,6 +191,103 @@ let decode s ~count =
   decode_into s ~pos:0 ~len:(String.length s) ~count out ~dst:0;
   out
 
+let bit_length64 v =
+  let n = ref 0 and x = ref v in
+  if not (Int64.equal (Int64.shift_right_logical !x 16) 0L) then begin
+    n := 16;
+    x := Int64.shift_right_logical !x 16
+  end;
+  if not (Int64.equal (Int64.shift_right_logical !x 8) 0L) then begin
+    n := !n + 8;
+    x := Int64.shift_right_logical !x 8
+  end;
+  while not (Int64.equal !x 0L) do
+    incr n;
+    x := Int64.shift_right_logical !x 1
+  done;
+  !n
+
+let encode_u32 values =
+  let n = Array.length values in
+  let out = Bytes.create ((4 * n) + ((n + 31) / 32)) in
+  let pos = ref 0 in
+  let put c =
+    Bytes.unsafe_set out !pos (Char.unsafe_chr c);
+    incr pos
+  in
+  let first = ref 0 in
+  while !first < n do
+    let m = min 32 (n - !first) in
+    let last = !first + m - 1 in
+    let o = ref 0L in
+    for i = !first to last do
+      let v = Array.unsafe_get values i in
+      if Int64.compare v 0L < 0 || Int64.compare v 0xFFFF_FFFFL > 0 then
+        invalid_arg "Bp32.encode_u32: value outside 0 .. 2^32 - 1";
+      o := Int64.logor !o v
+    done;
+    let bw = bit_length64 !o in
+    put bw;
+    if bw > 0 then begin
+      let acc = ref 0L and bits = ref 0 in
+      for i = !first to last do
+        acc :=
+          Int64.logor !acc (Int64.shift_left (Array.unsafe_get values i) !bits);
+        bits := !bits + bw;
+        while !bits >= 8 do
+          put (Int64.to_int (Int64.logand !acc 0xffL));
+          acc := Int64.shift_right_logical !acc 8;
+          bits := !bits - 8
+        done
+      done;
+      if !bits > 0 then put (Int64.to_int !acc)
+    end;
+    first := !first + m
+  done;
+  Bytes.sub_string out 0 !pos
+
+let decode_u32 s ~count =
+  if count < 0 then invalid_arg "Bp32.decode_u32: negative count";
+  if count / 32 > String.length s then
+    fail "%d values in %d bytes" count (String.length s);
+  let out = Array.make count 0L in
+  let stop = String.length s in
+  let at = ref 0 and d = ref 0 and remaining = ref count in
+  while !remaining > 0 do
+    if !at >= stop then fail "truncated block header";
+    let n = if !remaining < 32 then !remaining else 32 in
+    let bw = Char.code (String.unsafe_get s !at) in
+    incr at;
+    if bw > 32 then fail "invalid bit width %d" bw;
+    let bytes = ((n * bw) + 7) lsr 3 in
+    if bytes > stop - !at then fail "truncated block payload";
+    if bw = 0 then Array.fill out !d n 0L
+    else begin
+      let mask = Int64.pred (Int64.shift_left 1L bw) in
+      let acc = ref 0L and bits = ref 0 and src = ref !at in
+      for i = !d to !d + n - 1 do
+        while !bits < bw do
+          acc :=
+            Int64.logor !acc
+              (Int64.shift_left
+                 (Int64.of_int (Char.code (String.unsafe_get s !src)))
+                 !bits);
+          incr src;
+          bits := !bits + 8
+        done;
+        Array.unsafe_set out i (Int64.logand !acc mask);
+        acc := Int64.shift_right_logical !acc bw;
+        bits := !bits - bw
+      done;
+      if not (Int64.equal !acc 0L) then fail "non-zero padding bits"
+    end;
+    at := !at + bytes;
+    d := !d + n;
+    remaining := !remaining - n
+  done;
+  if !at <> stop then fail "trailing bytes";
+  out
+
 let zigzag32 d =
   if wide_ints && (d < -(1 lsl 31) || d >= 1 lsl 31) then
     invalid_arg "Bp32.zigzag32: outside the i32 range";
