@@ -128,5 +128,7 @@ val make_shade :
     anything is drawn on the screen: a phone draws by tiles, and would have to
     save it and to read it again. *)
 
-val draw_shade : t -> view -> contact:bool -> w:int -> h:int -> unit
-(** Both, over what is on the screen; [contact]: with the first. *)
+val draw_shade :
+  ?preserve_alpha:bool -> t -> view -> contact:bool -> w:int -> h:int -> unit
+(** Both, over what is on the screen; [contact]: with the first. When
+    [preserve_alpha] is true, the destination alpha channel is left intact. *)

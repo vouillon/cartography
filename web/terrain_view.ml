@@ -219,7 +219,7 @@ float lines(highp vec4 l, highp float grad) {
 }
 highp vec2 ax, ay;     // from this pixel to the next ones
 vec2 down;
-vec3 sum;        // what is seen, and what is left for the next pictures
+vec4 sum;        // what is seen (rgb and ground-shading mask in a), and what is left for the next pictures
 float left;
 float look(sampler2D s, highp sampler2D slopes, highp vec3 vx, highp vec3 vy) {
   if (left <= 0.0) return 0.0;
@@ -230,7 +230,7 @@ float look(sampler2D s, highp sampler2D slopes, highp vec3 vx, highp vec3 vy) {
   if (inside > 0.0) {
     highp vec2 dx = 0.5 * vec2(dot(ax, vx.xy), dot(ax, vy.xy));
     highp vec2 dy = 0.5 * vec2(dot(ay, vx.xy), dot(ay, vy.xy));
-    sum += left * inside * textureGrad(s, 0.5 + 0.5 * q, dx, dy).rgb;
+    sum += left * inside * textureGrad(s, 0.5 + 0.5 * q, dx, dy);
     down += left * inside * textureGrad(slopes, 0.5 + 0.5 * q, dx, dy).rg;
     left *= 1.0 - inside;
   }
@@ -240,7 +240,7 @@ void main() {
   ax = dFdx(v_at);
   ay = dFdy(v_at);
   highp vec2 dh = vec2(dFdx(v_height), dFdy(v_height));
-  sum = vec3(0.0);
+  sum = vec4(0.0);
   down = vec2(0.0);
   left = 1.0;
   float a = look(u_near, u_slopes[0], u_views[0], u_views[1]);
@@ -252,11 +252,9 @@ void main() {
   float haze = 1.0 - exp(-pow(float(max(0.0, v_away - u_line.z) / u_haze.w), 1.3));
   float seen = 1.0 - left;
   if (seen <= 0.0) discard;
-  vec3 colour = sum / seen;
-  // Without its shade, the ground is pale, or dark on a dark map: what is not is a line.
-  // It is not shaded as much, or a path would be lost.
-  float level = dot(colour, vec3(0.30, 0.59, 0.11));
-  float ink = u_line.w > 0.0 ? smoothstep(0.42, 0.58, level) : 1.0 - smoothstep(0.55, 0.74, level);
+  vec3 colour = sum.rgb / seen;
+  // Alpha holds the landcover mask (1 on ground, 0 on roads, water, flat buildings).
+  float shade_mask = sum.a / seen;
   // The slope, from what changes to the next pixels.
   highp float det = ax.x * ay.y - ax.y * ay.x;
   highp vec2 slope = abs(det) < 1e-9 ? vec2(0.0)
@@ -265,7 +263,7 @@ void main() {
   float steep = cliffs(float(length(slope)));
   float upright = sides(float(length(slope))) * max(max(a, b), c);
   float grain = 0.0;
-  if (upright > 0.0) {
+  if (upright > 0.0 && shade_mask > 0.01) {
     highp vec3 at = vec3(v_at, 1.0);
     vec3 k1 = u_textures.z > 0.0
       ? u_textures.z * textureLod(u_kinds1,
@@ -275,22 +273,22 @@ void main() {
       ? u_textures.w * textureLod(u_kinds2,
           0.5 + 0.5 * vec2(dot(at, u_views[4]), dot(at, u_views[5])), 0.0).rgb
       : vec3(0.0);
-    grain = upright * side(slope, mix(c * k2, k1, b));
+    grain = upright * shade_mask * side(slope, mix(c * k2, k1, b));
   }
   // The light stays at the top left of the screen, however old the pictures.
   down /= seen;
   down = vec2(down.x * u_turn.x - down.y * u_turn.y, down.x * u_turn.y + down.y * u_turn.x);
   float light;
   vec4 lit = shade(normalize(vec3(down, 1.0)), float(u_shade.x + v_height), float(u_shade.y), light);
-  lit *= 1.0 - 0.85 * ink;
+  lit *= shade_mask;
   colour = lit.rgb + (1.0 - lit.a) * colour + grain;
-  if (steep > 0.0) {
+  if (steep > 0.0 && shade_mask > 0.01) {
     highp float grad = length(dh);
     float l = 0.0;
     if (a > 0.0) l += a * lines(u_lines[0], grad);
     if (a < 1.0 && b > 0.0) l += (1.0 - a) * b * lines(u_lines[1], grad);
     if ((1.0 - a) * (1.0 - b) * c > 0.0) l += (1.0 - a) * (1.0 - b) * c * lines(u_lines[2], grad);
-    l *= steep;
+    l *= steep * shade_mask;
     if (u_line.w > 0.0) light = abs(light);
     colour = mix(colour, line_ink * (1.0 + 0.7 * light), l);
   }

@@ -947,7 +947,7 @@ let make_contact t v ~blend_max f =
   t.contact_tex <- Some tex;
   gl##enable gl##._BLEND
 
-let draw_shade t v ~contact ~w ~h =
+let draw_shade ?(preserve_alpha = false) t v ~contact ~w ~h =
   let gl = t.gl in
   let g = target t ~w ~h in
   gl##useProgram t.shade;
@@ -968,7 +968,10 @@ let draw_shade t v ~contact ~w ~h =
     (if v.dark then { r = 0.; g = 0.; b = 0.02; a = 0.55 }
      else { r = 0.20; g = 0.15; b = 0.12; a = 0.34 });
   gl##enable gl##._BLEND;
-  gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
+  if preserve_alpha then
+    gl##blendFuncSeparate gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_ gl##._ZERO
+      gl##._ONE
+  else gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
   gl##drawArrays gl##._TRIANGLES 0 3
 
 let draw_outlines t part ~first ~count =

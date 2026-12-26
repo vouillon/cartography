@@ -191,13 +191,18 @@ uniform highp vec4 u_sides_at;   // >= 0: slopes, -1: none, -2: kinds; inv_ex; 1
     if (colour.a < 0.99) return vec4(vec3(0.0), colour.a);
     return vec4(colour.a == 3.0, colour.a == 2.0, colour.a == 4.0 || colour.a == 5.0, 1.0);
   }
+  float out_a = 1.0;
+  if (colour.a >= 10.0) {
+    colour.a -= 10.0;
+    out_a = 0.0;
+  }
   if (colour.a < 0.99) return colour;
-  if (u_grain0.w <= 0.0 && u_grain1.w <= 0.0) return vec4(colour.rgb, min(colour.a, 1.0));
+  if (u_grain0.w <= 0.0 && u_grain1.w <= 0.0) return vec4(colour.rgb, out_a);
   float lying = 1.0;
   if (u_sides_at.x >= 0.0) {
     highp vec2 slope = textureLod(u_sides, gl_FragCoord.xy * u_sides_at.zw, 0.0).rg * u_sides_at.y;
     lying = 1.0 - sides(length(slope));
-    if (lying == 0.0) return vec4(colour.rgb, min(colour.a, 1.0));
+    if (lying == 0.0) return vec4(colour.rgb, out_a);
   }
   // The paper turns with the map.
   highp vec2 d = gl_FragCoord.xy - u_grain_vp;
@@ -226,7 +231,7 @@ uniform highp vec4 u_sides_at;   // >= 0: slopes, -1: none, -2: kinds; inv_ex; 1
     if (w.y > 0.0) lc += w.y * landcover(q1, g1, colour.a);
     g += fade * textureStrength * lc;
   }
-  return vec4(clamp(colour.rgb + lying * g, 0.0, 1.0), min(colour.a, 1.0));
+  return vec4(clamp(colour.rgb + lying * g, 0.0, 1.0), out_a);
 }
 |}
 
@@ -2369,28 +2374,53 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
       ~sx:(2. *. ppu /. w)
       ~sy:(2. *. ppu /. h)
   in
+  (* Style: landcover at 10..18. Keep the sea (5) with water (20) above terrain. *)
+  let landcover (l : Map_manifest.layer) = l.z >= 10 && l.z < 20 in
+  (* In [Ground] stage, store a terrain-shading mask in the destination alpha
+     channel: 1.0 on landcover/background, 0.0 on water, roads, flat buildings
+     and overlays, with smooth coverage attenuation on anti-aliased edges. *)
+  let ground_mask = stage == Ground in
+  let blend_state = ref 0 in
+  let set_ground_blend ~shaded =
+    if ground_mask then begin
+      let want = if shaded then 1 else 2 in
+      if !blend_state <> want then begin
+        blend_state := want;
+        if shaded then
+          gl##blendFuncSeparate gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_ gl##._ZERO
+            gl##._ONE
+        else
+          gl##blendFuncSeparate gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_ gl##._ZERO
+            gl##._ONE_MINUS_SRC_ALPHA_
+      end
+    end
+  in
   let cover = terrain_strength woodland_rock_water cam.zoom
   and stones = terrain_strength scree_shingle cam.zoom in
   (* For opaque fills the fourth component is free to identify the surface
-     after premultiplication. Both grain shaders restore alpha to 1. This
-     keeps the same uniforms per batch and also works in painter's order. *)
-  let fill_rgba key colour =
+     after premultiplication. Both grain shaders restore alpha to 1 (or 0 for
+     unshaded above-landcover fills in [Ground] stage, signalled by +10). *)
+  let fill_rgba ?(unshaded = false) key colour =
     let r, g, b, a = Line_program.premultiplied colour in
     let tag =
-      if a <. 1. || Option.is_none t.fp.f_grain then a
+      if a <. 1. then a
+      else if Option.is_none t.fp.f_grain then if unshaded then 0. else a
       else
-        match m.classes.(key / m.buckets) with
-        | ("wood" | "wood_mixed" | "wood_conifer") when cover >. 0. -> 2.
-        | "rock" when cover >. 0. -> 3.
-        | "scree" when stones >. 0. -> 4.
-        | "shingle" when stones >. 0. -> 5.
-        | ("water" | "sea") when cover >. 0. -> 6.
-        | _ -> a
+        let base =
+          match m.classes.(key / m.buckets) with
+          | ("wood" | "wood_mixed" | "wood_conifer") when cover >. 0. -> 2.
+          | "rock" when cover >. 0. -> 3.
+          | "scree" when stones >. 0. -> 4.
+          | "shingle" when stones >. 0. -> 5.
+          | ("water" | "sea") when cover >. 0. -> 6.
+          | _ -> a
+        in
+        if unshaded then base +. 10. else base
     in
     (r, g, b, tag)
   in
-  let set_fill key colour =
-    let r, g, b, a = fill_rgba key colour in
+  let set_fill ?unshaded key colour =
+    let r, g, b, a = fill_rgba ?unshaded key colour in
     gl##uniform4f t.fp.f_colour (Js.float r) (Js.float g) (Js.float b)
       (Js.float a)
   in
@@ -2442,7 +2472,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     if t.depth then gl##clearDepth (Js.float 1.);
     if not raised_only then gl##clear gl##._COLOR_BUFFER_BIT_;
     gl##enable gl##._BLEND;
-    gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_
+    blend_state := 0;
+    if ground_mask then set_ground_blend ~shaded:true
+    else gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_
   in
   gl##enable gl##._BLEND;
   gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
@@ -2766,7 +2798,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   (* Over the map and the trees, under the names and the routes. *)
   let prepare_tall (ex, grain, slope_grain) =
     if
-      first_bldg_r >= 0
+      first_bldg_r >= 0 && (not distant)
       && cam.zoom >. Extrude.from_zoom
       && List.memq Map_pack.Triangles t.kinds
     then begin
@@ -2973,7 +3005,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
         gl##activeTexture gl##._TEXTURE0;
         gl##disable gl##._DEPTH_TEST_;
         if shaded then begin
-          Extrude.draw_shade ex view ~contact:(part 'a') ~w:bw ~h:bh;
+          Extrude.draw_shade ~preserve_alpha:ground_mask ex view
+            ~contact:(part 'a') ~w:bw ~h:bh;
+          blend_state := 0;
           incr calls
         end;
         gl##enable gl##._DEPTH_TEST_;
@@ -3103,7 +3137,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                   && Map_pack.opacity l.paint ~zoom:cam.zoom >=. 1.
                 then begin
                   let key = (l.cls * m.buckets) + l.bucket in
-                  acc := (key, l.paint.colour, ndc_z_f (eff_r r l)) :: !acc
+                  let unshaded = ground_mask && not (landcover l) in
+                  acc := (key, l.paint.colour, ndc_z_f (eff_r r l), unshaded) :: !acc
                 end
               end
             done;
@@ -3124,8 +3159,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                   if base < n_opaque then begin
                     let len = min max_multi_batch (n_opaque - base) in
                     for j = 0 to len - 1 do
-                      let key, colour, z = opaque_runs.(base + j) in
-                      let cr, cg, cb, ca = fill_rgba key colour in
+                      let key, colour, z, unshaded = opaque_runs.(base + j) in
+                      let cr, cg, cb, ca = fill_rgba ~unshaded key colour in
                       let o = 4 * j in
                       Typed_array.set md.colours o (Js.float cr);
                       Typed_array.set md.colours (o + 1) (Js.float cg);
@@ -3156,7 +3191,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                             and vy1 = cy +. fill_hh in
                             let last_nz = ref (-1) in
                             for j = 0 to len - 1 do
-                              let key, _, _ = opaque_runs.(base + j) in
+                              let key, _, _, _ = opaque_runs.(base + j) in
                               match c.groups.(key) with
                               | Some gr
                                 when gr.index_count > 0 && gr.max_x >=. vx0
@@ -3219,7 +3254,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                         and vy1 = cy +. fill_hh in
                         let bound = ref false in
                         for j = 0 to n_opaque - 1 do
-                          let key, colour, z = opaque_runs.(j) in
+                          let key, colour, z, unshaded = opaque_runs.(j) in
                           match c.groups.(key) with
                           | Some gr
                             when gr.index_count > 0 && gr.max_x >=. vx0
@@ -3232,7 +3267,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                                   (Js.float cy);
                                 bound := true
                               end;
-                              set_fill key colour;
+                              set_fill ~unshaded key colour;
                               gl##uniform1f t.fp.f_depth (Js.float z);
                               gl##drawElements gl##._TRIANGLES gr.index_count ty
                                 (size * gr.index_first);
@@ -3259,6 +3294,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
           | Some { sh; tint = fp; tint_map; _ }
             when n_opaque > 0 && first_water_r >= 0 && not kinds ->
               current := `None;
+              set_ground_blend ~shaded:false;
               Shore.bind sh;
               gl##useProgram fp.fp;
               gl##bindVertexArray t.vao;
@@ -3311,6 +3347,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                     ndc_z_f (float last_landcover_r +. 0.3)
                   else 0.
                 in
+                set_ground_blend ~shaded:false;
                 let n =
                   Relief.draw ~cliffs:(Option.is_none sides)
                     ~shade:(stage != Ground) dem m.frame
@@ -3473,6 +3510,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                 gl##disable gl##._STENCIL_TEST_
               end
             in
+            set_ground_blend ~shaded:false;
             (* Recessed top-left embankment shadow inside water: W \ W_down_right. *)
             let wfade = Float.min 1. ((cam.zoom -. 13.5) /. 1.5) in
             let wshift =
@@ -3587,6 +3625,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
               done
             in
             let ink depth =
+              set_ground_blend ~shaded:true;
               use `Flat_fill;
               Line_program.set_colour gl t.flat_fp.f_colour shadow_col;
               gl##uniform1f t.flat_fp.f_depth (Js.float depth)
@@ -3804,6 +3843,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                   t.dashed.((l.cls * m.buckets) + l.bucket)
               | _ -> true
             then begin
+              let run_shaded = landcover l in
+              if not prepare then set_ground_blend ~shaded:run_shaded;
               let key = (l.cls * m.buckets) + l.bucket in
               (* A fade from min_zoom (buildings): the colour's alpha. *)
               let colour =
@@ -4001,6 +4042,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                         gl##disable gl##._DEPTH_TEST_;
                         gl##enable gl##._BLEND;
                         gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
+                        blend_state := 0;
                         gl##blendEquation t.blend_max;
                         if channel = 0 then begin
                           gl##colorMask Js._true Js._true Js._true Js._true;
@@ -4148,6 +4190,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                     let used_bs = ref false in
                     let begin_bs () =
                       if not !used_bs then begin
+                        set_ground_blend ~shaded:true;
                         if t.depth then begin
                           gl##clearStencil 0;
                           gl##clear gl##._STENCIL_BUFFER_BIT_;
@@ -4211,9 +4254,11 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                               (List.rev !ranges)
                         end)
                       chunks;
-                    if !used_bs && t.depth then gl##disable gl##._STENCIL_TEST_
+                    if !used_bs && t.depth then gl##disable gl##._STENCIL_TEST_;
+                    if !used_bs then set_ground_blend ~shaded:run_shaded
                   end;
                   if hedge && t.shadows && t.depth && first_bldg_r >= 0 then begin
+                    set_ground_blend ~shaded:true;
                     (* On the ground: behind the buildings. *)
                     let shift = 0.7 *. half /. ppu in
                     let dx, dy = on_ground (0.85 *. shift) shift in
@@ -4267,7 +4312,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                             | _ -> ()
                           done)
                       chunks;
-                    gl##disable gl##._STENCIL_TEST_
+                    gl##disable gl##._STENCIL_TEST_;
+                    set_ground_blend ~shaded:run_shaded
                   end;
                   let is_tunnel_portal =
                     t.shadows && cam.zoom >=. 15.0 && Option.is_none offset
@@ -4545,8 +4591,6 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     if not can_split then finish_prep ()
   end;
   if not can_split then begin_frame ();
-  (* Style: landcover at 10..18. Keep the sea (5) with water (20) above terrain. *)
-  let landcover (l : Map_manifest.layer) = l.z >= 10 && l.z < 20 in
   if kinds then begin
     if Option.is_some t.fp.f_grain then
       draw_layers (fun l ->
@@ -4564,6 +4608,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
         (* Fallback when multiple passes or no depth buffer: composite once
            between landcover (10..18) and the rest (sea 5, water 20, buildings). *)
         draw_layers landcover;
+        set_ground_blend ~shaded:false;
         let n = Relief.draw ~cliffs:(Option.is_none sides) ~shade:(stage != Ground) dem m.frame ~dark:(t.theme == Map_theme.Dark) cam in
         Line_program.invalidate_tex1 t.line;
         current := `None;
@@ -4654,7 +4699,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     in
     let tc =
       if raised_only || distant then 0
-      else
+      else begin
+      set_ground_blend ~shaded:false;
       Tree_layer.draw t.trees cam ~theme:t.theme
         ~rows:
           (List.concat_map
@@ -4663,6 +4709,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                   else Some (c.index, c.row_trees)))
              passes)
         ~mask:mask_buildings
+      end
     in
     Option.iter (fun (_, draw) -> draw ()) raised_buildings;
     let lc = match labels with Some f -> f () | None -> 0 in
@@ -4676,8 +4723,15 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
             passes);
     let oc, os =
       if raised_only then (0, 0)
-      else Overlay.draw t.overlays t.line cam ~ppu ~w ~h
+      else begin
+        set_ground_blend ~shaded:false;
+        Overlay.draw t.overlays t.line cam ~ppu ~w ~h
+      end
     in
+    if ground_mask then begin
+      gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
+      blend_state := 0
+    end;
     unbind_sides ();
     gl##bindVertexArray_ Js.null;
     (* No getError here: it waits for the GPU process, 1 to 5 ms on a computer and up to 90
@@ -4709,6 +4763,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
         gl##viewport 0 0 bw bh;
         gl##enable gl##._BLEND;
         gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
+        blend_state := 0;
         gl##blendEquation gl##._FUNC_ADD_;
         gl##colorMask Js._true Js._true Js._true Js._true;
         gl##disable gl##._CULL_FACE_;
@@ -4794,6 +4849,10 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
             end);
         if !done_ then (finish_tail (), true)
         else begin
+          if ground_mask then begin
+            gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
+            blend_state := 0
+          end;
           unbind_sides ();
           gl##bindVertexArray_ Js.null;
           ( {
