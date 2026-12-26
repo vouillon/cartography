@@ -2313,6 +2313,13 @@ dots (1.6 px, 10 × 7 px staggered, 60%, from 12) instead of the bars; `shoal`
 (`natural=shoal`) looks as sand, but over the water. Maps built before them need a rebuild with `osmq render-chunks`. Each pattern fades in over
 half a level from its least zoom, below which the areas are small and their marks noise.
 
+**Areas told apart** (December 26, 2026; for maps built since): salt ponds (`salt_pond`,
+paler than the water, tagged `natural=water` too or not), aquaculture (vertical lines, over
+the mud), sports centres and stadiums (`sports_centre`, paler than their pitches, which keep
+the class `sport`), `apron` (and helipads), `farmyard`, `golf_fairway`, `golf_green` (and
+tees; bunkers are `sand`), `camp_site` (and caravan sites) and `dam_area`. Narrow-gauge
+railways and funiculars are drawn as `rail`, from zoom 8, no longer as metro lines.
+
 ### Strokes beside their line (December 17, 2026)
 
 A stroke layer may be drawn beside its line instead of on it (`Map_pack.offset`): at

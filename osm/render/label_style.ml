@@ -231,7 +231,7 @@ let place_class tags =
 
 let area_class cls =
   match Style.name cls with
-  | "water" | "water_intermittent" -> Some (index "water")
+  | "water" | "water_intermittent" | "salt_pond" -> Some (index "water")
   | "glacier" -> Some (index "glacier")
   | "protected_area" -> Some (index "protected_area")
   | "park" | "wood" | "wood_conifer" | "wood_mixed" | "scrub" | "grass"
@@ -240,8 +240,9 @@ let area_class cls =
   | "pedestrian_area" -> Some (index "pedestrian_area")
   | "sand" -> Some (index "beach")
   | "pier" -> Some (index "pier")
-  | "commercial" | "industrial" | "farmland" | "rock" | "orchard" | "vineyard"
-  | "quarry" | "brownfield" | "scree" | "shingle" ->
+  | "commercial" | "industrial" | "farmland" | "farmyard" | "aquaculture"
+  | "rock" | "orchard" | "vineyard" | "quarry" | "brownfield" | "scree"
+  | "shingle" ->
       Some (index "landuse")
   | "building" | "building_major" | "building_light" -> Some (index "building")
   | _ -> None

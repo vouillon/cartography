@@ -161,6 +161,9 @@ let above_ground_building pred =
       not_ (int_tag "layer" ~low:min_int ~high:(-1));
     ]
 
+(* Often natural=water too, not always: a class of their own either way. *)
+let salt_pond = is "landuse" [ "salt_pond" ]
+
 let major_building_values =
   [
     "train_station";
@@ -587,7 +590,9 @@ let class_defs =
         pattern ~min_zoom:12. ~z:20 (hex ~a:0.65 0x6ba6c4)
           (hatch ~angle:45. ~spacing:7. 1.2);
       ];
-    area "water" water_pred [ fill ~z:20 (hex 0xaad3df) ];
+    area "water"
+      (all [ water_pred; not_ salt_pond ])
+      [ fill ~z:20 (hex 0xaad3df) ];
     area "wetland"
       (all [ is "natural" [ "wetland" ]; not_ (is "wetland" [ "tidalflat" ]) ])
       [
@@ -625,8 +630,8 @@ let class_defs =
         fill ~min_zoom:14. ~z:16 (hex 0xf2d9b1);
         stroke ~pass:Outline ~min_zoom:15.5 ~z:16 (hex 0xc8a878) (pixels 1.);
       ];
-    area "sport"
-      (is "leisure" [ "pitch"; "sports_centre"; "stadium" ])
+    (* Pitches: what holds them is "sports_centre", below. *)
+    area "sport" (is "leisure" [ "pitch" ])
       [
         fill ~min_zoom:10. ~z:16 (hex 0xaae0cb);
         stroke ~pass:Outline ~min_zoom:16. ~z:16 (hex 0x7cb8a1) (pixels 1.);
@@ -687,7 +692,7 @@ let class_defs =
       (is "natural" [ "bare_rock" ])
       [ fill ~min_zoom:10. ~z:14 (hex 0xe4dcd3) ];
     area "sand"
-      (is "natural" [ "beach"; "sand" ])
+      (any [ is "natural" [ "beach"; "sand" ]; is "golf" [ "bunker" ] ])
       [
         fill ~min_zoom:10. ~z:14 (hex 0xfff1ba);
         (* Stipple: fine dots. *)
@@ -704,7 +709,7 @@ let class_defs =
           (hatch ~angle:0. ~spacing:7. 1.);
       ];
     area "aerodrome"
-      (is "aeroway" [ "aerodrome"; "apron"; "helipad" ])
+      (is "aeroway" [ "aerodrome" ])
       [ fill ~min_zoom:10. ~z:11 (hex 0xe9e7e2) ];
     area "allotments"
       (is "landuse" [ "allotments" ])
@@ -714,8 +719,7 @@ let class_defs =
           (grid Bars ~stagger:true ~thickness:1. ~spacing:12. ~row:8. 5.);
       ];
     area "farmland"
-      (is "landuse"
-         [ "farmland"; "farmyard"; "greenhouse_horticulture"; "plant_nursery" ])
+      (is "landuse" [ "farmland"; "greenhouse_horticulture"; "plant_nursery" ])
       [ fill ~min_zoom:10. ~z:10 (hex 0xeef0d5) ];
     area "residential"
       (is "landuse" [ "residential" ])
@@ -1024,13 +1028,21 @@ let class_defs =
           (metres 2.5 ~min_px:1.4 ~max_px:7.);
       ];
     line "rail_service"
-      (all [ is "railway" [ "rail" ]; rail_service_tag; not_ in_tunnel ])
+      (all
+         [
+           is "railway" [ "rail"; "narrow_gauge" ];
+           rail_service_tag;
+           not_ in_tunnel;
+         ])
       [
         stroke ~min_zoom:13. ~z:80 (hex 0x888888)
           (metres 1.6 ~min_px:0.8 ~max_px:3.);
       ];
     line "rail"
-      (all [ is "railway" [ "rail" ]; not_ in_tunnel ])
+      (all
+         [
+           is "railway" [ "rail"; "narrow_gauge"; "funicular" ]; not_ in_tunnel;
+         ])
       [
         stroke ~min_zoom:8. ~z:80 (hex 0x6e6e6e)
           (metres 2.6 ~min_px:1.2 ~max_px:5.);
@@ -1047,11 +1059,7 @@ let class_defs =
           (metres 1.2 ~min_px:0.8 ~max_px:2.2);
       ];
     line "subway"
-      (all
-         [
-           is "railway" [ "subway"; "narrow_gauge"; "funicular"; "monorail" ];
-           not_ in_tunnel;
-         ])
+      (all [ is "railway" [ "subway"; "monorail" ]; not_ in_tunnel ])
       [
         stroke ~min_zoom:13. ~z:80 (hex 0x808080)
           (metres 1.8 ~min_px:0.9 ~max_px:3.2);
@@ -1410,6 +1418,51 @@ let class_defs =
              pattern ~min_zoom:14. ~z:21 (hex ~a:0.6 0xc2a25c)
                (grid Dots ~stagger:true ~spacing:6. ~row:5. 1.2);
            ];
+         (* Shallow: paler than the water. The outline tells the pans apart. *)
+         area "salt_pond" salt_pond
+           [
+             fill ~min_zoom:10. ~z:20 (hex 0xcbe5ea);
+             stroke ~pass:Outline ~min_zoom:14.5 ~z:20 (hex 0x8fbccb)
+               (pixels 0.8);
+           ];
+         (* Oyster beds and the like, on the mud or in the sea. *)
+         area "aquaculture"
+           (is "landuse" [ "aquaculture" ])
+           [
+             fill ~min_zoom:11. ~z:21 (hex 0xbfd3d6);
+             pattern ~min_zoom:14. ~z:21 (hex ~a:0.6 0x5a8794)
+               (hatch ~angle:90. ~spacing:6. 1.);
+           ];
+         (* Under the pitches, over the trees. *)
+         area "sports_centre"
+           (is "leisure" [ "sports_centre"; "stadium" ])
+           [
+             fill ~min_zoom:10. ~z:15 (hex 0xdffce2);
+             stroke ~pass:Outline ~min_zoom:16. ~z:15 (hex 0x9ccfae) (pixels 1.);
+           ];
+         area "apron"
+           (is "aeroway" [ "apron"; "helipad" ])
+           [ fill ~min_zoom:11. ~z:15 (hex 0xd3d3dd) ];
+         area "farmyard"
+           (is "landuse" [ "farmyard" ])
+           [ fill ~min_zoom:11. ~z:10 (hex 0xf0dcc0) ];
+         area "golf_fairway"
+           (is "golf" [ "fairway"; "driving_range" ])
+           [ fill ~min_zoom:12. ~z:13 (hex 0xb4eab0) ];
+         area "golf_green"
+           (is "golf" [ "green"; "tee" ])
+           [
+             fill ~min_zoom:13. ~z:13 (hex 0x8fdc97);
+             stroke ~pass:Outline ~min_zoom:16. ~z:13 (hex 0x6dbb78) (pixels 1.);
+           ];
+         area "camp_site"
+           (is "tourism" [ "camp_site"; "caravan_site" ])
+           [
+             fill ~min_zoom:12. ~z:13 (hex 0xdef6c0);
+             stroke ~pass:Outline ~min_zoom:14. ~z:15 (hex 0x9cc06a) (pixels 1.);
+           ];
+         area "dam_area" (is "waterway" [ "dam" ])
+           [ fill ~min_zoom:13. ~z:26 (hex 0xb5b5b5) ];
        |]
 
 let classes = Array.map snd class_defs
@@ -1860,6 +1913,7 @@ let build_area_classifier kc vc =
   let v_mixed = C.find_code vc "mixed" in
   let k_wetland = C.find_code kc "wetland" in
   let v_tidalflat = C.find_code vc "tidalflat" in
+  let v_salt_pond = C.find_code vc "salt_pond" in
   let wetland = area_class "wetland" in
   let wood = area_class "wood"
   and wood_conifer = area_class "wood_conifer"
@@ -1932,6 +1986,9 @@ let build_area_classifier kc vc =
         register cls p
     | All [ p; Not (Is ("wetland", _)) ] ->
         (* Exact fallback for the tidal flats, below. *)
+        register cls p
+    | All [ p; Not (Is ("landuse", [ "salt_pond" ])) ] ->
+        (* Exact fallback for the salt ponds. *)
         register cls p
     | All [ _; Is ("wetland", _) ] -> ()
     | All [ _; Is ("leaf_type", _) ] ->
@@ -2026,7 +2083,7 @@ let build_area_classifier kc vc =
     let has_admin = ref false in
     let admin_lv_code = ref (-1) in
     let leaf = ref (-1) in
-    let tidalflat = ref false in
+    let tidalflat = ref false and salt_pond = ref false in
     for idx = 0 to len - 1 do
       let k = C.code kc (k0 + idx) in
       if k = k_building then
@@ -2068,6 +2125,7 @@ let build_area_classifier kc vc =
           if !seen land bit = 0 then begin
             seen := !seen lor bit;
             let v = C.code vc (v0 + idx) in
+            if v = v_salt_pond then salt_pond := true;
             if slot = slot_admin_level then admin_lv_code := v
             else begin
               if slot = slot_boundary && v = v_admin then has_admin := true;
@@ -2083,7 +2141,7 @@ let build_area_classifier kc vc =
       end
     done;
     if
-      !has_intermittent || !has_subsurface
+      !has_intermittent || !has_subsurface || !salt_pond
       || !layer_code >= 0
          && (!building_val < 0 || !best < max_int || !has_admin)
     then classify Area (row_tags kc vc k0 v0 len)

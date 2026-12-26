@@ -569,6 +569,10 @@ let test_classifier () =
       [ ("railway", "rail") ];
       [ ("railway", "rail"); ("service", "siding") ];
       [ ("railway", "rail"); ("service", "yard"); ("tunnel", "yes") ];
+      [ ("railway", "narrow_gauge") ];
+      [ ("railway", "narrow_gauge"); ("service", "siding") ];
+      [ ("railway", "narrow_gauge"); ("tunnel", "yes") ];
+      [ ("railway", "funicular") ];
       [ ("railway", "tram") ];
       [ ("railway", "light_rail") ];
       [ ("railway", "subway") ];
@@ -731,6 +735,23 @@ let test_classifier () =
       ];
       [ ("natural", "water"); ("wetland", "tidalflat") ];
       [ ("wetland", "tidalflat") ];
+      [ ("landuse", "salt_pond"); ("natural", "water") ];
+      [ ("landuse", "salt_pond") ];
+      [ ("landuse", "reservoir") ];
+      [ ("landuse", "aquaculture") ];
+      [ ("leisure", "pitch") ];
+      [ ("leisure", "sports_centre") ];
+      [ ("leisure", "stadium") ];
+      [ ("aeroway", "aerodrome") ];
+      [ ("aeroway", "apron") ];
+      [ ("landuse", "farmyard") ];
+      [ ("landuse", "farmland") ];
+      [ ("golf", "bunker") ];
+      [ ("golf", "bunker"); ("natural", "sand") ];
+      [ ("golf", "fairway") ];
+      [ ("golf", "green") ];
+      [ ("tourism", "camp_site") ];
+      [ ("waterway", "dam") ];
     ]
   in
   let area_ways =
@@ -813,8 +834,36 @@ let test_classifier () =
       "grass";
       "water";
       "-";
+      "salt_pond";
+      "salt_pond";
+      "water";
+      "aquaculture";
+      "sport";
+      "sports_centre";
+      "sports_centre";
+      "aerodrome";
+      "apron";
+      "farmyard";
+      "farmland";
+      "sand";
+      "sand";
+      "golf_fairway";
+      "golf_green";
+      "camp_site";
+      "dam_area";
     ]
   in
+  check "narrow gauge drawn as rail"
+    (List.map
+       (fun tags -> name (Style.classify Line tags))
+       [
+         [ ("railway", "narrow_gauge") ];
+         [ ("railway", "narrow_gauge"); ("service", "siding") ];
+         [ ("railway", "funicular") ];
+         [ ("railway", "subway") ];
+       ]
+    = [ "rail"; "rail_service"; "rail"; "subway" ])
+    "";
   check "area classes match expected"
     (List.map name area_want = expected_areas)
     (String.concat ", " (List.map name area_want));

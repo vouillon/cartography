@@ -98,6 +98,7 @@ let outdoor_paint cls (l : Map_manifest.layer) =
   | "grass" when is_fill -> { p with colour = hex 0xd9efc4 }
   | "heath" when is_fill -> { p with colour = hex 0xe0e2b5 }
   | "farmland" when is_fill -> { p with colour = hex 0xf3f4df }
+  | "farmyard" when is_fill -> { p with colour = hex 0xf4e6d2 }
   | "allotments" when is_fill && not is_pattern ->
       { p with colour = hex 0xd6e8ce }
   | "alpine_path" when is_inline ->
@@ -296,6 +297,15 @@ let dark_paint cls (l : Map_manifest.layer) =
     | "wetland" when is_fill -> { p with colour = hex 0x1d2d34 }
     | "mud" when is_fill -> { p with colour = hex 0x2d2823 }
     | "farmland" when is_fill -> { p with colour = hex 0x222621 }
+    | "farmyard" when is_fill -> { p with colour = hex 0x2c2822 }
+    | "salt_pond" when is_fill -> { p with colour = hex 0x20384a }
+    | "aquaculture" when is_fill -> { p with colour = hex 0x26343a }
+    | ("camp_site" | "sports_centre") when is_fill ->
+        { p with colour = hex 0x273a2a }
+    | "sport" when is_fill -> { p with colour = hex 0x2f4f45 }
+    | "golf_fairway" when is_fill -> { p with colour = hex 0x2a4230 }
+    | "golf_green" when is_fill -> { p with colour = hex 0x345639 }
+    | "dam_area" when is_fill -> { p with colour = hex 0x434956 }
     | "residential" when is_fill -> { p with colour = hex 0x21252c }
     | "commercial" when is_fill -> { p with colour = hex 0x2a2329 }
     | ("industrial" | "power_substation" | "brownfield" | "quarry") when is_fill
