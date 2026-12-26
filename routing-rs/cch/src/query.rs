@@ -17,6 +17,7 @@
 //! [`Query::path_into`] allocate nothing (the runtime's memory rule, see
 //! [`crate::ffi`]).
 
+use crate::alt::{Arc, Label, Source, at_rank, merge};
 use crate::customize::{EDGE, Metric, NO_HOW, Pair, is_mid};
 use crate::topology::Cch;
 use crate::{INF, INVALID};
@@ -229,6 +230,113 @@ impl Query {
         Ok(k)
     }
 
+    /// The distances from (`d = 0`) or to (1) the nearest of `sources` (nodes with a
+    /// first cost each) of all their ancestors in the elimination tree, exact up to
+    /// `limit`, by rank ([`crate::alt`]). Forgets the last query.
+    pub(crate) fn labels(
+        &mut self,
+        cch: &Cch,
+        metric: &Metric,
+        sources: &[Source<u32>],
+        d: usize,
+        limit: u32,
+        out: &mut Vec<Label<u32>>,
+    ) {
+        self.reset(cch);
+        let label = |rank: u32| Label {
+            rank,
+            v: cch.order[rank as usize],
+            dist: INF,
+            next: INVALID,
+            arc: Arc::default(),
+        };
+        // Up from each source until where another one passed.
+        for s in sources {
+            let known = out.len();
+            let mut x = cch.rank_of(s.v).unwrap_or(INVALID);
+            while x != INVALID
+                && out[..known]
+                    .binary_search_by_key(&x, |l: &Label<u32>| l.rank)
+                    .is_err()
+            {
+                out.push(label(x));
+                x = cch.parent[x as usize];
+            }
+            merge(out, known);
+        }
+        // The arc to a source is its way.
+        let (dist, pred) = (&mut self.fwd, &mut self.fwd_pred);
+        for s in sources {
+            if let Some(x) = cch.rank_of(s.v)
+                && s.cost < dist[x as usize]
+            {
+                dist[x as usize] = s.cost;
+                let i = at_rank(out, x);
+                out[i].arc.arc = s.way;
+            }
+        }
+        let w = &metric.w;
+        for l in out.iter() {
+            relax(cch, w, d, dist, pred, l.rank, limit.saturating_add(1));
+        }
+        for l in out.iter().rev() {
+            let x = l.rank as usize;
+            for a in cch.up_arcs(l.rank) {
+                let c = dist[cch.up_head[a] as usize].saturating_add(w[a][1 - d]);
+                if c < dist[x] && c <= limit {
+                    dist[x] = c;
+                    pred[x] = a as u32;
+                }
+            }
+        }
+        for i in 0..out.len() {
+            let x = out[i].rank;
+            let (c, a) = (dist[x as usize], pred[x as usize]);
+            if c > limit {
+                continue;
+            }
+            out[i].dist = c;
+            if a != INVALID {
+                // Up to `x`, or down to it.
+                let (lo, hi) = (cch.arc_tail(a), cch.up_head[a as usize]);
+                out[i].next = at_rank(out, if x == hi { lo } else { hi }) as u32;
+                out[i].arc = Arc {
+                    part: 0,
+                    arc: a,
+                    up: (x == hi) == (d == 0),
+                };
+            }
+        }
+        for l in out.iter() {
+            dist[l.rank as usize] = INF;
+            pred[l.rank as usize] = INVALID;
+        }
+    }
+
+    /// Unpacks arcs that follow one another at the end of `out` ([`crate::alt`]).
+    pub(crate) fn expand(
+        &mut self,
+        cch: &Cch,
+        metric: &Metric,
+        arcs: &[Arc],
+        out: &mut Vec<u32>,
+    ) -> Result<(), UnpackError> {
+        for a in arcs {
+            self.top.clear();
+            self.top.push(Step {
+                arc: a.arc,
+                lo: cch.arc_tail(a.arc),
+                hi: cch.up_head[a.arc as usize],
+                up: a.up,
+            });
+            self.expand_top(cch, metric, &mut |e, _| {
+                out.push(e);
+                true
+            })?;
+        }
+        Ok(())
+    }
+
     /// Calls `emit(edge, head node)` for each original edge of the path, in
     /// travel order; `emit` returns false to stop with an overflow.
     fn unpack(
@@ -239,13 +347,6 @@ impl Query {
     ) -> Result<(), UnpackError> {
         if self.meet == INVALID || self.dist == INF {
             return Err(UnpackError::NoPath);
-        }
-        fn push(v: &mut Vec<Step>, s: Step) -> Result<(), UnpackError> {
-            if v.len() == v.capacity() {
-                return Err(UnpackError::Overflow);
-            }
-            v.push(s);
-            Ok(())
         }
         // Top-level arcs: forward half (collected backwards from the meeting
         // node, then reversed), then backward half.
@@ -287,6 +388,16 @@ impl Query {
             )?;
             v = lo;
         }
+        self.expand_top(cch, metric, &mut emit)
+    }
+
+    /// Unpacks the arcs of `top`, in order.
+    fn expand_top(
+        &mut self,
+        cch: &Cch,
+        metric: &Metric,
+        emit: &mut impl FnMut(u32, u32) -> bool,
+    ) -> Result<(), UnpackError> {
         for i in 0..self.top.len() {
             self.stack.clear();
             push(&mut self.stack, self.top[i])?;
@@ -350,6 +461,15 @@ impl Query {
         }
         Ok(())
     }
+}
+
+/// Pushes without growing.
+fn push(v: &mut Vec<Step>, s: Step) -> Result<(), UnpackError> {
+    if v.len() == v.capacity() {
+        return Err(UnpackError::Overflow);
+    }
+    v.push(s);
+    Ok(())
 }
 
 /// Relaxes the upward arcs of `x` with `weights` unless `x` is pruned.

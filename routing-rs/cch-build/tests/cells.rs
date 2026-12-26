@@ -458,6 +458,7 @@ fn ffi_lazy_with(
     let mut rng = Rng::new(seed);
     let mut loads = 0;
     let mut routes = 0;
+    let mut alternatives = 0;
     let mut snapped = 0;
     let pt = |rng: &mut Rng| {
         let u = |r: &mut Rng| r.below_u32(1 << 20) as f64 / (1 << 20) as f64;
@@ -582,12 +583,50 @@ fn ffi_lazy_with(
                 &expect_poly[..],
                 "{name}: query {q} polyline"
             );
+            // The same alternatives.
+            let st = mono.alternatives(k, 2);
+            let got = loop {
+                let got = cells.alternatives(k, 2);
+                if got != NEEDS_DATA {
+                    break got;
+                }
+                fetch(&mut cells);
+            };
+            assert_eq!(got, st, "{name}: query {q}: status of the alternatives");
+            // The polyline of the route is still there.
+            assert_eq!(cells.polyline(), &expect_poly[..]);
+            let n = mono.out()[OUT_ALTERNATIVES];
+            assert_eq!(cells.out()[OUT_ALTERNATIVES], n);
+            alternatives += n as usize;
+            for i in 0..n as u32 {
+                assert_eq!((mono.alternative(i), cells.alternative(i)), (OK, OK));
+                for f in [
+                    OUT_COST,
+                    OUT_LENGTH_DM,
+                    OUT_TIME,
+                    OUT_POINTS,
+                    OUT_PATH_ARCS,
+                    OUT_KIND,
+                ] {
+                    assert_eq!(
+                        cells.out()[f],
+                        mono.out()[f],
+                        "{name}: query {q} alternative {i} field {f}"
+                    );
+                }
+                assert_eq!(
+                    cells.polyline(),
+                    mono.polyline(),
+                    "{name}: query {q} alternative {i} polyline"
+                );
+            }
+            assert_eq!(cells.alternative(n as u32), NOT_FOUND);
         }
     }
     if near {
         let _ = writeln!(
             std::io::stderr(),
-            "{name}: {queries} queries, {snapped} snaps found, {routes} routes, every field equal; {loads} lazy loads"
+            "{name}: {queries} queries, {snapped} snaps found, {routes} routes, {alternatives} alternatives, every field equal; {loads} lazy loads"
         );
     }
     (loads, routes)

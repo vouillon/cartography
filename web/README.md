@@ -3237,6 +3237,16 @@ dragging the route with the mouse adds one there. The panel's rows move a stop e
 remove it; markers can be dragged. The route is computed leg by leg with the runtime's two
 points, and the legs between stops that did not change are kept (`route_ui.ml`).
 
+**Alternative routes** (in the runtime only: the page does not ask for them yet). For a route
+between two points, at most two other ones (`routing-rs/cch/src/alt.rs`): each costs at most
+25% more than it, shares at most 70% of its cost with it and with the other one, and makes no
+detour: every stretch of a quarter of the cost of the route is itself a shortest path. They
+obey all that a route does. `rt_alternatives` looks for them, after the route and
+apart from it, and `rt_alternative` puts one in the record and the polyline; on cells, the
+first may ask for a few more chunks. `cch route` and `cch cell-route` print them with
+`--alternatives 2`. How often there are some, and the bytes they take: `bench/m10-france.md`,
+"Alternative routes".
+
 **Cell packs** (`routing=data/NAME.rcells`; M8, format 9, or 7 and 8 without turn restrictions; `cch
 cells PACK.routing NAME`, documented in `routing-rs/cch/src/cells.rs` and
 `osm/render/format/route_pack.mli`). The topology of each profile group is cut into
@@ -3333,8 +3343,9 @@ points have a route), and routes between mid-edge positions: up to four CCH quer
 restriction, where an end of an edge has copies) plus the direct route
 along a shared edge, then unpacks the best one and writes the polyline.
 
-Memory: only `rt_alloc` and `rt_open` allocate in the Rust module for a monolithic pack,
-so only they can grow its memory (which detaches typed-array views); everything later
+Memory: only `rt_alloc`, `rt_open` and `rt_alternatives` (its buffers, when they are too
+small) allocate in the Rust module for a monolithic pack, so only they can grow its
+memory (which detaches typed-array views); everything later
 calls need (metrics, query and unpacking stacks, snapping stack, path and polyline
 buffers) is allocated by `rt_open`, sized from the pack. On a cell pack (ABI 3) loads and
 customisations allocate, a snap allocates the snapping tree of a geometry chunk it
@@ -3381,7 +3392,7 @@ of a partial edge is proportional to its length, the delays at its end and its s
 included; a click anywhere snaps (no distance
 limit: a click in the sea snaps to the nearest open road or pier); the first click of a
 double-click places a point; a route runs up to five CCH queries (two exits by two
-entries, then the best one again to unpack it); no alternative routes or guidance.
+entries, then the best one again to unpack it); no guidance.
 
 ## Offline (M8)
 

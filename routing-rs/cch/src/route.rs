@@ -31,11 +31,12 @@
 //! their edges (the oracle in the tests), which allows a U-turn at a vertex
 //! next to an endpoint but not in the middle of an edge.
 
+use crate::alt::{self, Arc, Label, Limits, Search, Source};
 use crate::customize::Metric;
 use crate::pack::Pack;
-use crate::query::Query;
+use crate::query::{Query, UnpackError};
 use crate::snap::{Snap, SnapTree};
-use crate::{Error, INF, INVALID};
+use crate::{Cch, Error, INF, INVALID};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -113,6 +114,15 @@ pub enum RouteError {
     Inconsistent,
 }
 
+impl From<UnpackError> for RouteError {
+    fn from(e: UnpackError) -> Self {
+        match e {
+            UnpackError::Overflow => RouteError::Overflow,
+            _ => RouteError::Inconsistent,
+        }
+    }
+}
+
 /// The routing state over one pack.
 pub struct Router<'a> {
     /// The pack.
@@ -130,6 +140,9 @@ pub struct Router<'a> {
     polyline: Vec<f32>,
     /// The two snap slots: origin and destination.
     pub endpoints: [Option<Endpoint>; 2],
+    /// The search for alternatives, and the metric of the last one.
+    search: Search<u32, u32>,
+    searched: usize,
 }
 
 impl<'a> Router<'a> {
@@ -153,6 +166,8 @@ impl<'a> Router<'a> {
             query,
             pack,
             endpoints: [None, None],
+            search: Search::default(),
+            searched: 0,
         }
     }
 
@@ -178,6 +193,8 @@ impl<'a> Router<'a> {
             query,
             pack,
             endpoints: [None, None],
+            search: Search::default(),
+            searched: 0,
         }
     }
 
@@ -203,7 +220,7 @@ impl<'a> Router<'a> {
         &self.polyline
     }
 
-    /// The arcs of the last route unpacked, of [`Route::arcs`] arcs (tests).
+    /// The arcs of the last route unpacked, or of the last alternative, of [`Route::arcs`] arcs (tests).
     pub fn path(&self, arcs: u32) -> &[u32] {
         &self.path[..arcs as usize]
     }
@@ -234,6 +251,7 @@ impl<'a> Router<'a> {
             return Err(Error::Invalid("metric index"));
         }
         self.customized[k] = false;
+        self.search.clear();
         self.allocate(k);
         let w = self.pack.weights(k);
         self.metrics[k].customize(self.pack.cch(k), w)?;
@@ -252,6 +270,7 @@ impl<'a> Router<'a> {
             return Err(Error::Invalid("metric index"));
         }
         self.customized[k] = false;
+        self.search.clear();
         self.allocate(k);
         let cch = self.pack.cch(k);
         if let Some(c) = &self.pack.copies[self.pack.metric_group[k]] {
@@ -320,6 +339,7 @@ impl<'a> Router<'a> {
             return Err(RouteError::BadMetric);
         }
         self.endpoints[slot] = None;
+        self.search.clear();
         let max_d2 = if max_dist.is_finite() {
             max_dist * max_dist
         } else {
@@ -345,6 +365,27 @@ impl<'a> Router<'a> {
     /// `kind`, `queries` and `visited` are set). `Ok` with [`Kind::None`] when
     /// there is no route.
     pub fn route(&mut self, k: usize, path: bool) -> Result<Route, RouteError> {
+        let (mut route, ways) = self.find(k, path)?;
+        if path && route.kind != Kind::None {
+            let arcs = &self.path[..route.arcs as usize];
+            let ends = &self.endpoints;
+            trace(
+                &self.pack,
+                k,
+                ends,
+                ways,
+                arcs,
+                &mut route,
+                &mut self.polyline,
+            )?;
+        }
+        Ok(route)
+    }
+
+    /// The route, unpacked if `path`, and by which ends of the edges of its ends
+    /// it goes (or, if direct, in which direction).
+    #[inline(never)]
+    fn find(&mut self, k: usize, path: bool) -> Result<(Route, [usize; 2]), RouteError> {
         if k >= self.metrics.len() {
             return Err(RouteError::BadMetric);
         }
@@ -423,132 +464,303 @@ impl<'a> Router<'a> {
             }
         }
         if best.0 >= u64::from(INF) {
-            return Ok(Route {
-                kind: Kind::None,
-                ..route
-            });
+            let kind = Kind::None;
+            return Ok((Route { kind, ..route }, [0; 2]));
         }
         route.cost = best.0 as u32;
-        if !path {
-            return Ok(route);
-        }
-        let len = |e: usize, x: f64| u64::from(part(pack.edge_length[e], x));
-        // The time is only summed if it is not the cost.
-        let tw: &[u32] = match pack.time_metric[k] {
-            t if t == k => &[],
-            t => pack.weights(t),
-        };
-        let time_of = |a: u32, x: f64| match tw.get(a as usize) {
-            Some(&w) => u64::from(part(w, x)),
-            None => 0,
-        };
-        let part_time =
-            |e: usize, r: usize, x: f64| arcs(e, r).first().map_or(0, |&a| time_of(a, x));
-        let mut length: u64;
-        let mut time: u64;
-        let mut out = Poly {
-            buf: &mut self.polyline,
-            n: 0,
-        };
-        match route.kind {
-            Kind::Direct => {
-                let forward = best.1.0 == 0;
-                length = len(es, (t.frac - s.frac).abs());
-                time = part_time(es, best.1.0, (t.frac - s.frac).abs());
-                out.push(s.snap.x, s.snap.y)?;
-                if forward {
-                    for p in s.snap.seg + 1..=t.snap.seg {
-                        out.point(pack, p)?;
-                    }
-                } else {
-                    let mut p = s.snap.seg;
-                    while p > t.snap.seg {
-                        out.point(pack, p)?;
-                        p -= 1;
-                    }
-                }
-                out.push(t.snap.x, t.snap.y)?;
+        let ((exit, x), (entry, y)) = (best.1, best.2);
+        if path && route.kind == Kind::Graph {
+            if last != (x, y) {
+                query.distance(cch, metric, x, y);
+                route.queries += 1;
+                route.visited += query.visited;
             }
-            _ => {
-                let ((exit, x), (entry, y)) = (best.1, best.2);
-                if last != (x, y) {
-                    query.distance(cch, metric, x, y);
-                    route.queries += 1;
-                    route.visited += query.visited;
-                }
-                let arcs = match query.path_into(cch, metric, &mut self.path) {
-                    Ok(n) => n,
-                    Err(crate::query::UnpackError::Overflow) => return Err(RouteError::Overflow),
-                    Err(_) => return Err(RouteError::Inconsistent),
-                };
-                route.arcs = arcs as u32;
-                // Start: from the snapped point to the exit vertex.
-                out.push(s.snap.x, s.snap.y)?;
-                let rs = pack.points(es as u32);
-                if exit == 0 {
-                    length = len(es, 1.0 - s.frac);
-                    time = part_time(es, 0, 1.0 - s.frac);
-                    for p in s.snap.seg + 1..rs.end {
-                        out.point(pack, p)?;
-                    }
-                } else {
-                    length = len(es, s.frac);
-                    time = part_time(es, 1, s.frac);
-                    let mut p = s.snap.seg + 1;
-                    while p > rs.start {
-                        p -= 1;
-                        out.point(pack, p)?;
-                    }
-                }
-                // The arcs, each from its second point (the first is the
-                // previous end).
-                for &a in &self.path[..arcs] {
-                    let ae = pack.edge_of_arc(g, a);
-                    let e = ae / 2;
-                    length += u64::from(pack.edge_length[e as usize]);
-                    time += time_of(a, 1.0);
-                    let r = pack.points(e);
-                    if ae.is_multiple_of(2) {
-                        for p in r.start + 1..r.end {
-                            out.point(pack, p)?;
-                        }
+            route.arcs = query.path_into(cch, metric, &mut self.path)? as u32;
+        }
+        Ok((route, [exit, entry]))
+    }
+    /// Looks for at most `max` alternatives ([`crate::alt`]) to the route from slot 0 to slot 1
+    /// with metric `k`; returns how many were found. [`Router::alternative`]
+    /// gives them, until the next snap or customisation. Keeps its buffers, which it
+    /// allocates as it needs them.
+    pub fn alternatives(&mut self, k: usize, max: usize) -> Result<usize, RouteError> {
+        self.alternatives_within(k, max, &alt::LIMITS)
+    }
+
+    /// [`Router::alternatives`] with other limits (tests).
+    pub fn alternatives_within(
+        &mut self,
+        k: usize,
+        max: usize,
+        limits: &Limits,
+    ) -> Result<usize, RouteError> {
+        self.search.clear();
+        self.searched = k;
+        let (route, ways) = self.find(k, true)?;
+        let (Some(s), Some(t)) = (self.endpoints[0], self.endpoints[1]) else {
+            return Err(RouteError::NoSnap);
+        };
+        if route.kind != Kind::Graph {
+            return Ok(0);
+        }
+        let main = &mut self.search.kept[0];
+        (main.cost, main.ways) = (route.cost, ways.map(|w| w as u32));
+        main.edges.clear();
+        main.edges
+            .extend_from_slice(&self.path[..route.arcs as usize]);
+        let (pack, w) = (&self.pack, &self.weights[k]);
+        let g = pack.metric_group[k];
+        let net = pack.group_graph(g);
+        let tail = |a: u32| net.first_out.partition_point(|&f| f <= a) as u32 - 1;
+        // As in `find`.
+        for (end, e) in [s, t].into_iter().enumerate() {
+            let sources = &mut self.search.sources[end];
+            sources.clear();
+            for way in 0..2 {
+                let x = if way == end { 1.0 - e.frac } else { e.frac };
+                for &a in pack.arcs(g, e.snap.edge, way) {
+                    let v = if end == 0 {
+                        net.head[a as usize]
                     } else {
-                        let mut p = r.end - 1;
-                        while p > r.start {
-                            p -= 1;
-                            out.point(pack, p)?;
-                        }
+                        tail(a)
+                    };
+                    let (cost, way) = (part(w[a as usize], x), way as u32);
+                    if cost != INF && !sources.iter().any(|s| (s.v, s.way) == (v, way)) {
+                        sources.push(Source { v, cost, way });
                     }
                 }
-                // End: from the entry vertex to the snapped point.
-                let rt = pack.points(et as u32);
-                if entry == 0 {
-                    length += len(et, t.frac);
-                    time += part_time(et, 0, t.frac);
-                    for p in rt.start + 1..=t.snap.seg {
-                        out.point(pack, p)?;
-                    }
-                } else {
-                    length += len(et, 1.0 - t.frac);
-                    time += part_time(et, 1, 1.0 - t.frac);
-                    let mut p = rt.end - 1;
-                    while p > t.snap.seg + 1 {
-                        p -= 1;
-                        out.point(pack, p)?;
-                    }
-                }
-                out.push(t.snap.x, t.snap.y)?;
             }
         }
-        route.points = out.n as u32;
-        route.length_dm = length.min(u64::from(INF - 1)) as u32;
-        route.time = if tw.is_empty() {
-            route.cost
-        } else {
-            time.min(u64::from(INF - 1)) as u32
+        let mut net = Net {
+            pack,
+            g,
+            cch: pack.cch(k),
+            metric: &self.metrics[k],
+            w,
+            query: &mut self.query[g],
         };
+        self.search.run(&mut net, max, limits)?;
+        Ok(self.search.count)
+    }
+
+    /// Measures alternative `i` of the last [`Router::alternatives`] and writes its
+    /// polyline, as [`Router::route`] does. [`Kind::None`] if there is no such one.
+    pub fn alternative(&mut self, i: usize) -> Result<Route, RouteError> {
+        let Some(p) = self.search.found().get(i) else {
+            return Ok(Route::default());
+        };
+        let arcs = p.edges.len();
+        let path = self.path.get_mut(..arcs).ok_or(RouteError::Overflow)?;
+        path.copy_from_slice(&p.edges);
+        let mut route = Route {
+            cost: p.cost,
+            arcs: arcs as u32,
+            kind: Kind::Graph,
+            ..Route::default()
+        };
+        let (k, ways) = (self.searched, p.ways.map(|w| w as usize));
+        let ends = &self.endpoints;
+        trace(
+            &self.pack,
+            k,
+            ends,
+            ways,
+            path,
+            &mut route,
+            &mut self.polyline,
+        )?;
         Ok(route)
     }
+
+    /// Per alternative found, the cost of what it shares with the route; and
+    /// what became of the candidates (tests, tools).
+    pub fn alternative_stats(&self) -> (&[u32], alt::Stats) {
+        (&self.search.shared, self.search.stats)
+    }
+}
+
+/// What the search for alternatives needs of a [`Router`].
+struct Net<'r, 'a> {
+    pack: &'r Pack<'a>,
+    g: usize,
+    cch: &'r Cch<'a>,
+    metric: &'r Metric,
+    w: &'r [u32],
+    query: &'r mut Query,
+}
+
+impl alt::Net for Net<'_, '_> {
+    type V = u32;
+    type E = u32;
+    type Error = RouteError;
+
+    fn labels(
+        &mut self,
+        end: usize,
+        sources: &[Source<u32>],
+        limit: u32,
+        out: &mut Vec<Label<u32>>,
+    ) -> Result<(), RouteError> {
+        let query = &mut *self.query;
+        query.labels(self.cch, self.metric, sources, end, limit, out);
+        Ok(())
+    }
+
+    fn expand(
+        &mut self,
+        arcs: &[Arc],
+        middle: usize,
+        out: &mut Vec<u32>,
+    ) -> Result<usize, RouteError> {
+        let (first, then) = arcs.split_at(middle);
+        self.query.expand(self.cch, self.metric, first, out)?;
+        let middle = out.len();
+        self.query.expand(self.cch, self.metric, then, out)?;
+        Ok(middle)
+    }
+
+    fn road(&self, a: u32) -> (u32, u32) {
+        (self.pack.edge_of_arc(self.g, a) / 2, self.w[a as usize])
+    }
+
+    fn head(&self, a: u32) -> u32 {
+        self.pack.group_graph(self.g).head[a as usize]
+    }
+
+    fn distance(&mut self, from: &[Source<u32>], to: &[Source<u32>]) -> Result<u32, RouteError> {
+        let mut best = INF;
+        for x in from {
+            for y in to {
+                let d = self.query.distance(self.cch, self.metric, x.v, y.v);
+                best = best.min(d.saturating_add(x.cost).saturating_add(y.cost));
+            }
+        }
+        Ok(best)
+    }
+}
+
+/// Measures a route of metric `k` found between the two ends, by `ways` (see
+/// [`Router::find`]) and the arcs of `path`: writes its polyline, and into `route` its
+/// length, its time and the number of points.
+#[inline(never)]
+fn trace(
+    pack: &Pack,
+    k: usize,
+    ends: &[Option<Endpoint>; 2],
+    [exit, entry]: [usize; 2],
+    path: &[u32],
+    route: &mut Route,
+    polyline: &mut [f32],
+) -> Result<(), RouteError> {
+    let (Some(s), Some(t)) = (ends[0], ends[1]) else {
+        return Err(RouteError::NoSnap);
+    };
+    let (es, et) = (s.snap.edge as usize, t.snap.edge as usize);
+    let g = pack.metric_group[k];
+    let arcs = |e: usize, r: usize| pack.arcs(g, e as u32, r);
+    let len = |e: usize, x: f64| u64::from(part(pack.edge_length[e], x));
+    // The time is only summed if it is not the cost.
+    let tw: &[u32] = match pack.time_metric[k] {
+        t if t == k => &[],
+        t => pack.weights(t),
+    };
+    let time_of = |a: u32, x: f64| match tw.get(a as usize) {
+        Some(&w) => u64::from(part(w, x)),
+        None => 0,
+    };
+    let part_time = |e: usize, r: usize, x: f64| arcs(e, r).first().map_or(0, |&a| time_of(a, x));
+    let mut length: u64;
+    let mut time: u64;
+    let mut out = Poly {
+        buf: polyline,
+        n: 0,
+    };
+    match route.kind {
+        Kind::Direct => {
+            let forward = exit == 0;
+            length = len(es, (t.frac - s.frac).abs());
+            time = part_time(es, exit, (t.frac - s.frac).abs());
+            out.push(s.snap.x, s.snap.y)?;
+            if forward {
+                for p in s.snap.seg + 1..=t.snap.seg {
+                    out.point(pack, p)?;
+                }
+            } else {
+                let mut p = s.snap.seg;
+                while p > t.snap.seg {
+                    out.point(pack, p)?;
+                    p -= 1;
+                }
+            }
+            out.push(t.snap.x, t.snap.y)?;
+        }
+        _ => {
+            // Start: from the snapped point to the exit vertex.
+            out.push(s.snap.x, s.snap.y)?;
+            let rs = pack.points(es as u32);
+            if exit == 0 {
+                length = len(es, 1.0 - s.frac);
+                time = part_time(es, 0, 1.0 - s.frac);
+                for p in s.snap.seg + 1..rs.end {
+                    out.point(pack, p)?;
+                }
+            } else {
+                length = len(es, s.frac);
+                time = part_time(es, 1, s.frac);
+                let mut p = s.snap.seg + 1;
+                while p > rs.start {
+                    p -= 1;
+                    out.point(pack, p)?;
+                }
+            }
+            // The arcs, each from its second point (the first is the
+            // previous end).
+            for &a in path {
+                let ae = pack.edge_of_arc(g, a);
+                let e = ae / 2;
+                length += u64::from(pack.edge_length[e as usize]);
+                time += time_of(a, 1.0);
+                let r = pack.points(e);
+                if ae.is_multiple_of(2) {
+                    for p in r.start + 1..r.end {
+                        out.point(pack, p)?;
+                    }
+                } else {
+                    let mut p = r.end - 1;
+                    while p > r.start {
+                        p -= 1;
+                        out.point(pack, p)?;
+                    }
+                }
+            }
+            // End: from the entry vertex to the snapped point.
+            let rt = pack.points(et as u32);
+            if entry == 0 {
+                length += len(et, t.frac);
+                time += part_time(et, 0, t.frac);
+                for p in rt.start + 1..=t.snap.seg {
+                    out.point(pack, p)?;
+                }
+            } else {
+                length += len(et, 1.0 - t.frac);
+                time += part_time(et, 1, 1.0 - t.frac);
+                let mut p = rt.end - 1;
+                while p > t.snap.seg + 1 {
+                    p -= 1;
+                    out.point(pack, p)?;
+                }
+            }
+            out.push(t.snap.x, t.snap.y)?;
+        }
+    }
+    route.points = out.n as u32;
+    route.length_dm = length.min(u64::from(INF - 1)) as u32;
+    route.time = if tw.is_empty() {
+        route.cost
+    } else {
+        time.min(u64::from(INF - 1)) as u32
+    };
+    Ok(())
 }
 
 /// The most arcs of the graph of a group: no path has more.

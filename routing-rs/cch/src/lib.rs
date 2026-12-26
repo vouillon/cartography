@@ -23,6 +23,7 @@
 //! - [`snap`]: nearest open road segment (a packed R-tree built at load).
 //! - [`route`]: routing between snapped positions (mid-edge endpoints),
 //!   distance, time and polyline, with no allocation after load.
+//! - [`alt`]: alternatives to a route.
 //! - [`cells`]: the routing pack in cells (version 3, M8): manifest, and per
 //!   profile group a skeleton T and cells; geometry chunks shared between
 //!   groups; each chunk loadable from a byte range.
@@ -54,6 +55,7 @@ extern crate alloc;
 // give the same results). No host API is used: no files, threads or clocks.
 extern crate std;
 
+pub mod alt;
 pub mod bp32;
 pub mod cellrt;
 pub mod cells;
