@@ -752,6 +752,20 @@ let test_classifier () =
       [ ("golf", "green") ];
       [ ("tourism", "camp_site") ];
       [ ("waterway", "dam") ];
+      [ ("natural", "wetland"); ("wetland", "swamp") ];
+      [ ("landuse", "forest"); ("natural", "wetland"); ("wetland", "swamp") ];
+      [
+        ("landuse", "meadow"); ("natural", "wetland"); ("wetland", "wet_meadow");
+      ];
+      [ ("natural", "wetland"); ("wetland", "wet_meadow") ];
+      [ ("layer", "-1"); ("natural", "wetland"); ("wetland", "wet_meadow") ];
+      [ ("landuse", "meadow"); ("wetland", "wet_meadow") ];
+      [ ("natural", "wetland"); ("wetland", "reedbed") ];
+      [ ("natural", "rock") ];
+      [ ("natural", "blockfield") ];
+      [ ("natural", "fell") ];
+      [ ("man_made", "wastewater_plant") ];
+      [ ("landuse", "landfill") ];
     ]
   in
   let area_ways =
@@ -831,7 +845,7 @@ let test_classifier () =
       "shoal";
       "mud";
       "mud";
-      "grass";
+      "mud";
       "water";
       "-";
       "salt_pond";
@@ -851,6 +865,18 @@ let test_classifier () =
       "golf_green";
       "camp_site";
       "dam_area";
+      "swamp";
+      "swamp";
+      "wet_meadow";
+      "wet_meadow";
+      "wet_meadow";
+      "grass";
+      "wetland";
+      "rock";
+      "scree";
+      "heath";
+      "industrial";
+      "landfill";
     ]
   in
   check "narrow gauge drawn as rail"

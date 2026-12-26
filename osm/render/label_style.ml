@@ -240,9 +240,9 @@ let area_class cls =
   | "pedestrian_area" -> Some (index "pedestrian_area")
   | "sand" -> Some (index "beach")
   | "pier" -> Some (index "pier")
-  | "commercial" | "industrial" | "farmland" | "farmyard" | "aquaculture"
-  | "rock" | "orchard" | "vineyard" | "quarry" | "brownfield" | "scree"
-  | "shingle" ->
+  | "commercial" | "industrial" | "farmland" | "farmyard" | "landfill"
+  | "aquaculture" | "rock" | "orchard" | "vineyard" | "quarry" | "brownfield"
+  | "scree" | "shingle" ->
       Some (index "landuse")
   | "building" | "building_major" | "building_light" -> Some (index "building")
   | _ -> None

@@ -99,6 +99,9 @@ let outdoor_paint cls (l : Map_manifest.layer) =
   | "heath" when is_fill -> { p with colour = hex 0xe0e2b5 }
   | "farmland" when is_fill -> { p with colour = hex 0xf3f4df }
   | "farmyard" when is_fill -> { p with colour = hex 0xf4e6d2 }
+  | "swamp" when is_fill && not is_pattern -> { p with colour = hex 0xc0ddad }
+  | "wet_meadow" when is_fill && not is_pattern ->
+      { p with colour = hex 0xd9efc4 }
   | "allotments" when is_fill && not is_pattern ->
       { p with colour = hex 0xd6e8ce }
   | "alpine_path" when is_inline ->
@@ -258,7 +261,8 @@ let dark_paint cls (l : Map_manifest.layer) =
   else if is_pattern then
     match cls with
     | "military" -> { p with colour = hex ~a:0.55 0xc45a64 }
-    | "wetland" -> { p with colour = hex ~a:0.5 0x4d82a8 }
+    | "wetland" | "swamp" | "wet_meadow" ->
+        { p with colour = hex ~a:0.5 0x4d82a8 }
     | "mud" -> { p with colour = hex ~a:0.5 0x7d6d5c }
     | "cemetery" | "orchard" | "vineyard" | "scrub" | "allotments" ->
         { p with colour = hex ~a:0.45 0x4a6b4e }
@@ -295,6 +299,9 @@ let dark_paint cls (l : Map_manifest.layer) =
       when is_fill ->
         { p with colour = hex 0x223326 }
     | "wetland" when is_fill -> { p with colour = hex 0x1d2d34 }
+    | "swamp" when is_fill -> { p with colour = hex 0x1f2e23 }
+    | "wet_meadow" when is_fill -> { p with colour = hex 0x223326 }
+    | "landfill" when is_fill -> { p with colour = hex 0x2b2a22 }
     | "mud" when is_fill -> { p with colour = hex 0x2d2823 }
     | "farmland" when is_fill -> { p with colour = hex 0x222621 }
     | "farmyard" when is_fill -> { p with colour = hex 0x2c2822 }

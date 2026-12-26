@@ -2319,6 +2319,9 @@ the mud), sports centres and stadiums (`sports_centre`, paler than their pitches
 the class `sport`), `apron` (and helipads), `farmyard`, `golf_fairway`, `golf_green` (and
 tees; bunkers are `sand`), `camp_site` (and caravan sites) and `dam_area`. Narrow-gauge
 railways and funiculars are drawn as `rail`, from zoom 8, no longer as metro lines.
+`swamp` and `wet_meadow` (values of `wetland`) are green as woods and grass, under the bars
+of the marshes. `landfill` is brown with dots; wastewater plants are `industrial`,
+`natural=rock` is `rock`, `blockfield` is `scree` and `fell` is `heath`.
 
 ### Strokes beside their line (December 17, 2026)
 
