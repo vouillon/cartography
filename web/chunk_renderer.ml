@@ -2452,8 +2452,8 @@ let draw ?labels ?relief t (cam : Camera.t) passes =
     (l.pass == Casing || l.pass == Inline)
     && ((t.layering && level m l > 0) || is_tunnel_cls l.cls)
   in
-  (* One-way arrows at least every 100 CSS pixels along a segment (more for the longer
-     arrows of wide roads: Line_program), none on roads narrower than
+  (* One-way arrows every 60 to 120 CSS pixels (more for the longer arrows of wide
+     roads), fixed on the ground when zooming (Line_program), none on roads narrower than
      [arrow_min_px]. *)
   let arrows (l : Map_manifest.layer) =
     if l.pass == Arrows then Some (100. *. cam.dpr, cam.dpr) else None

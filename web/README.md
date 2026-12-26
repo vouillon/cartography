@@ -2033,10 +2033,16 @@ line shader in arrow mode draws arrows along each segment, sized from the road's
 width `w` (CSS pixels): 10 + (w − 4) / 4 long, from 10 to 15 (about the standard style's
 10 to 12 on most streets), a head 0.42 of the length long and 0.64 of it wide but at most
 1 pixel narrower than the road (half a pixel of road on each side), a shaft of 0.16 of
-the length (1.6 to 2.2 pixels); at least 100 pixels and 8 lengths apart (none on
-segments shorter than 0.4 of that or than the arrow and 4 pixels: a segment knows
-nothing of its neighbours, so a curve of short segments, a roundabout in particular, gets
-few or none). No arrows on roads drawn narrower than 5 pixels
+the length (1.6 to 2.2 pixels). They keep their place on the ground at every zoom: the
+first is at the middle of the line, the next ones at its quarters, its eighths and so on.
+Each time the arrows get 1.2 spacings apart, new ones fade in halfway between them, over
+0.2 of a zoom level; the spacing is 100 pixels, or 8 lengths if that is more, so arrows
+are 0.6 to 1.2 spacings apart. Before, their number was the most that fitted the line, so
+that each new one moved all the others. None on lines shorter than 0.4 spacing or than
+the arrow and 4 pixels; the arrow of a short line fades in too. In the smoothed
+full-detail tier the line is the whole polyline; elsewhere (`smooth=0`, the OCaml
+decoder) it is each segment, so a curve of short segments, a roundabout in particular,
+gets few or none. No arrows on roads drawn narrower than 5 pixels
 (`Chunk_renderer.arrow_min_px`: minor roads at zoom 16, service and pedestrian roads at
 16 to 16.5), where the head, under 4 pixels, reads as a dash at dpr 1; at device pixel
 ratios of 2 or more, none under 4 pixels (a head of 3 CSS pixels is 8 device pixels at
