@@ -152,7 +152,7 @@ type t = {
   mutable timings_len : int;
   mutable deliveries : delivery list;
   mutable deliveries_len : int;
-  budget : float option;
+  mutable budget : float option;
       (** ms of chunk reading and uploading per frame ({!update}). *)
   queue : pending Queue.t array;
       (** Five priority buckets (rank 0..4), FIFO each. *)
@@ -1574,6 +1574,7 @@ let stats t =
   }
 
 let set_hysteresis t h = t.hysteresis <- h
+let set_budget t b = t.budget <- b
 
 let complete t =
   t.pages_ok

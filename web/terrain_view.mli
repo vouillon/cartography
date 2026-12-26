@@ -6,6 +6,9 @@ type t
 
 val create : Gl.ctx -> t option
 
+val moving : t -> bool
+(** [true] while the camera has moved within the last 120 ms. *)
+
 type views = {
   pictures : Camera.t array;
   middle_box : float * float * float;

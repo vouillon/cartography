@@ -2300,7 +2300,8 @@ let texture_strength ~zoom =
 type stage = All | Ground | Kinds | Raised of Perspective.t
 
 let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
-    ?(ground_stamp = -1) ?(h0 = 0.) t (cam : Camera.t) passes =
+    ?(ground_stamp = -1) ?(h0 = 0.) ?(lod_bias = 0.) ?(distant = false)
+    ?(fast = false) t (cam : Camera.t) passes =
   let raised_only = match stage with Raised _ -> true | _ -> false in
   let kinds = stage == Kinds in
   let gl = t.gl and m = t.manifest in
@@ -2563,10 +2564,12 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     && t.theme == Map_theme.Cycling
     && t.contraflow.((l.cls * m.buckets) + l.bucket)
   in
+  let line_zoom = cam.zoom -. lod_bias in
   let arrows_drawn (l : Map_manifest.layer) =
     l.pass != Arrows
-    || Map_pack.width_px m.frame l.paint ~zoom:cam.zoom
-       >=. arrow_min_px ~dpr:cam.dpr
+    || (lod_bias <=. 0.
+       && Map_pack.width_px m.frame l.paint ~zoom:cam.zoom
+          >=. arrow_min_px ~dpr:cam.dpr)
   in
   let n_runs = Array.length runs in
   let n_words = (n_runs + 29) / 30 in
@@ -2692,7 +2695,7 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
      is drawn, not even the empty mask. *)
   let shore =
     match t.shore with
-    | Some sh when cam.zoom >. 7. && (not raised_only) && not kinds ->
+    | Some sh when cam.zoom >. 7. && (not raised_only) && (not kinds) && not distant ->
         let seen = ref false in
         List.iter
           (fun chunks ->
@@ -2751,6 +2754,12 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                      && y0 <=. cy +. fill_hh +. near
                    in
                    let range = ref (1., 0.) in
+                   let at x y =
+                     let x, y =
+                       Camera.turn cam ((x -. cx) *. ppu) ((y -. cy) *. ppu)
+                     in
+                     (2. *. x /. w, 2. *. y /. h)
+                   in
                    let on_screen () =
                      match (stage, ground) with
                      | Raised p, Some ground ->
@@ -2786,12 +2795,6 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                            end
                          in
                          let more = 30. +. (0.5 *. (high_v -. low_v)) in
-                         let at x y =
-                           let x, y =
-                             Camera.turn cam ((x -. cx) *. ppu) ((y -. cy) *. ppu)
-                           in
-                           (2. *. x /. w, 2. *. y /. h)
-                         in
                          let low = low_v -. more
                          and high =
                            high_v +. more +. (r.max_height *. fst p.raise_)
@@ -2806,8 +2809,22 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                    else
                      let seen (g : group) =
                        near_view g.min_x g.min_y g.max_x g.max_y
+                       &&
+                       match stage with
+                       | Raised p ->
+                           let low, high = !range in
+                           Perspective.sees p ~low ~high
+                             [
+                               at g.min_x g.min_y;
+                               at g.max_x g.min_y;
+                               at g.min_x g.max_y;
+                               at g.max_x g.max_y;
+                             ]
+                       | _ -> true
                      in
-                     Some (c, r, spans ~seen r.runs, cx, cy, !range)))
+                     match spans ~seen r.runs with
+                     | [] -> None
+                     | sp -> Some (c, r, sp, cx, cy, !range)))
           passes
       in
       if List.is_empty raised then None
@@ -2959,7 +2976,7 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
           gl##disable gl##._STENCIL_TEST_;
           gl##depthFunc gl##._LESS
         end;
-        if part 'e' then outlines Edges
+        if part 'e' && not fast then outlines Edges
         end;
         gl##depthMask Js._true;
         gl##disable gl##._DEPTH_TEST_;
@@ -3713,11 +3730,22 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
           if pass_mask.(w_idx) land bit <> 0 then begin
             let first_layer, last = runs.(r) in
             let l = layers.(first_layer) in
+            let zoom_ok =
+              if l.kind == Segments then line_zoom >=. l.paint.min_zoom
+              else cam.zoom >=. l.paint.min_zoom
+            in
+            let casing_ok =
+              l.pass != Casing
+              || (t.casing
+                 && (lod_bias <=. 0.
+                    || Appear.width_px t.appear m.frame l ~zoom:cam.zoom
+                       *. cam.dpr
+                       >=. 2.5))
+            in
             if
-              accept l
-              && cam.zoom >=. l.paint.min_zoom
+              accept l && zoom_ok
               && l.paint.colour.a >. 0. && List.memq l.kind t.kinds
-              && (t.casing || l.pass != Casing)
+              && casing_ok
               && arrows_drawn l
               && (coastline >. 0. || not (is_coastline l))
               && (l.kind == Triangles
@@ -4547,7 +4575,7 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     end
   in
   let tc =
-    if raised_only then 0
+    if raised_only || distant then 0
     else
     Tree_layer.draw t.trees cam ~theme:t.theme
       ~rows:

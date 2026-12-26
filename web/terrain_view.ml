@@ -621,8 +621,8 @@ let make_pictures t n =
       Array.append t.pictures
       @@ Array.init (n - had) (fun j ->
           let idx = had + j in
-          let distant = idx >= 3 in
-          let pw = if distant then hw else w and ph = if distant then hh else h in
+          let half_res = idx >= 2 in
+          let pw = if half_res then hw else w and ph = if half_res then hh else h in
           let levels = mip_levels 5 pw ph in
           let tex = gl##createTexture in
           gl##bindTexture gl##._TEXTURE_2D_ tex;
@@ -633,7 +633,7 @@ let make_pictures t n =
           set gl##._TEXTURE_WRAP_T_ gl##._CLAMP_TO_EDGE_;
           Option.iter
             (fun name ->
-              let v = if distant then 2. else 4. in
+              let v = if idx >= 3 then 2. else 4. in
               ignore
                 (Js.Unsafe.meth_call gl "texParameterf"
                    [|
@@ -644,7 +644,7 @@ let make_pictures t n =
                   : Js.Unsafe.any))
             t.anisotropy;
           gl##texStorage2D gl##._TEXTURE_2D_ levels
-            (if distant then gl##._RGBA8_ else gl##._RGB8_)
+            (if half_res then gl##._RGBA8_ else gl##._RGB8_)
             pw ph;
           { tex; tw = pw; th = ph; drawn = None; contents = { chunks = []; tiles = [] }; src_chunks = -1; src_tiles = -1; src_trees = -1; kinds = None; slopes = None; interval = 0. })
   end
@@ -952,7 +952,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
     end;
     let c = wanted.(i) in
     let p = t.pictures.(i) in
-    if i >= 3 then begin
+    if i >= 2 then begin
       let gl = t.gl in
       gl##bindFramebuffer gl##._FRAMEBUFFER t.half_fbo;
       gl##framebufferTexture2D gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_
@@ -1003,6 +1003,9 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
       in
       next 0);
   not (List.for_all exact all)
+
+let moving (t : t) =
+  Js.to_float Performance.performance##now -. t.moved <. 120.
 
 let draw (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_metre ~contrast
     ~dark ~haze:(r, g, b) =

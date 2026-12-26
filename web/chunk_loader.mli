@@ -246,6 +246,7 @@ val label_request : t -> label_request
 val stats : t -> stats
 
 val set_hysteresis : t -> float -> unit
+val set_budget : t -> float option -> unit
 
 val complete : t -> bool
 (** What {!passes} draws has everything for the view, perhaps from the next tier: not only

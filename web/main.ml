@@ -110,6 +110,8 @@ type app = {
           ground there. *)
   mutable tilting : bool;  (** The camera's still moves, or a picture is late. *)
   mutable tilt_label_timer : bool;
+  mutable chunk_budget : float option;
+      (** Configured upload budget (ms/frame); throttled during 3D motion. *)
   mutable version : int;  (** Of what the map shows. *)
   mutable changed : bool;  (** Since the last frame, maybe. *)
   mutable tilt : tilt option;
@@ -439,9 +441,20 @@ let wide_camera app =
 let draw_tilted app tilt r l ~h0 =
   let cam = app.cam in
   let v = tilted_views app in
+  let in_motion =
+    Motion.active app.motion || app.turning || Terrain_view.moving tilt.view
+  in
+  let active_budget =
+    if in_motion then
+      match app.chunk_budget with
+      | Some b -> Some (Float.min b 2.)
+      | None -> Some 2.
+    else app.chunk_budget
+  in
   (* Over a relief the zoom changes as the view moves: the levels stay for longer. The
      relief of each picture but the first is a level coarser, as its pixels are. *)
   Chunk_loader.set_hysteresis l 0.7;
+  Chunk_loader.set_budget l active_budget;
   Chunk_loader.update l v.pictures.(1);
   let relief i =
     if not app.relief_enabled then None
@@ -453,7 +466,11 @@ let draw_tilted app tilt r l ~h0 =
     if i < 2 then l else fst (Lazy.force tilt.distant.(i - 2))
   in
   for i = 0 to Array.length v.pictures - 1 do
-    if i >= 2 then Chunk_loader.update (loader i) v.pictures.(i);
+    if i >= 2 then begin
+      let l' = loader i in
+      Chunk_loader.set_budget l' active_budget;
+      Chunk_loader.update l' v.pictures.(i)
+    end;
     Option.iter
       (fun d ->
         Relief.update ~reserve:true
@@ -481,6 +498,7 @@ let draw_tilted app tilt r l ~h0 =
         segments = a.segments + b.segments;
       }
   in
+  let redrew = ref false in
   let pending =
     Terrain_view.update tilt.view cam v ~version:app.version
       ~chunk_stamp:(fun i -> Chunk_loader.touched (loader i))
@@ -524,9 +542,13 @@ let draw_tilted app tilt r l ~h0 =
           true
         end)
       ~picture:(fun i ?sides ?fbo ?size c ->
+        redrew := true;
         let relief = relief i in
         count
-          (Chunk_renderer.draw ?relief ?sides ?fbo ?size ~stage:Ground r c
+          (Chunk_renderer.draw ?relief ?sides ?fbo ?size ~stage:Ground
+             ~lod_bias:(if i = 0 then 0. else 0.8)
+             ~distant:(i >= 2)
+             r c
              (Chunk_loader.passes (loader i)));
         Option.fold ~none:0. ~some:(fun d -> Relief.interval d c) relief)
   in
@@ -566,6 +588,7 @@ let draw_tilted app tilt r l ~h0 =
            cam.ground x y
            /. (Tree_layer.ground app.frame cam.cy *. Camera.rise cam))
          ~ground_stamp ~h0
+         ~fast:(in_motion || Terrain_view.moving tilt.view)
          r
          v.pictures.(1)
          (Chunk_loader.passes l))
@@ -575,7 +598,7 @@ let draw_tilted app tilt r l ~h0 =
     | None -> 0
     | Some ll ->
         app.gl##disable app.gl##._DEPTH_TEST_;
-        Label_layer.draw
+        Label_layer.draw ~defer_layout:!redrew
           ~tilt:(place (cam.width /. 2., cam.height /. 2., 0.))
           ll cam
   in
@@ -589,6 +612,7 @@ let draw_scene app =
   let draw_2d r l =
     sync_label_bearing app;
     Chunk_loader.set_hysteresis l 0.3;
+    Chunk_loader.set_budget l app.chunk_budget;
     Chunk_loader.update l app.cam;
     let active_relief = if app.relief_enabled then app.relief else None in
     app.tilting <- false;
@@ -4523,6 +4547,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       base = Float.nan;
       tilting = false;
       tilt_label_timer = false;
+      chunk_budget = Some 8.;
       version = 0;
       changed = false;
       tilt = None;
@@ -5268,6 +5293,7 @@ let start_map hud url buf ~fetch_ms ~routing =
       ~zero_copy ~routing
   in
   app := Some a;
+  a.chunk_budget <- budget;
   a.make_tilt <-
     (fun () ->
       match (relief, dem_urls) with

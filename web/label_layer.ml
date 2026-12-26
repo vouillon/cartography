@@ -2614,13 +2614,21 @@ let contour_gaps t (cam : Camera.t) =
     t.gaps
   end
 
-let draw ?tilt t (cam : Camera.t) =
+let draw ?tilt ?(defer_layout = false) t (cam : Camera.t) =
   let t_start = now () in
   t.draw_ms <- 0.;
   if not t.enabled then 0
   else begin
-    if needs_layout t cam then layout t cam;
-    t.tilt_behind <- behind_tilted t cam;
+    (* Never defer when [t.dirty] is set: atlas uploads, evictions, or
+       compactions may have changed texture coordinates since the last layout,
+       so drawing the previous VBO would sample wrong/garbage glyphs. *)
+    let must_layout =
+      t.dirty || ((not (Camera.tilted cam)) && t.tilt_pitch >. 0.)
+    in
+    let needs = needs_layout t cam in
+    let deferred = defer_layout && needs && not must_layout in
+    if needs && not deferred then layout t cam;
+    t.tilt_behind <- behind_tilted t cam || deferred;
     if t.n_indices = 0 then 0
     else begin
       let gl = t.gl in

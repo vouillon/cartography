@@ -119,9 +119,10 @@ val contour_gaps : t -> Camera.t -> (Relief.contour * float) list
 (** Prepare the layout before drawing the terrain. Only labels with a text image
     in this frame get a gap. *)
 
-val draw : ?tilt:Perspective.t -> t -> Camera.t -> int
+val draw : ?tilt:Perspective.t -> ?defer_layout:bool -> t -> Camera.t -> int
 (** Draws the labels (blending as the map: premultiplied); the draw calls (0 or
-    1). *)
+    1). When [defer_layout] is true, defers tilt layout/declutter to the next
+    frame so it does not collide with a terrain picture redraw. *)
 
 val animating : t -> bool
 (** Fades in progress, a placement pending, or a change not yet laid out (by

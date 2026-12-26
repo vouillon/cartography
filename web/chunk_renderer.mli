@@ -244,6 +244,9 @@ val draw :
   ?ground:(float -> float -> float) ->
   ?ground_stamp:int ->
   ?h0:float ->
+  ?lod_bias:float ->
+  ?distant:bool ->
+  ?fast:bool ->
   t ->
   Camera.t ->
   chunk list list ->
