@@ -188,8 +188,8 @@ uniform highp vec4 u_sides_at;   // >= 0: slopes, -1: none, -2: kinds; inv_ex; 1
   ^ noise_glsl
   ^ {|vec4 paper_fill(vec4 colour) {
   if (u_sides_at.x == -2.0) {
-    if (colour.a < 0.99) return vec4(vec3(0.0), colour.a);
-    return vec4(colour.a == 3.0, colour.a == 2.0, colour.a == 4.0 || colour.a == 5.0, 1.0);
+    if (colour.a < 0.99) return vec4(vec3(0.0), 0.0);
+    return vec4(colour.a == 3.0, colour.a == 2.0, colour.a == 4.0 || colour.a == 5.0, colour.a == 6.0);
   }
   float out_a = 1.0;
   if (colour.a >= 10.0) {
@@ -552,6 +552,8 @@ type chunk = {
   roads : Route_alignment.roads list;
   row_trees : float array;
       (** The trees along its lines of trees, frame coordinates ({!Trees}). *)
+  hedge_bushes : float array;
+      (** Bushes sampled along its hedges, frame coordinates ([x; y; ...]). *)
   bytes : int;
 }
 
@@ -684,6 +686,8 @@ type t = {
   trees : Tree_layer.t;
   row_codes : int array;
       (** By class: that of the trees along it ({!Trees.code}), or -1. *)
+  hedge_class : bool array;
+      (** By class: true for ["hedge"], sampled into 3D bushes. *)
   decoder : decoder;
   mutable kinds : Map_pack.kind list;
   mutable layering : bool;
@@ -1198,6 +1202,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
               Trees.code Conifer None
             else -1)
           m.classes;
+      hedge_class = Array.map (String.equal "hedge") m.classes;
       overlays =
         Overlay.create gl
           ?smoother:
@@ -1671,6 +1676,18 @@ let row_trees t ~cls ~origin_x ~origin_y xy ~first ~count =
   end
   else [||]
 
+(* Bushes sampled along the hedges of a chunk, in the frame. *)
+let hedge_bushes t ~cls ~origin_x ~origin_y xy ~first ~count =
+  if t.hedge_class.(cls) && count > 1 then begin
+    let spacing =
+      Tree_layer.bush_spacing *. Tree_layer.ground t.manifest.frame origin_y
+    in
+    let a = Trees.along xy ~first ~count ~spacing in
+    Array.init (Array.length a) (fun i ->
+        if i land 1 = 0 then origin_x +. a.(i) else origin_y +. a.(i))
+  end
+  else [||]
+
 (* The styles of the buildings: again after a change of theme, that makes new layers. *)
 let restyle_tall t ex =
   let layers = t.manifest.layers in
@@ -1911,6 +1928,13 @@ let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
              row_trees t ~cls:g.cls ~origin_x ~origin_y xy ~first:g.point_first
                ~count:g.point_count)
            (Array.to_list groups));
+    hedge_bushes =
+      Array.concat
+        (List.map
+           (fun (g : Map_chunk.group) ->
+             hedge_bushes t ~cls:g.cls ~origin_x ~origin_y xy
+               ~first:g.point_first ~count:g.point_count)
+           (Array.to_list groups));
     layered_mask;
     flat_mask;
     distances;
@@ -2022,7 +2046,7 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
     int_of_float (Js.float_of_number (Typed_array.unsafe_get a i))
   in
   let get_f32 a i = Js.float_of_number (Typed_array.unsafe_get a i) in
-  let roads = ref [] and road_bytes = ref 0 and rows = ref [] in
+  let roads = ref [] and road_bytes = ref 0 and rows = ref [] and hedges = ref [] in
   let xy = Bigarray.array1_of_genarray (Typed_array.to_genarray d.points) in
   for k = 0 to d.group_count - 1 do
     let o = 9 * k in
@@ -2056,6 +2080,11 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
         row_trees t ~cls ~origin_x:d.origin_x ~origin_y:d.origin_y xy
           ~first:point_first ~count:point_count
         :: !rows;
+    if t.hedge_class.(cls) then
+      hedges :=
+        hedge_bushes t ~cls ~origin_x:d.origin_x ~origin_y:d.origin_y xy
+          ~first:point_first ~count:point_count
+        :: !hedges;
     let key = (cls * nbuckets) + bucket in
     if has_dist then begin
       let sf =
@@ -2185,6 +2214,7 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
       tall_runs;
       roads = !roads;
       row_trees = Array.concat !rows;
+      hedge_bushes = Array.concat !hedges;
       bytes =
         (!road_bytes
         + (match tall_runs with Some r -> r.size | None -> 0)
@@ -2412,7 +2442,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
           | "rock" when cover >. 0. -> 3.
           | "scree" when stones >. 0. -> 4.
           | "shingle" when stones >. 0. -> 5.
-          | ("water" | "sea") when cover >. 0. -> 6.
+          | ("water" | "sea" | "swimming_pool") when kinds || cover >. 0. -> 6.
           | _ -> a
         in
         if unshaded then base +. 10. else base
@@ -2465,16 +2495,19 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     bind_target ();
     gl##viewport 0 0 bw bh;
     let r, g, b, a =
-      (* Only used where it is steep: there, what is not known is rock. *)
-      if kinds then (1., 0., 0., 1.) else Line_program.premultiplied m.background
+      (* Only used where it is steep (rgb) and for water sheen (a): unknown land is rock. *)
+      if kinds then (1., 0., 0., 0.) else Line_program.premultiplied m.background
     in
     gl##clearColor (Js.float r) (Js.float g) (Js.float b) (Js.float a);
     if t.depth then gl##clearDepth (Js.float 1.);
     if not raised_only then gl##clear gl##._COLOR_BUFFER_BIT_;
-    gl##enable gl##._BLEND;
-    blend_state := 0;
-    if ground_mask then set_ground_blend ~shaded:true
-    else gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_
+    if kinds then gl##disable gl##._BLEND
+    else begin
+      gl##enable gl##._BLEND;
+      blend_state := 0;
+      if ground_mask then set_ground_blend ~shaded:true
+      else gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_
+    end
   in
   gl##enable gl##._BLEND;
   gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
@@ -3970,6 +4003,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                     else 0.
                   in
                   let hedge = leafy >. 0. in
+                  let hedge_flat = hedge && stage != Ground in
                   let half =
                     if hedge then
                       half
@@ -3979,15 +4013,22 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                               -. half)
                     else half
                   in
+                  let stroke_half =
+                    if hedge && stage == Ground then
+                      Float.min half
+                        (0.42 *. Tree_layer.ground m.frame cam.cy *. ppu)
+                    else half
+                  in
                   let colour =
                     if hedge then
                       let g = Tree_layer.leaves t.theme in
                       let mix a b = a +. (leafy *. (b -. a)) in
+                      let shade = if stage == Ground then 0.82 else 1. in
                       {
                         colour with
-                        r = mix colour.r g.r;
-                        g = mix colour.g g.g;
-                        b = mix colour.b g.b;
+                        r = mix colour.r (g.r *. shade);
+                        g = mix colour.g (g.g *. shade);
+                        b = mix colour.b (g.b *. shade);
                       }
                     else colour
                   in
@@ -4379,8 +4420,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                                       ?arrows:(arrows l) ?arrow_shift
                                       ~double_arrows:(double_arrows l) ?dash
                                       ?offset ~depth:(seg_depth ()) ~first
-                                      ~count ~colour:(seg_colour ()) ~hedge
-                                      ?crossing ~half_width:half;
+                                      ~count ~colour:(seg_colour ())
+                                      ~hedge:hedge_flat ?crossing
+                                      ~half_width:stroke_half;
                                     incr calls;
                                     segments := !segments + count - 1
                                   in
@@ -4452,8 +4494,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                                 Line_program.draw t.line ~butt:(butt l)
                                   ?arrows:(arrows l)
                                   ~double_arrows:(double_arrows l) ?dash ?offset
-                                  ~depth:sd ~first ~count ~colour:sc ~hedge
-                                  ?crossing ~half_width:half;
+                                  ~depth:sd ~first ~count ~colour:sc
+                                  ~hedge:hedge_flat ?crossing
+                                  ~half_width:stroke_half;
                                 incr calls;
                                 segments := !segments + count - 1)
                               (List.rev !ranges)
@@ -4594,7 +4637,10 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   if kinds then begin
     if Option.is_some t.fp.f_grain then
       draw_layers (fun l ->
-          landcover l && l.kind == Triangles && Option.is_none l.paint.pattern);
+          (landcover l || is_water_fill l)
+          && l.kind == Triangles && Option.is_none l.paint.pattern
+          && l.paint.colour.a >=. 0.99);
+    gl##enable gl##._BLEND;
     gl##bindVertexArray_ Js.null;
     Renderer.
       { draw_calls = !calls; triangles = !triangles; segments = !segments }
@@ -4697,36 +4743,63 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
         true
       end
     in
+    let tree_rows () =
+      List.concat_map
+        (List.filter_map (fun c ->
+             if Array.length c.row_trees = 0 then None
+             else Some (c.index, c.row_trees)))
+        passes
+    in
     let tc =
       if raised_only || distant then 0
       else begin
-      set_ground_blend ~shaded:false;
-      Tree_layer.draw t.trees cam ~theme:t.theme
-        ~rows:
-          (List.concat_map
-             (List.filter_map (fun c ->
-                  if Array.length c.row_trees = 0 then None
-                  else Some (c.index, c.row_trees)))
-             passes)
-        ~mask:mask_buildings
+        set_ground_blend ~shaded:ground_mask;
+        Tree_layer.draw ~shadows_only:ground_mask t.trees cam ~theme:t.theme
+          ~rows:(tree_rows ()) ~mask:mask_buildings
       end
     in
-    Option.iter (fun (_, draw) -> draw ()) raised_buildings;
-    let lc = match labels with Some f -> f () | None -> 0 in
-    if not raised_only then
-      Overlay.align t.overlays (fun add ->
-          List.iter
-            (List.iter (fun c ->
-                 if not (List.is_empty c.roads) then
-                   add ~index:c.index ~origin_x:c.origin_x ~origin_y:c.origin_y
-                     c.roads))
-            passes);
     let oc, os =
-      if raised_only then (0, 0)
-      else begin
-        set_ground_blend ~shaded:false;
+      match stage with
+      | Raised p ->
+          Overlay.align t.overlays (fun add ->
+              List.iter
+                (List.iter (fun c ->
+                     if not (List.is_empty c.roads) then
+                       add ~index:c.index ~origin_x:c.origin_x
+                         ~origin_y:c.origin_y c.roads))
+                passes);
+          let c, s = Overlay.draw_3d t.overlays cam ~tilt:p ~ppu ~w ~h in
+          if c > 0 then Line_program.invalidate_tex1 t.line;
+          (c, s)
+      | _ -> (0, 0)
+    in
+    Option.iter (fun (_, draw) -> draw ()) raised_buildings;
+    let tc3 =
+      match stage with
+      | Raised p ->
+          Tree_layer.draw_3d t.trees cam ~tilt:p ~theme:t.theme
+            ~rows:(tree_rows ())
+            ~hedges:
+              (List.concat_map
+                 (List.filter_map (fun c ->
+                      if Array.length c.hedge_bushes = 0 then None
+                      else Some (c.index, c.hedge_bushes)))
+                 passes)
+      | _ -> 0
+    in
+    let lc = match labels with Some f -> f () | None -> 0 in
+    let oc, os =
+      if stage == All then begin
+        Overlay.align t.overlays (fun add ->
+            List.iter
+              (List.iter (fun c ->
+                   if not (List.is_empty c.roads) then
+                     add ~index:c.index ~origin_x:c.origin_x
+                       ~origin_y:c.origin_y c.roads))
+              passes);
         Overlay.draw t.overlays t.line cam ~ppu ~w ~h
       end
+      else (oc, os)
     in
     if ground_mask then begin
       gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
@@ -4737,7 +4810,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     (* No getError here: it waits for the GPU process, 1 to 5 ms on a computer and up to 90
        on a phone. The errors are kept by WebGL until they are read (__map.errors). *)
     {
-      Renderer.draw_calls = !calls + tc + lc + oc;
+      Renderer.draw_calls = !calls + tc + tc3 + lc + oc;
       triangles = !triangles;
       segments = !segments + os;
     }

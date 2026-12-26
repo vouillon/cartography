@@ -74,6 +74,7 @@ val update :
     whether others are still of another view or version. *)
 
 val draw :
+  ?fine:bool ->
   t ->
   Camera.t ->
   views ->
@@ -84,4 +85,6 @@ val draw :
   dark:bool ->
   haze:float * float * float ->
   unit
-(** The ground, with the light of {!Relief}, of this [contrast]. The perspective: of [afar]. *)
+(** The ground, with the light of {!Relief}, of this [contrast]. The perspective: of [afar].
+    When [fine] is true (default), uses the finer [128x128] clipmap mesh; when false, uses
+    [96x96] to save vertex work under dense 3D buildings. *)

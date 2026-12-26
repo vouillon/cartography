@@ -2,7 +2,9 @@ open Js_of_ocaml
 open Map_format
 
 let spacing = 8.
+let bush_spacing = 1.18
 let radius = 2.25
+let bush_radius = 0.88
 
 (* Metres on the ground: a tree of a line is left out this close to one mapped alone. *)
 let near = 5.
@@ -118,6 +120,446 @@ void main() {
 }
 |}
 
+let vertex_3d =
+  "#version 300 es\nprecision highp float;\n" ^ Perspective.glsl
+  ^ {|
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_norm;
+layout(location = 2) in float a_part;
+layout(location = 3) in vec4 a_tree;   // dx_merc, dy_merc, r_merc, seed
+uniform vec2 u_centre;
+uniform mat2 u_scale;
+uniform float u_inv_ground;
+uniform float u_grow;
+uniform float u_ruffle;
+uniform float u_max_scale;
+out vec3 v_norm;
+out vec3 v_local;
+out float v_part;
+out float v_away;
+flat out float v_seed;
+void main() {
+  vec2 p_base = u_scale * (a_tree.xy - u_centre);
+  highp float g0 = ground(p_base);
+  highp vec4 base_clip = u_tilt * vec4(p_base, g0, 1.0);
+  highp float h_max = a_tree.z * u_inv_ground * 4.5;
+  highp vec4 top_clip = base_clip + u_tilt[2] * (u_raise.x * h_max);
+  float dp_max = a_tree.z * u_max_scale * 1.4;
+  float rx_clip = dp_max * abs(u_tilt[0].x);
+  float ry_clip = dp_max * (abs(u_tilt[1].y) + abs(u_tilt[1].w));
+  if (max(base_clip.w, top_clip.w) <= 0.0
+      || (base_clip.x < -base_clip.w - rx_clip && top_clip.x < -top_clip.w - rx_clip)
+      || (base_clip.x > base_clip.w + rx_clip && top_clip.x > top_clip.w + rx_clip)
+      || (base_clip.y < -base_clip.w - ry_clip && top_clip.y < -top_clip.w - ry_clip)
+      || (base_clip.y > base_clip.w + ry_clip && top_clip.y > top_clip.w + ry_clip)) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+  float s = a_tree.w;
+  float ang = s * 6.2831853;
+  float ca = cos(ang), sa = sin(ang);
+  float h_var = 0.88 + 0.28 * fract(s * 7.31);
+  vec3 p = a_pos;
+  vec3 n = a_norm;
+  if (a_part >= 0.75) {
+    float bump = sin(3.2 * p.x + s * 29.0) * cos(3.2 * p.y + s * 47.0)
+               + 0.55 * sin(4.4 * p.z + s * 19.0);
+    p += n * (u_ruffle * bump);
+  }
+  if (p.z > 0.0) p.z *= h_var;
+  float r_grow = mix(0.25, 1.0, sqrt(u_grow));
+  float h_grow = u_grow;
+  vec2 p_rot = vec2(p.x * ca - p.y * sa, p.x * sa + p.y * ca);
+  vec2 n_rot = vec2(n.x * ca - n.y * sa, n.x * sa + n.y * ca);
+  vec2 p_xy = p_base + u_scale * (p_rot * (a_tree.z * r_grow));
+  float h_m = p.z * (a_tree.z * u_inv_ground * h_grow);
+  gl_Position = u_tilt * vec4(p_xy, g0 + u_raise.x * h_m, 1.0);
+  v_norm = normalize(vec3(n_rot, n.z));
+  v_local = a_pos;
+  v_part = a_part;
+  v_away = gl_Position.w;
+  v_seed = s;
+}
+|}
+
+let fragment_3d =
+  {|#version 300 es
+precision mediump float;
+in vec3 v_norm;
+in vec3 v_local;
+in float v_part;
+in float v_away;
+flat in float v_seed;
+uniform mediump sampler2D u_noise;
+uniform vec3 u_colour;
+uniform vec3 u_bark;
+uniform vec3 u_light;
+uniform mediump float u_dark;
+uniform vec4 u_haze;
+uniform float u_eye_d;
+out vec4 o;
+float noise(highp vec2 p) {
+  highp vec2 i = floor(p);
+  vec2 f = vec2(p - i);
+  f = f * f * (3. - 2. * f);
+  vec4 h = texelFetch(u_noise, ivec2(i) & 255, 0);
+  return mix(mix(h.r, h.g, f.x), mix(h.b, h.a, f.x), f.y);
+}
+void main() {
+  vec3 n = normalize(v_norm);
+  float ndl = dot(n, u_light);
+  float haze = 1.0 - exp(-pow(max(0.0, v_away - u_eye_d) / u_haze.w, 1.3));
+  if (v_part < 0.75) {
+    float th = clamp(v_part / 0.45, 0.0, 1.0);
+    float lit = 0.62 + 0.38 * clamp(ndl * 0.6 + 0.4, 0.0, 1.0);
+    float ao = mix(0.84, 1.0, smoothstep(0.0, 0.25, th))
+             * mix(1.0, 0.66, smoothstep(0.60, 1.0, th));
+    vec3 c = clamp(u_bark * lit * ao * (0.92 + 0.16 * v_seed), 0.0, 1.0);
+    o = vec4(mix(c, u_haze.rgb, haze), 1.0);
+    return;
+  }
+  float fh = clamp(v_part - 1.0, 0.0, 1.0);
+  highp vec2 gp = v_local.xy * 2.2 + vec2(v_local.z * 1.4, -v_local.z * 1.1) + v_seed * 53.0;
+  float leaves = noise(gp) * 0.65 + noise(gp * 2.1 + v_seed * 19.0) * 0.35 - 0.5;
+  float wrap = clamp((ndl + 0.55) / 1.55, 0.0, 1.0);
+  float hemi = 0.5 + 0.5 * n.z;
+  float ao = mix(0.76, 1.06, fh);
+  float shade = (0.72 + 0.36 * wrap + 0.14 * hemi) * ao + 0.24 * leaves;
+  vec3 c = u_colour * shade * (0.93 + 0.14 * v_seed);
+  c.r *= 1.0 + 0.10 * (fract(v_seed * 7.3) - 0.5);
+  c.g *= 1.0 + 0.04 * (fract(v_seed * 13.7) - 0.5);
+  vec3 tint = mix(vec3(0.92, 0.96, 1.05), vec3(1.04, 1.02, 0.94), wrap);
+  c *= mix(tint, vec3(1.0), 0.35 * u_dark);
+  c = clamp(c, 0.0, 1.0);
+  o = vec4(mix(c, u_haze.rgb, haze), 1.0);
+}
+|}
+
+(* ---- Procedural 3D meshes (CCW outward-facing) ---- *)
+
+type mesh_builder = {
+  mutable verts : float list;
+  mutable vcount : int;
+  mutable tris : int list;
+}
+
+let create_builder () = { verts = []; vcount = 0; tris = [] }
+
+let add_vert b (x, y, z) (nx, ny, nz) part =
+  let len = Float.sqrt ((nx *. nx) +. (ny *. ny) +. (nz *. nz)) in
+  let nx, ny, nz =
+    if len >. 1e-6 then (nx /. len, ny /. len, nz /. len) else (0., 0., 1.)
+  in
+  let id = b.vcount in
+  b.verts <- part :: nz :: ny :: nx :: z :: y :: x :: b.verts;
+  b.vcount <- id + 1;
+  id
+
+let add_tri_ccw b verts_pos (cx, cy, cz) i0 i1 i2 =
+  let ax, ay, az = verts_pos.(i0)
+  and bx, by, bz = verts_pos.(i1)
+  and cx', cy', cz' = verts_pos.(i2) in
+  let ux, uy, uz = (bx -. ax, by -. ay, bz -. az)
+  and vx, vy, vz = (cx' -. ax, cy' -. ay, cz' -. az) in
+  let nx = (uy *. vz) -. (uz *. vy)
+  and ny = (uz *. vx) -. (ux *. vz)
+  and nz = (ux *. vy) -. (uy *. vx) in
+  let mx = ((ax +. bx +. cx') /. 3.) -. cx
+  and my = ((ay +. by +. cy') /. 3.) -. cy
+  and mz = ((az +. bz +. cz') /. 3.) -. cz in
+  if (nx *. mx) +. (ny *. my) +. (nz *. mz) >=. 0. then
+    b.tris <- i2 :: i1 :: i0 :: b.tris
+  else b.tris <- i1 :: i2 :: i0 :: b.tris
+
+let finish_builder b =
+  (Array.of_list (List.rev b.verts), Array.of_list (List.rev b.tris))
+
+let add_trunk b ~sides ~r0 ~r1 ~z0 ~z1 =
+  let base = b.vcount in
+  let r_mid = r0 *. 0.72 and z_mid = 0.08 in
+  let rings =
+    [|
+      (r0, z0, 0.0, (r0 -. r_mid) /. (z_mid -. z0));
+      (r_mid, z_mid, 0.14, (r_mid -. r1) /. (z1 -. z_mid));
+      (r1, z1, 0.45, (r_mid -. r1) /. (z1 -. z_mid));
+    |]
+  in
+  let nrings = Array.length rings in
+  let pos = Array.make (nrings * sides) (0., 0., 0.) in
+  for ri = 0 to nrings - 1 do
+    let r, z, part, slope = rings.(ri) in
+    for i = 0 to sides - 1 do
+      let a = 2. *. Float.pi *. float i /. float sides in
+      let c = Float.cos a and s = Float.sin a in
+      let p = (r *. c, r *. s, z) in
+      pos.((ri * sides) + i) <- p;
+      ignore (add_vert b p (c, s, slope) part : int)
+    done
+  done;
+  let get_pos idx = pos.(idx - base) in
+  let add_checked mz u v w =
+    let ax, ay, az = get_pos u
+    and bx, by, bz = get_pos v
+    and cx, cy, cz = get_pos w in
+    let ux, uy, uz = (bx -. ax, by -. ay, bz -. az)
+    and vx, vy, vz = (cx -. ax, cy -. ay, cz -. az) in
+    let nx = (uy *. vz) -. (uz *. vy)
+    and ny = (uz *. vx) -. (ux *. vz)
+    and nz = (ux *. vy) -. (uy *. vx) in
+    let mx = (ax +. bx +. cx) /. 3.
+    and my = (ay +. by +. cy) /. 3.
+    and mz' = ((az +. bz +. cz) /. 3.) -. mz in
+    if (nx *. mx) +. (ny *. my) +. (nz *. mz') >=. 0. then
+      b.tris <- w :: v :: u :: b.tris
+    else b.tris <- v :: w :: u :: b.tris
+  in
+  for ri = 0 to nrings - 2 do
+    let _, za, _, _ = rings.(ri) and _, zb, _, _ = rings.(ri + 1) in
+    let mz = 0.5 *. (za +. zb) in
+    for i = 0 to sides - 1 do
+      let j = (i + 1) mod sides in
+      let b0 = base + (ri * sides) + i and b1 = base + (ri * sides) + j in
+      let t0 = base + ((ri + 1) * sides) + i
+      and t1 = base + ((ri + 1) * sides) + j in
+      add_checked mz b0 b1 t1;
+      add_checked mz b0 t1 t0
+    done
+  done
+
+(* Sculpted multi-lobe organic canopy dome with recomputed smooth area-weighted
+   vertex normals and cavity AO encoded into [a_part]. Zero internal overdraw. *)
+let add_sculpted_dome b ~seg_u ~seg_v ~rx ~ry ~rz ~cz ~lobes ~flatten_bottom
+    ~part_fn =
+  let norm (x, y, z) =
+    let l = Float.sqrt ((x *. x) +. (y *. y) +. (z *. z)) in
+    if l >. 1e-6 then (x /. l, y /. l, z /. l) else (0., 0., 1.)
+  in
+  let lobes = List.map (fun (d, w, k) -> (norm d, w, k)) lobes in
+  let lobe_radius (ux, uy, uz) =
+    let sum =
+      List.fold_left
+        (fun acc ((lx, ly, lz), w, k) ->
+          let d = Float.max 0. ((ux *. lx) +. (uy *. ly) +. (uz *. lz)) in
+          acc +. (w *. Float.pow d k))
+        0. lobes
+    in
+    0.85 +. sum
+  in
+  (* South pole, (seg_v - 1) latitude rings of seg_u vertices, north pole. *)
+  let nv = 2 + ((seg_v - 1) * seg_u) in
+  let pos = Array.make nv (0., 0., 0.) in
+  let parts = Array.make nv 1.0 in
+  let place idx (ux, uy, uz) =
+    let rl = lobe_radius (ux, uy, uz) in
+    (* Gently flatten canopy underside so crowns spread naturally above trunks. *)
+    let uz' =
+      if uz <. -0.15 then
+        let t = (-.uz -. 0.15) /. 0.85 in
+        uz +. (flatten_bottom *. t *. t)
+      else uz
+    in
+    pos.(idx) <- (rx *. rl *. ux, ry *. rl *. uy, cz +. (rz *. rl *. uz'));
+    parts.(idx) <- part_fn ~uz ~rl
+  in
+  place 0 (0., 0., -1.);
+  for j = 1 to seg_v - 1 do
+    let phi = -.0.5 *. Float.pi +. (Float.pi *. float j /. float seg_v) in
+    let cp = Float.cos phi and sp = Float.sin phi in
+    for i = 0 to seg_u - 1 do
+      let theta = 2. *. Float.pi *. float i /. float seg_u in
+      let idx = 1 + ((j - 1) * seg_u) + i in
+      place idx (cp *. Float.cos theta, cp *. Float.sin theta, sp)
+    done
+  done;
+  let north = nv - 1 in
+  place north (0., 0., 1.);
+  (* Build outward-CCW triangles and accumulate area-weighted smooth normals. *)
+  let nx_acc = Array.make nv 0.
+  and ny_acc = Array.make nv 0.
+  and nz_acc = Array.make nv 0. in
+  let local_tris = ref [] in
+  let emit i0 i1 i2 =
+    let ax, ay, az = pos.(i0)
+    and bx, by, bz = pos.(i1)
+    and cx, cy, cz' = pos.(i2) in
+    let ux, uy, uz = (bx -. ax, by -. ay, bz -. az)
+    and vx, vy, vz = (cx -. ax, cy -. ay, cz' -. az) in
+    let nx = (uy *. vz) -. (uz *. vy)
+    and ny = (uz *. vx) -. (ux *. vz)
+    and nz = (ux *. vy) -. (uy *. vx) in
+    let mx = (ax +. bx +. cx) /. 3.
+    and my = (ay +. by +. cy) /. 3.
+    and mz = ((az +. bz +. cz') /. 3.) -. cz in
+    let a, b', c, nx, ny, nz =
+      if (nx *. mx) +. (ny *. my) +. (nz *. mz) >=. 0. then
+        (i0, i1, i2, nx, ny, nz)
+      else (i0, i2, i1, -.nx, -.ny, -.nz)
+    in
+    local_tris := (a, b', c) :: !local_tris;
+    List.iter
+      (fun k ->
+        nx_acc.(k) <- nx_acc.(k) +. nx;
+        ny_acc.(k) <- ny_acc.(k) +. ny;
+        nz_acc.(k) <- nz_acc.(k) +. nz)
+      [ a; b'; c ]
+  in
+  let ring j i = 1 + ((j - 1) * seg_u) + (i mod seg_u) in
+  for i = 0 to seg_u - 1 do
+    emit 0 (ring 1 (i + 1)) (ring 1 i);
+    emit north (ring (seg_v - 1) i) (ring (seg_v - 1) (i + 1))
+  done;
+  for j = 1 to seg_v - 2 do
+    for i = 0 to seg_u - 1 do
+      let a = ring j i and b' = ring j (i + 1) in
+      let c = ring (j + 1) (i + 1) and d = ring (j + 1) i in
+      emit a b' c;
+      emit a c d
+    done
+  done;
+  let base = b.vcount in
+  for i = 0 to nv - 1 do
+    ignore
+      (add_vert b pos.(i) (nx_acc.(i), ny_acc.(i), nz_acc.(i)) parts.(i) : int)
+  done;
+  List.iter
+    (fun (i0, i1, i2) ->
+      b.tris <- (base + i2) :: (base + i1) :: (base + i0) :: b.tris)
+    (List.rev !local_tris)
+
+let add_scalloped_cone b ~sides ~angle_off ~z0 ~z1 ~r0 ~r1 ~p0 ~p1 =
+  let base = b.vcount in
+  let slope = (r0 -. r1) /. (z1 -. z0) in
+  let ring_bot = Array.make sides 0 in
+  let ring_top = Array.make sides 0 in
+  let all_pos = ref [] in
+  let push_v pos norm part =
+    let id = add_vert b pos norm part in
+    all_pos := (id, pos) :: !all_pos;
+    id
+  in
+  for i = 0 to sides - 1 do
+    let a = angle_off +. (2. *. Float.pi *. float i /. float sides) in
+    let c = Float.cos a and s = Float.sin a in
+    let scallop = if i mod 2 = 0 then 1.0 else 0.78 in
+    let rb = r0 *. scallop in
+    let rt = r1 *. (0.5 +. (0.5 *. scallop)) in
+    ring_bot.(i) <- push_v (rb *. c, rb *. s, z0) (c, s, slope) p0;
+    ring_top.(i) <-
+      push_v (rt *. c, rt *. s, z1)
+        (if r1 <=. 1e-4 then (0., 0., 1.) else (c, s, slope))
+        p1
+  done;
+  (* Closed underside skirt so low camera angles never see hollow cones. *)
+  let under_center = push_v (0., 0., z0 +. 0.04) (0., 0., -1.) (Float.max 1.0 (p0 -. 0.12)) in
+  let under_ring = Array.make sides 0 in
+  for i = 0 to sides - 1 do
+    let a = angle_off +. (2. *. Float.pi *. float i /. float sides) in
+    let c = Float.cos a and s = Float.sin a in
+    let scallop = if i mod 2 = 0 then 1.0 else 0.78 in
+    let rb = r0 *. scallop in
+    under_ring.(i) <- push_v (rb *. c, rb *. s, z0) (0., 0., -1.) (Float.max 1.0 (p0 -. 0.08))
+  done;
+  let pos_arr = Array.make b.vcount (0., 0., 0.) in
+  List.iter (fun (id, p) -> pos_arr.(id) <- p) !all_pos;
+  let z_mid = 0.5 *. (z0 +. z1) in
+  for i = 0 to sides - 1 do
+    let j = (i + 1) mod sides in
+    if r1 <=. 1e-4 then
+      add_tri_ccw b pos_arr (0., 0., z_mid) ring_bot.(i) ring_bot.(j)
+        ring_top.(i)
+    else begin
+      add_tri_ccw b pos_arr (0., 0., z_mid) ring_bot.(i) ring_bot.(j)
+        ring_top.(j);
+      add_tri_ccw b pos_arr (0., 0., z_mid) ring_bot.(i) ring_top.(j)
+        ring_top.(i)
+    end;
+    (* Reference point slightly above underside so outward normal points -Z. *)
+    add_tri_ccw b pos_arr (0., 0., z1) under_center under_ring.(j)
+      under_ring.(i)
+  done;
+  ignore base
+
+let build_broad_geometry () =
+  let b = create_builder () in
+  add_trunk b ~sides:6 ~r0:0.21 ~r1:0.095 ~z0:(-0.35) ~z1:1.25;
+  let clamp01 x = Float.max 0. (Float.min 1. x) in
+  add_sculpted_dome b ~seg_u:14 ~seg_v:8 ~rx:1.03 ~ry:1.03 ~rz:0.83 ~cz:1.54
+    ~flatten_bottom:0.22
+    ~lobes:
+      [
+        ((0.08, 0.06, 0.99), 0.21, 2.8);
+        ((0.86, 0.40, -0.18), 0.26, 3.6);
+        ((-0.76, 0.58, 0.14), 0.25, 3.6);
+        ((-0.44, -0.85, -0.14), 0.24, 3.6);
+        ((0.58, -0.70, 0.34), 0.23, 3.6);
+      ]
+    ~part_fn:(fun ~uz ~rl ->
+      let h = clamp01 ((uz +. 0.85) /. 1.85) in
+      let cav = clamp01 ((rl -. 0.85) /. 0.28) in
+      1.0 +. clamp01 ((0.68 *. h) +. (0.32 *. cav)));
+  finish_builder b
+
+let build_conifer_geometry () =
+  let b = create_builder () in
+  add_trunk b ~sides:6 ~r0:0.19 ~r1:0.09 ~z0:(-0.35) ~z1:0.85;
+  add_scalloped_cone b ~sides:12 ~angle_off:0.0 ~z0:0.48 ~z1:1.88 ~r0:1.05
+    ~r1:0.14 ~p0:1.0 ~p1:1.52;
+  add_scalloped_cone b ~sides:12 ~angle_off:(Float.pi /. 6.) ~z0:1.30 ~z1:2.68
+    ~r0:0.84 ~r1:0.10 ~p0:1.22 ~p1:1.78;
+  add_scalloped_cone b ~sides:12 ~angle_off:0.0 ~z0:2.06 ~z1:3.50 ~r0:0.58
+    ~r1:0.0 ~p0:1.48 ~p1:2.0;
+  finish_builder b
+
+let build_bush_geometry () =
+  let b = create_builder () in
+  let clamp01 x = Float.max 0. (Float.min 1. x) in
+  add_sculpted_dome b ~seg_u:12 ~seg_v:6 ~rx:1.02 ~ry:1.02 ~rz:0.84 ~cz:0.44
+    ~flatten_bottom:0.06
+    ~lobes:
+      [
+        ((0.0, 0.0, 1.0), 0.16, 2.6);
+        ((0.88, 0.35, 0.18), 0.24, 3.4);
+        ((-0.78, 0.56, 0.15), 0.23, 3.4);
+        ((-0.30, -0.90, 0.15), 0.22, 3.4);
+        ((0.55, -0.75, 0.28), 0.20, 3.4);
+      ]
+    ~part_fn:(fun ~uz ~rl ->
+      let h = clamp01 ((uz +. 0.65) /. 1.65) in
+      let cav = clamp01 ((rl -. 0.85) /. 0.26) in
+      1.0 +. clamp01 ((0.70 *. h) +. (0.30 *. cav)));
+  finish_builder b
+
+type mesh = {
+  vao : WebGL2.vertexArrayObject Js.t;
+  index_count : int;
+  instance_buf : WebGL.buffer Js.t;
+}
+
+let make_mesh (gl : Gl.ctx) (verts, indices) =
+  let vao = gl##createVertexArray in
+  gl##bindVertexArray vao;
+  let vbuf = new%js Typed_array.float32Array (Array.length verts) in
+  Array.iteri (fun i v -> Typed_array.set vbuf i (Js.float v)) verts;
+  ignore (Gl.static_buffer gl gl##._ARRAY_BUFFER_ vbuf : WebGL.buffer Js.t);
+  let stride = 7 * 4 in
+  gl##enableVertexAttribArray 0;
+  gl##vertexAttribPointer 0 3 gl##._FLOAT Js._false stride 0;
+  gl##enableVertexAttribArray 1;
+  gl##vertexAttribPointer 1 3 gl##._FLOAT Js._false stride (3 * 4);
+  gl##enableVertexAttribArray 2;
+  gl##vertexAttribPointer 2 1 gl##._FLOAT Js._false stride (6 * 4);
+  let ibuf = new%js Typed_array.uint16Array (Array.length indices) in
+  Array.iteri (fun i v -> Typed_array.set ibuf i v) indices;
+  ignore
+    (Gl.static_buffer gl gl##._ELEMENT_ARRAY_BUFFER_ ibuf : WebGL.buffer Js.t);
+  let instance_buf = gl##createBuffer in
+  gl##bindBuffer gl##._ARRAY_BUFFER_ instance_buf;
+  gl##enableVertexAttribArray 3;
+  gl##vertexAttribPointer 3 4 gl##._FLOAT Js._false 0 0;
+  gl##vertexAttribDivisor 3 1;
+  gl##bindVertexArray_ Js.null;
+  { vao; index_count = Array.length indices; instance_buf }
+
 type t = {
   gl : Gl.ctx;
   frame : Map_pack.frame;
@@ -133,12 +575,36 @@ type t = {
   u_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
   u_conifer : [ `vec4 ] WebGL.uniformLocation Js.t;
   u_shadow_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
+  (* 3D vegetation pipeline *)
+  prog3d : WebGL.program Js.t;
+  persp : Perspective.locs;
+  u3_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
+  u3_scale : [ `mat2 ] WebGL.uniformLocation Js.t;
+  u3_inv_ground : Js.number_t WebGL.uniformLocation Js.t;
+  u3_grow : Js.number_t WebGL.uniformLocation Js.t;
+  u3_ruffle : Js.number_t WebGL.uniformLocation Js.t;
+  u3_max_scale : Js.number_t WebGL.uniformLocation Js.t;
+  u3_colour : [ `vec3 ] WebGL.uniformLocation Js.t;
+  u3_bark : [ `vec3 ] WebGL.uniformLocation Js.t;
+  u3_light : [ `vec3 ] WebGL.uniformLocation Js.t;
+  u3_dark : Js.number_t WebGL.uniformLocation Js.t;
+  u3_haze : [ `vec4 ] WebGL.uniformLocation Js.t;
+  u3_eye_d : Js.number_t WebGL.uniformLocation Js.t;
+  broad_mesh : mesh;
+  conifer_mesh : mesh;
+  bush_mesh : mesh;
   mutable version : int;
   mutable trees : unit -> float array list;
-  mutable built : (int * int list) option;  (** What the buffer holds. *)
+  mutable built : (int * int list) option;  (** What the tree buffers hold. *)
   mutable ref_x : float;
   mutable ref_y : float;
   mutable count : int;
+  mutable broad_count : int;
+  mutable conifer_count : int;
+  mutable built_bushes : int list option;
+  mutable bush_ref_x : float;
+  mutable bush_ref_y : float;
+  mutable bush_count : int;
   mutable build_ms : float;
 }
 
@@ -163,6 +629,15 @@ let create (gl : Gl.ctx) frame =
   gl##vertexAttribPointer 1 4 gl##._FLOAT Js._false 0 0;
   gl##vertexAttribDivisor 1 1;
   gl##bindVertexArray_ Js.null;
+  let prog3d =
+    Gl.program gl ~name:"trees_3d" ~vertex:vertex_3d ~fragment:fragment_3d
+  in
+  let persp = Perspective.locs gl prog3d in
+  gl##useProgram prog3d;
+  gl##uniform1i (Gl.uniform gl prog3d "u_noise") 2;
+  let broad_mesh = make_mesh gl (build_broad_geometry ())
+  and conifer_mesh = make_mesh gl (build_conifer_geometry ())
+  and bush_mesh = make_mesh gl (build_bush_geometry ()) in
   {
     gl;
     frame;
@@ -178,12 +653,35 @@ let create (gl : Gl.ctx) frame =
     u_colour = Gl.uniform gl p "u_colour";
     u_conifer = Gl.uniform gl p "u_conifer";
     u_shadow_colour = Gl.uniform gl p "u_shadow_colour";
+    prog3d;
+    persp;
+    u3_centre = Gl.uniform gl prog3d "u_centre";
+    u3_scale = Gl.uniform gl prog3d "u_scale";
+    u3_inv_ground = Gl.uniform gl prog3d "u_inv_ground";
+    u3_grow = Gl.uniform gl prog3d "u_grow";
+    u3_ruffle = Gl.uniform gl prog3d "u_ruffle";
+    u3_max_scale = Gl.uniform gl prog3d "u_max_scale";
+    u3_colour = Gl.uniform gl prog3d "u_colour";
+    u3_bark = Gl.uniform gl prog3d "u_bark";
+    u3_light = Gl.uniform gl prog3d "u_light";
+    u3_dark = Gl.uniform gl prog3d "u_dark";
+    u3_haze = Gl.uniform gl prog3d "u_haze";
+    u3_eye_d = Gl.uniform gl prog3d "u_eye_d";
+    broad_mesh;
+    conifer_mesh;
+    bush_mesh;
     version = 0;
     trees = (fun () -> []);
     built = None;
     ref_x = 0.;
     ref_y = 0.;
     count = 0;
+    broad_count = 0;
+    conifer_count = 0;
+    built_bushes = None;
+    bush_ref_x = 0.;
+    bush_ref_y = 0.;
+    bush_count = 0;
     build_ms = 0.;
   }
 
@@ -208,15 +706,24 @@ let build t (cam : Camera.t) rows =
   in
   let n = Array.length a / 3 in
   let data = new%js Typed_array.float32Array (4 * n) in
+  let n_conifer = ref 0 in
+  for i = 0 to n - 1 do
+    match fst (Trees.decode (int_of_float a.((3 * i) + 2))) with
+    | Conifer -> incr n_conifer
+    | Unknown | Broadleaved -> ()
+  done;
+  let nc = !n_conifer in
+  let nb = n - nc in
+  let broad_data = new%js Typed_array.float32Array (4 * nb)
+  and conif_data = new%js Typed_array.float32Array (4 * nc) in
   t.ref_x <- cam.cx;
   t.ref_y <- cam.cy;
+  let bi = ref 0 and ci = ref 0 in
   for i = 0 to n - 1 do
     let x = a.(3 * i) and y = a.((3 * i) + 1) in
     let kind, diameter = Trees.decode (int_of_float a.((3 * i) + 2)) in
-    let s = seed x y in
-    let put k v = Typed_array.set data ((4 * i) + k) (Js.float v) in
-    put 0 (x -. t.ref_x);
-    put 1 (y -. t.ref_y);
+    let s = Float.min 0.999 (seed x y) in
+    let dx = x -. t.ref_x and dy = y -. t.ref_y in
     let r =
       match diameter with
       | Some d -> d /. 2. *. (0.95 +. (0.1 *. seed y x))
@@ -226,17 +733,79 @@ let build t (cam : Camera.t) rows =
           *. (0.85 +. (0.35 *. seed y x))
           *. match kind with Conifer -> 0.85 | Unknown | Broadleaved -> 1.)
     in
-    put 2 (r *. g);
-    put 3
-      (match kind with
-      | Conifer -> 1. +. Float.min 0.999 s
-      | Unknown | Broadleaved -> Float.min 0.999 s)
+    let r_merc = r *. g in
+    let put arr idx a0 a1 a2 a3 =
+      Typed_array.set arr (4 * idx) (Js.float a0);
+      Typed_array.set arr ((4 * idx) + 1) (Js.float a1);
+      Typed_array.set arr ((4 * idx) + 2) (Js.float a2);
+      Typed_array.set arr ((4 * idx) + 3) (Js.float a3)
+    in
+    match kind with
+    | Conifer ->
+        put data i dx dy r_merc (1. +. s);
+        put conif_data !ci dx dy r_merc s;
+        incr ci
+    | Unknown | Broadleaved ->
+        put data i dx dy r_merc s;
+        put broad_data !bi dx dy r_merc s;
+        incr bi
   done;
   let gl = t.gl in
   gl##bindBuffer gl##._ARRAY_BUFFER_ t.buffer;
   gl##bufferData gl##._ARRAY_BUFFER_ data gl##._DYNAMIC_DRAW_;
+  gl##bindBuffer gl##._ARRAY_BUFFER_ t.broad_mesh.instance_buf;
+  gl##bufferData gl##._ARRAY_BUFFER_ broad_data gl##._DYNAMIC_DRAW_;
+  gl##bindBuffer gl##._ARRAY_BUFFER_ t.conifer_mesh.instance_buf;
+  gl##bufferData gl##._ARRAY_BUFFER_ conif_data gl##._DYNAMIC_DRAW_;
   t.count <- n;
+  t.broad_count <- nb;
+  t.conifer_count <- nc;
   t.build_ms <- Float.max t.build_ms (now () -. t0)
+
+let ensure_trees t cam rows =
+  let key = List.map fst rows in
+  match t.built with
+  | Some (v, k) when v = t.version && List.equal Int.equal k key -> ()
+  | _ ->
+      build t cam rows;
+      t.built <- Some (t.version, key)
+
+let build_bushes t (cam : Camera.t) hedges =
+  let g = ground t.frame cam.cy in
+  let total =
+    List.fold_left (fun acc (_, a) -> acc + (Array.length a / 2)) 0 hedges
+  in
+  let data = new%js Typed_array.float32Array (4 * total) in
+  t.bush_ref_x <- cam.cx;
+  t.bush_ref_y <- cam.cy;
+  let idx = ref 0 in
+  List.iter
+    (fun (_, a) ->
+      let n = Array.length a / 2 in
+      for i = 0 to n - 1 do
+        let x = a.(2 * i) and y = a.((2 * i) + 1) in
+        let s = Float.min 0.999 (seed x y) in
+        let r = bush_radius *. (0.86 +. (0.28 *. seed y x)) in
+        let k = 4 * !idx in
+        Typed_array.set data k (Js.float (x -. t.bush_ref_x));
+        Typed_array.set data (k + 1) (Js.float (y -. t.bush_ref_y));
+        Typed_array.set data (k + 2) (Js.float (r *. g));
+        Typed_array.set data (k + 3) (Js.float s);
+        incr idx
+      done)
+    hedges;
+  let gl = t.gl in
+  gl##bindBuffer gl##._ARRAY_BUFFER_ t.bush_mesh.instance_buf;
+  gl##bufferData gl##._ARRAY_BUFFER_ data gl##._DYNAMIC_DRAW_;
+  t.bush_count <- total
+
+let ensure_bushes t cam hedges =
+  let key = List.map fst hedges in
+  match t.built_bushes with
+  | Some k when List.equal Int.equal k key -> ()
+  | _ ->
+      build_bushes t cam hedges;
+      t.built_bushes <- Some key
 
 let leaves : Map_theme.t -> Map_pack.colour = function
   | Dark -> { r = 0.22; g = 0.32; b = 0.24; a = 1. }
@@ -244,16 +813,12 @@ let leaves : Map_theme.t -> Map_pack.colour = function
 
 let shadow : Map_theme.t -> float = function Dark -> 0.35 | _ -> 0.2
 
-let draw t (cam : Camera.t) ~(theme : Map_theme.t) ~rows ~mask =
+let draw ?(shadows_only = false) t (cam : Camera.t) ~(theme : Map_theme.t) ~rows
+    ~mask =
   let o = opacity ~zoom:cam.zoom in
   if o <=. 0. then 0
   else begin
-    let key = List.map fst rows in
-    (match t.built with
-    | Some (v, k) when v = t.version && List.equal Int.equal k key -> ()
-    | _ ->
-        build t cam rows;
-        t.built <- Some (t.version, key));
+    ensure_trees t cam rows;
     if t.count = 0 then 0
     else begin
       let gl = t.gl in
@@ -282,9 +847,11 @@ let draw t (cam : Camera.t) ~(theme : Map_theme.t) ~rows ~mask =
         (Js.float (alpha *. o));
       gl##uniform4f t.u_shadow_colour (Js.float 0.) (Js.float 0.) (Js.float 0.)
         (Js.float (shadow *. o));
-      (* Every shadow under every crown, and none on the buildings. *)
+      (* Every shadow under every crown, and none on the buildings.
+         In 3D (shadows_only), cast slightly further to match the raised crowns. *)
       let draw ~shadow =
-        gl##uniform1f t.u_shadow (Js.float (if shadow then 1. else 0.));
+        gl##uniform1f t.u_shadow
+          (Js.float (if not shadow then 0. else if shadows_only then 1.4 else 1.));
         gl##drawArraysInstanced gl##._TRIANGLE_STRIP_ 0 4 t.count
       in
       if masked then begin
@@ -294,9 +861,96 @@ let draw t (cam : Camera.t) ~(theme : Map_theme.t) ~rows ~mask =
       end;
       draw ~shadow:true;
       if masked then gl##disable gl##._STENCIL_TEST_;
-      draw ~shadow:false;
+      let calls =
+        if shadows_only then 1
+        else begin
+          draw ~shadow:false;
+          2
+        end
+      in
       gl##bindVertexArray_ Js.null;
-      2
+      calls
+    end
+  end
+
+let draw_3d t (cam : Camera.t) ~tilt ~(theme : Map_theme.t) ~rows ~hedges =
+  let o = opacity ~zoom:cam.zoom in
+  if o <=. 0. then 0
+  else begin
+    ensure_trees t cam rows;
+    ensure_bushes t cam hedges;
+    if t.broad_count = 0 && t.conifer_count = 0 && t.bush_count = 0 then 0
+    else begin
+      let gl = t.gl in
+      let w = float gl##.drawingBufferWidth
+      and h = float gl##.drawingBufferHeight in
+      let ppu = Camera.pixels_per_unit cam *. cam.dpr in
+      let sx = 2. *. ppu /. w and sy = 2. *. ppu /. h in
+      let g = ground t.frame cam.cy in
+      gl##useProgram t.prog3d;
+      Perspective.set gl t.persp (Some tilt);
+      Gl.turned_scale gl t.u3_scale ~cos:cam.cos ~sin:cam.sin ~sx ~sy;
+      gl##uniform1f t.u3_inv_ground (Js.float (1. /. g));
+      gl##uniform1f t.u3_grow (Js.float o);
+      gl##uniform1f t.u3_max_scale (Js.float (Float.max sx sy));
+      let lx, ly = Camera.unturn cam (-0.5) 0.58 in
+      gl##uniform3f t.u3_light (Js.float lx) (Js.float ly) (Js.float 0.643);
+      let dark = theme == Map_theme.Dark in
+      gl##uniform1f t.u3_dark (Js.float (if dark then 1. else 0.));
+      (* Match Terrain_view's horizon haze (cam is v.pictures.(1) at 2x height). *)
+      let eye_d = 0.75 *. cam.height in
+      let px_per_metre = g *. Camera.pixels_per_unit cam in
+      let haze_dist = Float.max (14_000. *. px_per_metre) (2.4 *. eye_d) in
+      let hz_r, hz_g, hz_b =
+        if dark then (0.09, 0.11, 0.15) else (0.80, 0.87, 0.93)
+      in
+      gl##uniform4f t.u3_haze (Js.float hz_r) (Js.float hz_g) (Js.float hz_b)
+        (Js.float haze_dist);
+      gl##uniform1f t.u3_eye_d (Js.float eye_d);
+      let bark_r, bark_g, bark_b =
+        if dark then (0.24, 0.19, 0.16) else (0.46, 0.36, 0.27)
+      in
+      gl##uniform3f t.u3_bark (Js.float bark_r) (Js.float bark_g)
+        (Js.float bark_b);
+      let { Map_pack.r = br; g = bg; b = bb; _ } = leaves theme in
+      let cr, cg, cb =
+        if dark then (0.17, 0.27, 0.25) else (0.38, 0.55, 0.44)
+      in
+      (* Hedges are slightly deeper and richer green than tall tree crowns. *)
+      let hr, hg, hb =
+        if dark then (0.19, 0.29, 0.21) else (0.45, 0.63, 0.41)
+      in
+      gl##enable gl##._DEPTH_TEST_;
+      gl##depthMask Js._true;
+      gl##depthFunc gl##._LESS;
+      gl##enable gl##._CULL_FACE_;
+      gl##cullFace gl##._BACK;
+      gl##disable gl##._BLEND;
+      let calls = ref 0 in
+      let draw_mesh (mesh : mesh) count ~rx ~ry ~colour:(r, g, b) ~ruffle =
+        if count > 0 then begin
+          gl##bindVertexArray mesh.vao;
+          gl##uniform2f t.u3_centre
+            (Js.float (cam.cx -. rx))
+            (Js.float (cam.cy -. ry));
+          gl##uniform3f t.u3_colour (Js.float r) (Js.float g) (Js.float b);
+          gl##uniform1f t.u3_ruffle (Js.float ruffle);
+          gl##drawElementsInstanced gl##._TRIANGLES mesh.index_count
+            gl##._UNSIGNED_SHORT_ 0 count;
+          incr calls
+        end
+      in
+      draw_mesh t.broad_mesh t.broad_count ~rx:t.ref_x ~ry:t.ref_y
+        ~colour:(br, bg, bb) ~ruffle:0.06;
+      draw_mesh t.conifer_mesh t.conifer_count ~rx:t.ref_x ~ry:t.ref_y
+        ~colour:(cr, cg, cb) ~ruffle:0.05;
+      draw_mesh t.bush_mesh t.bush_count ~rx:t.bush_ref_x ~ry:t.bush_ref_y
+        ~colour:(hr, hg, hb) ~ruffle:0.08;
+      gl##bindVertexArray_ Js.null;
+      gl##disable gl##._CULL_FACE_;
+      gl##disable gl##._DEPTH_TEST_;
+      gl##enable gl##._BLEND;
+      !calls
     end
   end
 

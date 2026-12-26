@@ -36,6 +36,9 @@ type tilt = {
   middle : Relief.t Lazy.t;  (** Of the second picture. *)
   distant : (Chunk_loader.t * Relief.t) Lazy.t array;
       (** Of the pictures from the third, made when first needed. *)
+  mutable dense_buildings : bool;
+      (** True when raised 3D buildings are heavy (with hysteresis), letting
+          terrain/ground quality step up when few buildings are present. *)
 }
 
 type app = {
@@ -534,20 +537,22 @@ let draw_tilted app tilt r l ~h0 =
           ~some:(fun d -> Relief.draw ~slopes:true d app.frame ~dark:false c > 0)
           (relief i))
       ~kinds:(fun i ~fbo ~size c ->
-        Option.is_some (relief i)
-        && fst (Chunk_renderer.texture_strength ~zoom:cam.zoom) >. 0.
-        && begin
-          count
-            (Chunk_renderer.draw ~fbo ~size ~stage:Kinds r c
-               (Chunk_loader.passes (loader i)));
-          true
-        end)
+        count
+          (Chunk_renderer.draw ~fbo ~size ~stage:Kinds r c
+             (Chunk_loader.passes (loader i)));
+        true)
       ~picture:(fun i ?sides ?fbo ?size c ->
         redrew := true;
         let relief = relief i in
+        let lod_bias =
+          if i = 0 then 0.
+          else if i = 1 then if tilt.dense_buildings then 0.5 else 0.
+          else if i = 2 then if tilt.dense_buildings then 0.8 else 0.35
+          else 0.8
+        in
         count
           (Chunk_renderer.draw ?relief ?sides ?fbo ?size ~stage:Ground
-             ~lod_bias:(if i = 0 then 0. else 0.8)
+             ~lod_bias
              ~distant:(i >= 2)
              r c
              (Chunk_loader.passes (loader i)));
@@ -555,9 +560,15 @@ let draw_tilted app tilt r l ~h0 =
       ~start_picture:(fun i ?sides ~fbo ~size c ->
         redrew := true;
         let relief = relief i in
+        let lod_bias =
+          if i = 0 then 0.
+          else if i = 1 then if tilt.dense_buildings then 0.5 else 0.
+          else if i = 2 then if tilt.dense_buildings then 0.8 else 0.35
+          else 0.8
+        in
         let stats0, job_opt =
           Chunk_renderer.start_ground ?relief ?sides ~fbo ~size
-            ~lod_bias:(if i = 0 then 0. else 0.8)
+            ~lod_bias
             ~distant:(i >= 2)
             ~budget_calls:600 ~budget_ms:2.5
             r c
@@ -592,13 +603,19 @@ let draw_tilted app tilt r l ~h0 =
     | Map_theme.Dark -> (0.09, 0.11, 0.15)
     | _ -> (0.80, 0.87, 0.93)
   in
-  Terrain_view.draw tilt.view cam v (place v.afar_box) ~h0 ~px_per_metre
+  let has_tall = cam.zoom >=. Extrude.from_zoom && Chunk_renderer.tall r in
+  if not has_tall then tilt.dense_buildings <- false;
+  Terrain_view.draw ~fine:(not tilt.dense_buildings) tilt.view cam v
+    (place v.afar_box) ~h0 ~px_per_metre
     ~contrast:
       (if app.relief_enabled then
          Option.fold ~none:1. ~some:(Relief.contrast ~zoom:cam.zoom) app.relief
        else 0.)
     ~dark:(app.theme == Map_theme.Dark) ~haze;
-  if cam.zoom >=. Extrude.from_zoom && Chunk_renderer.tall r then begin
+  if
+    has_tall || Tree_layer.opacity ~zoom:cam.zoom >. 0.
+    || Overlay.has_content (Chunk_renderer.overlays r)
+  then begin
     let ground_stamp =
       if not app.relief_enabled then 0
       else
@@ -611,17 +628,23 @@ let draw_tilted app tilt r l ~h0 =
           tilt.distant;
         !s + 1
     in
-    count
-      (Chunk_renderer.draw
-         ~stage:(Raised (place v.middle_box))
-         ~ground:(fun x y ->
-           cam.ground x y
-           /. (Tree_layer.ground app.frame cam.cy *. Camera.rise cam))
-         ~ground_stamp ~h0
-         ~fast:(in_motion || Terrain_view.moving tilt.view)
-         r
-         v.pictures.(1)
-         (Chunk_loader.passes l))
+    let st =
+      Chunk_renderer.draw
+        ~stage:(Raised (place v.middle_box))
+        ~ground:(fun x y ->
+          cam.ground x y
+          /. (Tree_layer.ground app.frame cam.cy *. Camera.rise cam))
+        ~ground_stamp ~h0
+        ~fast:(in_motion || Terrain_view.moving tilt.view)
+        r
+        v.pictures.(1)
+        (Chunk_loader.passes l)
+    in
+    if has_tall then begin
+      if st.triangles > 60_000 then tilt.dense_buildings <- true
+      else if st.triangles < 30_000 then tilt.dense_buildings <- false
+    end;
+    count st
   end;
   let n =
     match app.labels with
@@ -5343,6 +5366,7 @@ let start_map hud url buf ~fetch_ms ~routing =
                         ( afar_loader (),
                           Relief.create gl ~labels:false ~store:!Offline.store
                             ~urls ~capacity:64 ~on_change ));
+                dense_buildings = false;
               })
             (Terrain_view.create gl));
   (match Option.bind (param "pitch") float_of_string_opt with

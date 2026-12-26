@@ -18,6 +18,9 @@ val ground : Map_pack.frame -> float -> float
 val spacing : float
 (** Metres on the ground between two trees of a line. *)
 
+val bush_spacing : float
+(** Metres on the ground between two bushes along a hedge. *)
+
 val set_trees : t -> version:int -> (unit -> float array list) -> unit
 (** Those mapped one by one, in frame coordinates, read again when [version]
     changes. *)
@@ -29,6 +32,7 @@ val shadow : Map_theme.t -> float
 (** The opacity of the shadows (black). *)
 
 val draw :
+  ?shadows_only:bool ->
   t ->
   Camera.t ->
   theme:Map_theme.t ->
@@ -37,7 +41,20 @@ val draw :
   int
 (** The draw calls. [rows]: by geometry chunk, frame coordinates. [mask], called
     only if there are trees to draw, puts 1 in the stencil buffer where the
-    shadows must not be drawn (the buildings); false if it could not. *)
+    shadows must not be drawn (the buildings); false if it could not. When
+    [shadows_only] is true, only the ground shadows are drawn (for 3D ground
+    pictures whose crowns are drawn by {!draw_3d}). *)
+
+val draw_3d :
+  t ->
+  Camera.t ->
+  tilt:Perspective.t ->
+  theme:Map_theme.t ->
+  rows:(int * float array) list ->
+  hedges:(int * float array) list ->
+  int
+(** Draws 3D trees (broadleaved and conifer) and 3D hedge bushes with depth
+    testing in the tilted view. Returns the number of draw calls. *)
 
 val count : t -> int
 (** Trees in the last buffer. *)

@@ -95,6 +95,9 @@ val align :
 (** Supply visible roads before drawing. Refresh the route and chevrons once if
     newly loaded chunks supplied additional matches. *)
 
+val has_content : t -> bool
+(** True if any overlay layer currently has batches or a dynamic selector. *)
+
 val draw :
   t ->
   Line_program.t ->
@@ -105,3 +108,14 @@ val draw :
   int * int
 (** Draws every layer in the view: returns the draw calls and the segments.
     Leaves the line program current. *)
+
+val draw_3d :
+  t ->
+  Camera.t ->
+  tilt:Perspective.t ->
+  ppu:float ->
+  w:float ->
+  h:float ->
+  int * int
+(** Draws every overlay layer draped directly over the 3D terrain mesh with
+    depth testing against ridges and crisp native-resolution screen widths. *)
