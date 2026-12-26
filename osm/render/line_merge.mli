@@ -89,6 +89,10 @@
 
 open Engine
 
+val track_id : int -> int
+(** The id of the line of the track laid in a way that is also a road
+    ({!Style.track_class}). *)
+
 (** {1 The pure core} *)
 
 type end_ = {

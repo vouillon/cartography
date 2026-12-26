@@ -53,6 +53,20 @@ val compile_classifier :
   int
 (** Zero-allocation {!classify} over dictionary-coded tag slices. *)
 
+val track_class : tags -> int -> int
+(** The class of the track laid in a road mapped as one way with it
+    ([highway=tertiary] and [railway=tram]), given the class of the way: it is
+    stored as a second line ({!Line_merge.track_id}). [-1] when there is none.
+*)
+
+val compile_track_class :
+  keys:Engine.Slice.String_list_codes.codes ->
+  values:Engine.Slice.String_list_codes.codes ->
+  int ->
+  int ->
+  int
+(** {!track_class} of a row and its class, over dictionary-coded tag slices. *)
+
 val route_class : cycle:bool -> int -> int
 (** The class of the lines of the marked routes of a network
     ({!Map_format.Route_sign.rank}). *)

@@ -541,6 +541,84 @@ let test_queries () =
     (rows_of utable_fresh = urows_reused && ustats_fresh = ustats_reused)
     ""
 
+(* A road and a track mapped as one way: two lines, that of the track with an id of its
+   own; joined to the track beyond the road. *)
+let test_tracks () =
+  let cases =
+    [
+      ([ ("highway", "tertiary"); ("railway", "tram") ], "tertiary", "tram");
+      ( [ ("highway", "tertiary"); ("oneway", "-1"); ("railway", "tram") ],
+        "tertiary",
+        "tram" );
+      ([ ("highway", "busway"); ("railway", "light_rail") ], "tram", "-");
+      ( [ ("highway", "service"); ("railway", "rail"); ("service", "spur") ],
+        "service",
+        "rail_service" );
+      ( [ ("highway", "residential"); ("railway", "tram"); ("tunnel", "yes") ],
+        "tunnel_minor",
+        "tunnel_rail" );
+      ([ ("highway", "path"); ("railway", "abandoned") ], "footway", "-");
+      ([ ("highway", "proposed"); ("railway", "tram") ], "tram", "-");
+      ( [ ("highway", "path"); ("railway", "abandoned"); ("waterway", "stream") ],
+        "footway",
+        "-" );
+      ([ ("railway", "tram") ], "tram", "-");
+      ([ ("highway", "tertiary") ], "tertiary", "-");
+    ]
+  in
+  let name c = if c < 0 then "-" else Style.name c in
+  let found =
+    List.map
+      (fun (tags, _, _) ->
+        let c = Style.classify Line tags in
+        (tags, name c, name (Style.track_class tags c)))
+      cases
+  in
+  check "track_class" (found = cases)
+    (String.concat ", " (List.map (fun (_, c, t) -> c ^ "/" ^ t) found));
+  let ways =
+    List.mapi
+      (fun i (tags, _, _) ->
+        road ~tags (i + 1) [ n (1000 + i) 0 i; n (2000 + i) 100 i ])
+      cases
+    @ [ road ~tags:[ ("railway", "tram") ] 100 [ n 2000 100 0; n 3000 200 0 ] ]
+  in
+  let lines = lines_table F.Lines.def (module F.Lines) ways
+  and coastlines = lines_table F.Coastlines.def (module F.Coastlines) [] in
+  let tables =
+    {
+      Osm_render.Build.polygons = lines;
+      lines;
+      coastlines;
+      sea = lines;
+      points = lines;
+    }
+  in
+  let rows = ref [] in
+  LM.classified tables
+  |> Q.iter_rows (fun r ->
+      rows := (Row.get r LM.Line.osm_id, name (Row.get r LM.Line.cls)) :: !rows);
+  let want =
+    (100, "tram")
+    :: List.concat
+         (List.mapi
+            (fun i (_, c, t) ->
+              (i + 1, c)
+              ::
+              (if String.equal t "-" then [] else [ (LM.track_id (i + 1), t) ]))
+            cases)
+  in
+  check "a road and its track: two lines"
+    (List.sort compare !rows = List.sort compare want)
+    (String.concat ", "
+       (List.map (fun (i, c) -> Printf.sprintf "%d %s" i c) !rows));
+  let joined = ref false in
+  LM.classified tables |> LM.places
+  |> Q.iter_rows (fun r ->
+      if Row.get r LM.Place.way = LM.track_id 1 then
+        joined := Row.get r LM.Place.chain = 100);
+  check "the track of a road joined to the next one" !joined ""
+
 (* The compiled line classifier (Style.compile_classifier, which reads only the keys
    the line classes test) agrees with Style.classify, pavements (footway=sidewalk,
    crossing) included. *)
@@ -1267,6 +1345,7 @@ let test_classifier () =
     ""
 
 let () =
+  test_tracks ();
   test_classifier ();
   test_pair ();
   test_chains ();

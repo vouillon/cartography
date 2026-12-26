@@ -1590,6 +1590,24 @@ let classify geometry tags =
   in
   go 0
 
+(* The track laid in a road mapped as one way with it (highway=tertiary and
+   railway=tram): the way has the class of the road, first in the table, and its track
+   is a line of its own, of the class it would have without the road. *)
+let track_names = [ "tram"; "rail"; "rail_service"; "subway"; "tunnel_rail" ]
+
+let is_track =
+  Array.map (fun c -> List.exists (String.equal c.name) track_names) classes
+
+let track_class tags cls =
+  let has k = Option.is_some (assoc_str k tags) in
+  if cls < 0 || is_track.(cls) || not (has "highway" && has "railway") then -1
+  else
+    let c =
+      classify Line
+        (List.filter (fun (k, _) -> not (String.equal k "highway")) tags)
+    in
+    if c >= 0 && is_track.(c) then c else -1
+
 module C = Engine.Slice.String_list_codes
 
 (* Compact open-addressed int -> int table (power-of-two capacity, -1 = empty key). *)
@@ -2326,6 +2344,25 @@ let compile_classifier geometry ~keys:kc ~values:vc =
     let k0 = C.row_start kc row and k1 = C.row_end kc row in
     let v0 = C.row_start vc row in
     run kc vc k0 v0 (k1 - k0)
+
+let compile_track_class ~keys:kc ~values:vc =
+  let k_hw = C.find_code kc "highway" and k_rw = C.find_code kc "railway" in
+  if k_hw < 0 || k_rw < 0 then fun _ _ -> -1
+  else fun row cls ->
+    let k0 = C.row_start kc row and k1 = C.row_end kc row in
+    let hw = ref false and rw = ref false in
+    for k = k0 to k1 - 1 do
+      let c = C.code kc k in
+      if c = k_hw then hw := true else if c = k_rw then rw := true
+    done;
+    if !hw && !rw then
+      let v0 = C.row_start vc row in
+      track_class
+        (List.init (k1 - k0) (fun j ->
+             ( C.get_string kc (C.code kc (k0 + j)),
+               C.get_string vc (C.code vc (v0 + j)) )))
+        cls
+    else -1
 
 let route_class =
   let classes cycle =

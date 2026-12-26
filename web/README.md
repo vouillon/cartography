@@ -2329,6 +2329,12 @@ railways and funiculars are drawn as `rail`, from zoom 8, no longer as metro lin
 of the marshes. `landfill` is brown with dots; wastewater plants are `industrial`,
 `natural=rock` is `rock`, `blockfield` is `scree` and `fell` is `heath`.
 
+**Tracks in a road**: a way mapped as both a road and a track (`highway=tertiary` and
+`railway=tram`; about 200 in France, mostly trams) has the class of the road, and its
+track is stored as a second line, of the class it would have without the road
+(`Style.track_class`, id `Line_merge.track_id`): it is drawn over the road and joined to
+the track beyond it. Not in the packs of `render-pack`.
+
 **Private ways** (for maps built since December 26, 2026): paths, footways and cycleways
 (`path_private`), tracks (`track_private`) and steps (`steps_private`) are grey with longer
 gaps, a zoom level later, when the routing refuses them both on foot and by bicycle: the two

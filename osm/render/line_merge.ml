@@ -476,13 +476,17 @@ let rev_in_place a =
     Array.unsafe_set a j tmp
   done
 
+(* The routes' lines have the ids of their ways plus 2^48 and 2^49. *)
+let track_id way = way + (3 lsl 48)
+
 let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
   let route_flags =
     if only_directed_classes then fun _ -> 0 else Build.route_networks t
   in
   let source ~with_routes (module M : F.LINES) table =
     Q.scan table
-    |> Q.flat_map_batch ~at_most_one:(not with_routes) "classify_line" Line.def
+    |> Q.flat_map_batch ~at_most_one:only_directed_classes "classify_line"
+         Line.def
          [
            M.osm_id;
            M.tag_keys;
@@ -506,6 +510,7 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
            let last_v = Slice.Int.of_slice (Batch.column b M.last_node) in
            let complete_v = Slice.Bool.of_slice (Batch.column b M.complete) in
            let classify = Style.compile_classifier Line ~keys:kc ~values:vc in
+           let track_class = Style.compile_track_class ~keys:kc ~values:vc in
            let lay = Layering.compile ~keys:kc ~values:vc in
            let line_meta = lay.line_meta_row in
            fun row ->
@@ -554,6 +559,22 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
                  Record.set_bool o Line.complete comp;
                  Rows.commit out
                end;
+               (if not only_directed_classes then
+                  let tc = track_class row c in
+                  if tc >= 0 then begin
+                    let packed = line_meta ~directed tc row in
+                    let o = Rows.record out in
+                    Record.set_int o Line.osm_id (track_id oid);
+                    Record.set_int o Line.cls tc;
+                    Record.set_int o Line.bucket ((packed lsr 2) land 15);
+                    Record.set_int o Line.state (packed lsr 6);
+                    Record.copy_from o Line.lons lons_c row;
+                    Record.copy_from o Line.lats lats_c row;
+                    Record.set_int o Line.first_node f;
+                    Record.set_int o Line.last_node l;
+                    Record.set_bool o Line.complete comp;
+                    Rows.commit out
+                  end);
                if with_routes then
                  let rf = route_flags oid in
                  if rf <> 0 then begin
