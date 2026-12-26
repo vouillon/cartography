@@ -618,9 +618,7 @@ let test_classifier () =
       [ ("natural", "tree_row"); ("leaf_type", "needleleaved") ];
       [ ("natural", "tree_row"); ("genus", "Pinus") ];
       [
-        ("natural", "tree_row");
-        ("leaf_type", "broadleaved");
-        ("genus", "Pinus");
+        ("natural", "tree_row"); ("leaf_type", "broadleaved"); ("genus", "Pinus");
       ];
       [ ("man_made", "embankment") ];
       [ ("power", "line") ];
@@ -723,6 +721,16 @@ let test_classifier () =
       [ ("building", "yes"); ("public_transport", "platform"); ("layer", "-1") ];
       [ ("building", "yes"); ("landuse", "grass"); ("layer", "-1") ];
       [ ("building", "no"); ("building:part", "yes") ];
+      [ ("natural", "wetland"); ("wetland", "saltmarsh") ];
+      [ ("natural", "wetland") ];
+      [ ("natural", "shoal") ];
+      [ ("natural", "mud"); ("tidal", "yes") ];
+      [ ("natural", "wetland"); ("wetland", "tidalflat") ];
+      [
+        ("landuse", "meadow"); ("natural", "wetland"); ("wetland", "tidalflat");
+      ];
+      [ ("natural", "water"); ("wetland", "tidalflat") ];
+      [ ("wetland", "tidalflat") ];
     ]
   in
   let area_ways =
@@ -797,6 +805,14 @@ let test_classifier () =
       "-";
       "grass";
       "building_part";
+      "wetland";
+      "wetland";
+      "shoal";
+      "mud";
+      "mud";
+      "grass";
+      "water";
+      "-";
     ]
   in
   check "area classes match expected"
@@ -982,8 +998,8 @@ let test_classifier () =
        }
      in
      let test_layers =
-       Array.init 16 (fun b -> mk bp_cls b)
-       |> fun a -> Array.append a (Array.init 16 (fun b -> mk bwp_cls b))
+       Array.init 16 (fun b -> mk bp_cls b) |> fun a ->
+       Array.append a (Array.init 16 (fun b -> mk bwp_cls b))
      in
      let tl = T.apply_layers T.General classes test_layers in
      let c0 = tl.(0).paint.colour in

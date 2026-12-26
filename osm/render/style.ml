@@ -589,7 +589,7 @@ let class_defs =
       ];
     area "water" water_pred [ fill ~z:20 (hex 0xaad3df) ];
     area "wetland"
-      (is "natural" [ "wetland"; "mud"; "shoal" ])
+      (all [ is "natural" [ "wetland" ]; not_ (is "wetland" [ "tidalflat" ]) ])
       [
         fill ~min_zoom:10. ~z:21 (hex 0xc8e4d8);
         (* Marsh: rows of short blue bars, staggered. *)
@@ -1388,6 +1388,29 @@ let class_defs =
             List.exists (String.equal c.name)
               [ "building"; "building_major"; "building_light" ])
           (Array.to_list defs)))
+  (* Split out of wetland. Append to preserve existing class ids. *)
+  |> Fun.flip Array.append
+       [|
+         area "mud"
+           (any
+              [
+                is "natural" [ "mud" ];
+                all [ is "natural" [ "wetland" ]; is "wetland" [ "tidalflat" ] ];
+              ])
+           [
+             fill ~min_zoom:10. ~z:21 (hex 0xe0d3c3);
+             (* Bare and wet: sparse dots, no tufts. *)
+             pattern ~min_zoom:12. ~z:21 (hex ~a:0.6 0x8f7b66)
+               (grid Dots ~stagger:true ~spacing:10. ~row:7. 1.6);
+           ];
+         (* As sand, but over the water. *)
+         area "shoal" (is "natural" [ "shoal" ])
+           [
+             fill ~min_zoom:10. ~z:21 (hex 0xfff1ba);
+             pattern ~min_zoom:14. ~z:21 (hex ~a:0.6 0xc2a25c)
+               (grid Dots ~stagger:true ~spacing:6. ~row:5. 1.2);
+           ];
+       |]
 
 let classes = Array.map snd class_defs
 
@@ -1835,6 +1858,9 @@ let build_area_classifier kc vc =
   let k_leaf = C.find_code kc "leaf_type" in
   let v_needle = C.find_code vc "needleleaved" in
   let v_mixed = C.find_code vc "mixed" in
+  let k_wetland = C.find_code kc "wetland" in
+  let v_tidalflat = C.find_code vc "tidalflat" in
+  let wetland = area_class "wetland" in
   let wood = area_class "wood"
   and wood_conifer = area_class "wood_conifer"
   and wood_mixed = area_class "wood_mixed" in
@@ -1904,6 +1930,10 @@ let build_area_classifier kc vc =
     | All [ p; Not (Is ("tunnel", _)) ] ->
         (* Exact fallback for the rows in a tunnel. *)
         register cls p
+    | All [ p; Not (Is ("wetland", _)) ] ->
+        (* Exact fallback for the tidal flats, below. *)
+        register cls p
+    | All [ _; Is ("wetland", _) ] -> ()
     | All [ _; Is ("leaf_type", _) ] ->
         (* The kinds of wood: after the class, below. *)
         ()
@@ -1996,6 +2026,7 @@ let build_area_classifier kc vc =
     let has_admin = ref false in
     let admin_lv_code = ref (-1) in
     let leaf = ref (-1) in
+    let tidalflat = ref false in
     for idx = 0 to len - 1 do
       let k = C.code kc (k0 + idx) in
       if k = k_building then
@@ -2016,6 +2047,9 @@ let build_area_classifier kc vc =
         end
       else if k = k_level then has_subsurface := true
       else if k = k_leaf then leaf := C.code vc (v0 + idx)
+      else if k = k_wetland then
+        begin if C.code vc (v0 + idx) = v_tidalflat then tidalflat := true
+        end
       else if k = k_tunnel then begin
         let v = C.code vc (v0 + idx) in
         if v = v_yes || v = v_culvert || v = v_bldg_pass || v = v_flooded then
@@ -2086,6 +2120,8 @@ let build_area_classifier kc vc =
         if !leaf = v_needle then wood_conifer
         else if !leaf = v_mixed then wood_mixed
         else wood
+      else if !best = wetland && !tidalflat then
+        classify Area (row_tags kc vc k0 v0 len)
       else !best
     end
 

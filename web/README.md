@@ -2297,7 +2297,7 @@ the pattern layers out (to measure their cost).
 
 **The style** (`osm/render/style.ml`): military areas red diagonal hatching (45°, 8 px,
 1 px, 45% opacity, from zoom 12; drawn over the woods, grass and fields inside the area,
-under water), wetland (and mud, shoals) rows of blue bars (6 × 1 px
+under water), wetland rows of blue bars (6 × 1 px
 every 12 px, rows 6 px apart, staggered, 70%, from 12), glaciers light blue horizontal
 lines (7 px apart, 1 px, 50%, from 12), sand and beaches a stipple of fine dots (1.2 px,
 6 × 5 px staggered, 60%, from 14). Three classes split out of others to get a pattern
@@ -2307,7 +2307,10 @@ and `vineyard` (from `farmland`; #aedfa3; orchards dots of 3.5 px in a quincunx 
 10 px, vineyards dots of 2 px in rows 8 px apart, 5 px along them, from 14). The new
 classes are at the end of the style table, so the class ids before them do not change,
 and at an equal z they are drawn over the classes they came from (a cemetery in a park).
-Their labels are those of before (`Label_style.area_class`). Each pattern fades in over
+Their labels are those of before (`Label_style.area_class`). Bare mud (`mud`:
+`natural=mud`, and `wetland=tidalflat`, split from `wetland`; #e0d3c3) has sparse brown
+dots (1.6 px, 10 × 7 px staggered, 60%, from 12) instead of the bars; `shoal`
+(`natural=shoal`) looks as sand, but over the water. Maps built before them need a rebuild with `osmq render-chunks`. Each pattern fades in over
 half a level from its least zoom, below which the areas are small and their marks noise.
 
 ### Strokes beside their line (December 17, 2026)
