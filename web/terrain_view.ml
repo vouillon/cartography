@@ -63,7 +63,6 @@ type split_job = {
   contents : contents;
   fbo : WebGL.framebuffer Js.t;
   tex : WebGL.texture Js.t;
-  half_res : bool;
   interval : float;
   step : unit -> bool option;
 }
@@ -80,6 +79,8 @@ type t = {
   heights : WebGL.texture Js.t;
   heights_fbo : WebGL.framebuffer Js.t;
   slopes_fbo : WebGL.framebuffer Js.t;
+  near_fbo : WebGL.framebuffer Js.t;
+  near_ds : Js.Unsafe.any;
   full_fbo : WebGL.framebuffer Js.t;
   full_ds : Js.Unsafe.any;
   half_fbo : WebGL.framebuffer Js.t;
@@ -88,9 +89,13 @@ type t = {
   no_kinds : WebGL.texture Js.t;
   mutable buf_w : int;
   mutable buf_h : int;
+  mutable near_w : int;
+  mutable near_h : int;
   mutable pictures : target array;
+  mutable stage_near : WebGL.texture Js.t option;
   mutable stage_full : WebGL.texture Js.t option;
   mutable stage_half : WebGL.texture Js.t option;
+  mutable stage_slopes_near : WebGL.texture Js.t option;
   mutable stage_slopes_full : WebGL.texture Js.t option;
   mutable stage_slopes_half : WebGL.texture Js.t option;
   mutable stage_kinds : WebGL.texture Js.t option;
@@ -532,6 +537,8 @@ let create (gl : Gl.ctx) =
         gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
         if not ok then failwith "no target for the heights";
         let slopes_fbo = gl##createFramebuffer in
+        let near_fbo = gl##createFramebuffer in
+        let near_ds = Js.Unsafe.meth_call gl "createRenderbuffer" [||] in
         let full_fbo = gl##createFramebuffer in
         let full_ds = Js.Unsafe.meth_call gl "createRenderbuffer" [||] in
         let half_fbo = gl##createFramebuffer in
@@ -577,7 +584,7 @@ let create (gl : Gl.ctx) =
               (param, limit))
         in
         Some
-          { gl; program; locs; vao; meshes_coarse; meshes_fine; heights; heights_fbo; slopes_fbo; full_fbo; full_ds; half_fbo; half_ds; no_slopes; no_kinds; buf_w = 0; buf_h = 0; pictures = [||]; stage_full = None; stage_half = None; stage_slopes_full = None; stage_slopes_half = None; stage_kinds = None; job = None; turn = 0; height_views = Array.make 4 None; cell = 0.; drawn_h0 = Array.make 4 0.; stamps = Array.make 4 (-1); last = None; moved = 0.; waiting = Array.make 5 Float.nan; anisotropy }
+          { gl; program; locs; vao; meshes_coarse; meshes_fine; heights; heights_fbo; slopes_fbo; near_fbo; near_ds; full_fbo; full_ds; half_fbo; half_ds; no_slopes; no_kinds; buf_w = 0; buf_h = 0; near_w = 0; near_h = 0; pictures = [||]; stage_near = None; stage_full = None; stage_half = None; stage_slopes_near = None; stage_slopes_full = None; stage_slopes_half = None; stage_kinds = None; job = None; turn = 0; height_views = Array.make 4 None; cell = 0.; drawn_h0 = Array.make 4 0.; stamps = Array.make 4 (-1); last = None; moved = 0.; waiting = Array.make 5 Float.nan; anisotropy }
       with Failure e ->
         Gl.report e;
         None)
@@ -611,10 +618,13 @@ let count (cam : Camera.t) ~below =
   else if most <=. 4. || cam.zoom <. 9. then 4
   else 5
 
+let near_height_ratio = 1.25
+
 let views (cam : Camera.t) ~below =
   let w = cam.width and h = cam.height in
   let s = Camera.pixels_per_unit cam in
-  let flat ~up ~size ~dzoom =
+  let flat ?height_scale ~up ~size dzoom =
+    let hs = Option.value ~default:size height_scale in
     let ex, ny = Camera.unturn cam 0. (up /. s) in
     let c =
       {
@@ -623,7 +633,7 @@ let views (cam : Camera.t) ~below =
         cy = cam.cy +. ny;
         zoom = cam.zoom -. dzoom;
         width = w *. size;
-        height = h *. size;
+        height = h *. hs;
         dpr = cam.dpr /. size;
       }
     in
@@ -631,14 +641,33 @@ let views (cam : Camera.t) ~below =
     c
   in
   let k = Float.min 1. (cam.pitch /. 45.) in
-  let y1 = 0.2 *. h *. k and y2 = 1. *. h *. k in
+  (* Find how close tall foreground mountains come along the bottom of the screen so
+     the near picture (and middle picture underneath it) always cover the closest slopes. *)
+  let y_bot =
+    if cam.pitch <=. 0. || cam.flat_ground then -0.59 *. h *. k
+    else
+      List.fold_left
+        (fun best frac ->
+          let x, y = Camera.of_screen cam (frac *. w, h) in
+          let _, py =
+            Camera.turn cam ((x -. cam.cx) *. s) ((y -. cam.cy) *. s)
+          in
+          Float.min best py)
+        (-0.59 *. h *. k)
+        [ 0.08; 0.22; 0.36; 0.50; 0.64; 0.78; 0.92 ]
+  in
+  let extra =
+    Float.max 0. (Float.min (0.38 *. h) ((-0.72 *. h *. k) -. y_bot))
+  in
+  let up0 = (-0.18 *. h *. k) -. extra in
+  let y1 = (0.15 *. h *. k) -. extra and y2 = (1. *. h *. k) -. (0.8 *. extra) in
   let all =
     [|
-      flat ~up:(-0.13 *. h *. k) ~size:1. ~dzoom:0.;
-      flat ~up:y1 ~size:2. ~dzoom:0.;
-      flat ~up:y2 ~size:2. ~dzoom:1.;
-      flat ~up:(5.5 *. h) ~size:2. ~dzoom:2.8;
-      flat ~up:(22. *. h) ~size:2. ~dzoom:4.6;
+      flat ~height_scale:near_height_ratio ~up:up0 ~size:1. 0.;
+      flat ~up:y1 ~size:2. 0.;
+      flat ~up:y2 ~size:2. 1.;
+      flat ~up:(5.5 *. h) ~size:2. 2.8;
+      flat ~up:(22. *. h) ~size:2. 4.6;
     |]
   in
   {
@@ -768,6 +797,19 @@ let make_pictures t n =
   let gl = t.gl in
   let w = max 1 gl##.drawingBufferWidth and h = max 1 gl##.drawingBufferHeight in
   let hw = max 1 (w / 2) and hh = max 1 (h / 2) in
+  let max_tex = gl##getParameter gl##._MAX_TEXTURE_SIZE_ in
+  let max_dim = min 2560 (max 512 max_tex) in
+  let boost =
+    Float.max 0.5
+      (Float.min 1.4
+         (Float.min
+            (float max_dim /. float w)
+            (float max_dim /. (float h *. near_height_ratio))))
+  in
+  let nw = max 1 (int_of_float (Float.round (float w *. boost)))
+  and nh =
+    max 1 (int_of_float (Float.round (float h *. boost *. near_height_ratio)))
+  in
   gl##activeTexture gl##._TEXTURE0;
   if t.buf_w <> w || t.buf_h <> h then begin
     t.job <- None;
@@ -780,19 +822,25 @@ let make_pictures t n =
     let drop_opt r =
       Option.iter (fun tex -> gl##deleteTexture tex) r
     in
+    drop_opt t.stage_near;
     drop_opt t.stage_full;
     drop_opt t.stage_half;
+    drop_opt t.stage_slopes_near;
     drop_opt t.stage_slopes_full;
     drop_opt t.stage_slopes_half;
     drop_opt t.stage_kinds;
+    t.stage_near <- None;
     t.stage_full <- None;
     t.stage_half <- None;
+    t.stage_slopes_near <- None;
     t.stage_slopes_full <- None;
     t.stage_slopes_half <- None;
     t.stage_kinds <- None;
     t.pictures <- [||];
     t.buf_w <- w;
     t.buf_h <- h;
+    t.near_w <- nw;
+    t.near_h <- nh;
     let rbt = Js.Unsafe.get gl (Js.string "RENDERBUFFER") in
     let ds_fmt = Js.Unsafe.get gl (Js.string "DEPTH24_STENCIL8") in
     let ds_att = Js.Unsafe.get gl (Js.string "DEPTH_STENCIL_ATTACHMENT") in
@@ -811,6 +859,7 @@ let make_pictures t n =
           : Js.Unsafe.any);
       gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null
     in
+    attach_ds t.near_fbo t.near_ds nw nh;
     attach_ds t.full_fbo t.full_ds w h;
     attach_ds t.half_fbo t.half_ds hw hh;
     ignore
@@ -824,19 +873,19 @@ let make_pictures t n =
       Array.append t.pictures
       @@ Array.init (n - had) (fun j ->
           let idx = had + j in
-          let half_res = idx >= 3 in
-          let pw = if half_res then hw else w and ph = if half_res then hh else h in
-          let aniso = if half_res then 4. else 8. in
+          let pw, ph, aniso =
+            if idx = 0 then (t.near_w, t.near_h, 8.)
+            else if idx < 3 then (w, h, 8.)
+            else (hw, hh, 4.)
+          in
           let tex = make_picture_tex t ~pw ~ph ~aniso in
           { tex; tw = pw; th = ph; drawn = None; contents = { chunks = []; tiles = [] }; src_chunks = -1; src_tiles = -1; src_trees = -1; kinds = None; slopes = None; interval = 0. })
   end
 
-(* The slopes of the ground of a picture: full resolution for near/mid pictures
-   (sharp Alpine ridges at zero per-frame cost), half resolution for distant ones. *)
-let draw_slopes_tex t ~full ~reuse f =
+(* The slopes of the ground of a picture: supersampled for near, full resolution
+   for middle (sharp Alpine ridges at zero per-frame cost), half for distant. *)
+let draw_slopes_tex t ~size:(w, h) ~reuse f =
   let gl = t.gl in
-  let w = if full then t.buf_w else max 1 (t.buf_w / 2)
-  and h = if full then t.buf_h else max 1 (t.buf_h / 2) in
   gl##activeTexture gl##._TEXTURE0;
   let tex =
     match reuse with
@@ -1001,7 +1050,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
       t.moved <- time);
   (* As the view moves, a picture drawn a little before will do; they are all as they
      should be shortly after it stops. *)
-  let moving = time -. t.moved <. 120. in
+  let moving = time -. t.moved <. 80. in
   (* When the map turns, a wider picture under it fills the corners, a little less sharp.
      Nothing is under the last one. *)
   let slack i =
@@ -1052,7 +1101,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
         let w = wanted.(i) in
         let x, y = Camera.offset w (c.cx, c.cy) in
         let reach =
-          if i = 0 then 0.45 else if i = 1 || i = n - 1 then 0.20 else 0.26
+          if i = 0 then 0.28 else if i = 1 || i = n - 1 then 0.20 else 0.26
         in
         Float.abs (c.zoom -. w.zoom) >. 0.5
         || Float.abs x >. reach *. w.width
@@ -1107,17 +1156,31 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
         slopes_opt
     else None
   in
+  let slope_size i =
+    if i = 0 then (t.near_w, t.near_h)
+    else if i = 1 then (t.buf_w, t.buf_h)
+    else (max 1 (t.buf_w / 2), max 1 (t.buf_h / 2))
+  in
+  let picture_fbo i =
+    if i = 0 then t.near_fbo else if i < 3 then t.full_fbo else t.half_fbo
+  in
+  let picture_cam i (p : target) (c : Camera.t) =
+    if i = 0 then { c with cx = c.cx; dpr = float p.tw /. c.width }
+    else if i < 3 then c
+    else { c with cx = c.cx; dpr = c.dpr /. 2. }
+  in
   (* Synchronous full draw into [p.tex] (used for blank pictures on initial
      load or teleport so no holes appear). *)
   let draw_sync i =
     ensure_heights i;
     let c = wanted.(i) in
     let p = t.pictures.(i) in
-    let full_slopes = i < 2 in
+    let draw_cam = picture_cam i p c in
     p.slopes <-
-      draw_slopes_tex t ~full:full_slopes ~reuse:p.slopes (fun () ->
+      draw_slopes_tex t ~size:(slope_size i) ~reuse:p.slopes (fun () ->
           slopes i
-            (if full_slopes then { c with cx = c.cx }
+            (if i = 0 then draw_cam
+             else if i = 1 then { c with cx = c.cx }
              else { c with cx = c.cx; dpr = c.dpr /. 2. }));
     let sides = sides_of i p.slopes in
     if i = 1 || i = 2 then begin
@@ -1126,11 +1189,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
             kinds i ~fbo ~size { c with cx = c.cx; dpr = c.dpr /. 2. })
     end;
     let gl = t.gl in
-    let half_res = i >= 3 in
-    let fbo = if half_res then t.half_fbo else t.full_fbo in
-    let draw_cam =
-      if half_res then { c with cx = c.cx; dpr = c.dpr /. 2. } else c
-    in
+    let fbo = picture_fbo i in
     gl##bindFramebuffer gl##._FRAMEBUFFER fbo;
     gl##framebufferTexture2D gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_
       gl##._TEXTURE_2D_ p.tex 0;
@@ -1147,7 +1206,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
     p.drawn <- Some ({ c with cx = c.cx }, version)
   in
   let commit_stage ~idx ~cam ~version ~src_chunks ~src_tiles ~src_trees
-      ~contents ~tex ~half_res ~interval =
+      ~contents ~tex ~interval =
     let gl = t.gl in
     let p = t.pictures.(idx) in
     gl##activeTexture gl##._TEXTURE0;
@@ -1155,10 +1214,15 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
     gl##generateMipmap gl##._TEXTURE_2D_;
     let old_tex = p.tex in
     p.tex <- tex;
-    if half_res then t.stage_half <- Some old_tex
-    else t.stage_full <- Some old_tex;
+    if idx = 0 then t.stage_near <- Some old_tex
+    else if idx < 3 then t.stage_full <- Some old_tex
+    else t.stage_half <- Some old_tex;
     let old_slopes = p.slopes in
-    if idx < 2 then begin
+    if idx = 0 then begin
+      p.slopes <- t.stage_slopes_near;
+      t.stage_slopes_near <- old_slopes
+    end
+    else if idx = 1 then begin
       p.slopes <- t.stage_slopes_full;
       t.stage_slopes_full <- old_slopes
     end
@@ -1184,16 +1248,21 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
     ensure_heights i;
     let c = wanted.(i) in
     let p = t.pictures.(i) in
-    let full_slopes = i < 2 in
+    let draw_cam = picture_cam i p c in
+    let reuse_slopes =
+      if i = 0 then t.stage_slopes_near
+      else if i = 1 then t.stage_slopes_full
+      else t.stage_slopes_half
+    in
     let staged_slopes =
-      draw_slopes_tex t ~full:full_slopes
-        ~reuse:(if full_slopes then t.stage_slopes_full else t.stage_slopes_half)
-        (fun () ->
+      draw_slopes_tex t ~size:(slope_size i) ~reuse:reuse_slopes (fun () ->
           slopes i
-            (if full_slopes then { c with cx = c.cx }
+            (if i = 0 then draw_cam
+             else if i = 1 then { c with cx = c.cx }
              else { c with cx = c.cx; dpr = c.dpr /. 2. }))
     in
-    if full_slopes then t.stage_slopes_full <- staged_slopes
+    if i = 0 then t.stage_slopes_near <- staged_slopes
+    else if i = 1 then t.stage_slopes_full <- staged_slopes
     else t.stage_slopes_half <- staged_slopes;
     let sides = sides_of i staged_slopes in
     if i = 1 || i = 2 then begin
@@ -1202,26 +1271,29 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
             kinds i ~fbo ~size { c with cx = c.cx; dpr = c.dpr /. 2. })
     end;
     let gl = t.gl in
-    let half_res = i >= 3 in
-    let fbo = if half_res then t.half_fbo else t.full_fbo in
+    let fbo = picture_fbo i in
     let stex =
-      if half_res then
-        match t.stage_half with
+      if i = 0 then
+        match t.stage_near with
         | Some s -> s
         | None ->
-            let s = make_picture_tex t ~pw:p.tw ~ph:p.th ~aniso:4. in
-            t.stage_half <- Some s;
+            let s = make_picture_tex t ~pw:p.tw ~ph:p.th ~aniso:8. in
+            t.stage_near <- Some s;
             s
-      else
+      else if i < 3 then
         match t.stage_full with
         | Some s -> s
         | None ->
             let s = make_picture_tex t ~pw:p.tw ~ph:p.th ~aniso:8. in
             t.stage_full <- Some s;
             s
-    in
-    let draw_cam =
-      if half_res then { c with cx = c.cx; dpr = c.dpr /. 2. } else c
+      else
+        match t.stage_half with
+        | Some s -> s
+        | None ->
+            let s = make_picture_tex t ~pw:p.tw ~ph:p.th ~aniso:4. in
+            t.stage_half <- Some s;
+            s
     in
     let snap_cam = { c with cx = c.cx } in
     let snap_contents = contents i c in
@@ -1236,8 +1308,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
     match step_opt with
     | None ->
         commit_stage ~idx:i ~cam:snap_cam ~version ~src_chunks:sc ~src_tiles:st
-          ~src_trees:tree_stamp ~contents:snap_contents ~tex:stex ~half_res
-          ~interval
+          ~src_trees:tree_stamp ~contents:snap_contents ~tex:stex ~interval
     | Some step ->
         t.job <-
           Some
@@ -1251,7 +1322,6 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
               contents = snap_contents;
               fbo;
               tex = stex;
-              half_res;
               interval;
               step;
             }
@@ -1264,6 +1334,8 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
   let missing, stale =
     List.partition (fun i -> Option.is_none t.pictures.(i).drawn) missed_all
   in
+  (* Refresh stale pictures nearest-first so the foreground sharpens immediately. *)
+  let stale = List.rev stale in
   let stepped = ref false in
   (match (missing, t.job) with
   | _ :: _, _ ->
@@ -1292,7 +1364,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
             commit_stage ~idx:job.idx ~cam:job.cam ~version:job.version
               ~src_chunks:job.src_chunks ~src_tiles:job.src_tiles
               ~src_trees:job.src_trees ~contents:job.contents ~tex:job.tex
-              ~half_res:job.half_res ~interval:job.interval;
+              ~interval:job.interval;
             t.job <- None
       end
   | [], None -> ());
@@ -1302,23 +1374,34 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
         (* Start an incremental split redraw for one stale picture. *)
         start_split i
     | [] ->
-        let order = [| 0; 1; 0; 2; 0; 1; 3; 2; 0; 1; 4; 2 |] in
-        let len = Array.length order in
-        let rec next k =
-          if k < len then
-            let i = order.((t.turn + k) mod len) in
-            if i >= n || fresh i || not (List.memq i all) then next (k + 1)
-            else begin
-              t.turn <- (t.turn + k + 1) mod len;
-              start_split i
-            end
-        in
-        next 0
+        if not moving then begin
+          (* When idle, converge strictly nearest-first so foreground finishes first. *)
+          let rec next_near i =
+            if i < n then
+              if fresh i || not (List.memq i all) then next_near (i + 1)
+              else start_split i
+          in
+          next_near 0
+        end
+        else begin
+          let order = [| 0; 1; 0; 2; 0; 1; 3; 2; 0; 1; 4; 2 |] in
+          let len = Array.length order in
+          let rec next k =
+            if k < len then
+              let i = order.((t.turn + k) mod len) in
+              if i >= n || fresh i || not (List.memq i all) then next (k + 1)
+              else begin
+                t.turn <- (t.turn + k + 1) mod len;
+                start_split i
+              end
+          in
+          next 0
+        end
   end;
   Option.is_some t.job || not (List.for_all exact all)
 
 let moving (t : t) =
-  Js.to_float Performance.performance##now -. t.moved <. 120.
+  Js.to_float Performance.performance##now -. t.moved <. 80.
 
 let draw ?(fine = true) (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_metre ~contrast
     ~dark ~haze:(r, g, b) =

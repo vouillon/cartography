@@ -1381,36 +1381,44 @@ type shown = int * int * int * int
 let same_shown (a, b, c, d) (a', b', c', d') =
   a = a' && b = b' && c = c' && d = d'
 
+let tile_meets (frame : Map_pack.frame) (cam : Camera.t) (tile : Dem_stack.tile) =
+  let n = float (1 lsl tile.z) in
+  let size = Mercator.radius *. 2. *. Float.pi /. n in
+  let min_x = ((float tile.x -. (n /. 2.)) *. size) -. frame.origin_x
+  and max_y = (((n /. 2.) -. float tile.y) *. size) -. frame.origin_y in
+  Camera.meets cam ~margin:0. ~min_x ~min_y:(max_y -. size)
+    ~max_x:(min_x +. size) ~max_y
+
 let shown_in t (frame : Map_pack.frame) (cam : Camera.t) =
   match t.state with
   | Loading | Empty -> []
   | Loaded l ->
       List.filter_map
         (fun (tile : Dem_stack.tile) ->
-          let n = float (1 lsl tile.z) in
-          let size = Mercator.radius *. 2. *. Float.pi /. n in
-          let min_x = ((float tile.x -. (n /. 2.)) *. size) -. frame.origin_x
-          and max_y = (((n /. 2.) -. float tile.y) *. size) -. frame.origin_y in
-          if
-            Camera.meets cam ~margin:0. ~min_x ~min_y:(max_y -. size)
-              ~max_x:(min_x +. size) ~max_y
-          then
+          if tile_meets frame cam tile then
             Option.map (fun (_, z, _, _) -> (tile.x, tile.y, tile.z, z))
               (resolve l tile)
           else None)
         l.visible
 
+let tile_covered l (tile : Dem_stack.tile) =
+  Option.is_some (resolve l tile)
+  ||
+  match status l tile.index with
+  | Failed _ -> true
+  | Missing | Pending _ | Queued _ | Resident _ -> false
+
 let covered t =
+  match t.state with
+  | Loading | Empty -> true
+  | Loaded l -> List.for_all (tile_covered l) l.visible
+
+let covered_in t (frame : Map_pack.frame) (cam : Camera.t) =
   match t.state with
   | Loading | Empty -> true
   | Loaded l ->
       List.for_all
-        (fun (tile : Dem_stack.tile) ->
-          Option.is_some (resolve l tile)
-          ||
-          match status l tile.index with
-          | Failed _ -> true
-          | Missing | Pending _ | Queued _ | Resident _ -> false)
+        (fun tile -> (not (tile_meets frame cam tile)) || tile_covered l tile)
         l.visible
 
 let ensure_stats l =

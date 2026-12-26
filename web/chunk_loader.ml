@@ -1582,6 +1582,16 @@ let complete t =
      || t.fallback > 0
         && abs (t.fallback - Option.value ~default:0 t.tier) <= 1)
 
+let complete_in t cam =
+  let k = current_tier t in
+  let min_x, min_y, max_x, max_y = Camera.view_box cam ~margin:0. in
+  let box : Map_chunk.box = { min_x; min_y; max_x; max_y } in
+  (t.pages_ok
+  || List.is_empty (Map_manifest.missing_pages t.m ~labels:false ~tier:k box))
+  && (List.for_all (loaded t) (sees t cam t.visible)
+     || t.fallback > 0
+        && abs (t.fallback - Option.value ~default:0 t.tier) <= 1)
+
 let settled t =
   List.is_empty t.live && t.queue_len = 0 && t.decoding = 0 && t.wide_pages_ok
   && List.for_all (loaded t) t.visible

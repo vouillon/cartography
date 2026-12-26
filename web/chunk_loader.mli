@@ -252,6 +252,10 @@ val complete : t -> bool
 (** What {!passes} draws has everything for the view, perhaps from the next tier: not only
     the main lines of the coarsest one. *)
 
+val complete_in : t -> Camera.t -> bool
+(** Same as {!complete}, restricted to chunks and index pages meeting the given
+    sub-view (e.g. the near 3D picture inside a wider loader view). *)
+
 val settled : t -> bool
 (** Nothing in flight and the current tier complete, its label chunks included.
 *)

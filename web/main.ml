@@ -39,6 +39,9 @@ type tilt = {
   mutable dense_buildings : bool;
       (** True when raised 3D buildings are heavy (with hysteresis), letting
           terrain/ground quality step up when few buildings are present. *)
+  mutable in_motion : bool;
+      (** Updated each frame so in-progress split redraws step up their frame
+          budget immediately once the camera stops moving. *)
 }
 
 type app = {
@@ -447,17 +450,20 @@ let draw_tilted app tilt r l ~h0 =
   let in_motion =
     Motion.active app.motion || app.turning || Terrain_view.moving tilt.view
   in
-  let active_budget =
-    if in_motion then
-      match app.chunk_budget with
-      | Some b -> Some (Float.min b 2.)
-      | None -> Some 2.
-    else app.chunk_budget
+  tilt.in_motion <- in_motion;
+  let cap_budget cap =
+    match app.chunk_budget with
+    | Some b -> Some (Float.min b cap)
+    | None -> Some cap
+  in
+  let near_budget = if in_motion then cap_budget 4. else app.chunk_budget in
+  let distant_budget =
+    if in_motion then cap_budget 1.5 else app.chunk_budget
   in
   (* Over a relief the zoom changes as the view moves: the levels stay for longer. The
      relief of each picture but the first is a level coarser, as its pixels are. *)
   Chunk_loader.set_hysteresis l 0.7;
-  Chunk_loader.set_budget l active_budget;
+  Chunk_loader.set_budget l near_budget;
   Chunk_loader.update l v.pictures.(1);
   let relief i =
     if not app.relief_enabled then None
@@ -471,7 +477,7 @@ let draw_tilted app tilt r l ~h0 =
   for i = 0 to Array.length v.pictures - 1 do
     if i >= 2 then begin
       let l' = loader i in
-      Chunk_loader.set_budget l' active_budget;
+      Chunk_loader.set_budget l' distant_budget;
       Chunk_loader.update l' v.pictures.(i)
     end;
     Option.iter
@@ -527,8 +533,13 @@ let draw_tilted app tilt r l ~h0 =
           ~some:(fun d -> Relief.exaggeration d ~zoom:v.pictures.(i).zoom)
           (relief i))
       ~ready:(fun i ->
-        Chunk_loader.complete (loader i)
-        && Option.fold ~none:true ~some:Relief.covered (relief i))
+        (if i = 0 then Chunk_loader.complete_in l v.pictures.(0)
+         else Chunk_loader.complete (loader i))
+        && Option.fold ~none:true
+             ~some:(fun d ->
+               if i = 0 then Relief.covered_in d app.frame v.pictures.(0)
+               else Relief.covered d)
+             (relief i))
       ~stamp:(fun i -> Option.fold ~none:0 ~some:Relief.stamp (relief i))
       ~heights:(fun i c ->
         Option.iter (fun d -> Relief.draw_heights d app.frame c ~h0) (relief i))
@@ -566,11 +577,15 @@ let draw_tilted app tilt r l ~h0 =
           else if i = 2 then if tilt.dense_buildings then 0.8 else 0.35
           else 0.8
         in
+        let budget_calls, budget_ms =
+          if tilt.in_motion || Terrain_view.moving tilt.view then (600, 2.5)
+          else (4000, 12.)
+        in
         let stats0, job_opt =
           Chunk_renderer.start_ground ?relief ?sides ~fbo ~size
             ~lod_bias
             ~distant:(i >= 2)
-            ~budget_calls:600 ~budget_ms:2.5
+            ~budget_calls ~budget_ms
             r c
             (Chunk_loader.passes (loader i))
         in
@@ -582,8 +597,13 @@ let draw_tilted app tilt r l ~h0 =
           Option.map
             (fun job () ->
               redrew := true;
+              let budget_calls, budget_ms =
+                if tilt.in_motion || Terrain_view.moving tilt.view then
+                  (600, 2.5)
+                else (4000, 12.)
+              in
               match
-                Chunk_renderer.step_ground job ~budget_calls:600 ~budget_ms:2.5
+                Chunk_renderer.step_ground job ~budget_calls ~budget_ms
               with
               | None -> None
               | Some (st, done_) ->
@@ -651,7 +671,7 @@ let draw_tilted app tilt r l ~h0 =
     | None -> 0
     | Some ll ->
         app.gl##disable app.gl##._DEPTH_TEST_;
-        Label_layer.draw ~defer_layout:!redrew
+        Label_layer.draw ~defer_layout:(in_motion && !redrew)
           ~tilt:(place (cam.width /. 2., cam.height /. 2., 0.))
           ll cam
   in
@@ -5193,15 +5213,11 @@ let start_map hud url buf ~fetch_ms ~routing =
     | None -> 24 * 1048576
   in
   let afar_loader () =
-    let pages =
-      Map_pages.create ?store:!Offline.store m
-        ~url:(Filename.concat (Filename.dirname url) m.paging.index)
-    in
     let decode_worker = Lazy.force afar_decode_worker in
     let l =
       Chunk_loader.create ?store:!Offline.store ?decode_worker ~pages
-        ~limit:afar_limit ?budget ~check ?max_length renderer m ~data_url
-        ~on_change
+        ~max_in_flight:2 ~limit:afar_limit ?budget ~check ?max_length renderer m
+        ~data_url ~on_change
     in
     Chunk_loader.set_labels l false;
     Chunk_loader.set_hysteresis l 0.7;
@@ -5314,7 +5330,7 @@ let start_map hud url buf ~fetch_ms ~routing =
     | urls ->
         let capacity =
           Option.bind (param "demslots") int_of_string_opt
-          |> Option.value ~default:128 |> max 1 |> min 256
+          |> Option.value ~default:256 |> max 1 |> min 256
         in
         let labels =
           Option.is_some labels
@@ -5367,6 +5383,7 @@ let start_map hud url buf ~fetch_ms ~routing =
                           Relief.create gl ~labels:false ~store:!Offline.store
                             ~urls ~capacity:64 ~on_change ));
                 dense_buildings = false;
+                in_motion = false;
               })
             (Terrain_view.create gl));
   (match Option.bind (param "pitch") float_of_string_opt with
