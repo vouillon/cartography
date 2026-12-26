@@ -80,7 +80,10 @@ type app = {
       (** Slot 0: the origin; 1: the destination. *)
   mutable add_inspected_stop : unit -> unit;
   mutable route_add_stop : ?label:string -> float -> float -> unit;
-  mutable route_map_click : float * float -> float * float -> bool;
+  mutable route_alternative_at : touch:bool -> float * float -> int option;
+      (** {!Route_ui.alternative_at}, but where a tap sets a point. *)
+  mutable route_map_click :
+    touch:bool -> float * float -> float * float -> bool;
   mutable route_on_drag : int -> float -> float -> unit;
   mutable route_sync : unit -> unit;
   mutable update_scale : unit -> unit;
@@ -340,6 +343,8 @@ let install_input app =
   and turn_end = ref neg_infinity
   (* A mouse press on the route, on this leg: a drag adds a stop there. *)
   and on_leg = ref None
+  (* The last press was that of a finger: a click does not always tell. *)
+  and touched = ref false
   and wheel = Inertia.Wheel.classifier () in
   let long_press_ms = 500. in
   let long_press_timer : Dom_html.timeout_id option ref = ref None in
@@ -406,6 +411,7 @@ let install_input app =
         (* A press stops a fling or an ease where it is. *)
         let was_moving = Motion.flinging motion in
         Motion.stop motion;
+        touched := is_touch;
         (try canvas##setPointerCapture e##.pointerId with _ -> ());
         let p = position app e in
         if Int_tbl.length pointers = 0 then begin
@@ -501,6 +507,9 @@ let install_input app =
                         Option.is_some (Route_ui.marker_at r app.cam p)
                         || Option.is_some (Route_ui.leg_at r app.cam p)
                       then "grab"
+                      else if
+                        Option.is_some (app.route_alternative_at ~touch:false p)
+                      then "pointer"
                       else "")
             | _ -> ())
         | Some (x0, y0) ->
@@ -756,7 +765,7 @@ let install_input app =
       then begin
         let p = position app e in
         let fp = frame_point p in
-        if app.route_map_click p fp then request app
+        if app.route_map_click ~touch:!touched p fp then request app
         else if not (app.inspect_at p) then app.close_inspect ()
       end;
       long_pressed := false;
@@ -1726,8 +1735,9 @@ let install_panel app r =
           | Some (lx, ly) -> Float.hypot (fx -. lx) (fy -. ly) >=. 5.
         in
         if moved_enough then begin
+          if Option.is_none !last_gps_origin then Route_ui.set_point r 0 fx fy
+          else Route_ui.follow r fx fy;
           last_gps_origin := Some (fx, fy);
-          Route_ui.set_point r 0 fx fy;
           match !picking with
           | Some 0 ->
               picking :=
@@ -1806,8 +1816,20 @@ let install_panel app r =
       end;
       Route_ui.set_point r slot fx fy;
       sync ());
+  app.route_alternative_at <-
+    (fun ~touch p ->
+      if !legacy_pick || (!panel_open && Option.is_some !picking) then None
+      else Route_ui.alternative_at r app.cam ~touch p);
   app.route_map_click <-
-    (fun screen_p (fx, fy) ->
+    (fun ~touch screen_p (fx, fy) ->
+      let select_alternative () =
+        match app.route_alternative_at ~touch screen_p with
+        | None -> false
+        | Some i ->
+            Route_ui.select_alternative r i;
+            sync ();
+            true
+      in
       if !legacy_pick then begin
         Route_ui.click r fx fy;
         sync ();
@@ -1841,8 +1863,8 @@ let install_panel app r =
               else None;
             sync ();
             true
-        | None -> false
-      else false);
+        | None -> select_alternative ()
+      else select_alternative ());
   sync ()
 
 (* ---- The debug and test hook: window.__map ---- *)
@@ -2060,6 +2082,8 @@ let install_route_hook app =
     (fun r ->
       set "routeState" (f (Js.wrap_callback (fun () -> Route_ui.state r)));
       set "routeLog" (f (Js.wrap_callback (fun () -> Route_ui.log r)));
+      set "routeAlternatives"
+        (f (Js.wrap_callback (fun () -> Route_ui.alternatives r)));
       set "clearRouteLog"
         (f (Js.wrap_callback (fun () -> Route_ui.clear_log r)));
       set "setProfile"
@@ -4081,7 +4105,8 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       route_open_with = (fun ~slot:_ ?label:_ _ _ -> ());
       add_inspected_stop = ignore;
       route_add_stop = (fun ?label:_ _ _ -> ());
-      route_map_click = (fun _ _ -> false);
+      route_alternative_at = (fun ~touch:_ _ -> None);
+      route_map_click = (fun ~touch:_ _ _ -> false);
       route_on_drag = (fun _ _ _ -> ());
       route_sync = ignore;
       update_scale = (fun () -> ());

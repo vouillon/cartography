@@ -222,8 +222,8 @@ async function region(cdp, r, target) {
   const viewEnd = await evaluate(cdp, s, `__map.unproject(${r.width / 2}, ${r.height / 2})`);
   if (Math.abs(viewEnd[0] - view0[0]) > 1e-9 || Math.abs(viewEnd[1] - view0[1]) > 1e-9) fail(`${r.name} ${target}: clicks moved the map`);
   // From far, a simplified version of the route is drawn (Polyline_lod): its layers, four of
-  // them, had each all its points and more.
-  {
+  // them, had each all its points and more. (Without cases, there is no route.)
+  if (r.cases.length) {
     const from = await evaluate(cdp, s, `(async () => {
       const lines = () => { __map.bench(1); return __map.stats().segments; };
       __map.setView(${r.view[0]}, ${r.view[1]}, 9);
@@ -528,6 +528,268 @@ async function restrictedTurn(cdp, r, target) {
   await page.detach();
 }
 
+// The alternatives of a route: those of the native runtime, looked for once the route is
+// left alone; a tap on one makes it the route, and what else ends or brings them back.
+async function alternatives(cdp, r, target) {
+  const c = r.alternatives;
+  const what = `${r.name} (${target}) alternatives`;
+  const pack = join(r.data || plan.data, `${r.name}.routing`);
+  const query = `map=data/${r.name}.map&routing=data/${r.name}.${r.cells ? 'rcells' : 'routing'}&store=0&sw=0&profile=${c.profile}` + (target === 'js' ? '&target=js' : '');
+  const page = await openPage(cdp, `${plan.base}?${query}`, { width: 1000, height: 700, timeout_ms: plan.timeout_ms || 120000 });
+  const s = page.sessionId;
+  const ev = (e) => evaluate(cdp, s, e);
+  if (page.state !== 'ready') {
+    fail(`${what}: page not ready: ${page.state}`);
+    await page.detach();
+    return;
+  }
+  const check = (ok, msg) => { if (!ok) fail(`${what}: ${msg}`); };
+  const state = () => ev('__map.routeState()');
+  const choices = () => ev('__map.routeAlternatives()');
+  const selected = (l) => l.findIndex((a) => a.selected);
+  // Once a search more than `n` is over; the state.
+  const searched = async (n) => {
+    for (let i = 0; i < 400; i++) {
+      const st = await state();
+      if (st.searches > n && !st.searching) return st;
+      await sleep(25);
+    }
+    fail(`${what}: no search`);
+    return state();
+  };
+  const set = (from, to) => ev(`__map.setRoute(${[...from, ...to].join(', ')}) || 0`);
+  const profile = (name) => ev(`(() => { const sel = document.getElementById('profile');
+    sel.value = Array.from(sel.options).find(o => o.textContent === ${JSON.stringify(name)}).value; sel.dispatchEvent(new Event('change')); return 0; })()`);
+  // What the panel shows and the points of the GPX file saved.
+  const shown = async () => ({
+    text: await ev("['.route-duration', '.route-distance'].map((q) => document.querySelector(q).textContent).join(' ')"),
+    gpx: await ev(`(async () => { const make = URL.createObjectURL; let b; URL.createObjectURL = (x) => { b = x; return 'data:,'; };
+      Array.from(document.querySelectorAll('#route-panel .route-actions button')).at(-1).click(); URL.createObjectURL = make;
+      return Array.from((await b.text()).matchAll(/<trkpt lat="([-0-9.]+)" lon="([-0-9.]+)"/g)).map((m) => [Number(m[1]), Number(m[2])]); })()`),
+  });
+  const screen = (xy) => ev(`(${JSON.stringify(xy)}).reduce((l, v, i, a) => (i % 2 ? l : [...l, __map.frameToScreen(v, a[i + 1])]), [])`);
+  const distance = ([x, y], line) => {
+    let d = Infinity;
+    for (let i = 1; i < line.length; i++) {
+      const [x0, y0] = line[i - 1], [dx, dy] = [line[i][0] - x0, line[i][1] - y0];
+      const t = Math.max(0, Math.min(1, ((x - x0) * dx + (y - y0) * dy) / (dx * dx + dy * dy || 1)));
+      d = Math.min(d, Math.hypot(x0 + t * dx - x, y0 + t * dy - y));
+    }
+    return d;
+  };
+  // A place of the map where only choice `k` passes, `off` pixels beside it.
+  const placeOf = async (k, off = 0) => {
+    const lines = [];
+    for (const a of await choices()) lines.push(await screen(a.xy));
+    for (let i = 1; i < lines[k].length; i++) {
+      const [[x0, y0], [x1, y1]] = [lines[k][i - 1], lines[k][i]];
+      const n = Math.hypot(x1 - x0, y1 - y0);
+      if (n < 3) continue;
+      const p = [(x0 + x1) / 2 - (off * (y1 - y0)) / n, (y0 + y1) / 2 + (off * (x1 - x0)) / n].map(Math.round);
+      if (Math.abs(distance(p, lines[k]) - off) < 0.8 && lines.every((l, j) => j === k || distance(p, l) > 30) &&
+        (await ev(`document.elementFromPoint(${p[0]}, ${p[1]})?.id`)) === 'map') return p;
+    }
+    fail(`${what}: no place to tap choice ${k}`);
+    return [0, 0];
+  };
+  const tap = async ([x, y]) => {
+    await mouse(cdp, s, 'mousePressed', x, y, { clickCount: 1, buttons: 1 });
+    await mouse(cdp, s, 'mouseReleased', x, y, { clickCount: 1 });
+    await sleep(350); // Not a double click with the next.
+  };
+  const card = () => ev("(() => { const e = document.getElementById('inspect-sheet'); return e.className.includes('open') || e.className.includes('visible'); })()");
+  // Whether the route's colour is there, or the grey of the alternatives.
+  const colourAt = async (p) => {
+    const [[red, green, blue]] = await ev(`__map.pixels([[${p}]])`);
+    return ROUTE.every((v, i) => Math.abs(v - [red, green, blue][i]) <= 10) ? 'route' : [150, 156, 168].every((v, i) => Math.abs(v - [red, green, blue][i]) <= 10) ? 'grey' : `${red},${green},${blue}`;
+  };
+
+  await ev(`(() => { __map.clearRouteLog();
+    const [x, y] = __map.frameToScreen(${(c.from[0] + c.to[0]) / 2}, ${(c.from[1] + c.to[1]) / 2}), [lon, lat] = __map.unproject(x, y);
+    __map.setView(lon, lat, ${c.zoom}); return __map.settled(120000); })()`);
+  // The route first, then its alternatives.
+  await set(c.from, c.to);
+  for (let i = 0; i < 400 && (await state()).status === 2; i++) await sleep(10);
+  const t0 = Date.now();
+  await ev("document.getElementById('btn-route').click()");
+  let st = await searched(0);
+  check(Date.now() - t0 > 150, 'looked for at once');
+  const best = await state(), first = await choices();
+  const log = await routeLog(cdp, s), [e] = log;
+  check(log.length === 1, 'the log has more than the route');
+  const lines = [];
+  {
+    const file = join(plan.tmp, 'alternatives.txt');
+    writeFileSync(file, `${e.slice(0, 5).join(' ')} inf\n`);
+    const out = cchRoute(plan.relay, [pack, file, '--polyline', '1', '--alternatives', '2']).trimEnd().split('\n').map((l) => l.split(' '));
+    for (const [i, l] of out.entries()) if (l[0] === 'a') lines.push({ cost: Number(l[1]), lengthDm: Number(l[2]), time: Number(l[5]), xy: out[i + 1].slice(1).map((v) => Math.fround(Number(v))) });
+    check(lines.length === 2 && first.length === 3, `${first.length - 1} found, ${lines.length} by the native runtime`);
+    check(JSON.stringify(first.slice(1).map(({ cost, lengthDm, time, xy }) => ({ cost, lengthDm, time, xy }))) === JSON.stringify(lines), 'not those of the native runtime');
+    check(selected(first) === 0 && first[0].cost === e[8] && first[0].xy.length === 2 * e[10], 'the best route is not the first and selected');
+  }
+  note(`${what}: ${first.length - 1}, = native; ${first.map((a) => `${(a.lengthDm / 1e4).toFixed(2)} km ${(a.time / 600).toFixed(1)} min`).join(', ')}; longest call ${st.searchMs.toFixed(1)} ms`);
+  if (first.length !== 3) {
+    await page.detach();
+    return;
+  }
+  // Each in turn, then the first again.
+  const same = ['origin', 'destination', 'logged', 'searches'];
+  const view = await ev('[__map.unproject(0, 0), __map.unproject(500, 300)]');
+  const panel0 = await shown();
+  for (const k of [1, 2, 0]) {
+    const p = await placeOf(k), old = selected(await choices());
+    const q = await placeOf(old);
+    check((await colourAt(p)) === 'grey', `choice ${k} is not grey: ${await colourAt(p)}`);
+    await mouse(cdp, s, 'mouseMoved', ...p, { button: 'none' });
+    check((await ev("document.getElementById('map').style.cursor")) === 'pointer', 'cursor');
+    await tap(p);
+    st = await state();
+    const now = await choices(), a = now[k], panel = await shown();
+    check(selected(now) === k, `choice ${k} not selected by a tap, but ${selected(now)}`);
+    check(st.cost === a.cost && Math.abs(st.time - a.time) < 1e-6 && Math.abs(st.lengthDm - a.lengthDm) < 1e-6 && st.points === a.xy.length / 2, `the route is not choice ${k}: ${JSON.stringify([st.cost, st.time, st.lengthDm, st.points])}`);
+    check(JSON.stringify(now.map((x) => ({ ...x, selected: 0 }))) === JSON.stringify(first.map((x) => ({ ...x, selected: 0 }))), 'the choices changed');
+    check(same.every((f) => JSON.stringify(st[f]) === JSON.stringify(best[f])), `choice ${k}: the stops, the log or the searches changed`);
+    check(JSON.stringify(await ev('[__map.unproject(0, 0), __map.unproject(500, 300)]')) === JSON.stringify(view), 'the view moved');
+    check(!(await card()), 'a tap opened the card of a place');
+    check(panel.gpx.length === a.xy.length / 2, `choice ${k}: ${panel.gpx.length} points in the GPX file, ${a.xy.length / 2} in the route`);
+    check(k === 0 ? JSON.stringify(panel) === JSON.stringify(panel0) : panel.text !== panel0.text && JSON.stringify(panel.gpx) !== JSON.stringify(panel0.gpx), `choice ${k}: the panel or the GPX file: ${panel.text}, first ${panel0.text}`);
+    const [cp, cq] = [await colourAt(p), await colourAt(q)];
+    check(cp === 'route' || cp.split(',').every((v, i) => Number(v) >= ROUTE[i] - 10), `choice ${k} selected has not the route's colour: ${cp}`);
+    check(cq === 'grey', `the former choice ${old} is not grey: ${cq}`);
+  }
+  // A finger may be a little farther than the mouse.
+  {
+    const p = await placeOf(1, 13);
+    await tap(p);
+    check(selected(await choices()) === 0, 'selected by a click 13 pixels away');
+    await ev("document.getElementById('inspect-sheet').querySelector('.inspect-close').click()");
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: p[0], y: p[1] }] }, s);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }, s);
+    await sleep(350);
+    check(selected(await choices()) === 1, 'not selected by a finger 13 pixels away');
+  }
+  // Another profile starts again with the best route, and so does the same one again.
+  await profile(c.other);
+  check((await choices()).length === 0, 'kept for another profile');
+  await searched(st.searches);
+  await profile(c.profile);
+  st = await searched(st.searches + 1);
+  check(JSON.stringify(await choices()) === JSON.stringify(first), 'not the same after a change of profile and back');
+  // A third stop: none, then again the best route without it.
+  await tap(await placeOf(1));
+  await ev(`document.getElementById('route-add-stop').click()`);
+  await tap(await placeOf(2));
+  await sleep(600);
+  let three = await state();
+  for (let i = 0; i < 100 && three.status === 2; i++) { await sleep(50); three = await state(); }
+  check(three.stops.length === 3 && three.status === 0, `adding a stop on an alternative: ${three.stops.length} stops, status ${three.status}`);
+  check((await choices()).length === 0 && three.searches === st.searches, 'looked for with three stops');
+  await ev("Array.from(document.querySelectorAll('.route-vias button')).at(1).click()");
+  check((await state()).cost === best.cost, 'not the best route once the stop is removed');
+  st = await searched(st.searches);
+  check(JSON.stringify(await choices()) === JSON.stringify(first), 'not the same once the stop is removed');
+  // A tap that sets a point does so on an alternative too.
+  {
+    const p = await placeOf(1), q = await toFrame(cdp, s, p);
+    await ev("document.getElementById('route-dest').click()");
+    await tap(p);
+    const d = (await state()).destination;
+    check(Math.hypot(d.qx - q[0], d.qy - q[1]) < 1, `a tap for the destination on an alternative set ${d.qx}, ${d.qy}, not ${q}`);
+    st = await searched(st.searches);
+  }
+  // Dragging a marker: one search, after the last move.
+  {
+    const { destination: d } = await state();
+    const [x, y] = (await ev(`__map.frameToScreen(${d.x}, ${d.y})`)).map(Math.round);
+    await mouse(cdp, s, 'mousePressed', x, y, { clickCount: 1, buttons: 1 });
+    const n = (await state()).logged;
+    for (let i = 1; i <= 20; i++) await mouse(cdp, s, 'mouseMoved', x - 2 * i, y - i, { buttons: 1 });
+    const during = await state();
+    check(during.searches === st.searches, `${during.searches - st.searches} searches during a drag`);
+    await mouse(cdp, s, 'mouseReleased', x - 40, y - 20, { clickCount: 1 });
+    await searched(st.searches);
+    await sleep(500);
+    const after = await state();
+    check(after.searches === st.searches + 1, `${after.searches - st.searches} searches after a drag`);
+    note(`${what}: a drag of 20 moves: ${after.logged - n} routes, ${after.searches - st.searches} search`);
+  }
+  // The origin follows the user: the alternative selected is kept along it, not elsewhere.
+  {
+    await cdp.send('Browser.grantPermissions', { origin: new URL(plan.base).origin, permissions: ['geolocation'] });
+    const go = async ([x, y]) => {
+      const [longitude, latitude] = await ev(`__map.unproject(...__map.frameToScreen(${x}, ${y}))`);
+      await cdp.send('Emulation.setGeolocationOverride', { latitude, longitude, accuracy: 10 }, s);
+      await sleep(1000);
+    };
+    const [lon, lat, zoom] = await ev('[...__map.unproject(500, 350), __map.stats().zoom]');
+    await set(c.from, c.to);
+    st = await searched((await state()).searches);
+    await go(c.from);
+    await ev('__map.recenter()');
+    st = await searched(st.searches);
+    await ev(`(() => { __map.setView(${lon}, ${lat}, ${zoom}); return __map.settled(120000); })()`);
+    await tap(await placeOf(1));
+    const xy = (await choices())[1].xy, a = await state();
+    check(selected(await choices()) === 1, 'not selected before moving');
+    await go([xy[xy.length / 2 & ~1], xy[(xy.length / 2 & ~1) + 1]]);
+    let b = await state();
+    check(selected(await choices()) === 1 && b.logged === a.logged && b.searches === a.searches, 'the alternative is not kept along it');
+    await go([c.from[0] + 400, c.from[1] + 400]);
+    b = await state();
+    check((await choices()).length === 0 && b.logged === a.logged + 1, `no other route away from it: ${b.logged - a.logged} routes`);
+    check(b.searches === a.searches, 'looked for while moving');
+  }
+  const errors = page.errors.concat(await ev('__map.errors()'));
+  if (errors.length) fail(`${what}: errors ${JSON.stringify(errors).slice(0, 500)}`);
+  await page.detach();
+}
+
+// The network lost between a route and the search for its alternatives, which needs more
+// cells: the route stays and nothing is said. They are found once it is back.
+async function alternativesOffline(cdp, r, target) {
+  const { profile, from, to } = r.alternatives.fetches;
+  const what = `${r.name} (cells, ${target}) alternatives offline`;
+  const query = `map=data/${r.name}.map&routing=data/${r.name}.rcells&store=0&sw=0&profile=${profile}` + (target === 'js' ? '&target=js' : '');
+  const page = await openPage(cdp, `${plan.base}?${query}`, { width: r.width, height: r.height, timeout_ms: plan.timeout_ms || 120000 });
+  const s = page.sessionId;
+  const ev = (e) => evaluate(cdp, s, e);
+  if (page.state !== 'ready') {
+    fail(`${what}: page not ready: ${page.state}`);
+    await page.detach();
+    return;
+  }
+  await ev('__map.settled(120000)');
+  const network = (offline) => cdp.send('Network.emulateNetworkConditions', { offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }, s);
+  await cdp.send('Network.enable', {}, s);
+  // The route, then the state and the panel at once, and after the search.
+  const route = (then) => ev(`(async () => {
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms)), look = () => ({ ...__map.routeState(), panel: document.getElementById('route-panel').innerText });
+    const n = __map.routeState().searches;
+    __map.setRoute(${[...from, ...to].join(', ')});
+    while (__map.routeState().status === 2) await wait(5);
+    if (${then}) document.getElementById('btn-route').click();
+    const before = look();
+    for (let i = 0; i < 400 && (before.searches > n || __map.routeState().searches === n || __map.routeState().searching); i++) await wait(25);
+    return [before, look(), __map.routeAlternatives().length]; })()`);
+  // The page is told to be offline from within the delay before the search.
+  const waiting = route(true);
+  for (let i = 0; i < 400 && (await ev('__map.routeState().status')) === 2; i++) await sleep(5);
+  await network(true);
+  const [before, after, found] = await waiting;
+  const failed = page.errors.filter((e) => /ERR_INTERNET_DISCONNECTED/.test(e)).length;
+  if (!failed) fail(`${what}: nothing was asked for`);
+  if (before.searches !== 0 || after.searches !== 1 || after.searching) fail(`${what}: ${before.searches} then ${after.searches} searches`);
+  if (after.status !== 0 || after.pending !== 0 || after.cost !== before.cost || after.panel !== before.panel || found)
+    fail(`${what}: ${JSON.stringify([after.status, after.pending, after.cost, before.cost, found, before.panel, after.panel])}`);
+  await network(false);
+  const [, again, back] = await route(false);
+  if (back < 2 || again.cost !== before.cost) fail(`${what}: ${back} choices once the network is back`);
+  const errors = page.errors.filter((e) => !/ERR_INTERNET_DISCONNECTED/.test(e)).concat(await ev('__map.errors()'));
+  if (errors.length) fail(`${what}: errors ${JSON.stringify(errors).slice(0, 500)}`);
+  note(`${what}: ${failed} requests failed, the route and the panel unchanged; ${back - 1} once the network is back, +${kB(again.cells.fetched - after.cells.fetched)}`);
+  await page.detach();
+}
+
 // ---- Main ----
 
 let browser = null;
@@ -558,6 +820,10 @@ try {
   if (!plan.bytesOnly) {
     for (const target of plan.targets) for (const r of plan.regions) if (r.cases.length || plan.random) await region(browser.cdp, r, target);
     for (const target of plan.targets) for (const r of plan.regions) if (r.cells) await cellsRegion(browser.cdp, r, target);
+    for (const target of plan.targets) for (const r of plan.regions) if (r.alternatives && plan.map !== 'pack') {
+      await alternatives(browser.cdp, r, target);
+      if (r.cells) await alternativesOffline(browser.cdp, r, target);
+    }
     for (const target of plan.targets) for (const r of plan.regions) if (r.cells?.restricted) await restrictedTurn(browser.cdp, r, target);
   }
   for (const r of plan.regions) if (r.cells) await cellsBytes(browser.cdp, r);

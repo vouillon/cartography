@@ -44,9 +44,16 @@ val set_profile : t -> int -> unit
 
 val last : t -> int
 
-val set_point : ?label:string -> t -> int -> float -> float -> unit
+val set_point :
+  ?label:string -> ?delay_ms:float -> t -> int -> float -> float -> unit
 (** [set_point t i x y]: moves stop [i] (frame coordinates), and routes if every
-    stop is set. Updates the overlays. *)
+    stop is set. Updates the overlays. [delay_ms]: how long before the
+    alternatives are looked for. *)
+
+val follow : t -> float -> float -> unit
+(** Moves the origin to where the user now is. An alternative that was selected
+    is kept as it is while they are near it or its start. The alternatives are
+    looked for only once they stay in place. *)
 
 val click : t -> float -> float -> unit
 (** The origin if not set, else the destination. *)
@@ -76,12 +83,26 @@ val leg_at : t -> Camera.t -> float * float -> int option
 (** The leg of the route under a screen position, if a stop can be added to it.
 *)
 
+(** {1 Alternatives}
+
+    Between two stops, at most two other ways, looked for once the route has not
+    changed for a moment and drawn in grey under it. Any change of the stops or
+    of the profile starts again with the best route. *)
+
+val alternative_at : t -> Camera.t -> touch:bool -> float * float -> int option
+(** The one under a screen position, a little farther from it for a finger;
+    [None] on the route, which is over them. *)
+
+val select_alternative : t -> int -> unit
+(** Makes it the route: nothing is computed, and the former route takes its
+    place among the alternatives. *)
+
 val status : t -> int
 (** Status of the last route: [0] found, [1] no route, [2] incomplete or
     fetching, [< 0] error. *)
 
 val pending : t -> int
-(** Number of in-flight routing cell fetches. *)
+(** Number of in-flight routing cell fetches, but those for the alternatives. *)
 
 val distance_m : t -> float option
 (** Route length in metres when [status = 0]. *)
@@ -143,7 +164,14 @@ val clear_log : t -> unit
 val state : t -> Js.Unsafe.any
 (** Profile, the two points (query and snapped), the last route, timings,
     whether the views were made once ([viewsMade]) and the runtime uses the pack
-    in place ([zeroCopy]). *)
+    in place ([zeroCopy]); the searches for alternatives so far ([searches]),
+    whether one is in progress ([searching]) and the longest time the last one
+    held the page ([searchMs]). *)
+
+val alternatives : t -> Js.Unsafe.any
+(** The best route, then its alternatives:
+    [[{ selected, cost, time, lengthDm, xy }]] (deciseconds; [xy] in frame
+    coordinates). Empty without alternatives. *)
 
 val route_many : t -> Js.Unsafe.any -> Js.Unsafe.any
 (** [route_many t queries]: [queries] is a JS array of

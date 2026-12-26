@@ -4,7 +4,7 @@
 //! of the `cch route` reference tool, so the browser and the native runs
 //! execute the same code.
 //!
-//! # Calls (ABI 5, cell pack formats 7 to 9)
+//! # Calls (ABI 6, cell pack formats 7 to 9)
 //!
 //! | function | grows memory | returns |
 //! | :-- | :-- | :-- |
@@ -35,12 +35,11 @@ use crate::route::{Kind, Route, RouteError, Router};
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicI32, Ordering};
 
-/// Version of this interface, in `out[OUT_VERSION]`. 5: [`OUT_TIME`]; 4: cell
+/// Version of this interface, in `out[OUT_VERSION]`. 6: [`rt_alternatives`],
+/// [`rt_alternative`] and [`OUT_ALTERNATIVES`]; 5: [`OUT_TIME`]; 4: cell
 /// pack formats 7 to 9 (path-wise precomputed separator pieces, paged manifest index,
-/// SHA-256/128, unified `NEED_PAGE`/`NEED_CHUNK` list). [`rt_alternatives`],
-/// [`rt_alternative`] and [`OUT_ALTERNATIVES`] were added without changing it, as
-/// all the other calls stay the same: 6 when the page (`web/routing.ml`) uses them.
-pub const ABI_VERSION: u32 = 5;
+/// SHA-256/128, unified `NEED_PAGE`/`NEED_CHUNK` list).
+pub const ABI_VERSION: u32 = 6;
 
 /// Status: success.
 pub const OK: i32 = 0;

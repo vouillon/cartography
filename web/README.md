@@ -3237,13 +3237,24 @@ dragging the route with the mouse adds one there. The panel's rows move a stop e
 remove it; markers can be dragged. The route is computed leg by leg with the runtime's two
 points, and the legs between stops that did not change are kept (`route_ui.ml`).
 
-**Alternative routes** (in the runtime only: the page does not ask for them yet). For a route
-between two points, at most two other ones (`routing-rs/cch/src/alt.rs`): each costs at most
+**Alternative routes.** For a route without intermediate stop, at most two other ones
+are in grey under it; a tap on one makes it the route, for the panel, the climbs and the GPX file
+too, and the former one becomes grey. Any change of the stops or of the profile starts again with
+the best route; but while the origin follows the user, one that they chose stays within 50 m of
+it or of its start (its time is then still that from the start), and the search waits until they
+have been in place for 10 s. They are looked for once the route is shown and has not changed for 300 ms
+(`route_ui.ml`, `search`), so never while a marker moves; if the cells they need cannot be
+fetched, there are none and nothing is said. The search is on the main thread, and held it for
+at most 50 ms by car, whatever the length (France, a laptop, December 26, 2026), but 70 ms at
+50 km by bicycle or on foot around Paris and 200 ms at 130 km: for these, it is not done beyond
+50 km. It can fetch as many bytes as the route did: 9.6 MB after 7.9 from Paris to Lyon by car.
+
+In the runtime (`routing-rs/cch/src/alt.rs`), each costs at most
 25% more than it, shares at most 70% of its cost with it and with the other one, and makes no
 detour: every stretch of a quarter of the cost of the route is itself a shortest path. They
 obey all that a route does. `rt_alternatives` looks for them, after the route and
 apart from it, and `rt_alternative` puts one in the record and the polyline; on cells, the
-first may ask for a few more chunks. `cch route` and `cch cell-route` print them with
+first may ask for more chunks. `cch route` and `cch cell-route` print them with
 `--alternatives 2`. How often there are some, and the bytes they take: `bench/m10-france.md`,
 "Alternative routes".
 

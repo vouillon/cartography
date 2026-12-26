@@ -1,7 +1,8 @@
 #!/bin/sh
 # Headless test of routing in the viewer (both builds), against the native runtime:
 # clicks, drags, profile changes and 10,000 random queries per region, every result
-# compared with `cch route` on the same inputs; pixels of the route along the native
+# compared with `cch route` on the same inputs; the alternatives of a route, those of
+# `cch route --alternatives`, and what selecting them does; pixels of the route along the native
 # polyline; no console or WebGL error; the wasm memory views made once. See route.mjs.
 # Needs web/data/{monaco,liechtenstein}.{map,chunks,routing} (or .pack with MAP=pack) and
 # web/data/routing.wasm (missing regions are skipped: the last line names them; exit
@@ -68,6 +69,11 @@ if 'monaco' in wanted and os.path.exists(f'{site}/data/monaco.routing'):
     rock, port_, harbour_east = [7.4206, 43.7312], [7.4235, 43.7355], [7.4262, 43.7372]
     regions.append({'name': 'monaco', 'view': [7.4225, 43.7342, 16], 'width': 800, 'height': 600,
                     'box': [7.4090, 43.7230, 7.4400, 43.7520],
+                    # Two alternatives (frame coordinates), and a profile to change to; a route
+                    # whose alternatives need cells that it did not.
+                    'alternatives': {'profile': 'car', 'metric': 0, 'other': 'foot', 'zoom': 15.4,
+                                     'from': [24620, 23899.5], 'to': [26789.5, 25399.5],
+                                     'fetches': {'profile': 'foot', 'from': [27014.4, 25836.4], 'to': [25832.4, 23618.8]}},
                     'cases': [
                         {'name': 'rock-to-port', 'profile': 'car', 'metric': 0, 'from': rock, 'to': port_,
                          'drag': {'to': harbour_east, 'steps': 12}, 'shot': 'monaco-route-car'},
@@ -78,6 +84,9 @@ if 'monaco' in wanted and os.path.exists(f'{site}/data/monaco.routing'):
 if 'liechtenstein' in wanted and os.path.exists(f'{site}/data/liechtenstein.routing'):
     regions.append({'name': 'liechtenstein', 'view': [9.5300, 47.1700, 11.0], 'width': 800, 'height': 600,
                     'box': [9.4800, 47.0500, 9.6300, 47.2700],
+                    'alternatives': {'profile': 'bicycle', 'metric': 1, 'other': 'foot', 'zoom': 13,
+                                     'from': [-41798.5, -22195.5], 'to': [-35771, -18850.5],
+                                     'fetches': {'profile': 'bicycle', 'from': [-37748.9, -22026.2], 'to': [-30940.2, -22740.9]}},
                     'cases': [
                         {'name': 'balzers-to-ruggell', 'profile': 'car', 'metric': 0, 'from': [9.4985, 47.0663], 'to': [9.5254, 47.2440],
                          'drag': {'to': [9.5560, 47.2280], 'steps': 8}, 'shot': 'liechtenstein-route'},

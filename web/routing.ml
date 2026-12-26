@@ -3,8 +3,8 @@ module Route_pack = Map_format.Route_pack
 
 type exports = Js.Unsafe.any
 
-(* Indices of the result record: mirrors of routing-rs/cch/src/ffi.rs (ABI 5). *)
-let abi_version = 5
+(* Indices of the result record: mirrors of routing-rs/cch/src/ffi.rs (ABI 6). *)
+let abi_version = 6
 let out_len = 64
 let out_version = 0
 let out_poly_capacity = 2
@@ -20,6 +20,7 @@ let snap_len = 16
 let out_custom_cells = 52
 let out_need_count = 57
 let out_time = 58
+let out_alternatives = 59
 
 type float64s =
   (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Array1.t
@@ -912,6 +913,11 @@ let route ?(cost_only = false) t ~metric =
   | None -> ());
   s
 
+let alternatives t ~metric ~max =
+  let s = status t "rt_alternatives" [| num t.handle; int metric; int max |] in
+  (s, if s = 0 then int_of_float t.out.{out_alternatives} else 0)
+
+let alternative t i = status t "rt_alternative" [| num t.handle; int i |]
 let record t i = t.out.{i}
 let cost t = t.out.{out_cost}
 let time t = t.out.{out_time}

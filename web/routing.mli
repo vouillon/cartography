@@ -121,6 +121,15 @@ val snap :
 
 val route : ?cost_only:bool -> t -> metric:int -> int
 
+val alternatives : t -> metric:int -> max:int -> int * int
+(** Looks for at most [max] (2 are enough) other ways between the snapped
+    points: the status, as {!route}, and their number. The record and the
+    polyline of the last route stay. *)
+
+val alternative : t -> int -> int
+(** Puts an alternative in the record and the polyline, as {!route} does; until
+    the next snap or customisation. *)
+
 (** {1 The result record} *)
 
 val cost : t -> float

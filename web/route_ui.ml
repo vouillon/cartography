@@ -22,6 +22,24 @@ let log_capacity = 4096
 let log_fields = 21
 let max_stops = 10
 
+(* The alternatives: a grey that no road has, readable on the light and dark maps. *)
+let alternative_inline = colour 150 156 168
+let alternative_casing = colour 84 90 104
+let max_alternatives = 2
+
+(* They are looked for once the route has not changed for this long: not at each move
+   of a marker. *)
+let search_delay_ms = 300.
+
+(* While the origin follows the user, who may just be moving slowly. *)
+let follow_delay_ms = 10_000.
+
+(* The search runs on the main thread. By bicycle or on foot, it holds it for up to 70 ms
+   at this length around Paris, 200 at 130 km; by car, up to 50 for any length in
+   France: there are far fewer roads. *)
+let max_search_m profile =
+  if String.equal profile "car" then infinity else 50_000.
+
 (* A point asked for. Replaced, never changed: legs and the runtime's slots refer to it
    by identity. *)
 type stop = {
@@ -41,6 +59,7 @@ type leg = {
   cost : float;
   time : float;  (** Deciseconds. *)
   length_dm : float;
+  how : string;  (** For the HUD. *)
 }
 
 type t = {
@@ -59,8 +78,12 @@ type t = {
       (** The origin, the stops, the destination: at least 2, and only the first
           and the last can be missing. *)
   mutable legs : leg list;
+  mutable choices : leg array;
+      (** Between two stops: the best leg, then the alternatives found; one of
+          them is in [legs]. Empty without alternatives. *)
   slots : stop option array;
       (** What the runtime's two slots hold, snapped for [profile]. *)
+  alternative_layers : Overlay.layer array;
   route_layer : Overlay.layer;
   marker_layer : Overlay.layer;
   mutable snap_ms : float;
@@ -75,7 +98,12 @@ type t = {
   mutable logged : int;
   mutable gen : int;
       (** Bumped by every new request: older async ones give up. *)
-  mutable pending : int;  (** Async requests (cell fetches) in progress. *)
+  mutable pending : int;
+      (** Async requests (cell fetches) in progress, but those for the
+          alternatives. *)
+  mutable searches : int;  (** For alternatives, so far. *)
+  mutable searching : bool;
+  mutable search_ms : float;  (** The longest call of the last search. *)
 }
 
 let routing t = t.routing
@@ -99,9 +127,12 @@ let report_fetch_error e =
 
 let create ?(dx = 0.) ?(dy = 0.) ?(slopes = true) ?(prefetch = false)
     ?(on_change = Fun.id) overlays routing ~profile =
-  (* In drawing order: the markers over the route. The texture grows with the routes
-     (Overlay.set_points): the bound on a route's points, all of the pack's shape points,
-     is too large a texture for a country. *)
+  (* In drawing order: the markers over the route, itself over the alternatives. The
+     texture grows with the routes (Overlay.set_points): the bound on a route's points,
+     all of the pack's shape points, is too large a texture for a country. *)
+  let alternative_layers =
+    Array.init max_alternatives (fun _ -> Overlay.layer overlays ~capacity:1)
+  in
   let route_layer =
     Overlay.layer overlays
       ~capacity:
@@ -128,7 +159,9 @@ let create ?(dx = 0.) ?(dy = 0.) ?(slopes = true) ?(prefetch = false)
       profile;
       stops = [| None; None |];
       legs = [];
+      choices = [||];
       slots = [| None; None |];
+      alternative_layers;
       route_layer;
       marker_layer;
       slopes;
@@ -145,6 +178,9 @@ let create ?(dx = 0.) ?(dy = 0.) ?(slopes = true) ?(prefetch = false)
       logged = 0;
       gen = 0;
       pending = 0;
+      searches = 0;
+      searching = false;
+      search_ms = nan;
     }
   in
   let _ = prefetch in
@@ -247,17 +283,45 @@ let set_climbs t levels =
   end
   else Overlay.set_ramp t.overlays t.route_layer None
 
+let smooth t =
+  match String.lowercase_ascii (profile_names t).(t.profile) with
+  | "car" | "bicycle" | "bicycle_fast" | "bicycle_safe" | "bike" | "cycling"
+  | "foot" | "walk" | "walking" ->
+      true
+  | _ -> false
+
+(* The choices but the one of the route, with their index. *)
+let others t =
+  List.filter
+    (fun (_, l) -> not (List.memq l t.legs))
+    (Array.to_list (Array.mapi (fun i l -> (i, l)) t.choices))
+
+(* Smoothed as the route, to be under it where they share the road. *)
+let update_alternatives t =
+  let others = others t in
+  Array.iteri
+    (fun k layer ->
+      match List.nth_opt others k with
+      | None -> Overlay.clear_route layer
+      | Some (_, l) ->
+          let n = Array.length l.xy in
+          let xy = new%js Typed_array.float32Array n in
+          Array.iteri
+            (fun i v -> Typed_array.set xy i (Js.number_of_float v))
+            l.xy;
+          Overlay.set_route t.overlays layer xy ~points:(n / 2)
+            ~smooth:(smooth t) ~on_align:ignore
+            [
+              (alternative_casing, 7.5, Stroke); (alternative_inline, 5., Stroke);
+            ])
+    t.alternative_layers
+
 let update_route t =
   if t.climbs_of <> t.version then set_climbs t [||];
-  if t.status = 0 then begin
-    let smooth =
-      match String.lowercase_ascii (profile_names t).(t.profile) with
-      | "car" | "bicycle" | "bicycle_fast" | "bicycle_safe" | "bike" | "cycling"
-      | "foot" | "walk" | "walking" ->
-          true
-      | _ -> false
-    in
-    Overlay.set_route t.overlays t.route_layer t.poly ~points:t.poly_n ~smooth
+  update_alternatives t;
+  if t.status = 0 then
+    Overlay.set_route t.overlays t.route_layer t.poly ~points:t.poly_n
+      ~smooth:(smooth t)
       ~on_align:(fun () -> update_markers t)
       [
         (route_shadow, 9., Shadow 3.5);
@@ -265,7 +329,6 @@ let update_route t =
         (route_inline, 5.5, Ramp);
         (route_chevron, 5.8, Chevrons 72.);
       ]
-  end
   else Overlay.clear_route t.route_layer
 
 let finish ~notify t =
@@ -315,24 +378,37 @@ let log_entry t status =
    learns what it needs next from each piece it expands, so waiting for the slowest
    answer of every round would leave the network idle. Trying again waits twice as long
    as the last try took, for the page to stay responsive. Stops if a newer request came
-   meanwhile, or if the runtime keeps asking although nothing gets loaded. *)
+   meanwhile, or if the runtime keeps asking although nothing gets loaded.
+
+   In the [background] (for the alternatives), what fails is not told, and leaves the
+   route and its status as they are: [k] is just not called. *)
 let max_drive_steps = 64
 let min_retry_ms = 30.
 
-let drive t gen step k =
+let drive ?(background = false) t gen step k =
   let failure = ref None in
+  let count d = if not background then t.pending <- t.pending + d in
   let fail e =
-    report_fetch_error e;
-    t.on_change ()
+    if not background then begin
+      report_fetch_error e;
+      t.on_change ()
+    end
+    else if gen = t.gen then t.searching <- false
+  and give_up ~notify msg =
+    if not background then begin
+      Gl.report msg;
+      t.status <- -1;
+      finish ~notify t
+    end
+    else t.searching <- false
   in
   let rec loop async n loads =
     let t0 = now () in
     match step () with
     | `Done -> k async
     | `Fetch _ when n >= max_drive_steps ->
-        Gl.report "routing: exceeded cell fetch limit while resolving route";
-        t.status <- -1;
-        finish ~notify:async t
+        give_up ~notify:async
+          "routing: exceeded cell fetch limit while resolving route"
     | `Fetch items ->
         let after = Float.max min_retry_ms (2. *. (now () -. t0)) in
         let all, some = Routing.fetch_some t.routing items ~after in
@@ -343,11 +419,11 @@ let drive t gen step k =
                failure := Some e;
                Promise.resolve ())
              all);
-        t.pending <- t.pending + 1;
+        count 1;
         ignore
           (some
           |> Promise.map (fun () ->
-              t.pending <- t.pending - 1;
+              count (-1);
               if gen = t.gen then
                 match !failure with
                 | Some e -> fail e
@@ -356,27 +432,24 @@ let drive t gen step k =
                     | () ->
                         let l = Routing.loads t.routing in
                         loop true (if l > loads then 0 else n + 1) l
-                    | exception Failure msg ->
-                        Gl.report msg;
-                        t.status <- -1;
-                        finish ~notify:true t))
+                    | exception Failure msg -> give_up ~notify:true msg))
           |> Promise.catch (fun e ->
-              t.pending <- t.pending - 1;
+              count (-1);
               fail e;
               Promise.resolve ()))
   in
   loop false 0 (Routing.loads t.routing)
 
 (* Two of these at the same time. *)
-let drive_both t gen step0 step1 k =
+let drive_both ?background t gen step0 step1 k =
   let left = ref 2 and async = ref false in
   let one a =
     async := !async || a;
     decr left;
     if !left = 0 then k !async
   in
-  drive t gen step0 one;
-  drive t gen step1 one
+  drive ?background t gen step0 one;
+  drive ?background t gen step1 one
 
 (* Puts a stop in a slot of the runtime, unless it is there already. *)
 let snap_step t slot (p : stop) () =
@@ -412,15 +485,39 @@ let snap_step t slot (p : stop) () =
         `Done
       end
 
+(* The leg in the runtime's record and polyline. *)
+let read_leg t a b =
+  let r = t.routing in
+  let src = Routing.polyline_xy r in
+  {
+    a;
+    b;
+    l_status = 0;
+    xy =
+      Array.init
+        (2 * Routing.points r)
+        (fun i -> src.{i} +. if i land 1 = 0 then t.dx else t.dy);
+    cost = Routing.cost r;
+    time = Routing.time r;
+    length_dm = Routing.length_dm r;
+    how =
+      Printf.sprintf "%s, %d arcs"
+        (if Routing.kind r = 1 then "along one edge"
+         else Printf.sprintf "%d CCH queries" (Routing.queries r))
+        (Routing.path_arcs r);
+  }
+
 (* Between the stops in the runtime's slots. *)
 let route_step t (a : stop) (b : stop) () =
   let r = t.routing in
-  let leg l_status xy ~cost ~time length_dm =
-    t.legs <- { a; b; l_status; xy; cost; time; length_dm } :: t.legs;
+  let add l =
+    t.legs <- l :: t.legs;
     `Done
+  and none l_status =
+    let xy = [||] and cost = 0. and time = 0. and length_dm = 0. in
+    { a; b; l_status; xy; cost; time; length_dm; how = "" }
   in
-  if Option.is_none a.snap || Option.is_none b.snap then
-    leg 1 [||] ~cost:0. ~time:0. 0.
+  if Option.is_none a.snap || Option.is_none b.snap then add (none 1)
   else begin
     customize t t.profile;
     let t0 = now () in
@@ -431,16 +528,7 @@ let route_step t (a : stop) (b : stop) () =
     else begin
       if st < 0 then Gl.report (Printf.sprintf "routing: rt_route error %d" st);
       log_entry t st;
-      if st <> 0 then leg st [||] ~cost:0. ~time:0. 0.
-      else
-        let src = Routing.polyline_xy r in
-        let xy =
-          Array.init
-            (2 * Routing.points r)
-            (fun i -> src.{i} +. if i land 1 = 0 then t.dx else t.dy)
-        in
-        leg 0 xy ~cost:(Routing.cost r) ~time:(Routing.time r)
-          (Routing.length_dm r)
+      add (if st = 0 then read_leg t a b else none st)
     end
   end
 
@@ -495,11 +583,76 @@ let assemble t legs =
       t.version <- t.version + 1;
       t.status <- 0
 
+(* The other ways between the two stops, once the route is shown. The slots may hold
+   other stops: those of a leg computed before this one. *)
+let search t gen (best : leg) =
+  t.searches <- t.searches + 1;
+  t.searching <- true;
+  t.search_ms <- 0.;
+  let r = t.routing in
+  let timed f =
+    let t0 = now () in
+    let v = f () in
+    t.search_ms <- Float.max t.search_ms (now () -. t0);
+    v
+  in
+  let found = ref 0 in
+  let step () =
+    let st, n =
+      timed (fun () ->
+          Routing.alternatives r ~metric:t.profile ~max:max_alternatives)
+    in
+    if st = 2 then `Fetch (Routing.needed r)
+    else begin
+      found := n;
+      `Done
+    end
+  in
+  let drive = drive ~background:true in
+  drive_both ~background:true t gen (snap_step t 0 best.a)
+    (snap_step t 1 best.b) (fun _ ->
+      drive t gen step (fun _ ->
+          t.searching <- false;
+          let legs =
+            List.init !found Fun.id
+            |> List.filter_map (fun i ->
+                timed (fun () ->
+                    if Routing.alternative r i = 0 then
+                      Some (read_leg t best.a best.b)
+                    else None))
+          in
+          if not (List.is_empty legs) then begin
+            t.choices <- Array.of_list (best :: legs);
+            update_alternatives t;
+            t.on_change ()
+          end))
+
+let search_later t ~delay_ms =
+  let gen = t.gen in
+  match all_legs t with
+  | Some [ best ]
+    when t.status = 0
+         && best.length_dm /. 10.
+            <=. max_search_m
+                  (String.lowercase_ascii (profile_names t).(t.profile)) ->
+      ignore
+        (Dom_html.window##setTimeout
+           (Js.wrap_callback (fun () -> if gen = t.gen then search t gen best))
+           (Js.float delay_ms))
+  | _ -> ()
+
 (* Computes what is missing, one leg after the other, then shows the route. *)
-let update t =
+let update ?(delay_ms = search_delay_ms) t =
   t.gen <- t.gen + 1;
   let gen = t.gen in
   t.status <- 2;
+  t.searching <- false;
+  (* Starts again with the best route. *)
+  t.legs <-
+    List.map
+      (fun l -> if Array.memq l t.choices then t.choices.(0) else l)
+      t.legs;
+  t.choices <- [||];
   let stops = Array.to_list t.stops |> List.filter_map Fun.id in
   t.legs <-
     List.filter (fun l -> List.memq l.a stops && List.memq l.b stops) t.legs;
@@ -517,7 +670,8 @@ let update t =
       | _ -> go async (i + 1)
     else begin
       Option.iter (assemble t) (all_legs t);
-      finish ~notify:async t
+      finish ~notify:async t;
+      search_later t ~delay_ms
     end
   in
   go false 0;
@@ -542,10 +696,10 @@ let restart t =
 let new_stop ?label x y =
   Some { qx = x; qy = y; label; snap = None; tried = false }
 
-let set_point ?label t i x y =
+let set_point ?label ?delay_ms t i x y =
   if i >= 0 && i <= last t then begin
     t.stops.(i) <- new_stop ?label x y;
-    update t
+    update ?delay_ms t
   end
 
 let click t x y =
@@ -615,6 +769,14 @@ let best_place t x y =
     | _ -> ()
   done;
   !best
+
+let select_alternative t i =
+  if i >= 0 && i < Array.length t.choices then begin
+    let l = t.choices.(i) in
+    t.legs <- List.map (fun k -> if Array.memq k t.choices then l else k) t.legs;
+    assemble t [ l ];
+    finish ~notify:false t
+  end
 
 let status t = t.status
 let pending t = t.pending
@@ -686,29 +848,75 @@ let polyline t =
     |> List.filter (fun (x, _) ->
         Float.is_finite x && not (Map_pack.is_break x))
 
-let leg_at t cam (px, py) =
-  if t.status <> 0 || not (can_add_stop t) then None
-  else begin
-    let qx, qy = Camera.of_screen cam (px, py) in
-    let best = ref (7. /. Camera.pixels_per_unit cam) and at = ref (-1) in
-    for i = 1 to t.poly_n - 1 do
-      let x0, y0 = poly_point t (i - 1) and x1, y1 = poly_point t i in
-      let dx = x1 -. x0 and dy = y1 -. y0 in
-      let d2 = (dx *. dx) +. (dy *. dy) in
-      let q =
-        if d2 >. 0. then
-          Float.max 0.
-            (Float.min 1. ((((qx -. x0) *. dx) +. ((qy -. y0) *. dy)) /. d2))
-        else 0.
-      in
-      let d = Float.hypot (x0 +. (q *. dx) -. qx) (y0 +. (q *. dy) -. qy) in
-      if d <. !best then begin
-        best := d;
-        at := i
-      end
-    done;
-    if !at < 0 then None else Array.find_index (fun e -> !at <= e) t.leg_ends
-  end
+(* The point ending the segment nearest to a position, of a line of [n] points, and its
+   distance: less than [within]. *)
+let nearest (qx, qy) ~within n point =
+  let best = ref within and at = ref (-1) in
+  for i = 1 to n - 1 do
+    let x0, y0 = point (i - 1) and x1, y1 = point i in
+    let dx = x1 -. x0 and dy = y1 -. y0 in
+    let d2 = (dx *. dx) +. (dy *. dy) in
+    let q =
+      if d2 >. 0. then
+        Float.max 0.
+          (Float.min 1. ((((qx -. x0) *. dx) +. ((qy -. y0) *. dy)) /. d2))
+      else 0.
+    in
+    let d = Float.hypot (x0 +. (q *. dx) -. qx) (y0 +. (q *. dy) -. qy) in
+    if d <. !best then begin
+      best := d;
+      at := i
+    end
+  done;
+  if !at < 0 then None else Some (!at, !best)
+
+let on_route t p ~within =
+  if t.status <> 0 then None else nearest p ~within t.poly_n (poly_point t)
+
+let on_screen_route t cam p =
+  on_route t (Camera.of_screen cam p) ~within:(7. /. Camera.pixels_per_unit cam)
+
+let leg_at t cam p =
+  if not (can_add_stop t) then None
+  else
+    Option.bind (on_screen_route t cam p) (fun (at, _) ->
+        Array.find_index (fun e -> at <= e) t.leg_ends)
+
+let alternative_at t cam ~touch p =
+  if Array.length t.choices = 0 || Option.is_some (on_screen_route t cam p) then
+    None
+  else
+    let within = (if touch then 16. else 10.) /. Camera.pixels_per_unit cam in
+    let p = Camera.of_screen cam p in
+    List.fold_left
+      (fun best (i, l) ->
+        let within = Option.fold ~none:within ~some:snd best in
+        match
+          nearest p ~within
+            (Array.length l.xy / 2)
+            (fun k -> (l.xy.(2 * k), l.xy.((2 * k) + 1)))
+        with
+        | Some (_, d) -> Some (i, d)
+        | None -> best)
+      None (others t)
+    |> Option.map fst
+
+(* Farther than a position is often wrong. *)
+let astray_m = 50.
+
+let follow t x y =
+  let chosen =
+    Array.length t.choices > 0 && not (List.memq t.choices.(0) t.legs)
+  and at_start =
+    match t.stops.(0) with
+    | Some p -> Float.hypot (x -. p.qx) (y -. p.qy) <=. astray_m
+    | None -> false
+  in
+  if
+    not
+      (chosen
+      && (at_start || Option.is_some (on_route t (x, y) ~within:astray_m)))
+  then set_point ~delay_ms:follow_delay_ms t 0 x y
 
 let marker_at t cam (px, py) =
   let near i =
@@ -755,12 +963,11 @@ let hud_lines t =
   let route =
     match t.status with
     | 0 ->
-        Printf.sprintf "route %s: %.2f km, %s (%s, %d arcs, %d points)" name
+        Printf.sprintf "route %s: %.2f km, %s (%s, %d points)" name
           (Option.value (distance_m t) ~default:0. /. 1e3)
           (duration (Option.value (duration_s t) ~default:0. *. 10.))
-          (if Routing.kind r = 1 then "along one edge"
-           else Printf.sprintf "%d CCH queries" (Routing.queries r))
-          (Routing.path_arcs r) t.poly_n
+          (match t.legs with l :: _ -> l.how | [] -> "")
+          t.poly_n
     | 1 -> Printf.sprintf "route %s: no route between these points" name
     | 2 when Option.is_none t.stops.(0) ->
         Printf.sprintf "route %s: click to set the origin" name
@@ -866,6 +1073,9 @@ let state t =
          ("viewsMade", jfloat (float (Routing.views_made r)));
          ("memoryBytes", jfloat (float (Routing.memory_bytes r)));
          ("pending", jfloat (float t.pending));
+         ("searches", jfloat (float t.searches));
+         ("searching", inj (Js.bool t.searching));
+         ("searchMs", jfloat t.search_ms);
          ( "cells",
            match Routing.cells r with
            | None -> inj Js.null
@@ -928,6 +1138,20 @@ let state t =
          ("runtimeBytes", jfloat (float (Routing.runtime_bytes r)));
          ("zeroCopy", inj (Js.bool (Routing.record r 48 =. 1.)));
        |])
+
+let alternatives t =
+  let one l =
+    inj
+      (Js.Unsafe.obj
+         [|
+           ("selected", inj (Js.bool (List.memq l t.legs)));
+           ("cost", jfloat l.cost);
+           ("time", jfloat l.time);
+           ("lengthDm", jfloat l.length_dm);
+           ("xy", inj (Js.array (Array.map Js.number_of_float l.xy)));
+         |])
+  in
+  inj (Js.array (Array.map one t.choices))
 
 let route_many t (queries : Js.Unsafe.any) =
   let r = t.routing in
