@@ -14,7 +14,7 @@ let news now before =
        now.tiles
 
 type target = {
-  tex : WebGL.texture Js.t;
+  mutable tex : WebGL.texture Js.t;
   tw : int;
   th : int;
   mutable drawn : (Camera.t * int) option;
@@ -50,6 +50,21 @@ type locs = {
 
 type block = { bx : int; by : int; byte_offset : int; count : int }
 
+type split_job = {
+  idx : int;
+  cam : Camera.t;
+  version : int;
+  src_chunks : int;
+  src_tiles : int;
+  src_trees : int;
+  contents : contents;
+  fbo : WebGL.framebuffer Js.t;
+  tex : WebGL.texture Js.t;
+  half_res : bool;
+  interval : float;
+  step : unit -> bool option;
+}
+
 type t = {
   gl : Gl.ctx;
   program : WebGL.program Js.t;
@@ -61,6 +76,8 @@ type t = {
   heights : WebGL.texture Js.t;
   heights_fbo : WebGL.framebuffer Js.t;
   slopes_fbo : WebGL.framebuffer Js.t;
+  full_fbo : WebGL.framebuffer Js.t;
+  full_ds : Js.Unsafe.any;
   half_fbo : WebGL.framebuffer Js.t;
   half_ds : Js.Unsafe.any;
   no_slopes : WebGL.texture Js.t;
@@ -68,6 +85,11 @@ type t = {
   mutable buf_w : int;
   mutable buf_h : int;
   mutable pictures : target array;
+  mutable stage_full : WebGL.texture Js.t option;
+  mutable stage_half : WebGL.texture Js.t option;
+  mutable stage_slopes : WebGL.texture Js.t option;
+  mutable stage_kinds : WebGL.texture Js.t option;
+  mutable job : split_job option;
   mutable turn : int;
   height_views : Camera.t option array;
       (** North up; of the layers, of the pictures from the third. *)
@@ -390,6 +412,8 @@ let create (gl : Gl.ctx) =
         gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
         if not ok then failwith "no target for the heights";
         let slopes_fbo = gl##createFramebuffer in
+        let full_fbo = gl##createFramebuffer in
+        let full_ds = Js.Unsafe.meth_call gl "createRenderbuffer" [||] in
         let half_fbo = gl##createFramebuffer in
         let half_ds = Js.Unsafe.meth_call gl "createRenderbuffer" [||] in
         let blank fmt =
@@ -419,7 +443,7 @@ let create (gl : Gl.ctx) =
               (Js.Unsafe.get e (Js.string "TEXTURE_MAX_ANISOTROPY_EXT") : int))
         in
         Some
-          { gl; program; locs; vao; meshes; heights; heights_fbo; slopes_fbo; half_fbo; half_ds; no_slopes; no_kinds; buf_w = 0; buf_h = 0; pictures = [||]; turn = 0; height_views = Array.make 4 None; cell = 0.; drawn_h0 = Array.make 4 0.; stamps = Array.make 4 (-1); last = None; moved = 0.; waiting = Array.make 5 Float.nan; anisotropy }
+          { gl; program; locs; vao; meshes; heights; heights_fbo; slopes_fbo; full_fbo; full_ds; half_fbo; half_ds; no_slopes; no_kinds; buf_w = 0; buf_h = 0; pictures = [||]; stage_full = None; stage_half = None; stage_slopes = None; stage_kinds = None; job = None; turn = 0; height_views = Array.make 4 None; cell = 0.; drawn_h0 = Array.make 4 0.; stamps = Array.make 4 (-1); last = None; moved = 0.; waiting = Array.make 5 Float.nan; anisotropy }
       with Failure e ->
         Gl.report e;
         None)
@@ -579,37 +603,78 @@ let mip_levels cap w h =
   let m = max 1 (max w h) in
   min cap (1 + int_of_float (Float.floor (Float.log2 (float m))))
 
+let make_picture_tex t ~pw ~ph ~aniso =
+  let gl = t.gl in
+  let levels = mip_levels 5 pw ph in
+  let tex = gl##createTexture in
+  gl##activeTexture gl##._TEXTURE0;
+  gl##bindTexture gl##._TEXTURE_2D_ tex;
+  let set k v = gl##texParameteri gl##._TEXTURE_2D_ k v in
+  set gl##._TEXTURE_MIN_FILTER_ gl##._LINEAR_MIPMAP_LINEAR_;
+  set gl##._TEXTURE_MAG_FILTER_ gl##._LINEAR;
+  set gl##._TEXTURE_WRAP_S_ gl##._CLAMP_TO_EDGE_;
+  set gl##._TEXTURE_WRAP_T_ gl##._CLAMP_TO_EDGE_;
+  Option.iter
+    (fun name ->
+      ignore
+        (Js.Unsafe.meth_call gl "texParameterf"
+           [|
+             Js.Unsafe.inject gl##._TEXTURE_2D_;
+             Js.Unsafe.inject name;
+             Js.Unsafe.inject (Js.float aniso);
+           |]
+          : Js.Unsafe.any))
+    t.anisotropy;
+  gl##texStorage2D gl##._TEXTURE_2D_ levels gl##._RGBA8_ pw ph;
+  tex
+
 let make_pictures t n =
   let gl = t.gl in
   let w = max 1 gl##.drawingBufferWidth and h = max 1 gl##.drawingBufferHeight in
   let hw = max 1 (w / 2) and hh = max 1 (h / 2) in
   gl##activeTexture gl##._TEXTURE0;
   if t.buf_w <> w || t.buf_h <> h then begin
+    t.job <- None;
     Array.iter
-      (fun p ->
+      (fun (p : target) ->
         gl##deleteTexture p.tex;
         Option.iter (fun k -> gl##deleteTexture k) p.kinds;
         Option.iter (fun k -> gl##deleteTexture k) p.slopes)
       t.pictures;
+    let drop_opt r =
+      Option.iter (fun tex -> gl##deleteTexture tex) r
+    in
+    drop_opt t.stage_full;
+    drop_opt t.stage_half;
+    drop_opt t.stage_slopes;
+    drop_opt t.stage_kinds;
+    t.stage_full <- None;
+    t.stage_half <- None;
+    t.stage_slopes <- None;
+    t.stage_kinds <- None;
     t.pictures <- [||];
     t.buf_w <- w;
     t.buf_h <- h;
     let rbt = Js.Unsafe.get gl (Js.string "RENDERBUFFER") in
     let ds_fmt = Js.Unsafe.get gl (Js.string "DEPTH24_STENCIL8") in
     let ds_att = Js.Unsafe.get gl (Js.string "DEPTH_STENCIL_ATTACHMENT") in
-    ignore
-      (Js.Unsafe.meth_call gl "bindRenderbuffer" [| rbt; t.half_ds |]
-        : Js.Unsafe.any);
-    ignore
-      (Js.Unsafe.meth_call gl "renderbufferStorage"
-         [| rbt; ds_fmt; Js.Unsafe.inject hw; Js.Unsafe.inject hh |]
-        : Js.Unsafe.any);
-    gl##bindFramebuffer gl##._FRAMEBUFFER t.half_fbo;
-    ignore
-      (Js.Unsafe.meth_call gl "framebufferRenderbuffer"
-         [| Js.Unsafe.inject gl##._FRAMEBUFFER; ds_att; rbt; t.half_ds |]
-        : Js.Unsafe.any);
-    gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
+    let attach_ds fbo ds dw dh =
+      ignore
+        (Js.Unsafe.meth_call gl "bindRenderbuffer" [| rbt; ds |]
+          : Js.Unsafe.any);
+      ignore
+        (Js.Unsafe.meth_call gl "renderbufferStorage"
+           [| rbt; ds_fmt; Js.Unsafe.inject dw; Js.Unsafe.inject dh |]
+          : Js.Unsafe.any);
+      gl##bindFramebuffer gl##._FRAMEBUFFER fbo;
+      ignore
+        (Js.Unsafe.meth_call gl "framebufferRenderbuffer"
+           [| Js.Unsafe.inject gl##._FRAMEBUFFER; ds_att; rbt; ds |]
+          : Js.Unsafe.any);
+      gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null
+    in
+    attach_ds t.full_fbo t.full_ds w h;
+    attach_ds t.half_fbo t.half_ds hw hh;
     ignore
       (Js.Unsafe.meth_call gl "bindRenderbuffer"
          [| rbt; Js.Unsafe.inject Js.null |]
@@ -623,50 +688,19 @@ let make_pictures t n =
           let idx = had + j in
           let half_res = idx >= 2 in
           let pw = if half_res then hw else w and ph = if half_res then hh else h in
-          let levels = mip_levels 5 pw ph in
-          let tex = gl##createTexture in
-          gl##bindTexture gl##._TEXTURE_2D_ tex;
-          let set k v = gl##texParameteri gl##._TEXTURE_2D_ k v in
-          set gl##._TEXTURE_MIN_FILTER_ gl##._LINEAR_MIPMAP_LINEAR_;
-          set gl##._TEXTURE_MAG_FILTER_ gl##._LINEAR;
-          set gl##._TEXTURE_WRAP_S_ gl##._CLAMP_TO_EDGE_;
-          set gl##._TEXTURE_WRAP_T_ gl##._CLAMP_TO_EDGE_;
-          Option.iter
-            (fun name ->
-              let v = if idx >= 3 then 2. else 4. in
-              ignore
-                (Js.Unsafe.meth_call gl "texParameterf"
-                   [|
-                     Js.Unsafe.inject gl##._TEXTURE_2D_;
-                     Js.Unsafe.inject name;
-                     Js.Unsafe.inject (Js.float v);
-                   |]
-                  : Js.Unsafe.any))
-            t.anisotropy;
-          gl##texStorage2D gl##._TEXTURE_2D_ levels
-            (if half_res then gl##._RGBA8_ else gl##._RGB8_)
-            pw ph;
+          let aniso = if idx >= 3 then 2. else 4. in
+          let tex = make_picture_tex t ~pw ~ph ~aniso in
           { tex; tw = pw; th = ph; drawn = None; contents = { chunks = []; tiles = [] }; src_chunks = -1; src_tiles = -1; src_trees = -1; kinds = None; slopes = None; interval = 0. })
   end
 
-(* Keeps what was just drawn. *)
-let take t i =
-  let gl = t.gl in
-  let p = t.pictures.(i) in
-  gl##activeTexture gl##._TEXTURE0;
-  gl##bindTexture gl##._TEXTURE_2D_ p.tex;
-  gl##copyTexSubImage2D gl##._TEXTURE_2D_ 0 0 0 0 0 p.tw p.th;
-  gl##generateMipmap gl##._TEXTURE_2D_
-
 (* The slopes of the ground of a picture, half as fine: the light is that of the view when
    it is seen, not when it was drawn. *)
-let draw_slopes t i f =
+let draw_slopes_tex t ~reuse f =
   let gl = t.gl in
-  let p = t.pictures.(i) in
   let w = max 1 (t.buf_w / 2) and h = max 1 (t.buf_h / 2) in
   gl##activeTexture gl##._TEXTURE0;
   let tex =
-    match p.slopes with
+    match reuse with
     | Some s -> s
     | None ->
         let s = gl##createTexture in
@@ -679,7 +713,6 @@ let draw_slopes t i f =
         gl##texStorage2D gl##._TEXTURE_2D_ (mip_levels 4 w h)
           (Js.Unsafe.get gl (Js.string "RG16F"))
           w h;
-        p.slopes <- Some s;
         s
   in
   gl##bindFramebuffer gl##._FRAMEBUFFER t.slopes_fbo;
@@ -696,14 +729,16 @@ let draw_slopes t i f =
   gl##activeTexture gl##._TEXTURE0;
   if some then begin
     gl##bindTexture gl##._TEXTURE_2D_ tex;
-    gl##generateMipmap gl##._TEXTURE_2D_
+    gl##generateMipmap gl##._TEXTURE_2D_;
+    Some tex
   end
   else begin
     gl##deleteTexture tex;
-    p.slopes <- None
+    None
   end
 
-let detach_colour (gl : Gl.ctx) =
+let detach_colour (gl : Gl.ctx) fbo =
+  gl##bindFramebuffer gl##._FRAMEBUFFER fbo;
   ignore
     (Js.Unsafe.meth_call gl "framebufferTexture2D"
        [|
@@ -713,16 +748,16 @@ let detach_colour (gl : Gl.ctx) =
          Js.Unsafe.inject Js.null;
          Js.Unsafe.inject 0;
        |]
-      : Js.Unsafe.any)
+      : Js.Unsafe.any);
+  gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null
 
 (* Renders the kinds of ground directly into the half-resolution non-MSAA FBO. *)
-let draw_kinds t i f =
+let draw_kinds_tex t ~reuse f =
   let gl = t.gl in
-  let p = t.pictures.(i) in
   let w = max 1 (t.buf_w / 2) and h = max 1 (t.buf_h / 2) in
   gl##activeTexture gl##._TEXTURE0;
   let tex =
-    match p.kinds with
+    match reuse with
     | Some k -> k
     | None ->
         let k = gl##createTexture in
@@ -733,18 +768,17 @@ let draw_kinds t i f =
         set gl##._TEXTURE_WRAP_S_ gl##._CLAMP_TO_EDGE_;
         set gl##._TEXTURE_WRAP_T_ gl##._CLAMP_TO_EDGE_;
         gl##texStorage2D gl##._TEXTURE_2D_ 1 gl##._RGBA8_ w h;
-        p.kinds <- Some k;
         k
   in
   gl##bindFramebuffer gl##._FRAMEBUFFER t.half_fbo;
   gl##framebufferTexture2D gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_
     gl##._TEXTURE_2D_ tex 0;
   let some = f ~fbo:t.half_fbo ~size:(w, h) () in
-  detach_colour gl;
-  gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
-  if not some then begin
+  detach_colour gl t.half_fbo;
+  if some then Some tex
+  else begin
     gl##deleteTexture tex;
-    p.kinds <- None
+    None
   end
 
 (* The size of the cells of the first square and of the heights, Mercator metres: a power of
@@ -787,7 +821,7 @@ let heights_from_above t (cam : Camera.t) layer =
    that would be missed. *)
 let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
     ~tree_stamp ~contents ~h0 ~exaggeration ~ready ~stamp ~heights ~slopes
-    ~kinds ~picture =
+    ~kinds ~picture ~start_picture =
   let wanted = v.pictures in
   let n = Array.length wanted in
   make_pictures t n;
@@ -900,7 +934,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
       || time -. t.waiting.(i) >. 4000.
     end
   in
-  let draw i =
+  let ensure_heights i =
     if i <> 1 then begin
       let layer = max 0 (i - 1) in
       let above = heights_from_above t cam layer in
@@ -920,89 +954,225 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
         t.drawn_h0.(layer) <- h0;
         t.stamps.(layer) <- stamp i
       end
-    end;
-    (let c = wanted.(i) in
-     draw_slopes t i (fun () ->
-         slopes i { c with cx = c.cx; dpr = c.dpr /. 2. }));
-    let sides =
-      if i < 3 then
-        Option.map
-          (fun slopes ->
-            let ex = exaggeration i in
-            {
-              Chunk_renderer.slopes;
-              inv_ex = if ex >. 0. then 1. /. ex else 1.;
-            })
-          t.pictures.(i).slopes
-      else None
-    in
-    (* That of the second is good enough for the first. *)
-    if i = 1 || i = 2 then begin
-      if
-        Option.is_some t.pictures.(i).slopes
-        && fst (Chunk_renderer.texture_strength ~zoom:cam.zoom) >. 0.
-      then
-        let c = wanted.(i) in
-        draw_kinds t i (fun ~fbo ~size () ->
-            kinds i ~fbo ~size { c with cx = c.cx; dpr = c.dpr /. 2. })
-      else begin
-        Option.iter (fun k -> t.gl##deleteTexture k) t.pictures.(i).kinds;
-        t.pictures.(i).kinds <- None
-      end
-    end;
+    end
+  in
+  let sides_of i slopes_opt =
+    if i < 3 then
+      Option.map
+        (fun slopes ->
+          let ex = exaggeration i in
+          {
+            Chunk_renderer.slopes;
+            inv_ex = if ex >. 0. then 1. /. ex else 1.;
+          })
+        slopes_opt
+    else None
+  in
+  (* Synchronous full draw into [p.tex] (used for blank pictures on initial
+     load or teleport so no holes appear). *)
+  let draw_sync i =
+    ensure_heights i;
     let c = wanted.(i) in
     let p = t.pictures.(i) in
-    if i >= 2 then begin
-      let gl = t.gl in
-      gl##bindFramebuffer gl##._FRAMEBUFFER t.half_fbo;
-      gl##framebufferTexture2D gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_
-        gl##._TEXTURE_2D_ p.tex 0;
-      p.interval <-
-        picture i ?sides ?fbo:(Some t.half_fbo) ?size:(Some (p.tw, p.th))
-          { c with cx = c.cx; dpr = c.dpr /. 2. };
-      detach_colour gl;
-      gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null;
-      gl##activeTexture gl##._TEXTURE0;
-      gl##bindTexture gl##._TEXTURE_2D_ p.tex;
-      gl##generateMipmap gl##._TEXTURE_2D_
-    end
-    else begin
-      p.interval <- picture i ?sides ?fbo:None ?size:None c;
-      take t i
+    p.slopes <-
+      draw_slopes_tex t ~reuse:p.slopes (fun () ->
+          slopes i { c with cx = c.cx; dpr = c.dpr /. 2. });
+    let sides = sides_of i p.slopes in
+    if i = 1 || i = 2 then begin
+      if
+        Option.is_some p.slopes
+        && fst (Chunk_renderer.texture_strength ~zoom:cam.zoom) >. 0.
+      then
+        p.kinds <-
+          draw_kinds_tex t ~reuse:p.kinds (fun ~fbo ~size () ->
+              kinds i ~fbo ~size { c with cx = c.cx; dpr = c.dpr /. 2. })
+      else begin
+        Option.iter (fun k -> t.gl##deleteTexture k) p.kinds;
+        p.kinds <- None
+      end
     end;
+    let gl = t.gl in
+    let half_res = i >= 2 in
+    let fbo = if half_res then t.half_fbo else t.full_fbo in
+    let draw_cam =
+      if half_res then { c with cx = c.cx; dpr = c.dpr /. 2. } else c
+    in
+    gl##bindFramebuffer gl##._FRAMEBUFFER fbo;
+    gl##framebufferTexture2D gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_
+      gl##._TEXTURE_2D_ p.tex 0;
+    p.interval <-
+      picture i ?sides ?fbo:(Some fbo) ?size:(Some (p.tw, p.th)) draw_cam;
+    detach_colour gl fbo;
+    gl##activeTexture gl##._TEXTURE0;
+    gl##bindTexture gl##._TEXTURE_2D_ p.tex;
+    gl##generateMipmap gl##._TEXTURE_2D_;
     p.contents <- contents i c;
     p.src_chunks <- chunk_stamp i;
     p.src_tiles <- stamp i;
     p.src_trees <- tree_stamp;
     p.drawn <- Some ({ c with cx = c.cx }, version)
   in
+  let commit_stage ~idx ~cam ~version ~src_chunks ~src_tiles ~src_trees
+      ~contents ~tex ~half_res ~interval =
+    let gl = t.gl in
+    let p = t.pictures.(idx) in
+    gl##activeTexture gl##._TEXTURE0;
+    gl##bindTexture gl##._TEXTURE_2D_ tex;
+    gl##generateMipmap gl##._TEXTURE_2D_;
+    let old_tex = p.tex in
+    p.tex <- tex;
+    if half_res then t.stage_half <- Some old_tex
+    else t.stage_full <- Some old_tex;
+    let old_slopes = p.slopes in
+    p.slopes <- t.stage_slopes;
+    t.stage_slopes <- old_slopes;
+    if idx = 1 || idx = 2 then begin
+      let old_kinds = p.kinds in
+      p.kinds <- t.stage_kinds;
+      t.stage_kinds <- old_kinds
+    end;
+    p.interval <- interval;
+    p.contents <- contents;
+    p.src_chunks <- src_chunks;
+    p.src_tiles <- src_tiles;
+    p.src_trees <- src_trees;
+    p.drawn <- Some (cam, version)
+  in
+  (* Incremental split draw into staging textures/FBO while [p.tex] stays
+     untouched on screen, then atomically swapped on completion. *)
+  let start_split i =
+    ensure_heights i;
+    let c = wanted.(i) in
+    let p = t.pictures.(i) in
+    t.stage_slopes <-
+      draw_slopes_tex t ~reuse:t.stage_slopes (fun () ->
+          slopes i { c with cx = c.cx; dpr = c.dpr /. 2. });
+    let sides = sides_of i t.stage_slopes in
+    if i = 1 || i = 2 then begin
+      if
+        Option.is_some t.stage_slopes
+        && fst (Chunk_renderer.texture_strength ~zoom:cam.zoom) >. 0.
+      then
+        t.stage_kinds <-
+          draw_kinds_tex t ~reuse:t.stage_kinds (fun ~fbo ~size () ->
+              kinds i ~fbo ~size { c with cx = c.cx; dpr = c.dpr /. 2. })
+      else begin
+        Option.iter (fun k -> t.gl##deleteTexture k) t.stage_kinds;
+        t.stage_kinds <- None
+      end
+    end;
+    let gl = t.gl in
+    let half_res = i >= 2 in
+    let fbo = if half_res then t.half_fbo else t.full_fbo in
+    let stex =
+      if half_res then
+        match t.stage_half with
+        | Some s -> s
+        | None ->
+            let s = make_picture_tex t ~pw:p.tw ~ph:p.th ~aniso:4. in
+            t.stage_half <- Some s;
+            s
+      else
+        match t.stage_full with
+        | Some s -> s
+        | None ->
+            let s = make_picture_tex t ~pw:p.tw ~ph:p.th ~aniso:4. in
+            t.stage_full <- Some s;
+            s
+    in
+    let draw_cam =
+      if half_res then { c with cx = c.cx; dpr = c.dpr /. 2. } else c
+    in
+    let snap_cam = { c with cx = c.cx } in
+    let snap_contents = contents i c in
+    let sc = chunk_stamp i and st = stamp i in
+    gl##bindFramebuffer gl##._FRAMEBUFFER fbo;
+    gl##framebufferTexture2D gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_
+      gl##._TEXTURE_2D_ stex 0;
+    let interval, step_opt =
+      start_picture i ?sides ~fbo ~size:(p.tw, p.th) draw_cam
+    in
+    detach_colour gl fbo;
+    match step_opt with
+    | None ->
+        commit_stage ~idx:i ~cam:snap_cam ~version ~src_chunks:sc ~src_tiles:st
+          ~src_trees:tree_stamp ~contents:snap_contents ~tex:stex ~half_res
+          ~interval
+    | Some step ->
+        t.job <-
+          Some
+            {
+              idx = i;
+              cam = snap_cam;
+              version;
+              src_chunks = sc;
+              src_tiles = st;
+              src_trees = tree_stamp;
+              contents = snap_contents;
+              fbo;
+              tex = stex;
+              half_res;
+              interval;
+              step;
+            }
+  in
   let all = List.filter can (List.init n (fun i -> n - 1 - i)) in
   let missed_all = List.filter missed all in
   let missing, stale =
     List.partition (fun i -> Option.is_none t.pictures.(i).drawn) missed_all
   in
-  (match (missing, stale) with
+  let stepped = ref false in
+  (match (missing, t.job) with
   | _ :: _, _ ->
       (* Fill blank pictures at once (initial load or large jump). *)
-      List.iter draw missing
-  | [], i :: _ ->
-      (* At most one stale picture redrawn per frame during motion, so turning
-         or panning never stacks multiple full-scene FBO passes into one hitch. *)
-      draw i
-  | [], [] ->
-      let order = [| 0; 1; 0; 2; 0; 1; 3; 2; 0; 1; 4; 2 |] in
-      let len = Array.length order in
-      let rec next k =
-        if k < len then
-          let i = order.((t.turn + k) mod len) in
-          if i >= n || fresh i || not (List.memq i all) then next (k + 1)
-          else begin
-            t.turn <- (t.turn + k + 1) mod len;
-            draw i
-          end
-      in
-      next 0);
-  not (List.for_all exact all)
+      t.job <- None;
+      List.iter draw_sync missing;
+      stepped := true
+  | [], Some job ->
+      if
+        job.idx >= n || job.version <> version
+        || (not (overlaps job.cam wanted.(job.idx)))
+        || not (List.memq job.idx all)
+      then t.job <- None
+      else begin
+        let gl = t.gl in
+        gl##bindFramebuffer gl##._FRAMEBUFFER job.fbo;
+        gl##framebufferTexture2D gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_
+          gl##._TEXTURE_2D_ job.tex 0;
+        let res = job.step () in
+        detach_colour gl job.fbo;
+        stepped := true;
+        match res with
+        | None -> t.job <- None
+        | Some false -> ()
+        | Some true ->
+            commit_stage ~idx:job.idx ~cam:job.cam ~version:job.version
+              ~src_chunks:job.src_chunks ~src_tiles:job.src_tiles
+              ~src_trees:job.src_trees ~contents:job.contents ~tex:job.tex
+              ~half_res:job.half_res ~interval:job.interval;
+            t.job <- None
+      end
+  | [], None -> ());
+  if not !stepped then begin
+    match stale with
+    | i :: _ ->
+        (* Start an incremental split redraw for one stale picture. *)
+        start_split i
+    | [] ->
+        let order = [| 0; 1; 0; 2; 0; 1; 3; 2; 0; 1; 4; 2 |] in
+        let len = Array.length order in
+        let rec next k =
+          if k < len then
+            let i = order.((t.turn + k) mod len) in
+            if i >= n || fresh i || not (List.memq i all) then next (k + 1)
+            else begin
+              t.turn <- (t.turn + k + 1) mod len;
+              start_split i
+            end
+        in
+        next 0
+  end;
+  Option.is_some t.job || not (List.for_all exact all)
 
 let moving (t : t) =
   Js.to_float Performance.performance##now -. t.moved <. 120.

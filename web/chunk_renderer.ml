@@ -633,6 +633,9 @@ type t = {
   mutable cov_checked : bool;
       (** Completeness of an RGBA8 coverage FBO checked once: avoids a
           synchronous GPU round-trip on subsequent reallocations. *)
+  mutable free_gen : int;
+      (** Incremented on chunk free or style change to abort in-flight split
+          ground jobs safely. *)
   shore : shore option;
   depth : bool;
   multi_draw : multi_draw option;
@@ -1103,6 +1106,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       cov_targets = Array.make (cov_ahead + 1) None;
       cov_idle = 0;
       cov_checked = false;
+      free_gen = 0;
       shore;
       depth;
       multi_draw;
@@ -1244,22 +1248,36 @@ let decoder_name t =
 let line t = t.line
 let overlays t = t.overlays
 let trees t = t.trees
-let set_kinds t k = t.kinds <- k
-let set_layering t b = t.layering <- b
+let set_kinds t k =
+  t.kinds <- k;
+  t.free_gen <- t.free_gen + 1
+
+let set_layering t b =
+  t.layering <- b;
+  t.free_gen <- t.free_gen + 1
 
 let set_theme t theme =
   t.theme <- theme;
+  t.free_gen <- t.free_gen + 1;
   restyle t
 
 let set_routes t routes =
   t.routes <- routes;
+  t.free_gen <- t.free_gen + 1;
   restyle t
 
 let background t = t.manifest.background
-let set_casing t b = t.casing <- b
+
+let set_casing t b =
+  t.casing <- b;
+  t.free_gen <- t.free_gen + 1
+
 let can_tall t = Option.is_some t.tall
 let tall t = t.tall_shown && can_tall t
-let set_tall t b = t.tall_shown <- b
+
+let set_tall t b =
+  t.tall_shown <- b;
+  t.free_gen <- t.free_gen + 1
 let bytes c = c.bytes
 let index c = c.index
 let tier c = c.tier
@@ -2192,6 +2210,7 @@ let upload_v3 t w ~index ~expected_points ~expected_features buf ~pos ~len =
   upload_v3_decoded t ~index d
 
 let free t c =
+  t.free_gen <- t.free_gen + 1;
   let gl = t.gl in
   gl##deleteTexture c.texture;
   Option.iter (fun (d, _) -> gl##deleteTexture d) c.distances;
@@ -2299,9 +2318,16 @@ let texture_strength ~zoom =
 
 type stage = All | Ground | Kinds | Raised of Perspective.t
 
-let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
+type ground_job = {
+  step : budget_calls:int -> budget_ms:float -> (Renderer.stats * bool) option;
+}
+
+let step_ground job ~budget_calls ~budget_ms = job.step ~budget_calls ~budget_ms
+
+let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     ?(ground_stamp = -1) ?(h0 = 0.) ?(lod_bias = 0.) ?(distant = false)
-    ?(fast = false) t (cam : Camera.t) passes =
+    ?(fast = false) ?(on_job : (int * float * (ground_job -> unit)) option) t
+    (cam : Camera.t) passes =
   let raised_only = match stage with Raised _ -> true | _ -> false in
   let kinds = stage == Kinds in
   let gl = t.gl and m = t.manifest in
@@ -2318,14 +2344,25 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     | Some f -> gl##bindFramebuffer gl##._FRAMEBUFFER f
     | None -> gl##bindFramebuffer_ gl##._FRAMEBUFFER Js.null
   in
+  let bind_sides () =
+    Option.iter
+      (fun (s : sides) ->
+        gl##activeTexture (gl##._TEXTURE0 + sides_unit);
+        gl##bindTexture gl##._TEXTURE_2D_ s.slopes;
+        gl##activeTexture gl##._TEXTURE0)
+      sides
+  in
+  let unbind_sides () =
+    Option.iter
+      (fun _ ->
+        gl##activeTexture (gl##._TEXTURE0 + sides_unit);
+        gl##bindTexture_ gl##._TEXTURE_2D_ Js.null;
+        gl##activeTexture gl##._TEXTURE0)
+      sides
+  in
   bind_target ();
   gl##viewport 0 0 bw bh;
-  Option.iter
-    (fun (s : sides) ->
-      gl##activeTexture (gl##._TEXTURE0 + sides_unit);
-      gl##bindTexture gl##._TEXTURE_2D_ s.slopes;
-      gl##activeTexture gl##._TEXTURE0)
-    sides;
+  bind_sides ();
   let ppu = Camera.pixels_per_unit cam *. cam.dpr in
   let set_scale loc =
     Gl.turned_scale gl loc ~cos:cam.cos ~sin:cam.sin
@@ -2573,7 +2610,9 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   in
   let n_runs = Array.length runs in
   let n_words = (n_runs + 29) / 30 in
-  let pass_mask = t.pass_mask in
+  let pass_mask =
+    if Option.is_some on_job then Array.make n_words 0 else t.pass_mask
+  in
   let chunk_mask c = if t.layering then c.layered_mask else c.flat_mask in
   let ndc_z_f x = 1. -. (2. *. (x +. 1.) /. float (n_runs + 2)) in
   let ndc_z r = ndc_z_f (float r) in
@@ -3025,7 +3064,11 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
      prepared, or [None] without room for them. A run that is not there has nothing in
      view. *)
   let prepared = Poly.Hashtbl.create 16 and n_prepared = ref 0 in
-  let draw_layers ?(prepare = false) accept =
+  let deferred_prep : (int -> unit) option ref = ref None in
+  let deferred_runs : (int * (int -> unit) * (unit -> unit)) option ref =
+    ref None
+  in
+  let draw_layers ?(prepare = false) ?(defer = false) accept =
     (* The parts of the buildings are only drawn with their height. *)
     let accept l = (not (is_part l)) && accept l in
     let draw_chunks pass chunks =
@@ -3213,9 +3256,10 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
         in
         let draw_shore () =
           match shore with
-          | Some { tint = fp; tint_map; _ }
+          | Some { sh; tint = fp; tint_map; _ }
             when n_opaque > 0 && first_water_r >= 0 && not kinds ->
               current := `None;
+              Shore.bind sh;
               gl##useProgram fp.fp;
               gl##bindVertexArray t.vao;
               gl##activeTexture gl##._TEXTURE0;
@@ -3718,7 +3762,7 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
             end
           end
         in
-        for r = 0 to n_runs - 1 do
+        let run_one r =
           if not prepare then begin
             if r = last_landcover_r + 1 then draw_inline_relief ();
             if r = first_water_r then draw_water_depth ();
@@ -3952,13 +3996,17 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                         Hashtbl.replace prepared (pass, r) (Some (i, channel));
                         current := `None;
                         let on c = Js.bool (c = channel) in
+                        gl##bindFramebuffer gl##._FRAMEBUFFER ct.fbo;
+                        gl##viewport 0 0 bw bh;
+                        gl##disable gl##._DEPTH_TEST_;
+                        gl##enable gl##._BLEND;
+                        gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
+                        gl##blendEquation t.blend_max;
                         if channel = 0 then begin
-                          gl##bindFramebuffer gl##._FRAMEBUFFER ct.fbo;
                           gl##colorMask Js._true Js._true Js._true Js._true;
                           gl##clearColor (Js.float 0.) (Js.float 0.)
                             (Js.float 0.) (Js.float 0.);
-                          gl##clear gl##._COLOR_BUFFER_BIT_;
-                          gl##blendEquation t.blend_max
+                          gl##clear gl##._COLOR_BUFFER_BIT_
                         end;
                         gl##colorMask (on 0) (on 1) (on 2) (on 3)
                   in
@@ -4444,22 +4492,44 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                   end
             end
           end
-        done;
-        if last_landcover_r + 1 >= n_runs && not prepare then
-          draw_inline_relief ();
-        if shore_r + 1 >= n_runs && not prepare then draw_shore ();
-        if n_opaque > 0 && not prepare then begin
-          gl##disable gl##._DEPTH_TEST_;
-          gl##depthMask Js._true
+        in
+        let finish_chunks () =
+          if last_landcover_r + 1 >= n_runs && not prepare then
+            draw_inline_relief ();
+          if shore_r + 1 >= n_runs && not prepare then draw_shore ();
+          if n_opaque > 0 && not prepare then begin
+            gl##disable gl##._DEPTH_TEST_;
+            gl##depthMask Js._true
+          end
+        in
+        if defer && prepare && n_runs > 0 then
+          deferred_prep := Some run_one
+        else if defer && (not prepare) && n_runs > 0 then begin
+          if n_opaque > 0 then begin
+            gl##disable gl##._DEPTH_TEST_;
+            gl##depthMask Js._true
+          end;
+          deferred_runs := Some (n_opaque, run_one, finish_chunks)
+        end
+        else begin
+          for r = 0 to n_runs - 1 do
+            run_one r
+          done;
+          finish_chunks ()
         end
       end
     in
     List.iteri draw_chunks passes
   in
-  (* Each apart from the screen, that a phone would have to save and to read again for
-     each of them ([begin_frame]). *)
-  if not (kinds || raised_only) then begin
-    draw_layers ~prepare:true (fun _ -> true);
+  let can_split =
+    Option.is_some on_job && stage == Ground && List.length passes = 1
+    &&
+    match (relief_inline, relief) with
+    | Some _, _ -> true
+    | None, Some dem when Relief.ready dem -> false
+    | _ -> true
+  in
+  let finish_prep () =
     if !n_prepared > 0 then begin
       bind_target ();
       gl##blendEquation gl##._FUNC_ADD_;
@@ -4467,8 +4537,14 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
       current := `None
     end;
     rest_cov t ~used:(Hashtbl.length prepared > 0)
+  in
+  (* Each apart from the screen, that a phone would have to save and to read again for
+     each of them ([begin_frame]). *)
+  if not (kinds || raised_only) then begin
+    draw_layers ~prepare:true ~defer:can_split (fun _ -> true);
+    if not can_split then finish_prep ()
   end;
-  begin_frame ();
+  if not can_split then begin_frame ();
   (* Style: landcover at 10..18. Keep the sea (5) with water (20) above terrain. *)
   let landcover (l : Map_manifest.layer) = l.z >= 10 && l.z < 20 in
   if kinds then begin
@@ -4480,138 +4556,280 @@ let draw ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
       { draw_calls = !calls; triangles = !triangles; segments = !segments }
   end
   else begin
-  (match (relief_inline, relief) with
-  | _ when raised_only -> ()
-  | Some _, _ -> draw_layers (fun _ -> true)
-  | None, Some dem when Relief.ready dem ->
-      (* Fallback when multiple passes or no depth buffer: composite once
-         between landcover (10..18) and the rest (sea 5, water 20, buildings). *)
-      draw_layers landcover;
-      let n = Relief.draw ~cliffs:(Option.is_none sides) ~shade:(stage != Ground) dem m.frame ~dark:(t.theme == Map_theme.Dark) cam in
-      Line_program.invalidate_tex1 t.line;
-      current := `None;
-      calls := !calls + n;
-      triangles := !triangles + (2 * n);
-      draw_layers (fun l -> not (landcover l))
-  | _ -> draw_layers (fun _ -> true));
-  if not !bg_drawn then draw_bg_grain ~use_depth:false;
-  (* The stencil at 1 where there is a building, for the shadows of the trees. Not by the
-     order of the layers: the roads, that have them too, are over the buildings. *)
-  let mask_buildings () =
-    t.depth && first_bldg_r >= 0
-    && List.memq Map_pack.Triangles t.kinds
-    && begin
-      gl##clearStencil 0;
-      gl##stencilMask 0xff;
-      gl##clear gl##._STENCIL_BUFFER_BIT_;
-      gl##enable gl##._STENCIL_TEST_;
-      gl##stencilFunc gl##._ALWAYS 1 0xff;
-      gl##stencilOp gl##._KEEP gl##._KEEP gl##._REPLACE;
-      gl##colorMask Js._false Js._false Js._false Js._false;
-      current := `None;
-      use `Flat_fill;
-      gl##uniform1f t.flat_fp.f_depth (Js.float 0.);
-      List.iter
-        (List.iter (fun c ->
-             match c.elements with
-             | None -> ()
-             | Some (buf, ty, size) -> (
-                 let cx, cy = centre c in
-                 let in_view x0 y0 x1 y1 =
-                   x1 >=. cx -. fill_hw && x0 <=. cx +. fill_hw
-                   && y1 >=. cy -. fill_hh && y0 <=. cy +. fill_hh
-                 in
-                 match c.tall_runs with
-                 | Some tr when in_view tr.x0 tr.y0 tr.x1 tr.y1 ->
-                     let seen (g : group) =
-                       in_view g.min_x g.min_y g.max_x g.max_y
-                     in
-                     let sp = spans ~seen tr.runs in
-                     if not (List.is_empty sp) then begin
-                       gl##bindTexture gl##._TEXTURE_2D_ c.texture;
-                       gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
-                       gl##uniform2f t.flat_fp.f_centre (Js.float cx)
-                         (Js.float cy);
-                       List.iter
-                         (fun s ->
-                           gl##drawElements gl##._TRIANGLES (s.i1 - s.i0) ty
-                             (size * s.i0);
-                           incr calls;
-                           triangles := !triangles + ((s.i1 - s.i0) / 3))
-                         sp
-                     end
-                 | Some _ -> ()
-                 | None ->
-                     let cm = chunk_mask c in
-                     let bound = ref false in
-                     for r = first_bldg_r to last_bldg_r do
-                       let w_idx = r / 30 and bit = 1 lsl (r mod 30) in
-                       if cm.(w_idx) land bit <> 0 then
-                         let l = layers.(fst runs.(r)) in
-                         if is_building_fill l && cam.zoom >=. l.paint.min_zoom
-                         then
-                           match c.groups.((l.cls * m.buckets) + l.bucket) with
-                           | Some gr
-                             when gr.index_count > 0
-                                  && in_view gr.min_x gr.min_y gr.max_x gr.max_y
-                             ->
-                               if not !bound then begin
-                                 bound := true;
-                                 gl##bindTexture gl##._TEXTURE_2D_ c.texture;
-                                 gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
-                                 gl##uniform2f t.flat_fp.f_centre (Js.float cx)
-                                   (Js.float cy)
-                               end;
-                               gl##drawElements gl##._TRIANGLES gr.index_count
-                                 ty (size * gr.index_first);
-                               incr calls;
-                               triangles := !triangles + (gr.index_count / 3)
-                           | _ -> ()
-                     done)))
-        passes;
-      gl##colorMask Js._true Js._true Js._true Js._true;
-      gl##disable gl##._STENCIL_TEST_;
-      true
-    end
-  in
-  let tc =
-    if raised_only || distant then 0
-    else
-    Tree_layer.draw t.trees cam ~theme:t.theme
-      ~rows:
-        (List.concat_map
-           (List.filter_map (fun c ->
-                if Array.length c.row_trees = 0 then None
-                else Some (c.index, c.row_trees)))
-           passes)
-      ~mask:mask_buildings
-  in
-  Option.iter (fun (_, draw) -> draw ()) raised_buildings;
-  let lc = match labels with Some f -> f () | None -> 0 in
-  if not raised_only then
-    Overlay.align t.overlays (fun add ->
+  if not can_split then (
+    match (relief_inline, relief) with
+    | _ when raised_only -> ()
+    | Some _, _ -> draw_layers (fun _ -> true)
+    | None, Some dem when Relief.ready dem ->
+        (* Fallback when multiple passes or no depth buffer: composite once
+           between landcover (10..18) and the rest (sea 5, water 20, buildings). *)
+        draw_layers landcover;
+        let n = Relief.draw ~cliffs:(Option.is_none sides) ~shade:(stage != Ground) dem m.frame ~dark:(t.theme == Map_theme.Dark) cam in
+        Line_program.invalidate_tex1 t.line;
+        current := `None;
+        calls := !calls + n;
+        triangles := !triangles + (2 * n);
+        draw_layers (fun l -> not (landcover l))
+    | _ -> draw_layers (fun _ -> true));
+  let finish_tail () =
+    if not !bg_drawn then draw_bg_grain ~use_depth:false;
+    (* The stencil at 1 where there is a building, for the shadows of the trees. Not by the
+       order of the layers: the roads, that have them too, are over the buildings. *)
+    let mask_buildings () =
+      t.depth && first_bldg_r >= 0
+      && List.memq Map_pack.Triangles t.kinds
+      && begin
+        gl##clearStencil 0;
+        gl##stencilMask 0xff;
+        gl##clear gl##._STENCIL_BUFFER_BIT_;
+        gl##enable gl##._STENCIL_TEST_;
+        gl##stencilFunc gl##._ALWAYS 1 0xff;
+        gl##stencilOp gl##._KEEP gl##._KEEP gl##._REPLACE;
+        gl##colorMask Js._false Js._false Js._false Js._false;
+        current := `None;
+        use `Flat_fill;
+        gl##uniform1f t.flat_fp.f_depth (Js.float 0.);
         List.iter
           (List.iter (fun c ->
-               if not (List.is_empty c.roads) then
-                 add ~index:c.index ~origin_x:c.origin_x ~origin_y:c.origin_y
-                   c.roads))
-          passes);
-  let oc, os =
-    if raised_only then (0, 0)
-    else Overlay.draw t.overlays t.line cam ~ppu ~w ~h
+               match c.elements with
+               | None -> ()
+               | Some (buf, ty, size) -> (
+                   let cx, cy = centre c in
+                   let in_view x0 y0 x1 y1 =
+                     x1 >=. cx -. fill_hw && x0 <=. cx +. fill_hw
+                     && y1 >=. cy -. fill_hh && y0 <=. cy +. fill_hh
+                   in
+                   match c.tall_runs with
+                   | Some tr when in_view tr.x0 tr.y0 tr.x1 tr.y1 ->
+                       let seen (g : group) =
+                         in_view g.min_x g.min_y g.max_x g.max_y
+                       in
+                       let sp = spans ~seen tr.runs in
+                       if not (List.is_empty sp) then begin
+                         gl##bindTexture gl##._TEXTURE_2D_ c.texture;
+                         gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+                         gl##uniform2f t.flat_fp.f_centre (Js.float cx)
+                           (Js.float cy);
+                         List.iter
+                           (fun s ->
+                             gl##drawElements gl##._TRIANGLES (s.i1 - s.i0) ty
+                               (size * s.i0);
+                             incr calls;
+                             triangles := !triangles + ((s.i1 - s.i0) / 3))
+                           sp
+                       end
+                   | Some _ -> ()
+                   | None ->
+                       let cm = chunk_mask c in
+                       let bound = ref false in
+                       for r = first_bldg_r to last_bldg_r do
+                         let w_idx = r / 30 and bit = 1 lsl (r mod 30) in
+                         if cm.(w_idx) land bit <> 0 then
+                           let l = layers.(fst runs.(r)) in
+                           if is_building_fill l && cam.zoom >=. l.paint.min_zoom
+                           then
+                             match c.groups.((l.cls * m.buckets) + l.bucket) with
+                             | Some gr
+                               when gr.index_count > 0
+                                    && in_view gr.min_x gr.min_y gr.max_x gr.max_y
+                               ->
+                                 if not !bound then begin
+                                   bound := true;
+                                   gl##bindTexture gl##._TEXTURE_2D_ c.texture;
+                                   gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+                                   gl##uniform2f t.flat_fp.f_centre (Js.float cx)
+                                     (Js.float cy)
+                                 end;
+                                 gl##drawElements gl##._TRIANGLES gr.index_count
+                                   ty (size * gr.index_first);
+                                 incr calls;
+                                 triangles := !triangles + (gr.index_count / 3)
+                             | _ -> ()
+                       done)))
+          passes;
+        gl##colorMask Js._true Js._true Js._true Js._true;
+        gl##disable gl##._STENCIL_TEST_;
+        true
+      end
+    in
+    let tc =
+      if raised_only || distant then 0
+      else
+      Tree_layer.draw t.trees cam ~theme:t.theme
+        ~rows:
+          (List.concat_map
+             (List.filter_map (fun c ->
+                  if Array.length c.row_trees = 0 then None
+                  else Some (c.index, c.row_trees)))
+             passes)
+        ~mask:mask_buildings
+    in
+    Option.iter (fun (_, draw) -> draw ()) raised_buildings;
+    let lc = match labels with Some f -> f () | None -> 0 in
+    if not raised_only then
+      Overlay.align t.overlays (fun add ->
+          List.iter
+            (List.iter (fun c ->
+                 if not (List.is_empty c.roads) then
+                   add ~index:c.index ~origin_x:c.origin_x ~origin_y:c.origin_y
+                     c.roads))
+            passes);
+    let oc, os =
+      if raised_only then (0, 0)
+      else Overlay.draw t.overlays t.line cam ~ppu ~w ~h
+    in
+    unbind_sides ();
+    gl##bindVertexArray_ Js.null;
+    (* No getError here: it waits for the GPU process, 1 to 5 ms on a computer and up to 90
+       on a phone. The errors are kept by WebGL until they are read (__map.errors). *)
+    {
+      Renderer.draw_calls = !calls + tc + lc + oc;
+      triangles = !triangles;
+      segments = !segments + os;
+    }
   in
-  Option.iter
-    (fun _ ->
-      gl##activeTexture (gl##._TEXTURE0 + sides_unit);
-      gl##bindTexture_ gl##._TEXTURE_2D_ Js.null;
-      gl##activeTexture gl##._TEXTURE0)
-    sides;
-  gl##bindVertexArray_ Js.null;
-  (* No getError here: it waits for the GPU process, 1 to 5 ms on a computer and up to 90
-     on a phone. The errors are kept by WebGL until they are read (__map.errors). *)
-  {
-    Renderer.draw_calls = !calls + tc + lc + oc;
-    triangles = !triangles;
-    segments = !segments + os;
-  }
+  match (can_split, on_job) with
+  | true, Some (init_calls, init_ms, set_job) ->
+      let saved_gen = t.free_gen in
+      let phase =
+        ref
+          (match !deferred_prep with
+          | Some prep_one -> `Prep (0, prep_one)
+          | None ->
+              finish_prep ();
+              `Base)
+      in
+      let run_slice ~is_first ~budget_calls ~budget_ms =
+        if not is_first then begin
+          calls := 0;
+          triangles := 0;
+          segments := 0
+        end;
+        bind_target ();
+        gl##viewport 0 0 bw bh;
+        gl##enable gl##._BLEND;
+        gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
+        gl##blendEquation gl##._FUNC_ADD_;
+        gl##colorMask Js._true Js._true Js._true Js._true;
+        gl##disable gl##._CULL_FACE_;
+        gl##disable gl##._STENCIL_TEST_;
+        bind_sides ();
+        Line_program.invalidate_tex1 t.line;
+        current := `None;
+        fill_scale_set := false;
+        flat_scale_set := false;
+        multi_scale_set := false;
+        pattern_scale_set := false;
+        let t0 = now () in
+        let done_ = ref false in
+        (match !phase with
+        | `Prep (r0, prep_one) ->
+            gl##disable gl##._DEPTH_TEST_;
+            let r = ref r0 in
+            let prep0 = !n_prepared in
+            let calls0 = !calls in
+            while
+              !r < n_runs
+              && (!calls = calls0
+                 || (!calls - calls0 < budget_calls
+                    && !n_prepared - prep0 < 4
+                    && now () -. t0 <. budget_ms))
+            do
+              prep_one !r;
+              incr r
+            done;
+            gl##colorMask Js._true Js._true Js._true Js._true;
+            gl##blendEquation gl##._FUNC_ADD_;
+            bind_target ();
+            current := `None;
+            if !r < n_runs then phase := `Prep (!r, prep_one)
+            else begin
+              finish_prep ();
+              phase := `Base
+            end
+        | `Base | `Runs _ -> ());
+        (* If Prep finished without drawing anything (common when no layers are
+           fading), run Base immediately in the same slice. *)
+        (match !phase with
+        | `Base when !calls = 0 || is_first && !n_prepared = 0 ->
+            begin_frame ();
+            draw_layers ~defer:true (fun _ -> true);
+            (match !deferred_runs with
+            | Some (n_opaque, run_one, finish_chunks) ->
+                phase := `Runs (0, n_opaque, run_one, finish_chunks)
+            | None ->
+                done_ := true)
+        | `Base -> ()
+        | `Prep _ -> ()
+        | `Runs (r0, n_opaque, run_one, finish_chunks) ->
+            if n_opaque > 0 then begin
+              gl##enable gl##._DEPTH_TEST_;
+              gl##depthMask Js._false;
+              gl##depthFunc gl##._LESS
+            end
+            else begin
+              gl##disable gl##._DEPTH_TEST_;
+              gl##depthMask Js._true
+            end;
+            let r = ref r0 and ran = ref 0 in
+            while
+              !r < n_runs
+              && (!ran = 0
+                 || (!calls < budget_calls && now () -. t0 <. budget_ms))
+            do
+              run_one !r;
+              incr r;
+              incr ran
+            done;
+            if !r < n_runs then begin
+              if n_opaque > 0 then begin
+                gl##disable gl##._DEPTH_TEST_;
+                gl##depthMask Js._true
+              end;
+              phase := `Runs (!r, n_opaque, run_one, finish_chunks)
+            end
+            else begin
+              finish_chunks ();
+              done_ := true
+            end);
+        if !done_ then (finish_tail (), true)
+        else begin
+          unbind_sides ();
+          gl##bindVertexArray_ Js.null;
+          ( {
+              Renderer.draw_calls = !calls;
+              triangles = !triangles;
+              segments = !segments;
+            },
+            false )
+        end
+      in
+      let slice0, finished =
+        run_slice ~is_first:true ~budget_calls:init_calls ~budget_ms:init_ms
+      in
+      if not finished then
+        set_job
+          {
+            step =
+              (fun ~budget_calls ~budget_ms ->
+                if t.free_gen <> saved_gen then None
+                else Some (run_slice ~is_first:false ~budget_calls ~budget_ms));
+          };
+      slice0
+  | _ -> finish_tail ()
   end
+
+let draw ?labels ?relief ?sides ?fbo ?size ?stage ?ground ?ground_stamp ?h0
+    ?lod_bias ?distant ?fast t cam passes =
+  draw_core ?labels ?relief ?sides ?fbo ?size ?stage ?ground ?ground_stamp ?h0
+    ?lod_bias ?distant ?fast t cam passes
+
+let start_ground ?relief ?sides ~fbo ~size ?lod_bias ?distant ~budget_calls
+    ~budget_ms t cam passes =
+  let job = ref None in
+  let stats =
+    draw_core ?relief ?sides ~fbo ~size ~stage:Ground ?lod_bias ?distant
+      ~on_job:(budget_calls, budget_ms, fun j -> job := Some j)
+      t cam passes
+  in
+  (stats, !job)

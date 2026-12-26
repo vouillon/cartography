@@ -32,5 +32,8 @@ val end_mask :
     screen bound, its viewport [bw] by [bh], with blending. A vertex array must
     be bound. *)
 
+val bind : t -> unit
+(** Re-binds the blurred strength texture to unit 3 and leaves unit 0 active. *)
+
 val mapping : w:float -> h:float -> dpr:float -> float * float * float * float
 (** [u_map]: the scale and the offset. *)

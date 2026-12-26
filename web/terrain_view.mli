@@ -55,6 +55,13 @@ val update :
     ?size:int * int ->
     Camera.t ->
     float) ->
+  start_picture:
+    (int ->
+    ?sides:Chunk_renderer.sides ->
+    fbo:Js_of_ocaml.WebGL.framebuffer Js_of_ocaml.Js.t ->
+    size:int * int ->
+    Camera.t ->
+    float * (unit -> bool option) option) ->
   bool
 (** [contents]: what there is now for a picture in such a view; it is drawn again for
     something new, or for another [version]. [exaggeration]: the slope exaggeration used by

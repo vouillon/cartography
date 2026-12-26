@@ -259,3 +259,35 @@ val draw :
     the other layers. Consecutive line layers of a class and pass with the same
     paint (a road's one-way and two-way buckets) are drawn chunk by chunk, in
     one call where the chunk's groups are adjacent. *)
+
+type ground_job
+(** Incremental [Ground] picture render split across multiple frames into an
+    offscreen [fbo]. *)
+
+val start_ground :
+  ?relief:Relief.t ->
+  ?sides:sides ->
+  fbo:Js_of_ocaml.WebGL.framebuffer Js_of_ocaml.Js.t ->
+  size:int * int ->
+  ?lod_bias:float ->
+  ?distant:bool ->
+  budget_calls:int ->
+  budget_ms:float ->
+  t ->
+  Camera.t ->
+  chunk list list ->
+  Renderer.stats * ground_job option
+(** Runs the initial bounded slice (translucent coverage prep, or base
+    opaque/background fills when prep is empty) into [fbo]. Returns
+    [(stats, Some job)] if more slices remain, or [(stats, None)] if the entire
+    picture already completed synchronously. *)
+
+val step_ground :
+  ground_job ->
+  budget_calls:int ->
+  budget_ms:float ->
+  (Renderer.stats * bool) option
+(** Advances [job] by up to [budget_calls] draw calls or [budget_ms] ms.
+    Returns [None] if chunks were freed or renderer styles changed (abort),
+    [Some (stats, false)] if more slices remain, or [Some (stats, true)] once
+    the picture is complete. *)

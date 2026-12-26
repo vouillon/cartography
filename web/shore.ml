@@ -101,6 +101,13 @@ let end_mask t ~w ~h ~sigma ~dpr ~bw ~bh =
   gl##activeTexture gl##._TEXTURE0;
   gl##viewport 0 0 bw bh
 
+let bind t =
+  let gl = t.gl in
+  let _, strength = Blur.spare t.blur in
+  gl##activeTexture gl##._TEXTURE3;
+  gl##bindTexture gl##._TEXTURE_2D_ strength;
+  gl##activeTexture gl##._TEXTURE0
+
 (* From the device pixels of the view to the texture (scale, offset): both have the
    centre of the view in their middle. *)
 let mapping ~w ~h ~dpr =

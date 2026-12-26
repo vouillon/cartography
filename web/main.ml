@@ -551,6 +551,35 @@ let draw_tilted app tilt r l ~h0 =
              r c
              (Chunk_loader.passes (loader i)));
         Option.fold ~none:0. ~some:(fun d -> Relief.interval d c) relief)
+      ~start_picture:(fun i ?sides ~fbo ~size c ->
+        redrew := true;
+        let relief = relief i in
+        let stats0, job_opt =
+          Chunk_renderer.start_ground ?relief ?sides ~fbo ~size
+            ~lod_bias:(if i = 0 then 0. else 0.8)
+            ~distant:(i >= 2)
+            ~budget_calls:600 ~budget_ms:2.5
+            r c
+            (Chunk_loader.passes (loader i))
+        in
+        count stats0;
+        let interval =
+          Option.fold ~none:0. ~some:(fun d -> Relief.interval d c) relief
+        in
+        let step_opt =
+          Option.map
+            (fun job () ->
+              redrew := true;
+              match
+                Chunk_renderer.step_ground job ~budget_calls:600 ~budget_ms:2.5
+              with
+              | None -> None
+              | Some (st, done_) ->
+                  count st;
+                  Some done_)
+            job_opt
+        in
+        (interval, step_opt))
   in
   let px_per_metre =
     Tree_layer.ground app.frame cam.cy *. Camera.pixels_per_unit cam
