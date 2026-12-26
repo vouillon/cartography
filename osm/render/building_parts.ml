@@ -1384,7 +1384,7 @@ let steps (_t : Build.tables) by_parts =
   match by_parts.steps with
   | Mem entries ->
       let n = Array.length entries in
-      if n = 0 then Table.build M.def [] |> Q.scan
+      if n = 0 then M.empty ()
       else
         let chunk_size = 2048 in
         let n_chunks = (n + chunk_size - 1) / chunk_size in
@@ -1405,7 +1405,7 @@ let steps (_t : Build.tables) by_parts =
               done)
   | Disk { path; blocks } ->
       let n_blocks = Array.length blocks - 1 in
-      if n_blocks <= 0 then Table.build M.def [] |> Q.scan
+      if n_blocks <= 0 then M.empty ()
       else
         let seed =
           Table.build Seed.def

@@ -19,6 +19,25 @@ let max_lon = Table.int def "max_lon"
 let max_lat = Table.int def "max_lat"
 let hilbert = Table.int def "hilbert"
 
+let empty () =
+  Table.build def
+    [
+      Table.values cls [];
+      Table.values bucket [];
+      Table.values osm_type [];
+      Table.values osm_id [];
+      Table.values lons [];
+      Table.values lats [];
+      Table.values parts [];
+      Table.values polygons [];
+      Table.values min_lon [];
+      Table.values min_lat [];
+      Table.values max_lon [];
+      Table.values max_lat [];
+      Table.values hilbert [];
+    ]
+  |> Q.scan
+
 (* Metres per 1e-7 degree of latitude, and of longitude at a latitude. *)
 let lat_m = 0.0111132
 
@@ -620,7 +639,7 @@ let crossings ~lines (t : Build.tables) =
   Int_tbl.reset nodes;
   Array.sort (fun (a, _, _, _, _, _) (b, _, _, _, _, _) -> Int.compare a b) rows;
   let n = Array.length rows in
-  if n = 0 then Table.build def [] |> Q.scan
+  if n = 0 then empty ()
   else
     let crossing = Style.index "crossing" in
     let chunk_size = 4096 in
