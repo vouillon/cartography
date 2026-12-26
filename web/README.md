@@ -2323,6 +2323,14 @@ railways and funiculars are drawn as `rail`, from zoom 8, no longer as metro lin
 of the marshes. `landfill` is brown with dots; wastewater plants are `industrial`,
 `natural=rock` is `rock`, `blockfield` is `scree` and `fell` is `heath`.
 
+**Private ways** (for maps built since December 26, 2026): paths, footways and cycleways
+(`path_private`), tracks (`track_private`) and steps (`steps_private`) are grey with longer
+gaps, a zoom level later, when the routing refuses them both on foot and by bicycle: the two
+share the rule of the access tags (`osm/base/access.mli`). So `access=no` with `foot=yes` is
+drawn as usual (more than half of the paths with `access=no`). Roads are drawn as
+`minor_private` or `service_private` when `access` closes them and nothing opens them to
+cars; not with `motor_vehicle=no` alone.
+
 ### Strokes beside their line (December 17, 2026)
 
 A stroke layer may be drawn beside its line instead of on it (`Map_pack.offset`): at

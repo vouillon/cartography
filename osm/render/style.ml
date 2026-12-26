@@ -55,7 +55,22 @@ let int_tag key ~low ~high = Int_tag (key, low, high)
 let in_tunnel = is "tunnel" [ "yes"; "culvert"; "building_passage"; "flooded" ]
 let minor_service = is "service" [ "parking_aisle"; "driveway" ]
 let rail_service_tag = is "service" [ "spur"; "siding"; "yard"; "crossover" ]
-let private_access = is "access" [ "private"; "no" ]
+
+(* The ways closed to all, by the rule of the routing profiles (Osm_base.Access).
+   access=no or private often comes with keys that open the way to some all the same: more
+   than half of the paths with access=no in France are open on foot. *)
+module Access = Osm_base.Access
+
+let closed_to keys tags =
+  match Access.decision (fun k -> assoc_str k tags) keys with
+  | Some false -> true
+  | Some true | None -> false
+
+let closed_path tags =
+  closed_to Access.foot tags && closed_to Access.bicycle tags
+
+(* A road closed to the cars only (motor_vehicle=no) is not private. *)
+let closed_road tags = closed_to Access.car tags && closed_to [ "access" ] tags
 
 let unpaved_surface_values =
   [
@@ -882,13 +897,8 @@ let class_defs =
           (metres 6.5 ~min_px:0.8 ~max_px:17.);
       ];
     line "minor_private"
-      (all
-         [
-           is "highway"
-             [ "residential"; "unclassified"; "living_street"; "road" ];
-           private_access;
-           not_ in_tunnel;
-         ])
+      (* No tags select it, nor "service_private": {!private_kinds}. *)
+      (any [])
       [
         stroke ~pass:Casing ~min_zoom:13. ~extra_px:2.5 ~z:62 (hex 0xb0b0b0)
           (metres 6.5 ~min_px:0.8 ~max_px:17.);
@@ -926,8 +936,7 @@ let class_defs =
         stroke ~min_zoom:15. ~z:70 (hex 0xffffff)
           (metres 2.75 ~min_px:0.6 ~max_px:7.);
       ];
-    line "service_private"
-      (all [ is "highway" [ "service" ]; private_access; not_ in_tunnel ])
+    line "service_private" (any [])
       [
         stroke ~pass:Casing ~min_zoom:15. ~extra_px:2. ~z:60 (hex 0xb5b5b5)
           (metres 3.5 ~min_px:0.6 ~max_px:9.);
@@ -1471,6 +1480,27 @@ let class_defs =
              pattern ~min_zoom:13. ~z:10 (hex ~a:0.5 0x7d745c)
                (grid Dots ~stagger:true ~spacing:11. ~row:9. 2.5);
            ];
+         (* The ways closed to all ({!private_kinds}): no tags select them. Greyed, with
+            longer gaps, a zoom level later than the others. *)
+         line "path_private" (any [])
+           [
+             stroke ~min_zoom:15. ~z:50
+               ~dash:(dashes ~widths:(2., 2.5) 2.5 3.5)
+               (hex 0x8c7773)
+               (metres 1.5 ~min_px:0.8 ~max_px:2.2);
+           ];
+         line "track_private" (any [])
+           [
+             stroke ~min_zoom:14. ~z:52
+               ~dash:(dashes ~widths:(2.5, 2.5) 4. 5.)
+               (hex 0x8d7f62)
+               (metres 2.5 ~min_px:0.8 ~max_px:4.);
+           ];
+         line "steps_private" (any [])
+           [
+             stroke ~min_zoom:16. ~z:53 ~dash:(dashes 2. 1.5) (hex 0x95827e)
+               (metres 2. ~min_px:1.5 ~max_px:6.);
+           ];
          (* Kinds of wetland ({!wetland_kinds}): no tags select them. The ground of a
             wood or of a meadow under the bars of the marshes. *)
          area "swamp" (any [])
@@ -1506,20 +1536,41 @@ let name i = classes.(i).name
 let geometry_equal a b =
   match (a, b) with Area, Area | Line, Line -> true | _ -> false
 
-let area_class name =
+let class_named name =
   Option.get (Array.find_index (fun c -> String.equal c.name name) classes)
 
 (* The classes of some kinds of wetland, by the value of the key "wetland": looked at
    once the class is "wetland", so that a wet meadow that is landuse=meadow too stays
    one, though its class is at the end of the table. *)
-let wetland = area_class "wetland"
+let wetland = class_named "wetland"
 
 let wetland_kinds =
   [
-    ("tidalflat", area_class "mud");
-    ("swamp", area_class "swamp");
-    ("wet_meadow", area_class "wet_meadow");
+    ("tidalflat", class_named "mud");
+    ("swamp", class_named "swamp");
+    ("wet_meadow", class_named "wet_meadow");
   ]
+
+(* The class of a way that is private, by the class it would have had: also looked at
+   once that one is known, whatever it was told by (its surface, its bicycles). *)
+let private_kinds =
+  let to_ name is_private from =
+    let cls = Some (class_named name) in
+    List.map (fun n -> (class_named n, (is_private, cls))) from
+  in
+  let with_lanes n = [ n; n ^ "_lanes"; n ^ "_lane_right"; n ^ "_lane_left" ] in
+  let kinds = Array.make (Array.length classes) ((fun _ -> false), None) in
+  to_ "path_private" closed_path
+    [ "footway"; "cycle_path"; "cycleway"; "alpine_path" ]
+  @ to_ "track_private" closed_path [ "track"; "track_paved" ]
+  @ to_ "steps_private" (closed_to Access.foot) [ "steps" ]
+  @ to_ "service_private" closed_path [ "pedestrian" ]
+  @ to_ "service_private" closed_road [ "service" ]
+  @ to_ "minor_private" closed_road
+      ([ "minor_unpaved"; "living_street"; "tertiary_link" ]
+      @ with_lanes "minor" @ with_lanes "tertiary")
+  |> List.iter (fun (i, k) -> kinds.(i) <- k);
+  kinds
 
 let classify geometry tags =
   let rec go i =
@@ -1531,7 +1582,10 @@ let classify geometry tags =
           Option.value ~default:i
             (Option.bind (assoc_str "wetland" tags) (fun v ->
                  assoc_str v wetland_kinds))
-        else i
+        else
+          match private_kinds.(i) with
+          | is_private, Some cls when is_private tags -> cls
+          | _ -> i
       else go (i + 1)
   in
   go 0
@@ -1616,6 +1670,7 @@ let build_line_classifier kc vc =
   let k_svc = C.find_code kc "service" in
   let k_fw = C.find_code kc "footway" in
   let k_acc = C.find_code kc "access" in
+  let k_foot = C.find_code kc "foot" in
   let k_surf = C.find_code kc "surface" in
   let k_tt = C.find_code kc "tracktype" in
   let k_int = C.find_code kc "intermittent" in
@@ -1633,11 +1688,9 @@ let build_line_classifier kc vc =
   let k_leaf = C.find_code kc "leaf_type" in
   let k_genus = C.find_code kc "genus" in
   let v_yes = C.find_code vc "yes" in
-  let v_no = C.find_code vc "no" in
   let v_tree_row = C.find_code vc "tree_row" in
   let v_platform = C.find_code vc "platform" in
   let v_underground = C.find_code vc "underground" in
-  let v_private = C.find_code vc "private" in
   let v_designated = C.find_code vc "designated" in
   let v_stepping_stones = C.find_code vc "stepping_stones" in
   let v_culvert = C.find_code vc "culvert" in
@@ -1665,6 +1718,7 @@ let build_line_classifier kc vc =
   let unpaved_surf = make_code_set unpaved_surface_values in
   let paved_surf = make_code_set paved_surface_values in
   let alpine_sac_set = make_code_set alpine_sac_values in
+  let denied = make_code_set Access.denied_values in
   let make_val_map key extra =
     let vals = collect_values Line key in
     let pairs =
@@ -1750,6 +1804,7 @@ let build_line_classifier kc vc =
     add k_abandoned 28;
     add k_leaf 29;
     add k_genus 29;
+    add k_foot 30;
     make_int_map !pairs
   in
   let lane_base =
@@ -1778,7 +1833,8 @@ let build_line_classifier kc vc =
     let v_ford = ref (-1) and v_cs = ref (-1) and v_br = ref (-1) in
     let has_subsurface = ref false
     and has_disused = ref false
-    and has_tree_tag = ref false in
+    and has_tree_tag = ref false
+    and foot_denied = ref false in
     for j = 0 to len - 1 do
       let k = C.code kc (k0 + j) in
       if k = k_hw then (if !v_hw < 0 then v_hw := C.code vc (v0 + j))
@@ -1816,6 +1872,9 @@ let build_line_classifier kc vc =
           | 27 -> cycle := true
           | 28 -> if C.code vc (v0 + j) = v_yes then has_disused := true
           | 29 -> has_tree_tag := true
+          | 30 ->
+              if map_find denied (C.code vc (v0 + j)) >= 0 then
+                foot_denied := true
           | _ -> ()
     done;
     let is_platform_cand =
@@ -1824,7 +1883,8 @@ let build_line_classifier kc vc =
       || (!v_hw >= 0 && !v_hw = v_platform)
     in
     let needs_slow =
-      (!v_acc >= 0 && (!v_acc = v_private || !v_acc = v_no))
+      !foot_denied
+      || (!v_acc >= 0 && map_find denied !v_acc >= 0)
       || (!has_subsurface && is_platform_cand)
       || !v_surf >= 0
          && (map_find unpaved_surf !v_surf >= 0
@@ -1956,9 +2016,9 @@ let build_area_classifier kc vc =
       (List.map (fun (v, cls) -> (C.find_code vc v, cls)) wetland_kinds)
   in
   let v_salt_pond = C.find_code vc "salt_pond" in
-  let wood = area_class "wood"
-  and wood_conifer = area_class "wood_conifer"
-  and wood_mixed = area_class "wood_mixed" in
+  let wood = class_named "wood"
+  and wood_conifer = class_named "wood_conifer"
+  and wood_mixed = class_named "wood_mixed" in
   let key_info : (int ref * int Int_tbl.t) String_tbl.t =
     String_tbl.create 32
   in

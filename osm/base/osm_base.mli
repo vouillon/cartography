@@ -83,3 +83,6 @@ val load : ?domains:int -> Db.t -> string -> stats
 val header : Db.t -> Osm_pbf.Header.t option
 (** The header of the file the database was loaded from, read from
     [base/header]; [None] for a database loaded before that table existed. *)
+
+module Access = Access
+(** The rule of the access tags. *)

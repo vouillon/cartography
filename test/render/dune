@@ -50,7 +50,7 @@
 (test
  (name test_line_merge)
  (modules test_line_merge)
- (libraries engine spatial osm_geometry osm_render))
+ (libraries engine spatial osm_base osm_geometry osm_render osm_routing))
 
 ; The search index and the metro lines, on synthetic tables.
 

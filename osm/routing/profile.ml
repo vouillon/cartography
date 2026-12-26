@@ -18,18 +18,6 @@ let find (tags : tags) (k : string) =
   in
   go None tags
 
-let is_denied = function
-  | "no" | "private" | "agricultural" | "forestry" | "emergency" | "psv"
-  | "military" | "delivery" ->
-      true
-  | _ -> false
-
-let is_allowed = function
-  | "yes" | "permissive" | "designated" | "destination" | "customers"
-  | "official" | "permit" ->
-      true
-  | _ -> false
-
 (* ---- maxspeed ---- *)
 
 let digits s =
@@ -75,15 +63,7 @@ type slots = string option array
 
 let slot (s : slots) i = Array.unsafe_get s i
 let is_yes = function Some ("yes" | "true" | "1") -> true | _ -> false
-
-(* [Some true] allowed, [Some false] denied, [None] undecided. *)
-let rec decision (s : slots) = function
-  | [] -> None
-  | i :: rest -> (
-      match slot s i with
-      | Some v when is_denied v -> Some false
-      | Some v when is_allowed v -> Some true
-      | _ -> decision s rest)
+let decision (s : slots) keys = Osm_base.Access.decision (slot s) keys
 
 (* ---- Ways ---- *)
 

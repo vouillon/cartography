@@ -361,6 +361,9 @@ let dark_paint cls (l : Map_manifest.layer) =
         { p with colour = hex 0x4c8bf5 }
     | ("footway" | "alpine_path" | "steps" | "tunnel_footway") when is_inline ->
         { p with colour = hex 0x9e6052 }
+    | ("path_private" | "steps_private") when is_inline ->
+        { p with colour = hex 0x5f5654 }
+    | "track_private" when is_inline -> { p with colour = hex 0x5a5345 }
     | ("track" | "track_paved" | "tunnel_track") when is_inline ->
         { p with colour = hex 0x826a47 }
     | ("tunnel_cycleway" | "tunnel_track" | "tunnel_footway") when is_casing ->

@@ -573,6 +573,32 @@ let test_classifier () =
       [ ("railway", "narrow_gauge"); ("service", "siding") ];
       [ ("railway", "narrow_gauge"); ("tunnel", "yes") ];
       [ ("railway", "funicular") ];
+      [ ("highway", "path"); ("access", "no") ];
+      [ ("highway", "path"); ("access", "no"); ("foot", "yes") ];
+      [ ("highway", "footway"); ("access", "private") ];
+      [ ("highway", "path"); ("access", "no"); ("bicycle", "designated") ];
+      [ ("highway", "cycleway"); ("access", "private") ];
+      [ ("highway", "path"); ("access", "no"); ("sac_scale", "alpine_hiking") ];
+      [ ("highway", "track"); ("access", "private") ];
+      [ ("highway", "track"); ("access", "no"); ("foot", "destination") ];
+      [ ("highway", "track"); ("access", "private"); ("tracktype", "grade1") ];
+      [ ("highway", "steps"); ("access", "private") ];
+      [ ("highway", "pedestrian"); ("access", "no") ];
+      [ ("highway", "pedestrian"); ("access", "no"); ("foot", "yes") ];
+      [
+        ("highway", "residential"); ("access", "private"); ("surface", "gravel");
+      ];
+      [ ("highway", "residential"); ("access", "no"); ("motor_vehicle", "yes") ];
+      [ ("highway", "tertiary"); ("access", "no") ];
+      [ ("highway", "service"); ("access", "private"); ("foot", "yes") ];
+      [ ("highway", "path"); ("access", "permissive") ];
+      [ ("highway", "track"); ("access", "private"); ("tunnel", "yes") ];
+      [ ("highway", "track"); ("access", "agricultural") ];
+      [ ("highway", "path"); ("foot", "private"); ("bicycle", "no") ];
+      [ ("highway", "path"); ("foot", "no") ];
+      [ ("highway", "path"); ("access", "no"); ("vehicle", "yes") ];
+      [ ("highway", "residential"); ("motor_vehicle", "no") ];
+      [ ("highway", "residential"); ("access", "yes"); ("motorcar", "no") ];
       [ ("railway", "tram") ];
       [ ("railway", "light_rail") ];
       [ ("railway", "subway") ];
@@ -879,6 +905,119 @@ let test_classifier () =
       "landfill";
     ]
   in
+  check "private ways"
+    (List.for_all
+       (fun (want, tags) ->
+         let got = name (Style.classify Line tags) in
+         String.equal got want
+         ||
+         (Printf.printf "%s, not %s\n" got want;
+          false))
+       [
+         ("track_private", [ ("highway", "track"); ("access", "agricultural") ]);
+         ( "path_private",
+           [ ("highway", "path"); ("foot", "private"); ("bicycle", "no") ] );
+         ("footway", [ ("highway", "path"); ("foot", "no") ]);
+         ( "footway",
+           [ ("highway", "path"); ("access", "no"); ("vehicle", "yes") ] );
+         ("minor", [ ("highway", "residential"); ("motor_vehicle", "no") ]);
+         ( "minor",
+           [ ("highway", "residential"); ("access", "yes"); ("motorcar", "no") ]
+         );
+         ("path_private", [ ("highway", "path"); ("access", "no") ]);
+         ("footway", [ ("highway", "path"); ("access", "no"); ("foot", "yes") ]);
+         ("path_private", [ ("highway", "footway"); ("access", "private") ]);
+         ( "cycle_path",
+           [ ("highway", "path"); ("access", "no"); ("bicycle", "designated") ]
+         );
+         ("path_private", [ ("highway", "cycleway"); ("access", "private") ]);
+         ( "path_private",
+           [
+             ("highway", "path");
+             ("access", "no");
+             ("sac_scale", "alpine_hiking");
+           ] );
+         ("track_private", [ ("highway", "track"); ("access", "private") ]);
+         ( "track",
+           [ ("highway", "track"); ("access", "no"); ("foot", "destination") ]
+         );
+         ( "track_private",
+           [
+             ("highway", "track"); ("access", "private"); ("tracktype", "grade1");
+           ] );
+         ("steps_private", [ ("highway", "steps"); ("access", "private") ]);
+         ("service_private", [ ("highway", "pedestrian"); ("access", "no") ]);
+         ( "pedestrian",
+           [ ("highway", "pedestrian"); ("access", "no"); ("foot", "yes") ] );
+         ( "minor_private",
+           [
+             ("highway", "residential");
+             ("access", "private");
+             ("surface", "gravel");
+           ] );
+         ( "minor",
+           [
+             ("highway", "residential");
+             ("access", "no");
+             ("motor_vehicle", "yes");
+           ] );
+         ("minor_private", [ ("highway", "tertiary"); ("access", "no") ]);
+         ( "service_private",
+           [ ("highway", "service"); ("access", "private"); ("foot", "yes") ] );
+         ("footway", [ ("highway", "path"); ("access", "permissive") ]);
+         ( "tunnel_track",
+           [ ("highway", "track"); ("access", "private"); ("tunnel", "yes") ] );
+       ])
+    "";
+  (* Drawn as private: just the ways that the routing refuses to all. *)
+  let module R = Osm_routing.Profile in
+  let values = [ ""; "no"; "private"; "forestry"; "yes"; "customers"; "x" ] in
+  let combinations keys =
+    List.fold_left
+      (fun l k ->
+        List.concat_map
+          (fun tags ->
+            List.map
+              (fun v -> if String.equal v "" then tags else (k, v) :: tags)
+              values)
+          l)
+      [ [] ] keys
+  in
+  let is_closed (p : R.t) tags =
+    match p.way tags with
+    | { forward = None; backward = None } -> true
+    | _ -> false
+  in
+  let agree highways keys closed =
+    let tags = combinations keys in
+    List.for_all
+      (fun h ->
+        List.for_all
+          (fun tags ->
+            let tags = ("highway", h) :: tags in
+            let cls = name (Style.classify Line tags) in
+            let ok =
+              Bool.equal (String.ends_with ~suffix:"_private" cls) (closed tags)
+            in
+            if not ok then
+              Printf.printf "%s: %s\n" cls
+                (String.concat " " (List.map (fun (k, v) -> k ^ "=" ^ v) tags));
+            ok)
+          tags)
+      highways
+  in
+  check "private paths: those the routing refuses on foot and by bicycle"
+    (agree [ "path"; "footway"; "cycleway"; "track"; "steps"; "pedestrian" ]
+       [ "access"; "vehicle"; "foot"; "bicycle" ] (fun tags ->
+         is_closed R.foot tags && is_closed R.bicycle tags))
+    "";
+  check "private roads: those the routing refuses by car, by their key access"
+    (agree [ "residential"; "living_street"; "tertiary"; "service" ]
+       [ "access"; "vehicle"; "motor_vehicle"; "motorcar" ] (fun tags ->
+         is_closed R.car tags
+         && Option.fold ~none:false ~some:Osm_base.Access.is_denied
+              (List.assoc_opt "access" tags)))
+    "";
   check "narrow gauge drawn as rail"
     (List.map
        (fun tags -> name (Style.classify Line tags))

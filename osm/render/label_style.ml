@@ -258,11 +258,11 @@ let line_class cls =
   | "minor" | "minor_unpaved" | "minor_private" | "living_street"
   | "cyclestreet" ->
       Some (index "road_minor")
-  | "track" | "track_paved" | "cycleway" | "cycle_path" | "ford"
-  | "tunnel_track" | "tunnel_cycleway" ->
+  | "track" | "track_paved" | "track_private" | "cycleway" | "cycle_path"
+  | "ford" | "tunnel_track" | "tunnel_cycleway" ->
       Some (index "road_track")
-  | "pedestrian" | "footway" | "alpine_path" | "steps" | "service"
-  | "service_private" | "tunnel_footway" ->
+  | "pedestrian" | "footway" | "alpine_path" | "steps" | "path_private"
+  | "steps_private" | "service" | "service_private" | "tunnel_footway" ->
       Some (index "road_path")
   (* Pavements ("sidewalk") are drawn from zoom 18 only, beside a street carrying the
      name: no label. *)

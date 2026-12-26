@@ -964,6 +964,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     | "service_private" | "service_minor" | "tunnel_major" | "tunnel_minor"
     | "footway" | "sidewalk" | "alpine_path" | "cycle_path" | "tunnel_footway"
     | "cycleway" | "tunnel_cycleway" | "track" | "track_paved" | "tunnel_track"
+    | "path_private" | "track_private"
       ->
         true
     | name ->
