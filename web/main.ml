@@ -474,8 +474,9 @@ let draw_tilted app tilt r l ~h0 =
     Option.iter
       (fun d ->
         Relief.update ~reserve:true
-          ~shift:(if i = 0 then 0 else 1)
-          d app.frame v.pictures.(i);
+          ~shift:(if i = 0 || i = 2 then 0 else 1)
+          d app.frame
+          (if i = 0 then v.pictures.(1) else v.pictures.(i));
         if i = 0 then Relief.set_gaps d [])
       (relief i)
   done;

@@ -129,10 +129,17 @@ void main() {
   ivec2 i = ivec2(gl_VertexID %% %d, gl_VertexID / %d);
   vec2 g = u_square.xy + vec2(i - %d) * u_cell;
   vec2 r = abs(g - u_square.zw) / (%d.0 * u_cell);
-  g -= vec2(i & 1) * u_cell * smoothstep(0.70, 0.92, max(r.x, r.y));
+  float m = smoothstep(0.70, 0.92, max(r.x, r.y));
   v_at = vec2(g.x * u_rot.x - g.y * u_rot.y, g.x * u_rot.y + g.y * u_rot.x);
   vec2 p = vec2(v_at.x, v_at.y - u_far.z) / u_far.xy;
-  v_height = ground(p);
+  highp float h = ground(p);
+  ivec2 odd = i & 1;
+  if (m > 0.0 && (odd.x != 0 || odd.y != 0)) {
+    vec2 d = (odd.x != 0 && odd.y != 0) ? vec2(1.0, -1.0) : vec2(odd);
+    vec2 da = vec2(d.x * u_rot.x - d.y * u_rot.y, d.x * u_rot.y + d.y * u_rot.x) * u_cell / u_far.xy;
+    h = mix(h, 0.5 * (ground(p - da) + ground(p + da)), m);
+  }
+  v_height = h;
   gl_Position = u_tilt * vec4(p, v_height, 1.0);
   v_away = gl_Position.w;
 }
@@ -560,7 +567,9 @@ let perspective (t : t) (cam : Camera.t) (v : views) ~h0 ~px_per_metre
           | None -> v.pictures.(picture_of i)
         in
         let mx, my = affine cam c in
-        let bx, by = affine cam v.pictures.(picture_of i) in
+        let bx, by =
+          affine cam v.pictures.(if i = 0 then 1 else picture_of i)
+        in
         let middle =
           let x, y = Camera.offset c (ahead cam (heights_ahead.(i) *. cam.height)) in
           let at v =
@@ -943,7 +952,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
         match t.height_views.(layer) with
         | Some c ->
             let x, y = Camera.offset c (above.cx, above.cy) in
-            c.zoom =. above.zoom && Float.abs x <=. 50. && Float.abs y <=. 50.
+            c.zoom =. above.zoom && Float.abs x <=. 40. && Float.abs y <=. 40.
         | None -> false
       in
       if not kept then begin
@@ -1115,6 +1124,9 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
             }
   in
   let all = List.filter can (List.init n (fun i -> n - 1 - i)) in
+  (* Keep height layers synced with the camera independently of picture redraw
+     slack/splitting, so [u_middle_at] never hits its ±0.05 clamp and snaps. *)
+  List.iter ensure_heights all;
   let missed_all = List.filter missed all in
   let missing, stale =
     List.partition (fun i -> Option.is_none t.pictures.(i).drawn) missed_all
