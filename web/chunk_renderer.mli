@@ -119,6 +119,9 @@ val trees : t -> Tree_layer.t
 val bridges : t -> Bridge_layer.t
 (** 3D elevated bridges and viaducts drawn in the tilted view's raised pass. *)
 
+val tunnels : t -> Tunnel_layer.t
+(** 3D underground X-ray tunnels drawn in the tilted view's raised pass. *)
+
 type chunk
 (** A chunk on the GPU. *)
 

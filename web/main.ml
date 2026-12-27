@@ -676,9 +676,14 @@ let draw_tilted app tilt r l ~h0 =
     match app.labels with
     | None -> 0
     | Some ll ->
-        let br = Chunk_renderer.bridges r in
-        Label_layer.set_bridge_height ll ~version:(Bridge_layer.version br)
-          (Bridge_layer.deck_height_at br);
+        let br = Chunk_renderer.bridges r
+        and tun = Chunk_renderer.tunnels r in
+        Label_layer.set_bridge_height ll
+          ~version:(Bridge_layer.version br + (Tunnel_layer.version tun * 1009))
+          (fun ~x ~y ~tx ~ty ->
+            match Bridge_layer.deck_height_at br ~x ~y ~tx ~ty with
+            | Some _ as h -> h
+            | None -> Tunnel_layer.deep_height_at tun ~x ~y ~tx ~ty);
         app.gl##disable app.gl##._DEPTH_TEST_;
         Label_layer.draw ~defer_layout:(in_motion && !redrew) ~h0
           ~tilt:(place (cam.width /. 2., cam.height /. 2., 0.))
