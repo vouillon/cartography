@@ -533,7 +533,7 @@ type t = {
   shade_map : [ `vec4 ] WebGL.uniformLocation Js.t;
   contact : Blur.t;
   quads : Quads.t;
-  mutable target : target option;
+  mutable targets : target list;  (** As those of {!Blur}. *)
   mutable styles : WebGL.texture Js.t option;
   none : WebGL.texture Js.t;  (** Without shade. *)
   mutable contact_tex : WebGL.texture Js.t option;
@@ -618,7 +618,7 @@ let create gl ~quads ~width ~grain =
     shade_map = Gl.uniform gl shade "u_map";
     contact = Blur.create gl ~name:"blur of buildings";
     quads;
-    target = None;
+    targets = [];
     styles = None;
     none =
       (let tex = gl##createTexture in
@@ -930,17 +930,21 @@ let set_run t part ~rows ~corners =
 
 let target t ~w ~h =
   let tw = max 1 ((w + 1) / 2) and th = max 1 ((h + 1) / 2) in
-  match t.target with
-  | Some g when g.tw = tw && g.th = th -> g
-  | old ->
+  match List.partition (fun g -> g.tw = tw && g.th = th) t.targets with
+  | g :: _, others ->
+      t.targets <- g :: others;
+      g
+  | [], others ->
       let gl = t.gl in
-      let fbo =
-        match old with
-        | Some g ->
+      let kept = List.filteri (fun i _ -> i < 2) others in
+      List.iteri
+        (fun i g ->
+          if i >= 2 then begin
             gl##deleteTexture g.tex;
-            g.fbo
-        | None -> gl##createFramebuffer
-      in
+            gl##deleteFramebuffer g.fbo
+          end)
+        others;
+      let fbo = gl##createFramebuffer in
       let tex = gl##createTexture in
       gl##bindTexture gl##._TEXTURE_2D_ tex;
       let set k v = gl##texParameteri gl##._TEXTURE_2D_ k v in
@@ -953,7 +957,7 @@ let target t ~w ~h =
       gl##framebufferTexture2D gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_
         gl##._TEXTURE_2D_ tex 0;
       let g = { fbo; tex; tw; th } in
-      t.target <- Some g;
+      t.targets <- g :: kept;
       g
 
 let make_shade t ~w ~h ~blend_max f =

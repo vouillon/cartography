@@ -47,7 +47,9 @@ type t = {
   u_tap : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_taps : int WebGL.uniformLocation Js.t;
   tap_buf : Typed_array.float32Array Js.t;
-  mutable target : target option;
+  mutable targets : target list;
+      (** One a size, the last used first: the pictures of a tilted view, drawn in
+          turn, have three. *)
 }
 
 let create gl ~name =
@@ -62,7 +64,7 @@ let create gl ~name =
     u_tap = Gl.uniform gl p "u_tap[0]";
     u_taps = Gl.uniform gl p "u_taps";
     tap_buf = new%js Typed_array.float32Array 16;
-    target = None;
+    targets = [];
   }
 
 let inj = Js.Unsafe.inject
@@ -82,17 +84,25 @@ let texture_target (gl : Gl.ctx) w h =
     gl##._TEXTURE_2D_ tex 0;
   (fbo, tex)
 
+let kept_targets = 3
+
 let target t w h =
-  match t.target with
-  | Some g when g.w = w && g.h = h -> g
-  | prev ->
+  let same g = g.w = w && g.h = h in
+  match List.partition same t.targets with
+  | g :: _, others ->
+      t.targets <- g :: others;
+      g
+  | [], others ->
       let gl = t.gl in
-      Option.iter
-        (fun g ->
-          List.iter (fun x -> gl##deleteTexture x) [ g.ta; g.tb ];
-          List.iter (fun x -> gl##deleteFramebuffer x) [ g.ms; g.a; g.b ];
-          ignore (Js.Unsafe.meth_call gl "deleteRenderbuffer" [| g.rb |]))
-        prev;
+      let kept = List.filteri (fun i _ -> i < kept_targets - 1) others in
+      List.iteri
+        (fun i g ->
+          if i >= kept_targets - 1 then begin
+            List.iter (fun x -> gl##deleteTexture x) [ g.ta; g.tb ];
+            List.iter (fun x -> gl##deleteFramebuffer x) [ g.ms; g.a; g.b ];
+            ignore (Js.Unsafe.meth_call gl "deleteRenderbuffer" [| g.rb |])
+          end)
+        others;
       let a, ta = texture_target gl w h in
       let b, tb = texture_target gl w h in
       let ms = gl##createFramebuffer in
@@ -108,7 +118,7 @@ let target t w h =
            [| inj gl##._FRAMEBUFFER; inj gl##._COLOR_ATTACHMENT0_; rbt; rb |]);
       ignore (Js.Unsafe.meth_call gl "bindRenderbuffer" [| rbt; inj Js.null |]);
       let g = { w; h; ms; rb; a; ta; b; tb } in
-      t.target <- Some g;
+      t.targets <- g :: kept;
       g
 
 let start t ~w ~h =
@@ -144,7 +154,7 @@ let fill_taps (buf : Typed_array.float32Array Js.t) sigma =
 
 let finish t ~sigma =
   let gl = t.gl in
-  let g = Option.get t.target in
+  let g = List.hd t.targets in
   let rf = inj (Js.Unsafe.get gl "READ_FRAMEBUFFER")
   and df = inj (Js.Unsafe.get gl "DRAW_FRAMEBUFFER") in
   let bind k f = ignore (Js.Unsafe.meth_call gl "bindFramebuffer" [| k; f |]) in
@@ -189,5 +199,5 @@ let finish t ~sigma =
   g.ta
 
 let spare t =
-  let g = Option.get t.target in
+  let g = List.hd t.targets in
   (g.b, g.tb)

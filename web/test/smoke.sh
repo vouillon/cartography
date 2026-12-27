@@ -33,7 +33,8 @@
 # on DIR and requires the same labels (text, class, position) at every stop. Then
 # web/test/inertia.mjs (flings and wheel easing through real mouse and touch events,
 # on Monaco's chunked map) web/test/context.mjs (a lost WebGL context) and
-# web/test/clock.mjs (the frames at the ticks of a worker).
+# web/test/clock.mjs (the frames at the ticks of a worker) and web/test/tilted.mjs (the
+# tunnels of the tilted view, and what a new location draws again).
 # The pages are drawn in software GL, the same everywhere; these two on the GPU when there
 # is one (OSM_NG_GL forces either for all). The pages in two browsers, three on the GPU
 # (SMOKE_BROWSERS=N), when the limit of cdp.mjs allows them. NO_BUILD=1: see build.sh.
@@ -392,14 +393,15 @@ PY
 code=$?
 # At the same time: inertia (flings, wheel easing) through real mouse and touch events, on
 # Monaco; a lost context, also as on a phone, where the canvas is handed over
-# ({!Frame_clock}); the frames at the ticks of a worker. Their lines in this order.
+# ({!Frame_clock}); the frames at the ticks of a worker; the tilted view. Their lines in this order.
 if [ -f "$SITE/data/monaco.map" ]; then
   url="http://127.0.0.1:$PORT/"
   node web/test/inertia.mjs "$url" > "$WORK/inertia.txt" 2>&1 & inertia=$!
   QUERY= node web/test/context.mjs "$url" > "$WORK/context.txt" 2>&1 & context=$!
   QUERY=frameclock=worker node web/test/context.mjs "$url" > "$WORK/worker.txt" 2>&1 & worker=$!
   node web/test/clock.mjs "$url" > "$WORK/clock.txt" 2>&1 & clock=$!
-  for test in "$inertia inertia" "$context context" "$worker worker" "$clock clock"; do
+  node web/test/tilted.mjs "$url" > "$WORK/tilted.txt" 2>&1 & tilted=$!
+  for test in "$inertia inertia" "$context context" "$worker worker" "$clock clock" "$tilted tilted"; do
     wait "${test% *}"
     if [ $? -eq 1 ]; then code=1; fi
     cat "$WORK/${test#* }.txt"

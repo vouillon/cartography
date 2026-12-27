@@ -79,6 +79,7 @@ type cache_key = {
   ground_stamp : int;
   zoom_q : int;
   theme : Map_theme.t;
+  routes_shown : int;
 }
 
 type built_span = {
@@ -126,6 +127,9 @@ type t = {
   mutable skip_sig : (int * int * int * int) list;
   mutable ground_version : int;
   mutable last_build_ms : float;
+  mutable stale : bool;  (** A build put off: another frame must come. *)
+  mutable unstyled : (int * int) list;
+      (** Classes and buckets left out of the last build, having no style. *)
 }
 
 let create (gl : Gl.ctx) frame =
@@ -169,6 +173,8 @@ let create (gl : Gl.ctx) frame =
     skip_sig = [];
     ground_version = 0;
     last_build_ms = Float.neg_infinity;
+    stale = false;
+    unstyled = [];
   }
 
 let is_break x = (not (Float.is_finite x)) || Float.abs x >. 1e29
@@ -446,12 +452,48 @@ module Cell_tbl = Hashtbl.Make (struct
   let hash (a, b) = a * 73856093 lxor (b * 19349663) land max_int
 end)
 
-let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~chunks =
+(* No viaduct: the labels are only placed again if there was one. *)
+let build_nothing t =
+  if t.vert_count > 0 || Array.length t.built_spans > 0 then
+    t.version <- t.version + 1;
+  t.vert_count <- 0;
+  t.built_spans <- [||]
+
+(* The road surface across a deck, from -[inner] to [inner]: the marked routes along it, a
+   band each, side by side in the middle. *)
+let bands ~inner ~colour routes =
+  let rgb (c : Map_pack.colour) =
+    (* Translucent, as on the ground. *)
+    let mix a b = (a *. c.a) +. (b *. (1. -. c.a)) in
+    (mix c.r colour.Map_pack.r, mix c.g colour.g, mix c.b colour.b)
+  in
+  let plain = (colour.Map_pack.r, colour.g, colour.b) in
+  let total = List.fold_left (fun a (_, w) -> a +. w) 0. routes in
+  if total <=. 0. then [ (-.inner, inner, plain) ]
+  else
+    let k = Float.min 1. (2. *. inner /. total) in
+    let half = 0.5 *. total *. k in
+    let at = ref (-.half) in
+    let middle =
+      List.map
+        (fun (c, w) ->
+          let from = !at in
+          at := from +. (w *. k);
+          (from, !at, rgb c))
+        routes
+    in
+    if half >=. inner -. 1e-6 then middle
+    else
+      ((-.inner, -.half, plain) :: middle) @ [ (half, inner, plain) ]
+
+let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~routes
+    ~chunks =
   let dark = theme == Map_theme.Dark in
   let g_scale = Tree_layer.ground t.frame cam.cy in
   (* Gather all styled spans across the visible chunks along with their chunk
      index so we can skip only viaduct groups on the ground layer. *)
   let active = ref [] in
+  t.unstyled <- [];
   List.iter
     (fun (chunk_idx, spans) ->
       List.iter
@@ -459,15 +501,19 @@ let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~chunks =
           match style ~cls:sp.cls ~bucket:sp.bucket with
           | Some st when st.width_merc >. 0. ->
               active := (chunk_idx, sp, st) :: !active
-          | _ -> ())
+          | _ ->
+              if
+                not
+                  (List.exists
+                     (fun (c, b) -> c = sp.cls && b = sp.bucket)
+                     t.unstyled)
+              then t.unstyled <- (sp.cls, sp.bucket) :: t.unstyled)
         spans)
     chunks;
   let items = Array.of_list !active in
   let m = Array.length items in
   if m = 0 then begin
-    t.vert_count <- 0;
-    t.built_spans <- [||];
-    t.version <- t.version + 1;
+    build_nothing t;
     update_skip_ranges t []
   end
   else begin
@@ -555,7 +601,7 @@ let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~chunks =
       if ru <> rv then parent.(ru) <- rv
     done;
     let roots = Array.init num_nodes (fun k -> find k) in
-    (* Fast terrain pre-filter: sample 1 DEM point per node + span midpoints to
+    (* Fast terrain pre-filter: sample 1 DEM point per node + one every 30 m to
        skip flat urban bridge components (relief < 6 m) before running the
        5-sample abutment search, harmonic relaxation, and dense subdivision. *)
     let comp_max_g = Array.make num_nodes Float.neg_infinity
@@ -575,27 +621,34 @@ let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~chunks =
       let u, _ = edges.(i) in
       let r = roots.(u) in
       comp_len.(r) <- comp_len.(r) +. sp.length;
-      let np = Array.length sp.pts / 2 in
       let check_pt x y =
         let g = h0 +. ground x y in
         if g >. comp_max_g.(r) then comp_max_g.(r) <- g;
         if g <. comp_min_g.(r) then comp_min_g.(r) <- g
       in
-      if np >= 3 then begin
-        let mid = np / 2 in
-        check_pt sp.pts.(2 * mid) sp.pts.((2 * mid) + 1)
-      end
-      else begin
-        let xm = 0.5 *. (sp.pts.(0) +. sp.pts.(2))
-        and ym = 0.5 *. (sp.pts.(1) +. sp.pts.(3)) in
-        check_pt xm ym
-      end;
-      if sp.length >. 90. *. g_scale then begin
-        let x0 = sp.pts.(0) and y0 = sp.pts.(1) in
-        let xn = sp.pts.(2 * (np - 1)) and yn = sp.pts.((2 * (np - 1)) + 1) in
-        check_pt ((0.75 *. x0) +. (0.25 *. xn)) ((0.75 *. y0) +. (0.25 *. yn));
-        check_pt ((0.25 *. x0) +. (0.75 *. xn)) ((0.25 *. y0) +. (0.75 *. yn))
-      end
+      (* Along the deck itself, however it turns, close enough for a narrow gorge; no
+         further once there is relief enough. *)
+      let pieces =
+        max 2 (int_of_float (Float.ceil (sp.length /. (30. *. g_scale))))
+      in
+      let step = sp.length /. float pieces in
+      let next = ref step and at = ref 0. in
+      let np = Array.length sp.pts / 2 in
+      for k = 0 to np - 2 do
+        let x0 = sp.pts.(2 * k) and y0 = sp.pts.((2 * k) + 1) in
+        let x1 = sp.pts.(2 * (k + 1)) and y1 = sp.pts.((2 * (k + 1)) + 1) in
+        let seg = Float.hypot (x1 -. x0) (y1 -. y0) in
+        while
+          !next <=. !at +. seg
+          && !next <. sp.length -. (0.5 *. step)
+          && comp_max_g.(r) -. comp_min_g.(r) <. 6.0
+        do
+          let f = (!next -. !at) /. seg in
+          check_pt (x0 +. (f *. (x1 -. x0))) (y0 +. (f *. (y1 -. y0)));
+          next := !next +. step
+        done;
+        at := !at +. seg
+      done
     done;
     let min_cand_len = 20. *. g_scale in
     let comp_cand =
@@ -609,9 +662,7 @@ let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~chunks =
       if comp_cand.(roots.(u)) then any_cand := true
     done;
     if not !any_cand then begin
-      t.vert_count <- 0;
-      t.built_spans <- [||];
-      t.version <- t.version + 1;
+      build_nothing t;
       update_skip_ranges t []
     end
     else begin
@@ -702,9 +753,7 @@ let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~chunks =
       done;
       update_skip_ranges t !skip_entries;
       if List.is_empty !skip_entries then begin
-        t.vert_count <- 0;
-        t.built_spans <- [||];
-        t.version <- t.version + 1
+        build_nothing t
       end
       else begin
         (* Pass 2: build 3D geometry only for lifted viaduct components. *)
@@ -726,7 +775,7 @@ let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~chunks =
         in
         for ci = 0 to n_ce - 1 do
           let i = cand_edges.(ci) in
-          let _, sp, st = items.(i) in
+          let chunk_idx, sp, st = items.(i) in
           let u, v = edges.(i) in
           if comp_viaduct.(roots.(u)) then
             match sub_info.(i) with
@@ -837,7 +886,10 @@ let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~chunks =
                   if is_viaduct then Float.min 0.65 ((0.14 *. deck_w_m) +. 0.25)
                   else Float.min 0.45 (0.15 *. deck_w_m)
                 in
-                let inline_c = (st.inline.r, st.inline.g, st.inline.b) in
+                let surface =
+                  bands ~inner:inner_w ~colour:st.inline
+                    (routes ~chunk:chunk_idx sp)
+                in
                 let para_c = parapet_col st in
                 (* Emit watertight road deck, solid parapets (top + inner + outer
                walls), concrete girder walls, and underside. *)
@@ -855,8 +907,11 @@ let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~chunks =
                   in
                   let sx = seg_dy.(k) and sy = -.seg_dx.(k) in
                   (* Inner road surface *)
-                  push_quad b (pt0 (-.inner_w) 0.) (pt0 inner_w 0.)
-                    (pt1 inner_w 0.) (pt1 (-.inner_w) 0.) (0., 0., 1.) inline_c;
+                  List.iter
+                    (fun (l, r, colour) ->
+                      push_quad b (pt0 l 0.) (pt0 r 0.) (pt1 r 0.) (pt1 l 0.)
+                        (0., 0., 1.) colour)
+                    surface;
                   (* Left & right parapet top strips *)
                   push_quad b (pt0 (-.half_w) parapet_h)
                     (pt0 (-.inner_w) parapet_h)
@@ -1099,52 +1154,64 @@ let deck_height_at t ~x ~y ~tx ~ty =
   end
 
 let prepare ?(fast = false) t (cam : Camera.t) ~(theme : Map_theme.t) ~h0
-    ~ground ~ground_stamp ~style ~chunks =
+    ~ground ~ground_stamp ~style ~routes ~routes_shown ~chunks =
+  t.stale <- false;
   if cam.zoom <. from_zoom then
     begin if t.vert_count > 0 || not (List.is_empty t.skip_sig) then begin
-      t.vert_count <- 0;
-      t.built_spans <- [||];
+      build_nothing t;
       t.cached <- None;
-      t.version <- t.version + 1;
       update_skip_ranges t []
     end
     end
   else begin
-    let now_ms = Js.to_float Performance.performance##now in
-    let throttled =
-      fast && Option.is_some t.cached && now_ms -. t.last_build_ms <. 220.
+    let key =
+      {
+        chunk_ids = List.map fst chunks;
+        ground_stamp;
+        zoom_q = int_of_float (Float.round (cam.zoom *. 5.));
+        theme;
+        routes_shown;
+      }
     in
-    if not throttled then begin
-      let key =
-        {
-          chunk_ids = List.map fst chunks;
-          ground_stamp;
-          zoom_q = int_of_float (Float.round (cam.zoom *. 5.));
-          theme;
-        }
-      in
-      let same =
-        match t.cached with
-        | Some c ->
-            c.ground_stamp = key.ground_stamp
-            && (t.vert_count = 0
-               || (c.zoom_q = key.zoom_q && c.theme == key.theme))
-            && List.equal Int.equal c.chunk_ids key.chunk_ids
-        | None -> false
-      in
-      if not same then begin
-        build t cam ~theme ~h0 ~ground ~style ~chunks;
+    let same =
+      match t.cached with
+      | Some c ->
+          c.ground_stamp = key.ground_stamp
+          && (if t.vert_count > 0 then
+                c.zoom_q = key.zoom_q && c.theme == key.theme
+                && c.routes_shown = key.routes_shown
+              else
+                (* Without a viaduct, only one of a class not drawn yet can come. *)
+                (c.zoom_q = key.zoom_q && c.theme == key.theme)
+                || List.for_all
+                     (fun (cls, bucket) ->
+                       match style ~cls ~bucket with
+                       | Some (st : style) -> st.width_merc <=. 0.
+                       | None -> true)
+                     t.unstyled)
+          && List.equal Int.equal c.chunk_ids key.chunk_ids
+      | None -> false
+    in
+    if not same then begin
+      let now_ms = Js.to_float Performance.performance##now in
+      if fast && Option.is_some t.cached && now_ms -. t.last_build_ms <. 220.
+      then t.stale <- true
+      else begin
+        build t cam ~theme ~h0 ~ground ~style ~routes ~chunks;
         t.cached <- Some key;
         t.last_build_ms <- now_ms
       end
     end
   end
 
+let stale t = t.stale
+
 let draw_3d ?(fast = false) t (cam : Camera.t) ~tilt ~(theme : Map_theme.t) ~h0
-    ~ground ~ground_stamp ~style ~chunks =
+    ~ground ~ground_stamp ~style ~routes ~routes_shown ~chunks =
   if cam.zoom <. from_zoom then (0, 0)
   else begin
-    prepare ~fast t cam ~theme ~h0 ~ground ~ground_stamp ~style ~chunks;
+    prepare ~fast t cam ~theme ~h0 ~ground ~ground_stamp ~style ~routes
+      ~routes_shown ~chunks;
     if t.vert_count = 0 then (0, 0)
     else begin
       let gl = t.gl in

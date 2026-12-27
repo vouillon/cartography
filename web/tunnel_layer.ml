@@ -224,6 +224,7 @@ type t = {
   mutable debug_last : string;
   mutable version : int;
   mutable last_build_ms : float;
+  mutable stale : bool;  (** A build put off: another frame must come. *)
   scratch : buf;
 }
 
@@ -271,6 +272,7 @@ let create (gl : Gl.ctx) frame =
     debug_last = "";
     version = 0;
     last_build_ms = Float.neg_infinity;
+    stale = false;
     scratch = make_buf 4096;
   }
 
@@ -986,7 +988,7 @@ let emit_kind t b built_acc debug_acc ~kind ~is_rail ~rx ~ry ~g_scale
   in
   let n_vis = Array.length vis_chains in
   if n_vis > 0 then begin
-    let max_step = 120. *. g_scale in
+    let max_step = 60. *. g_scale in
     let snap_r = 4.5 *. g_scale in
     let guide_tol = 45. *. g_scale in
     let has_guides = not (List.is_empty guides) in
@@ -1008,6 +1010,20 @@ let emit_kind t b built_acc debug_acc ~kind ~is_rail ~rx ~ry ~g_scale
         let g0 = ground_nan x0 y0 in
         if not (Float.is_nan g0) then begin
           let pz = ref (g0 -. 4.0) in
+          let line_to nx ny nz =
+            let vx = nx -. !px and vy = ny -. !py in
+            let seg_m =
+              Float.hypot (Float.hypot vx vy /. g_scale) (nz -. !pz)
+            in
+            let a0 = !along_acc in
+            let a1 = a0 +. seg_m in
+            along_acc := a1;
+            emit_seg b ~x0:(!px -. rx) ~y0:(!py -. ry) ~z0:!pz ~x1:(nx -. rx)
+              ~y1:(ny -. ry) ~z1:nz ~hw ~along0:a0 ~along1:a1 ~seg_len_m:seg_m;
+            px := nx;
+            py := ny;
+            pz := nz
+          in
           for k = 1 to np - 1 do
             let nx = pts.(2 * k) and ny = pts.((2 * k) + 1) in
             let vx = nx -. !px and vy = ny -. !py in
@@ -1015,15 +1031,22 @@ let emit_kind t b built_acc debug_acc ~kind ~is_rail ~rx ~ry ~g_scale
             if seg_xy >. 1e-4 then begin
               let gk = ground_nan nx ny in
               let nz = if Float.is_nan gk then !pz else gk -. 4.0 in
-              let seg_m = Float.hypot (seg_xy /. g_scale) (nz -. !pz) in
-              let a0 = !along_acc in
-              let a1 = a0 +. seg_m in
-              along_acc := a1;
-              emit_seg b ~x0:(!px -. rx) ~y0:(!py -. ry) ~z0:!pz ~x1:(nx -. rx)
-                ~y1:(ny -. ry) ~z1:nz ~hw ~along0:a0 ~along1:a1 ~seg_len_m:seg_m;
-              px := nx;
-              py := ny;
-              pz := nz
+              (* Only seen below the ground: under a dip between two points of the
+                 line too. *)
+              let x0 = !px and y0 = !py in
+              let pieces = int_of_float (Float.ceil (seg_xy /. max_step)) in
+              for j = 1 to pieces - 1 do
+                let f = float j /. float pieces in
+                let x = x0 +. (f *. vx) and y = y0 +. (f *. vy) in
+                let g = ground_nan x y in
+                if not (Float.is_nan g) then begin
+                  let left = Float.hypot (nx -. !px) (ny -. !py) in
+                  let done_ = Float.hypot (x -. !px) (y -. !py) in
+                  let z = !pz +. (done_ /. left *. (nz -. !pz)) in
+                  if z >. g -. 1.5 then line_to x y (g -. 4.0)
+                end
+              done;
+              line_to nx ny nz
             end
           done
         end
@@ -1149,13 +1172,11 @@ let emit_kind t b built_acc debug_acc ~kind ~is_rail ~rx ~ry ~g_scale
             remember_guide t ~g_scale
               (make_guide ~kind ~portals:0 ~total_merc ~xs ~ys ~ds
                  ~h_start:fallback_h ~h_end:fallback_h);
-          let has_elevation =
-            Option.is_some matched_guide
-            || own_portals >= 1
-            || not (Float.is_nan fallback_h)
-          in
-          if not has_elevation then need_distant_dem := true
-          else begin
+          (* No height known here: the ground is drawn at sea level (Camera.ground),
+             and these just below until the heights come, if they do. *)
+          let no_ground = Float.is_nan fallback_h in
+          if no_ground then need_distant_dem := true;
+          begin
             let zs = Array.make n 0. in
             let keep = Array.make n false in
             let max_overburden = ref 0. in
@@ -1165,6 +1186,7 @@ let emit_kind t b built_acc debug_acc ~kind ~is_rail ~rx ~ry ~g_scale
               let f = ds.(k) /. total_merc in
               let z_lin =
                 match matched_guide with
+                | _ when no_ground -> -4.0
                 | Some g -> (
                     let sk = min k (n - 2) in
                     match
@@ -1258,6 +1280,12 @@ let emit_kind t b built_acc debug_acc ~kind ~is_rail ~rx ~ry ~g_scale
     end
   end
 
+(* The labels are placed again only if some were, or are now, on these. *)
+let set_built t built =
+  if Array.length t.built > 0 || Array.length built > 0 then
+    t.version <- t.version + 1;
+  t.built <- built
+
 let build t (cam : Camera.t) ~ground_nan ~visible ~context =
   let g_scale = Tree_layer.ground t.frame cam.cy in
   let draw_tier =
@@ -1317,8 +1345,7 @@ let build t (cam : Camera.t) ~ground_nan ~visible ~context =
     t.major_verts <- 0;
     t.rail_verts <- 0;
     t.minor_verts <- 0;
-    t.built <- [||];
-    t.version <- t.version + 1;
+    set_built t [||];
     (false, false)
   end
   else begin
@@ -1367,12 +1394,17 @@ let build t (cam : Camera.t) ~ground_nan ~visible ~context =
     t.major_verts <- major_verts;
     t.rail_verts <- rail_verts;
     t.minor_verts <- minor_verts;
-    t.built <- Array.of_list !built_acc;
-    t.version <- t.version + 1;
+    set_built t (Array.of_list !built_acc);
     (!need_context, !need_distant_dem)
   end
 
 let version t = t.version
+let stale t = t.stale
+
+let hide t =
+  t.stale <- false;
+  set_built t [||];
+  t.cached <- None
 let debug_summary t = t.debug_last
 
 let deep_height_at t ~x ~y ~tx ~ty =
@@ -1430,13 +1462,13 @@ let deep_height_at t ~x ~y ~tx ~ty =
 let draw_3d ?(fast = false) t (cam : Camera.t) ~view_zoom ~tilt
     ~(theme : Map_theme.t) ~h0 ~ground_nan ~ground_stamp ~distant_ground_stamp
     ~context_stamp ~visible ~context =
-  if view_zoom <. from_zoom then (0, 0)
+  if view_zoom <. from_zoom then begin
+    hide t;
+    (0, 0)
+  end
   else begin
-    let now_ms = Js.to_float Performance.performance##now in
-    let throttled =
-      fast && Option.is_some t.cached && now_ms -. t.last_build_ms <. 220.
-    in
-    if not throttled then begin
+    t.stale <- false;
+    begin
       let visible_ids =
         List.filter_map
           (fun (c : chunk_data) ->
@@ -1453,7 +1485,12 @@ let draw_3d ?(fast = false) t (cam : Camera.t) ~view_zoom ~tilt
                || c.distant_ground_stamp = distant_ground_stamp)
         | None -> false
       in
-      if not same then begin
+      let now_ms = Js.to_float Performance.performance##now in
+      if same then ()
+      else if
+        fast && Option.is_some t.cached && now_ms -. t.last_build_ms <. 220.
+      then t.stale <- true
+      else begin
         let ctx = context () in
         let need_context, need_distant_dem =
           build t cam ~ground_nan ~visible ~context:ctx

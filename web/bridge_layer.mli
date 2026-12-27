@@ -56,12 +56,21 @@ val prepare :
   ground:(float -> float -> float) ->
   ground_stamp:int ->
   style:(cls:int -> bucket:int -> style option) ->
+  routes:(chunk:int -> span -> (Map_format.Map_pack.colour * float) list) ->
+  routes_shown:int ->
   chunks:(int * span list) list ->
   unit
 (** Evaluates visible bridge spans and updates the 3D viaduct mesh cache when
     chunks, ground heights, zoom, or theme change. Only genuine valley/gorge
     viaducts (and any sibling spans sharing a skipped chunk group) are lifted;
-    flat urban and river bridges stay on the ground layer. *)
+    flat urban and river bridges stay on the ground layer. [routes]: the marked
+    routes along a span, their colours and widths (frame units), drawn on the
+    deck; [routes_shown] tells which are shown. With [fast], a build less than
+    220 ms after another is put off ({!stale}). *)
+
+val stale : t -> bool
+(** Whether the last {!prepare} put a build off: another frame must be asked
+    for, even if nothing moves any more. *)
 
 val draw_3d :
   ?fast:bool ->
@@ -73,6 +82,8 @@ val draw_3d :
   ground:(float -> float -> float) ->
   ground_stamp:int ->
   style:(cls:int -> bucket:int -> style option) ->
+  routes:(chunk:int -> span -> (Map_format.Map_pack.colour * float) list) ->
+  routes_shown:int ->
   chunks:(int * span list) list ->
   int * int
 (** Draws 3D viaduct decks and piers for the visible chunks (calling {!prepare}
@@ -93,7 +104,8 @@ val ground_version : t -> int
     groups changes, so ground pictures redraw cleanly when viaducts appear. *)
 
 val version : t -> int
-(** Monotonic counter incremented whenever the 3D bridge geometry rebuilds. *)
+(** Monotonic counter incremented whenever the 3D bridge geometry rebuilds, but
+    for a build without any bridge after another. *)
 
 val deck_height_at :
   t -> x:float -> y:float -> tx:float -> ty:float -> float option

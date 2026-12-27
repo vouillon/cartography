@@ -79,10 +79,20 @@ val draw_3d :
     so long mountain tunnels keep a stable elevation even when their portals are
     outside the visible frustum. [ground_nan x y] returns the absolute terrain
     elevation in metres at frame point [(x, y)], or [Float.nan] when no resident
-    DEM tile covers it. Returns [(draw_calls, triangles)]. *)
+    DEM tile covers it: the ground is drawn at sea level there, and the tunnels
+    just below. Returns [(draw_calls, triangles)]. *)
+
+val hide : t -> unit
+(** No tunnel in view: forgets those built, for {!deep_height_at} too. *)
+
+val stale : t -> bool
+(** Whether the last {!draw_3d} put a build off ([fast], less than 220 ms after
+    another): another frame must be asked for, even if nothing moves any more.
+*)
 
 val version : t -> int
-(** Monotonic counter incremented whenever the 3D tunnel geometry rebuilds. *)
+(** Monotonic counter incremented whenever the tunnels of {!deep_height_at} may
+    have changed. *)
 
 val debug_summary : t -> string
 (** Compact diagnostic summary of currently built 3D tunnels and guides. *)

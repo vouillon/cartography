@@ -652,12 +652,13 @@ let draw_tilted app tilt r l ~h0 =
     ~dark:(app.theme == Map_theme.Dark)
     ~background:(Chunk_renderer.background r)
     ~haze;
-  if
+  let raised =
     has_tall
     || Tree_layer.opacity ~zoom:cam.zoom >. 0.
     || cam.zoom >=. Bridge_layer.from_zoom
     || Overlay.has_content (Chunk_renderer.overlays r)
-  then begin
+  in
+  if raised then begin
     let tunnel_context =
       let cs = ref (Chunk_loader.touched l) in
       let ds = ref 0 in
@@ -684,7 +685,13 @@ let draw_tilted app tilt r l ~h0 =
     let st =
       Chunk_renderer.draw
         ~stage:(Raised (place v.middle_box))
-        ~ground:ground_fn ~ground_nan:(elevation_nan app tilt) ~ground_stamp
+        ~ground:ground_fn
+        ~ground_nan:
+          (if app.relief_enabled then elevation_nan app tilt
+           else
+             (* All flat, at sea level. *)
+             fun _ _ -> 0.)
+        ~ground_stamp
         ~tunnel_context ~h0 ~view_zoom:cam.zoom
         ~fast:(in_motion || Terrain_view.moving tilt.view)
         r v.pictures.(1) (Chunk_loader.passes l)
@@ -711,7 +718,13 @@ let draw_tilted app tilt r l ~h0 =
           ~tilt:(place (cam.width /. 2., cam.height /. 2., 0.))
           ll cam
   in
-  ({ !stats with draw_calls = !stats.draw_calls + n + 1 }, pending)
+  (* Bridges and tunnels whose build was put off, as the view moved: they are built once
+     it is still. *)
+  let late =
+    Bridge_layer.stale (Chunk_renderer.bridges r)
+    || (raised && Tunnel_layer.stale (Chunk_renderer.tunnels r))
+  in
+  ({ !stats with draw_calls = !stats.draw_calls + n + 1 }, pending || late)
 
 let draw_scene app =
   if app.pitch >. 0. && Option.is_none app.tilt then begin
@@ -851,6 +864,10 @@ and request_frame app =
         end)
   end
 
+(* For what the tilted view draws once, in its ground pictures, but what it watches
+   itself (Terrain_view.update: the place, chunks, heights, trees): the theme, the kinds
+   shown... It draws them all again. The place, marks, tracks and routes only need
+   {!request_frame}. *)
 let request app =
   app.changed <- true;
   request_frame app
@@ -1636,7 +1653,7 @@ let fit_bounds app ?panel (min_x, min_y, max_x, max_y) =
   and cy = ((min_y +. max_y) /. 2.) -. oy in
   Motion.move_to app.motion ~time:(now ()) ~duration_ms:320. ~cx ~cy ~zoom;
   app.schedule_save ();
-  request app
+  request_frame app
 
 let install_panel app r =
   let names = Route_ui.profile_names r in
@@ -4221,7 +4238,7 @@ let install_controls app =
     Motion.move_to app.motion ~time:(now ()) ~duration_ms:220. ~cx:app.cam.cx
       ~cy:app.cam.cy ~zoom:target;
     app.schedule_save ();
-    request app
+    request_frame app
   in
   let turn_to bearing =
     let c = app.cam in
@@ -4230,7 +4247,7 @@ let install_controls app =
       Motion.move_to app.motion ~bearing ~time:(now ()) ~duration_ms:300.
         ~cx:c.cx ~cy:c.cy ~zoom:c.zoom;
       app.schedule_save ();
-      request app
+      request_frame app
     end
   in
   let turn_step d =
@@ -4330,7 +4347,7 @@ let install_controls app =
     Motion.move_to app.motion ~time:(now ()) ~duration_ms:150.
       ~cx:(app.cam.cx +. dx) ~cy:(app.cam.cy +. dy) ~zoom:app.cam.zoom;
     app.schedule_save ();
-    request app
+    request_frame app
   in
   ignore
     (Dom_html.addEventListener document Dom_html.Event.keydown
@@ -4660,7 +4677,7 @@ let attach_route app overlays (r, routing_info) =
         (match param "routeprefetch" with Some "1" -> true | _ -> false)
       ~on_change:(fun () ->
         app.route_sync ();
-        request app)
+        request_frame app)
       overlays r ~profile
   in
   app.route <- Some ru;
@@ -4724,11 +4741,11 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
   let toast = make_toast () in
   let app_ref = ref None in
   let marks =
-    Marks.create gl cam ~request:(fun () -> Option.iter request !app_ref)
+    Marks.create gl cam ~request:(fun () -> Option.iter request_frame !app_ref)
   in
   let location =
     Location.create ~frame ~cam
-      ~on_change:(fun () -> Option.iter request !app_ref)
+      ~on_change:(fun () -> Option.iter request_frame !app_ref)
       ~on_center:(fun ~lon ~lat ~min_zoom ->
         let cx = Mercator.x_of_lon lon -. frame.origin_x
         and cy = Mercator.y_of_lat (clamp_lat lat) -. frame.origin_y
@@ -4737,7 +4754,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
         Option.iter
           (fun a ->
             a.schedule_save ();
-            request a)
+            request_frame a)
           !app_ref)
       ~on_toast:toast
   in
@@ -4865,7 +4882,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
   | Chunked _ ->
       let t =
         Transit_layer.create ~cam ~frame ~overlays ~map_url:url
-          ~request:(fun () -> request app)
+          ~request:(fun () -> request_frame app)
           ~toast
       in
       app.transit <- Some t;
@@ -4885,7 +4902,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
          ~on_open:(fun () ->
            app.close_route ();
            app.close_inspect ())
-         ~request:(fun () -> request app)
+         ~request:(fun () -> request_frame app)
          ~toast);
   app.shrink_panels <- (fun () -> Option.iter Track.shrink app.track);
   app.attach_route <- attach_route app overlays;
@@ -5595,7 +5612,7 @@ let start_map hud url buf ~fetch_ms ~routing =
   let installed = now () in
   let overlay =
     Region_overlay.create gl (Chunk_renderer.line renderer) ~request:(fun () ->
-        request a)
+        request_frame a)
   in
   if not Marks.hidden then a.regions <- Some overlay;
   let update_cta, toggle_drawer, here =

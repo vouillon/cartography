@@ -759,6 +759,11 @@ type t = {
   road_classes : bool array;
   bike_key : int option;
   hike_key : int option;
+  mutable route_layers :
+    (Map_manifest.layer array
+    * Map_manifest.layer option
+    * Map_manifest.layer option)
+    option;  (** Of these layers, those of the two. *)
   contraflow : bool array;
       (** By key: the group is a one-way road allowing two-way cycling (bucket
           bit 8, confirmed by a matching non-contraflow arrows layer for
@@ -1318,6 +1323,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
         Option.map
           (fun cls -> cls * m.buckets)
           (Array.find_index (String.equal "bicycle_route") m.classes);
+      route_layers = None;
       hike_key =
         Option.map
           (fun cls -> cls * m.buckets)
@@ -2239,7 +2245,10 @@ let make ?read_idx t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements
       List.concat_map
         (fun (g : Map_chunk.group) ->
           let lvl = Map_manifest.level g.bucket in
-          if lvl > 0 && g.index_count = 0 && t.bridge_class.(g.cls) then
+          if
+            lvl > 0 && g.index_count = 0 && g.cls >= 0
+            && t.bridge_class.(g.cls)
+          then
             Bridge_layer.extract ~cls:g.cls ~bucket:g.bucket ~level:lvl
               ~origin_x ~origin_y ~read:(Bigarray.Array1.get xy)
               ~first:g.point_first ~count:g.point_count
@@ -2884,16 +2893,83 @@ let bridge_chunks passes =
          if List.is_empty c.bridges then None else Some (c.index, c.bridges)))
     passes
 
+(* The key of a group's ranges for Bridge_layer. *)
+let bridge_key (m : Map_manifest.t) key =
+  ((key / m.buckets) lsl 16) lor (key mod m.buckets)
+
+(* The marked routes shown, for the decks of the bridges lifted, and which they are. *)
+let bridge_routes t (cam : Camera.t) passes =
+  let m = t.manifest in
+  let find key =
+    Option.bind key (fun key ->
+        Array.find_opt
+          (fun (l : Map_manifest.layer) ->
+            l.kind == Segments && (l.cls * m.buckets) + l.bucket = key)
+          m.layers)
+  in
+  (* Asked for at every frame: found once for each style. *)
+  let bike, hike =
+    match t.route_layers with
+    | Some (layers, bike, hike) when layers == m.layers -> (bike, hike)
+    | _ ->
+        let bike = find t.bike_key and hike = find t.hike_key in
+        t.route_layers <- Some (m.layers, bike, hike);
+        (bike, hike)
+  in
+  let shown layer =
+    Option.bind layer (fun (l : Map_manifest.layer) ->
+        if cam.zoom >=. l.paint.min_zoom && l.paint.colour.a >. 0. then
+          let w = Appear.width_px t.appear m.frame l ~zoom:cam.zoom in
+          Some
+            ( (l.cls * m.buckets) + l.bucket,
+              (l.paint.colour, w /. Camera.pixels_per_unit cam) )
+        else None)
+  in
+  let bike = shown bike and hike = shown hike in
+  let which =
+    (if Option.is_some bike then 1 else 0)
+    + if Option.is_some hike then 2 else 0
+  in
+  let routes ~chunk (sp : Bridge_layer.span) =
+    if which = 0 then []
+    else
+      let key = (sp.cls * m.buckets) + sp.bucket in
+      match
+        List.find_map
+          (List.find_opt (fun (c : chunk) -> c.index = chunk))
+          passes
+      with
+      | None -> []
+      | Some c ->
+          List.filter_map
+            (fun r ->
+              Option.bind r (fun (route, style) ->
+                  Option.bind c.groups.(route) (fun gr ->
+                      if
+                        List.exists
+                          (fun r ->
+                            r.source_key = key && sp.pt_first >= r.start
+                            && sp.pt_first < r.start + r.count)
+                          gr.route_ranges
+                      then Some style
+                      else None)))
+            [ bike; hike ]
+  in
+  (routes, which)
+
 let prepare_bridges ?(fast = false) t (cam : Camera.t) ~h0 ~ground ~ground_stamp
     passes =
   if t.layering && cam.zoom >=. Bridge_layer.from_zoom then
+    let routes, routes_shown = bridge_routes t cam passes in
     Bridge_layer.prepare ~fast t.bridges cam ~theme:t.theme ~h0 ~ground
-      ~ground_stamp ~style:(bridge_style_table t cam)
+      ~ground_stamp ~style:(bridge_style_table t cam) ~routes ~routes_shown
       ~chunks:(bridge_chunks passes)
   else
     Bridge_layer.prepare ~fast t.bridges cam ~theme:t.theme ~h0 ~ground
       ~ground_stamp
       ~style:(fun ~cls:_ ~bucket:_ -> None)
+      ~routes:(fun ~chunk:_ _ -> [])
+      ~routes_shown:0
       ~chunks:[]
 
 let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
@@ -3699,6 +3775,12 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     stage == Ground && (not distant) && t.layering
     && cam.zoom >=. Bridge_layer.from_zoom
   in
+  let viaduct_key_skips (c : chunk) key =
+    if check_viaducts then
+      Bridge_layer.skip_ground_ranges t.bridges ~chunk:c.index
+        ~key:(bridge_key m key)
+    else []
+  in
   let viaduct_seg_skips (c : chunk) (l : Map_manifest.layer) =
     if check_viaducts && level m l > 0 then
       Bridge_layer.skip_ground_ranges t.bridges ~chunk:c.index
@@ -3716,7 +3798,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     && (t.aerialway_class.(l.cls) || t.power_line_class.(l.cls))
   in
   let skip_3d_tunnel (l : Map_manifest.layer) =
-    stage == Ground && l.cls >= 0 && t.tunnel_class.(l.cls)
+    (* Those that Tunnel_layer draws: the others stay on the ground. *)
+    stage == Ground && l.cls >= 0 && Option.is_some t.tunnel_kind.(l.cls)
   in
   let kept_seg_ranges (c : chunk) (lj : Map_manifest.layer) (gr : group) =
     if skip_3d_cable lj || skip_3d_tunnel lj then []
@@ -3741,6 +3824,26 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
       else
         subtract_ranges ~first:gr.point_first ~count:gr.point_count
           (viaduct_seg_skips c lj)
+  in
+  (* The strokes beside a road, but along the bridges lifted. *)
+  let kept_slices c lj slices =
+    match viaduct_seg_skips c lj with
+    | [] -> slices
+    | skips ->
+        List.concat_map
+          (fun s ->
+            if s.s_wrapped then
+              if
+                List.exists
+                  (fun (f, n) -> s.s_orig_first >= f && s.s_orig_first < f + n)
+                  skips
+              then []
+              else [ s ]
+            else
+              List.map
+                (fun (f, n) -> { s with s_first = f; s_count = n })
+                (subtract_ranges ~first:s.s_first ~count:s.s_count skips))
+          slices
   in
   let draw_layers ?(prepare = false) ?(defer = false) accept =
     (* The parts of the buildings are only drawn with their height. *)
@@ -3853,6 +3956,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                                       Typed_array.set md.counts j
                                         (Js.number_of_float 0.)
                                     end;
+                                    (* As below. *)
+                                    Typed_array.set md.offsets j
+                                      (Js.number_of_float 0.);
                                     Option.iter
                                       (fun pieces ->
                                         partial_decks :=
@@ -4885,7 +4991,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                           }
                     | _ -> None
                   in
-                  let draw_offset_slices c cx cy key slices =
+                  let draw_offset_slices c cx cy key lj slices =
+                    let slices = kept_slices c lj slices in
                     match c.offset_tex with
                     | None -> ()
                     | Some (otex, owidth) ->
@@ -5113,7 +5220,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                               | Some _, Some slices ->
                                   if
                                     not (List.is_empty (kept_seg_ranges c l gr))
-                                  then draw_offset_slices c cx cy key slices
+                                  then draw_offset_slices c cx cy key l slices
                               | _ ->
                                   let seg_ranges =
                                     match gr.route_ranges with
@@ -5122,10 +5229,13 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                                           (fun (f, n) -> (key, f, n))
                                           (kept_seg_ranges c l gr)
                                     | ranges ->
-                                        let skips = viaduct_seg_skips c l in
                                         List.concat_map
                                           (fun r ->
                                             let b = r.bounds in
+                                            (* Drawn on the deck of a bridge lifted. *)
+                                            let skips =
+                                              viaduct_key_skips c r.source_key
+                                            in
                                             if
                                               b.max_x >=. vx0 && b.min_x <=. vx1
                                               && b.max_y >=. vy0
@@ -5202,7 +5312,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                                 if not (List.is_empty kept) then
                                   match (offset, gr.offset_slices) with
                                   | Some _, Some slices ->
-                                      draw_offset_slices c cx cy key slices
+                                      draw_offset_slices c cx cy key lj slices
                                   | _ ->
                                       List.iter
                                         (fun (pf, pc) ->
@@ -5538,9 +5648,10 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
             let chunks = bridge_chunks passes in
             if List.is_empty chunks then (0, 0)
             else
+              let routes, routes_shown = bridge_routes t cam passes in
               Bridge_layer.draw_3d ~fast t.bridges cam ~tilt:p ~theme:t.theme
                 ~h0 ~ground ~ground_stamp ~style:(bridge_style_table t cam)
-                ~chunks
+                ~routes ~routes_shown ~chunks
         | _ -> (0, 0)
       in
       Option.iter (fun (_, draw) -> draw ()) raised_buildings;
@@ -5591,7 +5702,10 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                 (fun (c : chunk) -> not (List.is_empty c.tunnels))
                 vis_chunks
             in
-            if not has_tunnels then (0, 0)
+            if not has_tunnels then begin
+              Tunnel_layer.hide t.tunnels;
+              (0, 0)
+            end
             else
               let to_data (c : chunk) : Tunnel_layer.chunk_data =
                 {
@@ -5629,6 +5743,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
               Tunnel_layer.draw_3d ~fast t.tunnels cam ~view_zoom:vz ~tilt:p
                 ~theme:t.theme ~h0 ~ground_nan ~ground_stamp
                 ~distant_ground_stamp ~context_stamp ~visible ~context
+        | Raised _, _ ->
+            Tunnel_layer.hide t.tunnels;
+            (0, 0)
         | _ -> (0, 0)
       in
       let lc = match labels with Some f -> f () | None -> 0 in
