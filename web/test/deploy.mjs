@@ -1,6 +1,8 @@
 // The page of deploy_test.py, on a deployed site (its base URL the argument): opens it,
 // prints the routing runtime it loaded, waits for a line on stdin (another build is
-// published), then opens it until the service worker gives that build, and prints again.
+// published), then opens it until the service worker gives that build, and prints again;
+// after another line (a third build), wakes the worker with the page closed: the next page
+// has that build at once. Prints it.
 import { createInterface } from 'node:readline';
 import { Cdp, evaluate, openPage, sleep, startFast, stop } from './cdp.mjs';
 
@@ -52,6 +54,25 @@ try {
   }
   if (!silent) throw new Error('the new build was never seen waiting');
   console.log(b.loaded);
+  await lines.next();
+  await b.page.detach();
+  // The browser's daily check, the app closed: seen from a file of the site, not the app.
+  const { targetId } = await cdp.send('Target.createTarget', { url: `${base}icon.svg` });
+  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+  let registrationId = null;
+  cdp.listeners.push((m) => {
+    if (m.method === 'ServiceWorker.workerRegistrationUpdated')
+      for (const r of m.params.registrations) if (r.scopeURL === base && !r.isDeleted) registrationId = r.registrationId;
+  });
+  await cdp.send('ServiceWorker.enable', {}, sessionId);
+  for (let k = 0; k < 100 && !registrationId; k++) await sleep(100);
+  if (!registrationId) throw new Error('no service worker registered');
+  const next = `caches.open('osm-ng-shell-state').then((c) => c.match('${base}state')).then((r) => r.json()).then((s) => s.next)`;
+  if (await evaluate(cdp, sessionId, next)) throw new Error('a build waiting before the daily check');
+  await cdp.send('ServiceWorker.dispatchPeriodicSyncEvent', { origin: new URL(base).origin, registrationId, tag: 'app-update' }, sessionId);
+  for (let k = 0; k < 200 && !(await evaluate(cdp, sessionId, next)); k++) await sleep(100);
+  if (!(await evaluate(cdp, sessionId, next))) throw new Error('the daily check did not get the new build');
+  console.log((await visit()).loaded);
 } catch (e) {
   console.error(`FAIL ${e.message}`);
   code = 1;

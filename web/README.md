@@ -3708,7 +3708,9 @@ listed there, each checked against its SHA-256, in a cache for that build. A pag
 gets all its files from one build without asking the network. Once the map is shown, a
 newer build is fetched (only the files that changed), and the next page opened uses it.
 Nothing is announced: the menu has "Reload to update" meanwhile, and only a page that stays
-open for three days after that shows a notice. A build is used only when complete, so a page never mixes two; other open
+open for three days after that shows a notice. An installed app also looks for a newer build
+while closed, where the browser has Periodic Background Sync (Chromium): asked once a day,
+the browser decides when; not when it saves data. The maps are not updated this way. A build is used only when complete, so a page never mixes two; other open
 tabs keep theirs. The worker also looks for a new build 20 s after a page is opened, in
 case the build is broken and the page never asks. Files not listed, and every file of a
 site without `build.json` (dune's): network first for same-origin GETs, cache when the

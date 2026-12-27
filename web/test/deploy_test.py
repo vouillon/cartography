@@ -6,7 +6,7 @@ without network (web/test/deploy.mjs opens it in a browser):
 
 Two builds are published in turn, the second with another routing.wasm: a page gets the
 one of its build, a page of the first can still get its own once the second is there, and
-the service worker takes the second whole. Needs web/data/monaco.{map,chunks,routing}."""
+the service worker takes the second whole. A third is fetched with the page closed. Needs web/data/monaco.{map,chunks,routing}."""
 
 import hashlib
 import json
@@ -87,13 +87,18 @@ def main():
             page.stdin.flush()
             loaded = page.stdout.readline().strip()
             check(loaded == b[ROUTING], f"second build: the page loaded {loaded or 'nothing'}, not {b[ROUTING]}")
+            c = publish(out, first + bytes([0, 3, 2]) + b"v3")
+            page.stdin.write("published\n")
+            page.stdin.flush()
+            loaded = page.stdout.readline().strip()
+            check(loaded == c[ROUTING], f"third build, fetched while closed: the page loaded {loaded or 'nothing'}, not {c[ROUTING]}")
             check(page.wait(60) == 0, "the page")
             log = (out / "requests.log").read_text()
             check(f"/{ROUTING} " not in log, f"{ROUTING} was requested by its plain name")
         finally:
             page.kill()
             server.kill()
-    print(f"ok: {a[ROUTING]}, then {b[ROUTING]}")
+    print(f"ok: {a[ROUTING]}, then {b[ROUTING]}, then {c[ROUTING]} fetched while closed")
 
 
 if __name__ == "__main__":

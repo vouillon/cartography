@@ -93,7 +93,8 @@ val update_and_reload : unit -> unit
 val register_shell :
   on_update:(unit -> unit) -> (string -> string option) -> unit
 (** Registers the service worker ([sw=0]: none) and, once it is active, has it
-    cache the resources this page loaded. *)
+    cache the resources this page loaded. Where the browser allows it, the
+    worker also looks for a newer build once a day while the app is closed. *)
 
 val add_shell_urls : Js.Unsafe.any -> unit
 (** More URLs for the app shell (a JS array; the label worker's script and code,

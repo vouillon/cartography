@@ -560,6 +560,24 @@ let update_and_reload () =
          })()|}
       : Js.Unsafe.any)
 
+(* Has the browser wake the service worker about once a day, the app closed, to look for a
+   newer build: Chromium only, which allows it to installed apps, when it sees fit. *)
+let check_daily (reg : Js.Unsafe.any) =
+  ignore
+    (Js.Unsafe.fun_call
+       (Js.Unsafe.js_expr
+          {|(async function (reg) {
+              try {
+                if (!reg.periodicSync) return;
+                var p = await navigator.permissions.query({ name: 'periodic-background-sync' });
+                if (p.state !== 'granted') return;
+                if ((await reg.periodicSync.getTags()).includes('app-update')) return;
+                await reg.periodicSync.register('app-update', { minInterval: 86400000 });
+              } catch (e) {}
+            })|})
+       [| reg |]
+      : Js.Unsafe.any)
+
 let register_shell ~on_update param =
   match param "sw" with
   | Some "0" -> ()
@@ -579,6 +597,7 @@ let register_shell ~on_update param =
              (Js.Unsafe.meth_call sw "register" [| inj (Js.string "sw.js") |])
           |> Promise.then_ (fun _ -> Promise.of_any (Js.Unsafe.get sw "ready"))
           |> Promise.then_ (fun (reg : Js.Unsafe.any) ->
+              check_daily reg;
               (* The page's resources (and those reported meanwhile), cached by the
                  worker. *)
               let active = Js.Unsafe.get reg "active" in

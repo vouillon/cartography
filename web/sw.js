@@ -11,7 +11,8 @@
 //   SHA-256. Each build is kept whole in a cache of its own, and a page gets all its
 //   files from the same build, without asking the network. A newer build is fetched
 //   once the map is shown (the page sends { op: 'update' }) and used by the next page
-//   opened; the pages open are told ({ op: 'updated' }).
+//   opened; the pages open are told ({ op: 'updated' }). Also looked for about once a day
+//   while the app is closed, where the browser can (periodicsync, for an installed app).
 // - Every other same-origin GET but the data and range requests, and all of them on a site
 //   without build.json (dune's): the network first (and its answer cached), the cache when
 //   the network fails. A navigation matches any cached copy of the page whatever its query
@@ -242,6 +243,12 @@ self.addEventListener('message', (event) => {
       () => reply({ cached: 0, of: urls.length }),
     ),
   );
+});
+
+// The browser wakes this worker, the app closed or not (web/offline.ml registers it).
+self.addEventListener('periodicsync', (event) => {
+  if (event.tag !== 'app-update' || self.navigator.connection?.saveData) return;
+  event.waitUntil(update().catch(() => {}));
 });
 
 async function networkFirst(event) {
