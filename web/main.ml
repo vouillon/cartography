@@ -231,38 +231,39 @@ let sync_label_bearing app =
     || Float.abs (Camera.difference cam.label_bearing cam.bearing) >. 35.
   then cam.label_bearing <- cam.bearing
 
+let elevation_nan app tilt fx fy =
+  if not app.relief_enabled then Float.nan
+  else
+    let h =
+      match app.relief with
+      | Some d ->
+          let h = Relief.elevation_nan d app.frame ~fx ~fy in
+          if Float.is_nan h && Lazy.is_val tilt.middle then
+            Relief.elevation_nan (Lazy.force tilt.middle) app.frame ~fx ~fy
+          else h
+      | None -> Float.nan
+    in
+    if not (Float.is_nan h) then h
+    else
+      let dist = tilt.distant in
+      let len = Array.length dist in
+      let rec go i =
+        if i >= len then Float.nan
+        else
+          let l = Array.unsafe_get dist i in
+          if Lazy.is_val l then
+            let v =
+              Relief.elevation_nan (snd (Lazy.force l)) app.frame ~fx ~fy
+            in
+            if not (Float.is_nan v) then v else go (i + 1)
+          else go (i + 1)
+      in
+      go 0
+
 (* The ground around the centre, and no hill between the eye and it. *)
 let set_ground app tilt =
   let cam = app.cam in
-  let at_nan fx fy =
-    if not app.relief_enabled then Float.nan
-    else
-      let h =
-        match app.relief with
-        | Some d ->
-            let h = Relief.elevation_nan d app.frame ~fx ~fy in
-            if Float.is_nan h && Lazy.is_val tilt.middle then
-              Relief.elevation_nan (Lazy.force tilt.middle) app.frame ~fx ~fy
-            else h
-        | None -> Float.nan
-      in
-      if not (Float.is_nan h) then h
-      else
-        let dist = tilt.distant in
-        let len = Array.length dist in
-        let rec go i =
-          if i >= len then Float.nan
-          else
-            let l = Array.unsafe_get dist i in
-            if Lazy.is_val l then
-              let v =
-                Relief.elevation_nan (snd (Lazy.force l)) app.frame ~fx ~fy
-              in
-              if not (Float.is_nan v) then v else go (i + 1)
-            else go (i + 1)
-        in
-        go 0
-  in
+  let at_nan = elevation_nan app tilt in
   let at_above_nan floor_m fx fy =
     if not app.relief_enabled then Float.nan
     else
@@ -660,11 +661,35 @@ let draw_tilted app tilt r l ~h0 =
     || cam.zoom >=. Bridge_layer.from_zoom
     || Overlay.has_content (Chunk_renderer.overlays r)
   then begin
+    let tunnel_context =
+      let cs = ref (Chunk_loader.touched l) in
+      let ds = ref 0 in
+      Array.iter
+        (fun d ->
+          if Lazy.is_val d then begin
+            let ld, rl = Lazy.force d in
+            cs := !cs + Chunk_loader.touched ld;
+            ds := !ds + Relief.stamp rl
+          end)
+        tilt.distant;
+      let get_ctx () =
+        let acc = ref (Chunk_loader.loaded_chunks l) in
+        Array.iter
+          (fun d ->
+            if Lazy.is_val d then
+              let ld, _ = Lazy.force d in
+              acc := Chunk_loader.loaded_chunks ld @ !acc)
+          tilt.distant;
+        !acc
+      in
+      (!cs, !ds, get_ctx)
+    in
     let st =
       Chunk_renderer.draw
         ~stage:(Raised (place v.middle_box))
         ~ground:ground_fn
-        ~ground_stamp ~h0
+        ~ground_nan:(elevation_nan app tilt)
+        ~ground_stamp ~tunnel_context ~h0
         ~view_zoom:cam.zoom
         ~fast:(in_motion || Terrain_view.moving tilt.view)
         r
@@ -3150,6 +3175,13 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
             (* Not checked as the map is drawn: check now. *)
             Gl.check app.gl "drawing";
             js_list (Gl.errors ()))));
+  set "tunnels"
+    (f
+       (Js.wrap_callback (fun () ->
+            match app.scene with
+            | Chunked (r, _) ->
+                Js.string (Tunnel_layer.debug_summary (Chunk_renderer.tunnels r))
+            | Pack _ -> Js.string "")));
   set "frameToScreen"
     (f
        (Js.wrap_callback (fun x y ->

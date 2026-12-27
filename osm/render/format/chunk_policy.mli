@@ -57,6 +57,7 @@ module Lru : sig
   val remove : 'k t -> 'k -> unit
   val mem : 'k t -> 'k -> bool
   val length : 'k t -> int
+  val iter : ('k -> unit) -> 'k t -> unit
 
   val bytes : 'k t -> int
   (** Total size. *)

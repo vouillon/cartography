@@ -260,7 +260,9 @@ val draw :
   ?size:int * int ->
   ?stage:stage ->
   ?ground:(float -> float -> float) ->
+  ?ground_nan:(float -> float -> float) ->
   ?ground_stamp:int ->
+  ?tunnel_context:(int * int * (unit -> chunk list)) ->
   ?h0:float ->
   ?view_zoom:float ->
   ?lod_bias:float ->

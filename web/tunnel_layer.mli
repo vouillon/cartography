@@ -12,11 +12,33 @@ type polyline = {
   kind : kind;
   pts : float array;
       (** Interleaved frame coordinates [x0; y0; x1; y1; ...]. *)
-  start_edge : bool;
-      (** True when the start point lies on the chunk boundary (likely continues
-          in a neighbouring chunk rather than being a surface portal). *)
-  end_edge : bool;
-      (** True when the end point lies on the chunk boundary. *)
+}
+
+type end_buf
+
+val make_end_buf : unit -> end_buf
+
+val add_ends :
+  end_buf ->
+  origin_x:float ->
+  origin_y:float ->
+  read:(int -> float) ->
+  first:int ->
+  count:int ->
+  unit
+(** Appends the start and end coordinates (in map frame coordinates) of each
+    polyline in the given point range to [end_buf]. Used to detect true surface
+    tunnel portals where a tunnel meets a non-tunnel road or railway. *)
+
+val finish_ends : end_buf -> float array
+
+type chunk_data = {
+  c_id : int;
+  c_tier : int;
+  c_box : Map_chunk.box;
+  c_tunnels : polyline list;
+  c_road_ends : float array;
+  c_rail_ends : float array;
 }
 
 type t
@@ -28,7 +50,6 @@ val create : Gl.ctx -> Map_pack.frame -> t
 
 val extract :
   kind:kind ->
-  box:Map_chunk.box ->
   origin_x:float ->
   origin_y:float ->
   read:(int -> float) ->
@@ -36,7 +57,7 @@ val extract :
   count:int ->
   polyline list
 (** Extracts whole tunnel polylines (split on break markers) from a chunk
-    group's point range into frame coordinates, tagging chunk-boundary ends. *)
+    group's point range into frame coordinates. *)
 
 val draw_3d :
   t ->
@@ -45,16 +66,26 @@ val draw_3d :
   tilt:Perspective.t ->
   theme:Map_theme.t ->
   h0:float ->
-  ground:(float -> float -> float) ->
+  ground_nan:(float -> float -> float) ->
   ground_stamp:int ->
-  chunks:(int * polyline list) list ->
+  distant_ground_stamp:int ->
+  context_stamp:int ->
+  visible:chunk_data list ->
+  context:(unit -> chunk_data list) ->
   int * int
-(** Draws 3D underground dashed X-ray tunnels for the visible chunks,
-    rebuilding the GPU mesh only when visible chunks or ground heights change.
-    Returns [(draw_calls, triangles)]. *)
+(** Draws 3D underground dashed X-ray tunnels for the visible chunks. Uses all
+    loaded same-tier and coarser-tier chunks from [context] plus surface
+    road/rail portal connectivity and a persistent resolved-tunnel guide cache
+    so long mountain tunnels keep a stable elevation even when their portals are
+    outside the visible frustum. [ground_nan x y] returns the absolute terrain
+    elevation in metres at frame point [(x, y)], or [Float.nan] when no resident
+    DEM tile covers it. Returns [(draw_calls, triangles)]. *)
 
 val version : t -> int
 (** Monotonic counter incremented whenever the 3D tunnel geometry rebuilds. *)
+
+val debug_summary : t -> string
+(** Compact diagnostic summary of currently built 3D tunnels and guides. *)
 
 val deep_height_at :
   t -> x:float -> y:float -> tx:float -> ty:float -> float option

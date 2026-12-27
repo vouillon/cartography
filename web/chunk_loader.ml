@@ -1509,6 +1509,14 @@ let update t (cam : Camera.t) =
   end
 
 let passes t = t.drawn
+
+let loaded_chunks t =
+  let acc = ref [] in
+  Lru.iter
+    (fun i ->
+      match t.states.(i) with Loaded c -> acc := c :: !acc | _ -> ())
+    t.lru;
+  !acc
 let labels t = t.label_set
 
 let sees t (cam : Camera.t) l =
