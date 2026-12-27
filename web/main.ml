@@ -653,7 +653,8 @@ let draw_tilted app tilt r l ~h0 =
       (if app.relief_enabled then
          Option.fold ~none:1. ~some:(Relief.contrast ~zoom:cam.zoom) app.relief
        else 0.)
-    ~dark:(app.theme == Map_theme.Dark) ~haze;
+    ~dark:(app.theme == Map_theme.Dark)
+    ~background:(Chunk_renderer.background r) ~haze;
   if
     has_tall || Tree_layer.opacity ~zoom:cam.zoom >. 0.
     || cam.zoom >=. Bridge_layer.from_zoom

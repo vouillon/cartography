@@ -39,6 +39,7 @@ type locs = {
   u_shade : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_turn : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_haze : [ `vec4 ] WebGL.uniformLocation Js.t;
+  u_ground : [ `vec3 ] WebGL.uniformLocation Js.t;
   u_textures : [ `vec4 ] WebGL.uniformLocation Js.t;
   u_paper : [ `vec4 ] WebGL.uniformLocation Js.t;
   u_paper_at : [ `vec4 ] WebGL.uniformLocation Js.t;
@@ -178,6 +179,7 @@ uniform highp sampler2D u_slopes[5]; // the way down, east and north, in each pi
 uniform highp vec2 u_shade;     // height of the centre, contrast
 uniform vec2 u_turn;      // cosine and sine of the bearing
 uniform highp vec4 u_haze;      // colour, distance it takes
+uniform vec3 u_ground;    // the colour of what is not drawn yet
 uniform highp vec4 u_lines[3];   // of the first pictures: interval, phases, pixels of the view for one
 uniform highp vec4 u_line;       // CSS pixels for a metre, their device pixels, distance of the eye, dark
 uniform highp sampler2DArray u_heights;
@@ -301,7 +303,10 @@ void main() {
     - 0.30 * smoothstep(100.0, 1200.0, float(v_height)) * smoothstep(1200.0, 3200.0, elev);
   float haze = 1.0 - exp(-pow(float(max(0.0, v_away - u_line.z) / u_haze.w) * valley_mist, 1.3));
   float seen = 1.0 - left;
-  if (seen <= 0.0) discard;
+  if (seen <= 0.0) {
+    o_colour = vec4(mix(u_ground, u_haze.rgb, haze), 1.0);
+    return;
+  }
   vec3 colour = sum.rgb / seen;
   // Alpha holds the landcover mask (1 on ground, 0 on roads, water, flat buildings).
   float shade_mask = sum.a / seen;
@@ -414,7 +419,7 @@ void main() {
     if (u_line.w > 0.0) light = abs(light);
     colour = mix(colour, line_ink * (1.0 + 0.7 * light), l);
   }
-  o_colour = vec4(mix(u_haze.rgb, colour, (1.0 - haze) * seen), 1.0);
+  o_colour = vec4(mix(mix(u_ground, colour, seen), u_haze.rgb, haze), 1.0);
 }
 |}
 
@@ -448,6 +453,7 @@ let create (gl : Gl.ctx) =
             u_shade = u "u_shade";
             u_turn = u "u_turn";
             u_haze = u "u_haze";
+            u_ground = u "u_ground";
             u_textures = u "u_textures";
             u_paper = u "u_paper";
             u_paper_at = u "u_paper_at";
@@ -1411,7 +1417,7 @@ let moving (t : t) =
   Js.to_float Performance.performance##now -. t.moved <. 80.
 
 let draw ?(fine = true) (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_metre ~contrast
-    ~dark ~haze:(r, g, b) =
+    ~dark ~(background : Map_format.Map_pack.colour) ~haze:(r, g, b) =
   let gl = t.gl and locs = t.locs in
   gl##viewport 0 0 gl##.drawingBufferWidth gl##.drawingBufferHeight;
   gl##disable gl##._BLEND;
@@ -1420,7 +1426,8 @@ let draw ?(fine = true) (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_me
   gl##cullFace gl##._BACK;
   gl##depthMask Js._true;
   gl##depthFunc gl##._LESS;
-  gl##clearColor (Js.float r) (Js.float g) (Js.float b) (Js.float 1.);
+  gl##clearColor (Js.float background.r) (Js.float background.g)
+    (Js.float background.b) (Js.float 1.);
   gl##clearDepth (Js.float 1.);
   gl##clear (gl##._COLOR_BUFFER_BIT_ lor gl##._DEPTH_BUFFER_BIT_);
   gl##useProgram t.program;
@@ -1468,6 +1475,7 @@ let draw ?(fine = true) (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_me
   gl##uniform2f locs.u_shade (Js.float h0) (Js.float contrast);
   gl##uniform2f locs.u_turn (Js.float cam.cos) (Js.float cam.sin);
   (* In the mountains, one sees tens of kilometres away. *)
+  three locs.u_ground (background.r, background.g, background.b);
   four locs.u_haze r g b (Float.max (14_000. *. px_per_metre) (2.4 *. d));
   (let from = Float.floor cam.zoom -. 4. in
    let units = 0.32 *. Map_format.Mercator.pixels_per_unit ~zoom:from in
