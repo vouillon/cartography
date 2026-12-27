@@ -382,26 +382,27 @@ void main() {
                      noiseGrid(wq0 + vec2(37.0, 91.0), 1, false) - 0.5) * aa0;
       vec2 r1 = vec2(noiseGrid(wq1, 1, false) - 0.5,
                      noiseGrid(wq1 + vec2(37.0, 91.0), 1, false) - 0.5) * aa1;
-      vec2 rip = mix(r0, r1, wt) * 0.075;
+      vec2 rip = mix(r0, r1, wt) * 0.13;
       vec3 nw = normalize(vec3(rip, 1.0));
       highp vec3 to_eye = u_view_eye.xyz - vec3(v_at, float(v_height) * u_view_eye.w);
       vec3 view_dir = normalize(vec3(to_eye));
       float ndv = clamp(dot(nw, view_dir), 0.0, 1.0);
-      float fresnel = pow(1.0 - ndv, 2.0);
+      float fresnel = pow(1.0 - ndv, 1.85);
       vec3 base_w = u_line.w > 0.0
-        ? colour * vec3(0.95, 0.97, 1.02)
-        : colour * vec3(0.96, 0.98, 1.00);
+        ? colour * vec3(0.90, 0.94, 1.02)
+        : colour * vec3(0.91, 0.95, 1.00);
       vec3 sky_refl = u_line.w > 0.0
-        ? vec3(0.25, 0.37, 0.54)
-        : mix(u_haze.rgb, vec3(0.94, 0.97, 1.0), 0.45);
-      vec3 wcol = mix(base_w, sky_refl, clamp(0.32 * fresnel, 0.0, 0.36));
-      // Broad, gentle top-left sunlight sheen without harsh white hotspots.
+        ? vec3(0.28, 0.42, 0.62)
+        : mix(u_haze.rgb, vec3(0.96, 0.98, 1.0), 0.55);
+      vec3 wcol = mix(base_w, sky_refl, clamp(0.05 + 0.52 * fresnel, 0.0, 0.54));
+      // Layered top-left sunlight sheen blended toward sun_col to preserve ripple contrast without clipping.
       vec3 sun_v = normalize(vec3(-0.46, 0.56, 0.68));
       vec3 half_v = normalize(sun_v + view_dir);
-      float spec = pow(max(dot(nw, half_v), 0.0), 10.0);
-      vec3 sun_col = u_line.w > 0.0 ? vec3(0.42, 0.56, 0.76) : vec3(1.0, 0.99, 0.95);
-      wcol += sun_col * (0.065 * spec);
-      colour = mix(colour, clamp(wcol, 0.0, 1.0), water * tilt_w);
+      float ndh = max(dot(nw, half_v), 0.0);
+      float spec = clamp(0.24 * pow(ndh, 13.0) + 0.34 * pow(ndh, 36.0), 0.0, 0.52);
+      vec3 sun_col = u_line.w > 0.0 ? vec3(0.48, 0.64, 0.86) : vec3(1.0, 0.99, 0.95);
+      wcol = mix(wcol, sun_col, spec);
+      colour = mix(colour, wcol, water * tilt_w);
     }
   }
   if (steep > 0.0 && shade_mask > 0.01) {
