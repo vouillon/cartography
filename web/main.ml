@@ -660,6 +660,7 @@ let draw_tilted app tilt r l ~h0 =
         ~stage:(Raised (place v.middle_box))
         ~ground:ground_fn
         ~ground_stamp ~h0
+        ~view_zoom:cam.zoom
         ~fast:(in_motion || Terrain_view.moving tilt.view)
         r
         v.pictures.(1)

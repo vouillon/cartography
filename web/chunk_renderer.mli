@@ -258,6 +258,7 @@ val draw :
   ?ground:(float -> float -> float) ->
   ?ground_stamp:int ->
   ?h0:float ->
+  ?view_zoom:float ->
   ?lod_bias:float ->
   ?distant:bool ->
   ?fast:bool ->

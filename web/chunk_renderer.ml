@@ -567,6 +567,8 @@ type chunk = {
       (** Bushes sampled along its hedges, frame coordinates ([x; y; ...]). *)
   bridges : Bridge_layer.span list;
       (** Whole bridge polylines (level > 0) for 3D viaduct/bridge rendering. *)
+  cables : Cable_layer.polyline list;
+      (** Whole aerialway and power=line polylines for 3D cable rendering. *)
   bytes : int;
 }
 
@@ -698,6 +700,7 @@ type t = {
   overlays : Overlay.t;
   trees : Tree_layer.t;
   bridges : Bridge_layer.t;
+  cables : Cable_layer.t;
   row_codes : int array;
       (** By class: that of the trees along it ({!Trees.code}), or -1. *)
   hedge_class : bool array;
@@ -707,6 +710,10 @@ type t = {
   bridge_class : bool array;
       (** By class: vehicular road and rail classes eligible for 3D viaducts
           (excludes footways, sidewalks, steps, cycleways, crossings, etc.). *)
+  aerialway_class : bool array;
+      (** By class: true for ["aerialway"] ([aerialway=*]). *)
+  power_line_class : bool array;
+      (** By class: true for ["power_line"] ([power=line]). *)
   decoder : decoder;
   mutable kinds : Map_pack.kind list;
   mutable layering : bool;
@@ -1214,6 +1221,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       vao = gl##createVertexArray;
       trees = Tree_layer.create gl m.frame;
       bridges = Bridge_layer.create gl m.frame;
+      cables = Cable_layer.create gl m.frame;
       row_codes =
         Array.map
           (fun c ->
@@ -1235,6 +1243,8 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
                 true
             | _ -> false)
           m.classes;
+      aerialway_class = Array.map (String.equal "aerialway") m.classes;
+      power_line_class = Array.map (String.equal "power_line") m.classes;
       overlays =
         Overlay.create gl
           ?smoother:
@@ -2136,6 +2146,21 @@ let make ?read_idx t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements
               ~first:g.point_first ~count:g.point_count
           else [])
         (Array.to_list groups);
+    cables =
+      List.concat_map
+        (fun (g : Map_chunk.group) ->
+          if g.index_count = 0 && g.cls >= 0 then
+            if t.aerialway_class.(g.cls) then
+              Cable_layer.extract ~kind:Aerialway ~origin_x ~origin_y
+                ~read:(Bigarray.Array1.get xy) ~first:g.point_first
+                ~count:g.point_count
+            else if t.power_line_class.(g.cls) then
+              Cable_layer.extract ~kind:Power_line ~origin_x ~origin_y
+                ~read:(Bigarray.Array1.get xy) ~first:g.point_first
+                ~count:g.point_count
+            else []
+          else [])
+        (Array.to_list groups);
     layered_mask;
     flat_mask;
     distances;
@@ -2252,7 +2277,7 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
     int_of_float (Js.float_of_number (Typed_array.unsafe_get a i))
   in
   let get_f32 a i = Js.float_of_number (Typed_array.unsafe_get a i) in
-  let roads = ref [] and road_bytes = ref 0 and rows = ref [] and hedges = ref [] and bridges = ref [] in
+  let roads = ref [] and road_bytes = ref 0 and rows = ref [] and hedges = ref [] and bridges = ref [] and cables = ref [] in
   let xy = Bigarray.array1_of_genarray (Typed_array.to_genarray d.points) in
   let read_idx =
     if d.index_count > 0 then Some (idx_reader d.indices ~wide:d.wide)
@@ -2302,6 +2327,20 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
           ~origin_y:d.origin_y ~read:(Bigarray.Array1.get xy)
           ~first:point_first ~count:point_count
         @ !bridges;
+    if index_count = 0 then begin
+      if t.aerialway_class.(cls) then
+        cables :=
+          Cable_layer.extract ~kind:Aerialway ~origin_x:d.origin_x
+            ~origin_y:d.origin_y ~read:(Bigarray.Array1.get xy)
+            ~first:point_first ~count:point_count
+          @ !cables
+      else if t.power_line_class.(cls) then
+        cables :=
+          Cable_layer.extract ~kind:Power_line ~origin_x:d.origin_x
+            ~origin_y:d.origin_y ~read:(Bigarray.Array1.get xy)
+            ~first:point_first ~count:point_count
+          @ !cables
+    end;
     let key = (cls * nbuckets) + bucket in
     if has_dist then begin
       let sf =
@@ -2449,6 +2488,7 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
       row_trees = Array.concat !rows;
       hedge_bushes = Array.concat !hedges;
       bridges = !bridges;
+      cables = !cables;
       bytes =
         (!road_bytes
         + (match tall_runs with Some r -> r.size | None -> 0)
@@ -2667,9 +2707,10 @@ let prepare_bridges t (cam : Camera.t) ~h0 ~ground ~ground_stamp passes =
       ~chunks:[]
 
 let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
-    ?(ground_stamp = -1) ?(h0 = 0.) ?(lod_bias = 0.) ?(distant = false)
-    ?(fast = false) ?(on_job : (int * float * (ground_job -> unit)) option) t
-    (cam : Camera.t) passes =
+    ?(ground_stamp = -1) ?(h0 = 0.) ?view_zoom ?(lod_bias = 0.)
+    ?(distant = false) ?(fast = false)
+    ?(on_job : (int * float * (ground_job -> unit)) option) t (cam : Camera.t)
+    passes =
   let raised_only = match stage with Raised _ -> true | _ -> false in
   let kinds = stage == Kinds in
   let gl = t.gl and m = t.manifest in
@@ -3458,8 +3499,14 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
          ~min_x:(gr.min_x +. c.origin_x) ~min_y:(gr.min_y +. c.origin_y)
          ~max_x:(gr.max_x +. c.origin_x) ~max_y:(gr.max_y +. c.origin_y)
   in
+  let skip_3d_cable (l : Map_manifest.layer) =
+    stage == Ground && (not distant) && l.cls >= 0
+    && (t.aerialway_class.(l.cls) || t.power_line_class.(l.cls))
+  in
   let kept_seg_ranges (c : chunk) (lj : Map_manifest.layer) (gr : group) =
-    let is_deck = lj.cls >= 0 && t.bridge_deck_class.(lj.cls) in
+    if skip_3d_cable lj then []
+    else
+      let is_deck = lj.cls >= 0 && t.bridge_deck_class.(lj.cls) in
     if is_deck && skip_viaduct_deck c true gr then
       match gr.deck_lines with
       | None -> []
@@ -5276,6 +5323,23 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                  passes)
       | _ -> 0
     in
+    let cc, ct =
+      let vz = Option.value ~default:cam.zoom view_zoom in
+      match (stage, ground) with
+      | Raised p, Some ground when vz >=. Cable_layer.aerialway_from_zoom ->
+          let chunks =
+            List.concat_map
+              (List.filter_map (fun (c : chunk) ->
+                   if List.is_empty c.cables then None
+                   else Some (c.index, c.cables)))
+              passes
+          in
+          if List.is_empty chunks then (0, 0)
+          else
+            Cable_layer.draw_3d t.cables cam ~view_zoom:vz ~tilt:p
+              ~theme:t.theme ~h0 ~ground ~ground_stamp ~chunks
+      | _ -> (0, 0)
+    in
     let lc = match labels with Some f -> f () | None -> 0 in
     let oc, os =
       if stage == All then begin
@@ -5299,8 +5363,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     (* No getError here: it waits for the GPU process, 1 to 5 ms on a computer and up to 90
        on a phone. The errors are kept by WebGL until they are read (__map.errors). *)
     {
-      Renderer.draw_calls = !calls + tc + tc3 + bc + lc + oc;
-      triangles = !triangles + bt;
+      Renderer.draw_calls = !calls + tc + tc3 + bc + cc + lc + oc;
+      triangles = !triangles + bt + ct;
       segments = !segments + os;
     }
   in
@@ -5441,9 +5505,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   end
 
 let draw ?labels ?relief ?sides ?fbo ?size ?stage ?ground ?ground_stamp ?h0
-    ?lod_bias ?distant ?fast t cam passes =
+    ?view_zoom ?lod_bias ?distant ?fast t cam passes =
   draw_core ?labels ?relief ?sides ?fbo ?size ?stage ?ground ?ground_stamp ?h0
-    ?lod_bias ?distant ?fast t cam passes
+    ?view_zoom ?lod_bias ?distant ?fast t cam passes
 
 let start_ground ?relief ?sides ~fbo ~size ?lod_bias ?distant ~budget_calls
     ~budget_ms t cam passes =
