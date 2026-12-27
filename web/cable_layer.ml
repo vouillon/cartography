@@ -472,8 +472,8 @@ let stitch_chains ~g_scale ~h0 ~ground (items : (int * float array) list) =
 let emit_kind b ~rx ~ry ~g_scale ~h0 ~ground ~kind (chains : chain list) =
   let pylon_h_mid, pylon_h_end, min_clear, sag_k, max_sag_frac, cable_hw, pylon_hw =
     match kind with
-    | Aerialway -> (13.0, 9.5, 5.0, 18_000., 0.055, 0.7, 0.65)
-    | Power_line -> (24.0, 24.0, 10.0, 16_000., 0.050, 0.55, 0.65)
+    | Aerialway -> (13.0, 9.5, 5.0, 9_000., 0.085, 0.7, 0.65)
+    | Power_line -> (24.0, 24.0, 8.5, 7_500., 0.085, 0.55, 0.65)
   in
   (* Deduplicate pylons at shared tower/junction vertices across chains. *)
   let pylon_cell = 3.0 *. g_scale in
@@ -527,7 +527,7 @@ let emit_kind b ~rx ~ry ~g_scale ~h0 ~ground ~kind (chains : chain list) =
           let span_merc = Float.hypot (x1 -. x0) (y1 -. y0) in
           let span_m = span_merc /. g_scale in
           if span_m >. 1.0 then begin
-            let n_sub = max 1 (min 32 (int_of_float (Float.ceil (span_m /. 24.0)))) in
+            let n_sub = max 1 (min 40 (int_of_float (Float.ceil (span_m /. 24.0)))) in
             let xs = Array.make (n_sub + 1) 0.
             and ys = Array.make (n_sub + 1) 0.
             and gs = Array.make (n_sub + 1) 0. in
@@ -543,10 +543,11 @@ let emit_kind b ~rx ~ry ~g_scale ~h0 ~ground ~kind (chains : chain list) =
                  else h0 +. ground x y)
             done;
             let z0 = vg.(i) +. vh.(i) and z1 = vg.(i + 1) +. vh.(i + 1) in
-            (* Parabolic catenary sag, clamped so the cable stays at least
-               [min_clear] above the terrain across the whole span. *)
+            (* Parabolic catenary sag (scaling with inclined 3D span length),
+               clamped so the cable stays at least [min_clear] above terrain. *)
+            let span_3d = Float.hypot span_m (z1 -. z0) in
             let d_free =
-              Float.min (max_sag_frac *. span_m) ((span_m *. span_m) /. sag_k)
+              Float.min (max_sag_frac *. span_m) ((span_m *. span_3d) /. sag_k)
             in
             let d_max = ref d_free in
             for s = 1 to n_sub - 1 do
