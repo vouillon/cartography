@@ -571,6 +571,12 @@ type chunk = {
       (** Whole aerialway and power=line polylines for 3D cable rendering. *)
   tunnels : Tunnel_layer.polyline list;
       (** Whole major/minor/rail tunnel polylines for 3D X-ray rendering. *)
+  road_ends : float array;
+      (** Interleaved frame coordinates of non-tunnel surface road endpoints
+          for portal detection (empty on tiers below {!Tunnel_layer.from_zoom}). *)
+  rail_ends : float array;
+      (** Interleaved frame coordinates of non-tunnel surface rail endpoints
+          for rail tunnel portal detection. *)
   bytes : int;
 }
 
@@ -705,6 +711,12 @@ type t = {
   cables : Cable_layer.t;
   tunnels : Tunnel_layer.t;
   tunnel_kind : Tunnel_layer.kind option array;
+  portal_road_class : bool array;
+      (** By class: non-tunnel surface road classes that define road tunnel
+          portals. *)
+  portal_rail_class : bool array;
+      (** By class: non-tunnel surface rail classes that define rail tunnel
+          portals. *)
   row_codes : int array;
       (** By class: that of the trees along it ({!Trees.code}), or -1. *)
   hedge_class : bool array;
@@ -1234,6 +1246,23 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
             | "tunnel_minor" -> Some Tunnel_layer.Minor
             | "tunnel_rail" -> Some Tunnel_layer.Rail
             | _ -> None)
+          m.classes;
+      portal_road_class =
+        Array.map
+          (function
+            | "motorway" | "motorway_link" | "trunk" | "trunk_link" | "primary"
+            | "primary_link" | "secondary" | "secondary_link" | "tertiary"
+            | "tertiary_link" | "minor" | "minor_private" | "minor_unpaved"
+            | "living_street" | "service" | "service_private" | "service_minor"
+            | "pedestrian" | "track" | "track_paved" ->
+                true
+            | _ -> false)
+          m.classes;
+      portal_rail_class =
+        Array.map
+          (function
+            | "rail" | "rail_service" | "tram" | "subway" -> true
+            | _ -> false)
           m.classes;
       row_codes =
         Array.map
@@ -2176,18 +2205,45 @@ let make ?read_idx t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements
           else [])
         (Array.to_list groups);
     tunnels =
-      (let box = t.manifest.chunks.(index).box in
-       List.concat_map
-         (fun (g : Map_chunk.group) ->
-           if g.index_count = 0 && g.cls >= 0 then
-             match t.tunnel_kind.(g.cls) with
-             | Some kind ->
-                 Tunnel_layer.extract ~kind ~box ~origin_x ~origin_y
-                   ~read:(Bigarray.Array1.get xy) ~first:g.point_first
-                   ~count:g.point_count
-             | None -> []
-           else [])
-         (Array.to_list groups));
+      List.concat_map
+        (fun (g : Map_chunk.group) ->
+          if g.index_count = 0 && g.cls >= 0 then
+            match t.tunnel_kind.(g.cls) with
+            | Some kind ->
+                Tunnel_layer.extract ~kind ~origin_x ~origin_y
+                  ~read:(Bigarray.Array1.get xy) ~first:g.point_first
+                  ~count:g.point_count
+            | None -> []
+          else [])
+        (Array.to_list groups);
+    road_ends =
+      (if t.manifest.tiers.(tier).max_zoom >. Tunnel_layer.from_zoom then begin
+         let b = Tunnel_layer.make_end_buf () in
+         Array.iter
+           (fun (g : Map_chunk.group) ->
+             if g.index_count = 0 && g.cls >= 0 && t.portal_road_class.(g.cls)
+             then
+               Tunnel_layer.add_ends b ~origin_x ~origin_y
+                 ~read:(Bigarray.Array1.get xy) ~first:g.point_first
+                 ~count:g.point_count)
+           groups;
+         Tunnel_layer.finish_ends b
+       end
+       else [||]);
+    rail_ends =
+      (if t.manifest.tiers.(tier).max_zoom >. Tunnel_layer.from_zoom then begin
+         let b = Tunnel_layer.make_end_buf () in
+         Array.iter
+           (fun (g : Map_chunk.group) ->
+             if g.index_count = 0 && g.cls >= 0 && t.portal_rail_class.(g.cls)
+             then
+               Tunnel_layer.add_ends b ~origin_x ~origin_y
+                 ~read:(Bigarray.Array1.get xy) ~first:g.point_first
+                 ~count:g.point_count)
+           groups;
+         Tunnel_layer.finish_ends b
+       end
+       else [||]);
     layered_mask;
     flat_mask;
     distances;
@@ -2305,7 +2361,9 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
   in
   let get_f32 a i = Js.float_of_number (Typed_array.unsafe_get a i) in
   let roads = ref [] and road_bytes = ref 0 and rows = ref [] and hedges = ref [] and bridges = ref [] and cables = ref [] and tunnels = ref [] in
-  let chunk_box = m.chunks.(index).box in
+  let track_portals = m.tiers.(d.tier).max_zoom >. Tunnel_layer.from_zoom in
+  let road_end_buf = Tunnel_layer.make_end_buf () in
+  let rail_end_buf = Tunnel_layer.make_end_buf () in
   let xy = Bigarray.array1_of_genarray (Typed_array.to_genarray d.points) in
   let read_idx =
     if d.index_count > 0 then Some (idx_reader d.indices ~wide:d.wide)
@@ -2372,11 +2430,21 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
         match t.tunnel_kind.(cls) with
         | Some kind ->
             tunnels :=
-              Tunnel_layer.extract ~kind ~box:chunk_box ~origin_x:d.origin_x
+              Tunnel_layer.extract ~kind ~origin_x:d.origin_x
                 ~origin_y:d.origin_y ~read:(Bigarray.Array1.get xy)
                 ~first:point_first ~count:point_count
               @ !tunnels
-        | None -> ()
+        | None ->
+            if track_portals then begin
+              if t.portal_road_class.(cls) then
+                Tunnel_layer.add_ends road_end_buf ~origin_x:d.origin_x
+                  ~origin_y:d.origin_y ~read:(Bigarray.Array1.get xy)
+                  ~first:point_first ~count:point_count
+              else if t.portal_rail_class.(cls) then
+                Tunnel_layer.add_ends rail_end_buf ~origin_x:d.origin_x
+                  ~origin_y:d.origin_y ~read:(Bigarray.Array1.get xy)
+                  ~first:point_first ~count:point_count
+            end
     end;
     let key = (cls * nbuckets) + bucket in
     if has_dist then begin
@@ -2527,6 +2595,8 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
       bridges = !bridges;
       cables = !cables;
       tunnels = !tunnels;
+      road_ends = Tunnel_layer.finish_ends road_end_buf;
+      rail_ends = Tunnel_layer.finish_ends rail_end_buf;
       bytes =
         (!road_bytes
         + (match tall_runs with Some r -> r.size | None -> 0)
@@ -2745,8 +2815,8 @@ let prepare_bridges t (cam : Camera.t) ~h0 ~ground ~ground_stamp passes =
       ~chunks:[]
 
 let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
-    ?(ground_stamp = -1) ?(h0 = 0.) ?view_zoom ?(lod_bias = 0.)
-    ?(distant = false) ?(fast = false)
+    ?ground_nan ?(ground_stamp = -1) ?tunnel_context ?(h0 = 0.) ?view_zoom
+    ?(lod_bias = 0.) ?(distant = false) ?(fast = false)
     ?(on_job : (int * float * (ground_job -> unit)) option) t (cam : Camera.t)
     passes =
   let raised_only = match stage with Raised _ -> true | _ -> false in
@@ -5385,17 +5455,56 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
       let vz = Option.value ~default:cam.zoom view_zoom in
       match (stage, ground) with
       | Raised p, Some ground when vz >=. Tunnel_layer.from_zoom ->
-          let chunks =
-            List.concat_map
-              (List.filter_map (fun (c : chunk) ->
-                   if List.is_empty c.tunnels then None
-                   else Some (c.index, c.tunnels)))
-              passes
+          let rec finest_pass = function
+            | [] -> []
+            | [ last ] -> last
+            | hd :: tl ->
+                let rest = finest_pass tl in
+                if List.is_empty rest then hd else rest
           in
-          if List.is_empty chunks then (0, 0)
+          let vis_chunks = finest_pass passes in
+          let has_tunnels =
+            List.exists (fun (c : chunk) -> not (List.is_empty c.tunnels))
+              vis_chunks
+          in
+          if not has_tunnels then (0, 0)
           else
+            let to_data (c : chunk) : Tunnel_layer.chunk_data =
+              {
+                c_id = c.index;
+                c_tier = c.tier;
+                c_box = m.chunks.(c.index).box;
+                c_tunnels = c.tunnels;
+                c_road_ends = c.road_ends;
+                c_rail_ends = c.rail_ends;
+              }
+            in
+            let visible = List.map to_data vis_chunks in
+            let context_stamp, distant_ground_stamp, context =
+              match tunnel_context with
+              | Some (cs, ds, get_ctx) ->
+                  ( cs,
+                    ds,
+                    fun () ->
+                      List.filter_map
+                        (fun (c : chunk) ->
+                          if
+                            (not (List.is_empty c.tunnels))
+                            || Array.length c.road_ends > 0
+                            || Array.length c.rail_ends > 0
+                          then Some (to_data c)
+                          else None)
+                        (get_ctx ()) )
+              | None -> (0, 0, fun () -> visible)
+            in
+            let ground_nan =
+              match ground_nan with
+              | Some f -> f
+              | None -> fun x y -> h0 +. ground x y
+            in
             Tunnel_layer.draw_3d t.tunnels cam ~view_zoom:vz ~tilt:p
-              ~theme:t.theme ~h0 ~ground ~ground_stamp ~chunks
+              ~theme:t.theme ~h0 ~ground_nan ~ground_stamp
+              ~distant_ground_stamp ~context_stamp ~visible ~context
       | _ -> (0, 0)
     in
     let lc = match labels with Some f -> f () | None -> 0 in
@@ -5562,10 +5671,12 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   | _ -> finish_tail ()
   end
 
-let draw ?labels ?relief ?sides ?fbo ?size ?stage ?ground ?ground_stamp ?h0
-    ?view_zoom ?lod_bias ?distant ?fast t cam passes =
-  draw_core ?labels ?relief ?sides ?fbo ?size ?stage ?ground ?ground_stamp ?h0
-    ?view_zoom ?lod_bias ?distant ?fast t cam passes
+let draw ?labels ?relief ?sides ?fbo ?size ?stage ?ground ?ground_nan
+    ?ground_stamp ?tunnel_context ?h0 ?view_zoom ?lod_bias ?distant ?fast t cam
+    passes =
+  draw_core ?labels ?relief ?sides ?fbo ?size ?stage ?ground ?ground_nan
+    ?ground_stamp ?tunnel_context ?h0 ?view_zoom ?lod_bias ?distant ?fast t cam
+    passes
 
 let start_ground ?relief ?sides ~fbo ~size ?lod_bias ?distant ~budget_calls
     ~budget_ms t cam passes =

@@ -201,6 +201,9 @@ val update : t -> Camera.t -> unit
 val passes : t -> Chunk_renderer.chunk list list
 (** What to draw, for the view of the last {!update}. *)
 
+val loaded_chunks : t -> Chunk_renderer.chunk list
+(** All geometry chunks currently resident in the loader's LRU cache. *)
+
 val sees : t -> Camera.t -> int list -> int list
 (** The chunks, of these, that meet another view. *)
 

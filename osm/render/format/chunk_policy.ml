@@ -79,6 +79,7 @@ module Lru = struct
 
   let mem t k = Hashtbl.mem t.entries k
   let length t = Hashtbl.length t.entries
+  let iter f t = Hashtbl.iter (fun k _ -> f k) t.entries
   let bytes t = t.total
 
   let victims t ~limit ~keep =
