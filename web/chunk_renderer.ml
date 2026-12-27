@@ -658,6 +658,7 @@ type t = {
   tall_parts : string;
   mutable tall_shown : bool;
   part_class : bool array; (* By class: a part, only drawn with its height. *)
+  by_parts : bool array; (* By class: {!Building_height.has_parts}. *)
   flat_building : bool array; (* By class: a building drawn flat too. *)
   tunnel_class : bool array;
   rail_class : bool array;
@@ -1127,6 +1128,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       tall_parts = (if String.equal tall "0" then "acre" else tall);
       tall_shown = not (String.equal tall "0");
       part_class = Array.map is_part_class m.classes;
+      by_parts = Array.map Building_height.has_parts m.classes;
       flat_building = Array.map is_building_class m.classes;
       tunnel_class =
         Array.map
@@ -3168,6 +3170,16 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     else None
   in
   Option.iter (fun (shade, _) -> shade ()) raised_buildings;
+  (* On the ground, the outline of a building drawn by its parts would be seen under
+     those that are open below. The others hide theirs, that is needed when they are not
+     raised: this picture may be shown a little after zooming out. *)
+  let parts_only =
+    ground_mask && Option.is_some raised_buildings
+    && Extrude.grown ~zoom:cam.zoom >=. 0.5
+  in
+  let is_by_parts (l : Map_manifest.layer) =
+    l.cls >= 0 && l.cls < Array.length t.by_parts && t.by_parts.(l.cls)
+  in
   (* The line of the coast gives way to the shade of the water, that marks the shore of
      the lakes as well. Afar, it shows the small islands and the spits. In the dark
      theme, where the land is hardly lighter than the sea, some of it stays. *)
@@ -3207,7 +3219,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   in
   let draw_layers ?(prepare = false) ?(defer = false) accept =
     (* The parts of the buildings are only drawn with their height. *)
-    let accept l = (not (is_part l)) && accept l in
+    let accept l =
+      (not (is_part l)) && (not (parts_only && is_by_parts l)) && accept l
+    in
     let draw_chunks pass chunks =
       if not (List.is_empty chunks) then begin
         for wi = 0 to n_words - 1 do
