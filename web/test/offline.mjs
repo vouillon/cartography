@@ -751,9 +751,17 @@ async function look(b, what, name, { offline = false, extra = '', id, n = 3, wai
   }
   return out;
 }
+let dumped = 0;
 function sameLook(what, name, a, b) {
   const diffs = a.map((x, i) => pixelDiff(x.pixels, b[i].pixels)), px = diffs.map((d) => d.differ);
   const routes = a.map((x, i) => !!sameRoute(x.route, b[i].route));
+  // OFFLINE_DUMP=DIR: the two pictures of each view that differs, as raw RGBA.
+  if (process.env.OFFLINE_DUMP) diffs.forEach((d, i) => {
+    if (!d.differ || !a[i].pixels || !b[i].pixels) return;
+    const f = join(process.env.OFFLINE_DUMP, `${process.pid}-${dumped++}-view${i}`);
+    writeFileSync(`${f}-a.rgba`, Buffer.from(a[i].pixels.rgba, 'base64'));
+    writeFileSync(`${f}-b.rgba`, Buffer.from(b[i].pixels.rgba, 'base64'));
+  });
   if (px.some((d) => d)) fail(`${what} ${name}: pixels differ: ${px} (by at most ${diffs.map((d) => d.most ?? '?')} of 255)`);
   if (!routes.every((x) => x)) fail(`${what} ${name}: routes differ: ${a.map((x) => routeText(x.route))} / ${b.map((x) => routeText(x.route))}`);
   note(`${name}: ${px.filter((d) => d === 0).length} of ${px.length} views with the same pixels, ${routes.filter((x) => x).length} with the same route`);

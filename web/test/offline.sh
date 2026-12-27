@@ -31,6 +31,7 @@
 #                                        cores, 6 at most, fewer when memory is short; 1: one
 #                                        after the other, for the load times of a);
 #                                        OFFLINE_QUERY=K=V&...: added to every page's URL;
+#                                        OFFLINE_DUMP=DIR: the pictures that differ, saved there;
 #                                        OFFLINE_SHOT=FILE.png: the drawer with an update, in g,
 #                                        and FILE-light.png, FILE-dark.png: with the settings, in i;
 #                                        OFFLINE_POIS, OFFLINE_REGION_VIEWS: check f, below;
