@@ -119,6 +119,8 @@ let set_on_later f =
   on_later := f;
   if !later then f ()
 
+let newer_map () = !later
+
 let tell_later () =
   if not !later then begin
     later := true;

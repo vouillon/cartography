@@ -31,14 +31,26 @@ try {
   console.log(a.loaded);
   await lines.next();
   await a.page.detach();
-  let b;
+  let b, silent = false;
   for (let i = 0; i < 10; i++) {
     b = await visit();
     if (b.loaded !== a.loaded) break;
     // This visit fetches the new build: until it is whole.
     for (let k = 0; k < 100 && !(await b.ev(`caches.open('osm-ng-shell-state').then((c) => c.match(new URL('state', location.href.split('?')[0]).href)).then((r) => r ? r.json() : {}).then((s) => !!s.next)`)); k++) await sleep(100);
+    // Told by the menu alone.
+    const offered = "document.getElementById('btn-update').style.display !== 'none'";
+    for (let k = 0; k < 100 && !(await b.ev(offered)); k++) await sleep(100);
+    if (!(await b.ev(offered))) throw new Error('the new build is not in the menu');
+    if (await b.ev("!!document.querySelector('#notice')")) throw new Error('a notice for the new build');
+    // A page open for three days: a notice, at the next check.
+    const check = "navigator.serviceWorker.controller.postMessage({ op: 'update' })";
+    await b.ev(`(() => { Date.prototype.getTime = function () { return this.valueOf() + 4 * 86400000; }; })(); ${check}`);
+    for (let k = 0; k < 100 && !(await b.ev("!!document.querySelector('#notice')")); k++) await sleep(100);
+    if (!(await b.ev("!!document.querySelector('#notice')"))) throw new Error('no notice after three days');
+    silent = true;
     await b.page.detach();
   }
+  if (!silent) throw new Error('the new build was never seen waiting');
   console.log(b.loaded);
 } catch (e) {
   console.error(`FAIL ${e.message}`);

@@ -86,6 +86,9 @@ type app = {
   mutable map_shown : unit -> unit;
   mutable update_ready : string -> unit;
       (** A reload would bring a new version, of what the message says. *)
+  mutable app_updated : unit -> unit;
+      (** The next page opened will be of a newer build. Called again at each
+          check. *)
   mutable route_btn : Dom_html.buttonElement Js.t option;
   mutable route_toggle : unit -> unit;
   mutable attach_route : Routing.t * string -> unit;
@@ -4159,6 +4162,9 @@ let install_credits () =
     ];
   drawer
 
+(* How long a page runs with a newer build waiting before a notice says so. *)
+let app_notice_ms = 3. *. 86_400_000.
+
 let install_menu app =
   let menu = Menu.create () in
   let item id icon label f = Menu.item menu ~id ~icon ~label f in
@@ -4171,6 +4177,19 @@ let install_menu app =
     (fun message ->
       Notice.show message ~on_dismiss:(fun () ->
           update##.style##.display := Js.string ""));
+  (* The next page opened has the new build anyway: only the menu tells, but for a page
+     left open for days. *)
+  let since = ref None in
+  app.app_updated <-
+    (fun () ->
+      update##.style##.display := Js.string "";
+      let t = Js.to_float (new%js Js.date_now)##getTime in
+      match !since with
+      | None -> since := Some t
+      | Some t0 when t -. t0 >. app_notice_ms ->
+          since := Some t;
+          Notice.show (Tr.s "New version of the app")
+      | Some _ -> ());
   let drawer id icon label d =
     ignore
       (item id icon label (fun () -> Drawer.show d)
@@ -4789,6 +4808,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       offline_here = (fun () -> "");
       map_shown = ignore;
       update_ready = Notice.show;
+      app_updated = ignore;
       route_btn = None;
       route_toggle = ignore;
       attach_route = ignore;
@@ -4928,8 +4948,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
   install_hook app ~zero_copy;
   (* M8: the offline store's hooks, the service worker of the app shell. *)
   Offline.install_hook ();
-  Offline.register_shell param ~on_update:(fun () ->
-      app.update_ready (Tr.s "New version of the app"));
+  Offline.register_shell param ~on_update:(fun () -> app.app_updated ());
   (* bench=NAME (benchmode=warm|cold, frames=N): the benchmark mode, once loaded. *)
   (match param "bench" with
   | Some name -> (
@@ -5626,7 +5645,9 @@ let start_map hud url buf ~fetch_ms ~routing =
   | _ -> ());
   update_cta ();
   if Map_manifest.has_icons_file m then load_icons a m ~url;
-  (Notice.before_reload := fun () -> save_resume a ~newest:true);
+  (* A new build of the app alone is no reason to wait for a slow network. *)
+  (Notice.before_reload :=
+     fun () -> save_resume a ~newest:(Offline.newer_map ()));
   Offline.set_on_later (fun () -> a.update_ready (Tr.s "New map version"));
   a
 

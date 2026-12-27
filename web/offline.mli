@@ -58,6 +58,9 @@ val set_on_later : (unit -> unit) -> unit
 (** Called once if the network has another version of the map than the stored
     copy shown: the next visit uses it. *)
 
+val newer_map : unit -> bool
+(** Whether that is so. *)
+
 val register_map : url:string -> Map_pages.t -> unit
 (** Tells the store which pages and chunks the map's manifest names (see
     {!Store.dataset}): its pages and the chunks it has at once, then the chunks
