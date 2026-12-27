@@ -1429,7 +1429,7 @@ let steps (_t : Build.tables) by_parts =
                 let k, l = entries.(idx) in
                 emit_entry out k l
               done)
-  | Disk { path; blocks } ->
+  | Disk { path; blocks } as store ->
       let n_blocks = Array.length blocks - 1 in
       if n_blocks <= 0 then M.empty ()
       else
@@ -1457,6 +1457,9 @@ let steps (_t : Build.tables) by_parts =
                                 "building_parts: unexpected EOF in spilled \
                                  steps")
                     in
+                    (* The file goes with [store]: kept until the last block is read, for
+                       this runs long after [by_parts] was last seen. *)
+                    ignore (Sys.opaque_identity store);
                     decode_block data (fun k l -> emit_entry out k l))
 
 (* All the pieces of a roof at one place, that of the roof: they stay in order, in the same

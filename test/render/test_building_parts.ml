@@ -577,6 +577,19 @@ let test_steps () =
     (sort_steps (steps ref_bp) = sort_steps (steps spilled_bp)
     && roofs_of tables ref_bp = roofs_of tables spilled_bp)
     "";
+  (* Read long after they were found, as on a large map: the file must still be there. *)
+  let later =
+    let q = B.steps tables (B.find_with ~band_limit:2 ~step_spill:2 tables) in
+    Gc.full_major ();
+    Gc.full_major ();
+    let n = ref 0 in
+    match Q.iter_batches (fun b -> n := !n + Batch.length b) q with
+    | () -> Ok !n
+    | exception e -> Error (Printexc.to_string e)
+  in
+  check "steps: disk-spilled ones kept until they are read"
+    (later = Ok (List.length (steps ref_bp)))
+    (match later with Ok n -> string_of_int n | Error e -> e);
   (* Multi-band straddling test: parts across three 0.01-deg (100_000) longitude
      bins, with a building straddling the x = 100_000 band cut. *)
   let box_row id x0 y0 x1 y1 tags =
