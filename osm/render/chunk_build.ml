@@ -4367,12 +4367,10 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
                 let tr = options.tiers.(tier_index) in
                 let reach_into = Labels.compile_reach_into tr in
                 let prep_q = Queue.create () in
-                (* The labels in no piece yet, the first first. Only the first
-                   label of a piece needs its box saved for [merger]; reuse one
-                   scratch box for [Content_cuts.add] across all labels. *)
+                (* The labels in no piece yet, the first first, each with its box:
+                   [merger] needs that of the first label of each piece, and a cut
+                   leaves labels waiting, the next piece's. *)
                 let waiting = Queue.create () in
-                let piece_first_box = ref [| 0.; 0.; 0.; 0. |] in
-                let push_box = [| 0.; 0.; 0.; 0. |] in
                 let cutter =
                   (* Format 2 fills its chunks up to the size, as before. *)
                   let low, high =
@@ -4385,20 +4383,15 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
                     ~low ~high
                     (fun ~rows ~jump box ->
                       if jump then incr label_jump_cuts;
-                      let first_box = !piece_first_box in
+                      let first_box = snd (Queue.peek waiting) in
                       emit
-                        (List.init rows (fun _ -> Queue.pop waiting))
+                        (List.init rows (fun _ -> fst (Queue.pop waiting)))
                         first_box (Array.copy box))
                 in
                 let push_one l lb a0 b0 a1 b1 =
-                  if Queue.is_empty waiting then
-                    piece_first_box := [| a0; b0; a1; b1 |];
-                  push_box.(0) <- a0;
-                  push_box.(1) <- b0;
-                  push_box.(2) <- a1;
-                  push_box.(3) <- b1;
-                  Queue.push l waiting;
-                  Content_cuts.add cutter ~box:push_box ~size:lb ~points:0
+                  let box = [| a0; b0; a1; b1 |] in
+                  Queue.push (l, box) waiting;
+                  Content_cuts.add cutter ~box ~size:lb ~points:0
                     ~hash:(label_hash l.label) ()
                 in
                 let push_slice (ls, lbs, bx0s, by0s, bx1s, by1s) =

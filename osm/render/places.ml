@@ -149,12 +149,13 @@ let areas (t : Build.tables) =
     else
       match Build.cached_polygon_classes t.polygons with
       | Some cls_ba ->
-          let c_bnd = Style.index "admin_boundary" in
+          let c_bnd = Style.index "admin_boundary"
+          and c_loc = Style.index "admin_local" in
           ( Some
               (fst
                  (Table.with_int8_column t.polygons ~name:"place_admin" cls_ba
                     ~decode:Build.poly_decode_style
-                    ~keep:(fun c -> c = c_bnd)
+                    ~keep:(fun c -> c = c_bnd || c = c_loc)
                     ())),
             None )
       | None ->

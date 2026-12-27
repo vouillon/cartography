@@ -97,12 +97,13 @@ let extract ~(frame : Map_pack.frame) (t : Build.tables) =
       match Build.cached_polygon_classes t.polygons with
       | Some cls_ba ->
           let c_nat = Style.index "admin_national"
-          and c_bnd = Style.index "admin_boundary" in
+          and c_bnd = Style.index "admin_boundary"
+          and c_loc = Style.index "admin_local" in
           ( Some
               (fst
                  (Table.with_int8_column t.polygons ~name:"region_admin" cls_ba
                     ~decode:Build.poly_decode_style
-                    ~keep:(fun c -> c = c_nat || c = c_bnd)
+                    ~keep:(fun c -> c = c_nat || c = c_bnd || c = c_loc)
                     ())),
             None )
       | None ->
@@ -375,9 +376,16 @@ let extract ~(frame : Map_pack.frame) (t : Build.tables) =
   (* For a single-country extract with finer sub-regions (4 or 6), drop the
      single enclosing level-2 country polygon; for multi-country / continental /
      Planet extracts, keep level-2 countries (and drop level-6 when > 2000
-     regions so .regions.json stays compact for the browser). *)
+     regions so .regions.json stays compact for the browser). Tiny ones beside a
+     large one do not count: enclaves and micro-states in the extract of a country
+     (Llivia, given as Spain, and Monaco in that of France). *)
   let n_level2 =
-    List.fold_left (fun n r -> if r.level = 2 then n + 1 else n) 0 all
+    let size r = (r.max_lon -. r.min_lon) *. (r.max_lat -. r.min_lat) in
+    let sizes =
+      List.filter_map (fun r -> if r.level = 2 then Some (size r) else None) all
+    in
+    let largest = List.fold_left Float.max 0. sizes in
+    List.length (List.filter (fun a -> a >=. 0.001 *. largest) sizes)
   in
   let has_sub = List.exists (fun r -> r.level = 4 || r.level = 6) all in
   if n_level2 > 1 then

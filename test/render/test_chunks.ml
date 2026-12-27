@@ -4527,6 +4527,13 @@ let check_set_merge name db (m : Map_manifest.t) src (stats : Chunk_build.stats)
         && !over = 0 && !not_maximal = 0
         && st.label_pieces >= lt.label_count)
         (Printf.sprintf "%d over, %d not maximal" !over !not_maximal);
+      check
+        (Printf.sprintf
+           "%s: label set %d: the pieces are merged, few merges stopped at a \
+            jump"
+           name s)
+        (4 * st.label_merge_jumps <= max 8 st.label_pieces)
+        (Printf.sprintf "%d of %d pieces" st.label_merge_jumps st.label_pieces);
       let misplaced = ref 0 in
       for i = lt.label_first to lt.label_first + lt.label_count - 1 do
         if
@@ -4545,6 +4552,28 @@ let check_set_merge name db (m : Map_manifest.t) src (stats : Chunk_build.stats)
         (!misplaced = 0)
         (Printf.sprintf "%d not" !misplaced))
     m.extras.sets
+
+(* The administrative areas are looked for in the classes of the polygons when they are
+   known, else in their tags. *)
+let check_admin name (tables : Build.tables) ~(m : Map_manifest.t) =
+  let found () = (Osm_render.Regions.extract ~frame:m.frame tables, Osm_render.Places.extract tables) in
+  Build.clear_polygon_classes ();
+  let regions, places = found () in
+  ignore (Build.extent tables);
+  let known = Option.is_some (Build.cached_polygon_classes tables.polygons) in
+  let regions', places' = found () in
+  Build.clear_polygon_classes ();
+  let level n l =
+    List.length (List.filter (fun r -> r.Osm_render.Regions.level = n) l)
+  in
+  check
+    (Printf.sprintf
+       "%s: the regions and the areas of the places, the same from the classes \
+        as from the tags (%d regions, %d places)"
+       name (List.length regions) (List.length places))
+    (known && regions = regions' && places = places')
+    (Printf.sprintf "known %b, %d regions of level 6 instead of %d" known
+       (level 6 regions') (level 6 regions))
 
 let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
   let dir = Filename.concat work "out-pois" in
@@ -5328,6 +5357,7 @@ let test_phase name db ~work phase =
       ignore (check_map name db ~tables:(tables ()) ~dir:(subdir work "out"))
   | "pois" ->
       let m3, data3, manifest3 = read_map (subdir work "out-v3") name in
+      check_admin name (tables ()) ~m:m3;
       ignore
         (check_pois name
            (Db.create (Filename.concat work "v3db-pois"))
