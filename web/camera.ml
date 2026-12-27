@@ -284,6 +284,86 @@ let view_box c ~margin =
     let hw, hh = extent c hw hh in
     (c.cx -. hw, c.cy -. hh, c.cx +. hw, c.cy +. hh)
 
+type region = { planes : float array; corners : (float * float) array }
+
+let region c ~margin =
+  if not (tilted c) then
+    let x0, y0, x1, y1 = view_box c ~margin in
+    {
+      planes = [| 1.; 0.; -.x0; -1.; 0.; x1; 0.; 1.; -.y0; 0.; -1.; y1 |];
+      corners = [| (x0, y0); (x1, y0); (x0, y1); (x1, y1) |];
+    }
+  else begin
+    let s = pixels_per_unit c and d = eye_distance c in
+    let wide = margin >. 0. in
+    let more v = if wide then Float.max 100. (margin *. v) else 0. in
+    let hw = (c.width /. 2.) +. more c.width
+    and hh = (c.height /. 2.) +. more c.height in
+    let far = (if wide then 2.5 else 2.) *. d /. c.tsin in
+    (* On the plane [z], how far up from the centre the height [y] of the screen is. *)
+    let up z y =
+      ((y *. (d -. (z *. c.tcos))) -. (d *. z *. c.tsin))
+      /. Float.max (0.05 *. d) ((d *. c.tcos) -. (y *. c.tsin))
+    in
+    let frame (px, py) =
+      let x, y = unturn c (px /. s) (py /. s) in
+      (c.cx +. x, c.cy +. y)
+    in
+    (* The lowest and highest ground, at a few places, and what it may do between them. *)
+    let low, high =
+      if c.flat_ground then (0., 0.)
+      else begin
+        let low = ref 0. and high = ref 0. in
+        let bottom = up 0. (-.hh) and top = Float.min far (up 0. hh) in
+        for i = 0 to 6 do
+          let t = float i /. 6. in
+          let py = bottom +. (t *. t *. (top -. bottom)) in
+          let half = hw *. (d +. (py *. c.tsin)) /. d in
+          for j = -1 to 1 do
+            let x, y = frame (float j *. half, py) in
+            let z = c.ground x y *. s in
+            if z <. !low then low := z;
+            if z >. !high then high := z
+          done
+        done;
+        let slack = if wide then 0.3 *. (!high -. !low) else 0. in
+        (!low -. slack, Float.min (!high +. slack) (0.9 *. d *. c.tcos))
+      end
+    in
+    let bottom = up high (-.hh) and top = Float.min far (up low hh) in
+    (* Half the width seen, at a height from the centre: [b + a y]. *)
+    let a = hw *. c.tsin /. d and b = hw *. (d -. (low *. c.tcos)) /. d in
+    let n = Float.sqrt (1. +. (a *. a)) in
+    let plane nx ny e =
+      let x, y = unturn c nx ny in
+      [| x; y; (e /. s) -. (x *. c.cx) -. (y *. c.cy) |]
+    in
+    let at y = b +. (a *. y) in
+    {
+      planes =
+        Array.concat
+          [
+            plane 0. 1. (-.bottom);
+            plane 0. (-1.) top;
+            plane (1. /. n) (a /. n) (b /. n);
+            plane (-1. /. n) (a /. n) (b /. n);
+          ];
+      corners =
+        Array.map frame
+          [|
+            (-.at bottom, bottom);
+            (at bottom, bottom);
+            (-.at top, top);
+            (at top, top);
+          |];
+    }
+  end
+
+let inside r r' =
+  Array.for_all
+    (fun (x, y) -> Label_place.in_region r'.planes ~r:0. x y)
+    r.corners
+
 let meets c ~margin ~min_x ~min_y ~max_x ~max_y =
   let hw, hh = half_view c ~margin in
   let x, y =

@@ -34,7 +34,8 @@
 # web/test/inertia.mjs (flings and wheel easing through real mouse and touch events,
 # on Monaco's chunked map) web/test/context.mjs (a lost WebGL context) and
 # web/test/clock.mjs (the frames at the ticks of a worker) and web/test/tilted.mjs (the
-# tunnels of the tilted view, and what a new location draws again).
+# tunnels of the tilted view, and what a new location draws again), web/test/idle.mjs (no
+# frame drawn for ever without a network).
 # The pages are drawn in software GL, the same everywhere; these two on the GPU when there
 # is one (OSM_NG_GL forces either for all). The pages in two browsers, three on the GPU
 # (SMOKE_BROWSERS=N), when the limit of cdp.mjs allows them. NO_BUILD=1: see build.sh.
@@ -401,7 +402,8 @@ if [ -f "$SITE/data/monaco.map" ]; then
   QUERY=frameclock=worker node web/test/context.mjs "$url" > "$WORK/worker.txt" 2>&1 & worker=$!
   node web/test/clock.mjs "$url" > "$WORK/clock.txt" 2>&1 & clock=$!
   node web/test/tilted.mjs "$url" > "$WORK/tilted.txt" 2>&1 & tilted=$!
-  for test in "$inertia inertia" "$context context" "$worker worker" "$clock clock" "$tilted tilted"; do
+  node web/test/idle.mjs "$url" > "$WORK/idle.txt" 2>&1 & idle=$!
+  for test in "$inertia inertia" "$context context" "$worker worker" "$clock clock" "$tilted tilted" "$idle idle"; do
     wait "${test% *}"
     if [ $? -eq 1 ]; then code=1; fi
     cat "$WORK/${test#* }.txt"

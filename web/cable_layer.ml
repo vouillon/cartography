@@ -26,6 +26,7 @@ out float v_core_hw;                   // effective core half-width, device pixe
 out float v_core_ink;                  // ink-conserving scale when filtered wider than true width
 out float v_away;
 out float v_is_pylon;
+out highp vec2 v_ground;               // in the clip space of the view from above
 void main() {
   vec2 p0 = u_scale * (a_pos.xy - u_centre);
   vec2 p1 = u_scale * (a_other.xy - u_centre);
@@ -35,13 +36,14 @@ void main() {
   if (c0.w <= w_min && c1.w <= w_min) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     v_across = 0.0; v_along = 0.0; v_px_per_m = 0.0;
-    v_core_hw = 0.0; v_core_ink = 0.0; v_away = 0.0; v_is_pylon = 0.0;
+    v_core_hw = 0.0; v_core_ink = 0.0; v_away = 0.0; v_is_pylon = 0.0; v_ground = vec2(0.0);
     return;
   }
   float clip_f = 1.0;
   if (c0.w <= w_min) {
     clip_f = (c1.w - w_min) / max(1e-6, c1.w - c0.w);
     c0 = mix(c1, c0, clip_f);
+    p0 = mix(p1, p0, clip_f);
   } else if (c1.w <= w_min) {
     clip_f = (c0.w - w_min) / max(1e-6, c0.w - c1.w);
     c1 = mix(c0, c1, clip_f);
@@ -70,6 +72,7 @@ void main() {
   v_core_ink = core_ink;
   v_away = c0.w;
   v_is_pylon = is_pylon ? 1.0 : 0.0;
+  v_ground = p0;
 }
 |}
 
@@ -90,6 +93,12 @@ uniform highp float u_tick_step_m;
 uniform vec4 u_haze;
 uniform float u_eye_d;
 out vec4 o;
+in highp vec2 v_ground;
+uniform highp vec3 u_cover[4];   // to the clip space of the two finest pictures
+float inside(highp vec3 x, highp vec3 y) {
+  highp vec3 at = vec3(v_ground, 1.0);
+  return 1.0 - smoothstep(0.90, 0.98, float(max(abs(dot(at, x)), abs(dot(at, y)))));
+}
 void main() {
   float d_across = abs(v_across);
   // Exact 1-device-pixel box-filter coverage (matches Line_program).
@@ -115,6 +124,8 @@ void main() {
     cov = max(cov, max(t_hi, t_lo) * t_across * u_tick_alpha * nyq);
   }
   float a = cov * u_col.a * (v_is_pylon > 0.5 ? 0.72 : 1.0);
+  // As the ground (Terrain_view): further, the pictures have the lines, flat.
+  a *= 1.0 - (1.0 - inside(u_cover[0], u_cover[1])) * (1.0 - inside(u_cover[2], u_cover[3]));
   if (a <= 0.005) discard;
   float haze = 1.0 - exp(-pow(max(0.0, v_away - u_eye_d) / u_haze.w, 1.3));
   vec3 c = mix(u_col.rgb, u_haze.rgb, haze);
@@ -148,15 +159,19 @@ type t = {
   u_tick_step_m : Js.number_t WebGL.uniformLocation Js.t;
   u_haze : [ `vec4 ] WebGL.uniformLocation Js.t;
   u_eye_d : Js.number_t WebGL.uniformLocation Js.t;
+  u_cover : [ `vec3 ] WebGL.uniformLocation Js.t array;
   mutable ref_x : float;
   mutable ref_y : float;
   mutable aerial_verts : int;
   mutable power_verts : int;
   mutable cached : cache_key option;
   mutable power_pylons : (float * float) list Cell_tbl.t;
+  mutable pylons : (float * float) list;  (** The same. *)
   mutable pylon_g_scale : float;
   mutable power_drawn : bool;
   mutable pylon_version : int;
+  mutable last_build_ms : float;
+  mutable stale : bool;  (** A build was put off, as the view moved. *)
 }
 
 let create (gl : Gl.ctx) frame =
@@ -192,15 +207,19 @@ let create (gl : Gl.ctx) frame =
     u_tick_step_m = u "u_tick_step_m";
     u_haze = u "u_haze";
     u_eye_d = u "u_eye_d";
+    u_cover = Array.init 4 (fun i -> u (Printf.sprintf "u_cover[%d]" i));
     ref_x = 0.;
     ref_y = 0.;
     aerial_verts = 0;
     power_verts = 0;
     cached = None;
     power_pylons = Cell_tbl.create 16;
+    pylons = [];
     pylon_g_scale = 0.;
     power_drawn = false;
     pylon_version = 0;
+    last_build_ms = Float.neg_infinity;
+    stale = false;
   }
 
 let is_break x = (not (Float.is_finite x)) || Float.abs x >. 1e29
@@ -655,6 +674,7 @@ let build t (cam : Camera.t) ~h0 ~ground ~chunks =
     t.aerial_verts <- 0;
     t.power_verts <- 0;
     t.power_pylons <- next_pylons;
+    t.pylons <- [];
     t.pylon_g_scale <- g_scale;
     if had_pylons then t.pylon_version <- t.pylon_version + 1
   end
@@ -667,7 +687,9 @@ let build t (cam : Camera.t) ~h0 ~ground ~chunks =
       aerial_chains;
     let aerial_verts = b.len / 10 in
     let inv_cell = 1. /. (pylon_match_m *. g_scale) in
+    let pylons = ref [] in
     let record_pylon x y =
+      pylons := (x, y) :: !pylons;
       let key =
         ( int_of_float (Float.floor (x *. inv_cell)),
           int_of_float (Float.floor (y *. inv_cell)) )
@@ -691,13 +713,21 @@ let build t (cam : Camera.t) ~h0 ~ground ~chunks =
     end;
     t.aerial_verts <- aerial_verts;
     t.power_verts <- power_verts;
+    (* The labels are laid out again for other pylons, not for other heights. *)
+    let changed =
+      not
+        (List.equal
+           (fun (x, y) (x', y') -> x =. x' && y =. y')
+           !pylons t.pylons)
+    in
+    t.pylons <- !pylons;
     t.power_pylons <- next_pylons;
     t.pylon_g_scale <- g_scale;
-    if had_pylons || Cell_tbl.length next_pylons > 0 then
-      t.pylon_version <- t.pylon_version + 1
+    if changed then t.pylon_version <- t.pylon_version + 1
   end
 
 let hide t =
+  t.stale <- false;
   if t.power_drawn then begin
     t.power_drawn <- false;
     t.pylon_version <- t.pylon_version + 1
@@ -735,8 +765,11 @@ let smoothstep e0 e1 x =
     let t = Float.max 0. (Float.min 1. ((x -. e0) /. (e1 -. e0))) in
     t *. t *. (3. -. (2. *. t))
 
-let draw_3d t (cam : Camera.t) ~view_zoom ~tilt ~(theme : Map_theme.t) ~h0
-    ~ground ~ground_stamp ~chunks =
+let stale t = t.stale
+
+let draw_3d ?(fast = false) t (cam : Camera.t) ~view_zoom ~tilt ~cover
+    ~(theme : Map_theme.t) ~h0 ~ground ~ground_stamp ~chunks =
+  t.stale <- false;
   if view_zoom <. aerialway_from_zoom then begin
     hide t;
     (0, 0)
@@ -750,10 +783,16 @@ let draw_3d t (cam : Camera.t) ~view_zoom ~tilt ~(theme : Map_theme.t) ~h0
           && List.equal Int.equal c.chunk_ids key.chunk_ids
       | None -> false
     in
-    if not same then begin
-      build t cam ~h0 ~ground ~chunks;
-      t.cached <- Some key
-    end;
+    (if not same then
+       (* As the bridges: not at each frame of a move. *)
+       let now_ms = Js.to_float Performance.performance##now in
+       if fast && Option.is_some t.cached && now_ms -. t.last_build_ms <. 220.
+       then t.stale <- true
+       else begin
+         build t cam ~h0 ~ground ~chunks;
+         t.cached <- Some key;
+         t.last_build_ms <- now_ms
+       end);
     let draw_aerial = t.aerial_verts > 0 in
     let draw_power = t.power_verts > 0 && view_zoom >=. power_from_zoom in
     if not (Bool.equal draw_power t.power_drawn) then begin
@@ -787,6 +826,10 @@ let draw_3d t (cam : Camera.t) ~view_zoom ~tilt ~(theme : Map_theme.t) ~h0
       gl##uniform4f t.u_haze (Js.float hz_r) (Js.float hz_g) (Js.float hz_b)
         (Js.float haze_dist);
       gl##uniform1f t.u_eye_d (Js.float eye_d);
+      Array.iteri
+        (fun i (x, y, z) ->
+          gl##uniform3f t.u_cover.(i) (Js.float x) (Js.float y) (Js.float z))
+        cover;
       gl##enable gl##._DEPTH_TEST_;
       gl##depthFunc gl##._LESS;
       gl##depthMask Js._false;

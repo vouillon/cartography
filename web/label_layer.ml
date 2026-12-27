@@ -312,7 +312,7 @@ type t = {
   mutable contour_declutter_ppu : float;
   mutable gaps : (Relief.contour * float) list;
   mutable drawn : item list;  (** Of the last layout. *)
-  mutable raster_box : float * float * float * float;
+  mutable raster_box : Camera.region;
       (** Every item in it (by its centre) is in the atlas, unless the atlas is
           full; [items] are the labels near it. *)
   mutable dropped : int;
@@ -329,6 +329,8 @@ type t = {
   mutable layout_zoom : float;
   mutable dirty : bool;
   mutable pending : bool;  (** The view's step is not shown yet. *)
+  mutable pending_at : float;  (** Since when (nan: it is). *)
+  mutable tidy_zoom : float;
   mutable ref_x : float;
   mutable ref_y : float;
   mutable n_indices : int;
@@ -593,7 +595,7 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     contour_ppu = nan;
     contour_declutter_ppu = nan;
     gaps = [];
-    raster_box = (0., 0., 0., 0.);
+    raster_box = { Camera.planes = [| 0.; 0.; -1. |]; corners = [| (0., 0.) |] };
     dropped = 0;
     raster_pending = false;
     reset_in_box = false;
@@ -606,6 +608,8 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     tilt_at = 0.;
     layout_zoom = nan;
     dirty = false;
+    pending_at = nan;
+    tidy_zoom = nan;
     pending = false;
     ref_x = 0.;
     ref_y = 0.;
@@ -780,6 +784,7 @@ let upload_palette t =
 
 (* Other labels are shown, or from other zooms. *)
 let choose_again t =
+  Option.iter (fun rem -> Label_remote.restart rem.r) t.remote;
   Int_tbl.reset t.chunks;
   t.job <- None;
   t.prep <- None;
@@ -818,6 +823,7 @@ let set_icon_paths t text =
 
 (* Every width changes: nothing placed stays. *)
 let drop_placed t =
+  Option.iter (fun rem -> Label_remote.restart rem.r) t.remote;
   t.shown <- None;
   t.step <- None;
   t.n_placed <- 0;
@@ -953,26 +959,21 @@ let has_text (it : item) =
 
 (* The item's centre is in the box grown by its [reach]: a label centred outside the view
    but reaching into it is rasterised too. *)
-let within ~ppu (x0, y0, x1, y1) it =
+let within ~ppu (box : Camera.region) it =
   let r = reach ~icon_only:it.p.icon_only it.c /. ppu in
-  it.p.x >=. x0 -. r
-  && it.p.x <=. x1 +. r
-  && it.p.y >=. y0 -. r
-  && it.p.y <=. y1 +. r
+  P.in_region box.planes ~r it.p.x it.p.y
 
 (* A label near the box (its centre in the box grown by twice its [reach]) has an item:
    every label [within] the box, or reaching into a view in it, has one as long as the
    view stays in the box (a zoom out of more than 1.5 leaves it), and what is drawn there
    is what all the labels placed would draw. No allocation: the step's labels are tested
    at every change of box. *)
-let near ~ppu (x0, y0, x1, y1) reach (p : P.placed) =
-  let r = 2. *. reach /. ppu in
-  p.x >=. x0 -. r && p.x <=. x1 +. r && p.y >=. y0 -. r && p.y <=. y1 +. r
+let near ~ppu (box : Camera.region) reach (p : P.placed) =
+  P.in_region box.planes ~r:(2. *. reach /. ppu) p.x p.y
 
 (* The view leaves the box. *)
 let leaves t (cam : Camera.t) =
-  let x0, y0, x1, y1 = view_box cam 0. and a0, b0, a1, b1 = t.raster_box in
-  x0 <. a0 || y0 <. b0 || x1 >. a1 || y1 >. b1
+  not (Camera.inside (Camera.region cam ~margin:0.) t.raster_box)
 
 (* The images of the items near the view (a quarter of the view around it), when the view
    leaves the box last rasterised for ([moved]): a placement rasterises only what may be
@@ -1034,6 +1035,17 @@ and rasterise_ t (cam : Camera.t) ~moved ~force =
       (* A pass: first every image the box needs that is there is marked (so that the
          atlas evicts none of them), then the missing ones are drawn. *)
       Text_atlas.begin_pass t.atlas;
+      (* Those drawn too that no item to come needs. *)
+      List.iter
+        (fun it -> if it.dir <. 0. then ignore (ready t it : bool))
+        t.items;
+      List.iter
+        (fun (a : Relief.contour) ->
+          ignore
+            (Text_atlas.find t.atlas ~cls:(Array.length t.styles)
+               (string_of_int a.metres)
+              : Text_atlas.entry option))
+        t.contours;
       let missing = ref 0
       and pending = ref false
       and added = ref false
@@ -1042,6 +1054,17 @@ and rasterise_ t (cam : Camera.t) ~moved ~force =
         List.filter
           (fun it -> it.dir >. 0. && within ~ppu box it && not (ready t it))
           t.items
+      in
+      let wanted =
+        if not (Camera.tilted cam) then wanted
+        else
+          (* Those on the screen first: the others may find the atlas full. *)
+          let seen, others =
+            List.partition
+              (fun it -> Camera.near_screen cam ~margin:0. (it.p.x, it.p.y))
+              wanted
+          in
+          seen @ others
       in
       let rec loop = function
         | [] -> ()
@@ -1075,7 +1098,7 @@ and rasterise_ t (cam : Camera.t) ~moved ~force =
               | `Waiting, _ | _, `Waiting ->
                   (* Async remote drawer request: do not flush local canvas or
                      mark dirty until uploaded; stamp [t0] once pixels arrive. *)
-                  if it.dir >. 0. && not force then it.awaited <- true
+                  if it.dir >. 0. then it.awaited <- true
               | _ ->
                   (* Locally rasterised synchronously: flush every few texts so
                      the budget clock includes canvas drawing. *)
@@ -1104,8 +1127,17 @@ and rasterise_ t (cam : Camera.t) ~moved ~force =
         let use k = Text_atlas.Pair_tbl.replace used k () in
         List.iter
           (fun it ->
-            if has_text it then use (it.c.cls, it.c.text);
-            if it.c.icon >=. 1. then use (Text_atlas.icon_key (icon_of t it.c)))
+            (* Tilted, there may be too many around the screen for those on it. *)
+            if
+              it.dir <. 0.
+              || within ~ppu box it
+                 && ((not (Camera.tilted cam))
+                    || Camera.near_screen cam ~margin:0. (it.p.x, it.p.y))
+            then begin
+              if has_text it then use (it.c.cls, it.c.text);
+              if it.c.icon >=. 1. then
+                use (Text_atlas.icon_key (icon_of t it.c))
+            end)
           t.items;
         List.iter
           (fun (a : Relief.contour) ->
@@ -1167,7 +1199,7 @@ let near_items ~ppu box (s : step) items =
 (* The view left the box: a new box around it, and the items of the step shown near
    it (those fading out stay until done). Measured: under a millisecond. *)
 let rebuild t (cam : Camera.t) =
-  t.raster_box <- view_box cam 0.25;
+  t.raster_box <- Camera.region cam ~margin:0.25;
   t.reset_in_box <- false;
   match t.step with
   | Some s ->
@@ -1209,7 +1241,7 @@ let apply_step t (cam : Camera.t) ~key ~k ~bearing ~cand ~reach
     (own_placed : P.placed array) (poi_placed : P.placed array) =
   let time = now () -. t.base in
   let ppu = Camera.pixels_per_unit cam in
-  let box = view_box cam 0.25 in
+  let box = Camera.region cam ~margin:0.25 in
   let new_zoom = P.step_zoom ~base:(base_of t key) k in
   let below_new = t.hide && cam.zoom <. new_zoom -. hide_margin in
   let stepping_down =
@@ -1251,6 +1283,7 @@ let apply_step t (cam : Camera.t) ~key ~k ~bearing ~cand ~reach
       | Some i ->
           Item_tbl.remove old it;
           kept.(i) <- true;
+          it.awaited <- prev.(i).awaited;
           if Float.is_nan prev.(i).hid then it.t0 <- prev.(i).t0
           else if Camera.tilted cam then begin
             (* Hidden for want of room: not shown for a moment by each placement. *)
@@ -1349,7 +1382,7 @@ let first_budget_ms = 12.
 let work t (cam : Camera.t) (j : job) ~deadline =
   let t0 = now () in
   let continue () = now () <. deadline in
-  let k = P.level ~base:j.base cam.zoom in
+  let k = P.level ~base:j.base cam.label_zoom in
   let applied = ref false in
   begin match t.shown with
   | Some (key, k')
@@ -1614,6 +1647,11 @@ let prepare t (p : prep) ~deadline =
   p.prep_frames <- p.prep_frames + 1;
   job
 
+(* The labels of the view have been waited for a while: they may never come (without a
+   network). *)
+let late t =
+  (not (Float.is_nan t.pending_at)) && now () -. t.pending_at >. 3000.
+
 (* After a placement step (either kind): the box, the images, the fades. *)
 let tidy t (cam : Camera.t) ~raster t_start =
   (* While zooming out below the shown step with a coarser step pending, do not
@@ -1621,7 +1659,14 @@ let tidy t (cam : Camera.t) ~raster t_start =
   let skip_grow = is_below t cam && t.pending in
   let moved = (not skip_grow) && leaves t cam in
   if moved then rebuild t cam;
-  if moved || (raster && not skip_grow) then rasterise t cam ~moved ~force:false;
+  (* What was left to draw is, once the zoom stops: the coarser step may never come
+     (without a network), and frames would be asked for until then. *)
+  let still = cam.zoom =. t.tidy_zoom in
+  t.tidy_zoom <- cam.zoom;
+  if not t.pending then t.pending_at <- nan
+  else if Float.is_nan t.pending_at then t.pending_at <- t_start;
+  if moved || (raster && ((not skip_grow) || still)) then
+    rasterise t cam ~moved ~force:false;
   (* Drop finished fade-outs. *)
   let time = now () -. t.base in
   if
@@ -1685,13 +1730,18 @@ let update_remote t rm (cam : Camera.t) =
   in
   upload ();
   if t.remote_draw && t.remote_pre then begin
-    let a = view_box cam 0.25 and b = view_box cam 0. in
-    let arr (x0, y0, x1, y1) = [| x0; y0; x1; y1 |] in
-    Label_remote.set_images r ~box:(arr a) ~inner:(arr b)
+    Label_remote.set_images r
+      ~box:(Camera.region cam ~margin:0.25)
+      ~inner:(Camera.region cam ~margin:0.)
       ~ppu:(Camera.pixels_per_unit cam)
       ~atlas_gen:(Text_atlas.generation t.atlas)
   end;
-  Label_remote.view r ~key ~pages_ok ~map_ok:q.map_ok ~zoom:cam.label_zoom
+  (* The middle of its step, all the worker needs: not a message at each frame of a zoom. *)
+  let zoom =
+    let base = base_of t key in
+    P.step_zoom ~base (P.level ~base cam.label_zoom) +. (P.step /. 2.)
+  in
+  Label_remote.view r ~key ~pages_ok ~map_ok:q.map_ok ~zoom
     ~bearing:cam.label_bearing ~dpr:cam.dpr
     ~ah:(Text_atlas.height t.atlas);
   let applied = ref false in
@@ -1743,7 +1793,8 @@ let update_remote t rm (cam : Camera.t) =
      them immediately so they appear on this frame rather than a frame later. *)
   if Text_atlas.has_arrived t.atlas then upload ();
   (* Waiting for the worker: for the view's labels, or for images it was asked to draw. *)
-  Label_remote.check r ~waiting:(t.pending || Text_atlas.waiting t.atlas > 0);
+  Label_remote.check r ~waiting:t.pending
+    ~images:(Text_atlas.waiting t.atlas > 0);
   Text_atlas.send t.atlas;
   t.f_read <- Label_remote.frame_read_ms r;
   Label_remote.end_frame r
@@ -1804,7 +1855,7 @@ let update_local t (cam : Camera.t) set =
         | Some (key, k) ->
             not
               (List.equal Int.equal key j.key
-              && k = P.level ~base:j.base cam.zoom
+              && k = P.level ~base:j.base cam.label_zoom
               && t.shown_bearing =. t.chain_bearing)
         | None -> true)
     | None -> false);
@@ -2026,7 +2077,8 @@ let set_contours t cam ~step candidates =
     match candidates with
     | Some [] -> clear ()
     | None -> hold_contours ()
-    | Some _ when t.pending || t.raster_pending -> hold_contours ()
+    | Some _ when (t.pending && not (late t)) || t.raster_pending ->
+        hold_contours ()
     | Some candidates
       when t.dirty || t.contours_stale || t.previous_contours != candidates ->
         t.previous_contours <- candidates;
@@ -2719,7 +2771,9 @@ let contour_gaps t (cam : Camera.t) =
          and arm the worker watchdog if contour draws are now in flight. *)
       Text_atlas.send t.atlas;
       if Text_atlas.waiting t.atlas > 0 then
-        Option.iter (fun rm -> Label_remote.check rm.r ~waiting:true) t.remote
+        Option.iter
+          (fun rm -> Label_remote.check rm.r ~waiting:t.pending ~images:true)
+          t.remote
     end;
     t.gaps
   end
@@ -2824,7 +2878,7 @@ let shown_current t (cam : Camera.t) =
         match t.shown with
         | Some (key, k) ->
             List.equal Int.equal key j.key
-            && k = P.level ~base:j.base cam.zoom
+            && k = P.level ~base:j.base cam.label_zoom
             && t.shown_bearing =. cam.label_bearing
         | None -> false)
     | _ -> false
@@ -3084,7 +3138,13 @@ let step_labels t =
                    Js.Unsafe.inject (Js.number_of_float p.y);
                  |]))
   in
-  let x0, y0, x1, y1 = t.raster_box in
+  let x0, y0, x1, y1 =
+    Array.fold_left
+      (fun (x0, y0, x1, y1) (x, y) ->
+        (Float.min x0 x, Float.min y0 y, Float.max x1 x, Float.max y1 y))
+      (infinity, infinity, neg_infinity, neg_infinity)
+      t.raster_box.corners
+  in
   Js.Unsafe.obj
     [|
       ("labels", Js.Unsafe.inject (Js.array a));

@@ -23,6 +23,12 @@ type view = {
   payloads : blob Int_tbl.t;
 }
 
+type failure = {
+  f_bounds : int * int * int * int;
+  until : float;
+  attempts : int;
+}
+
 type t = {
   identity : string;
   paged : bool;
@@ -35,10 +41,8 @@ type t = {
   mutable cached : int;
   mutable requests : int;
   mutable loading : bool;
-  mutable fail_bounds : (int * (int * int * int * int)) option;
-  mutable fail_until : float;
-  mutable fail_attempts : int;
-  mutable retry_timer : bool;
+  failures : failure option array;  (** As [views]. *)
+  mutable retry_at : float;  (** When a frame is asked for (infinity: no). *)
   views : view option array;
   mutable descriptors : blob Int_tbl.t;
   worker : Js.Unsafe.any;
@@ -96,8 +100,36 @@ let post worker fields buffers =
     (Js.Unsafe.meth_call worker "postMessage"
        [| inj (Js.Unsafe.obj fields); inj (Js.array buffers) |])
 
+(* Speculatively read up to 256 KiB on open so packs with up to ~8,190 pages
+   (8.38M runs at PAGE=1024, covering a latitude-capped planet) open in 1 RTT.
+   Only larger roots issue a second range fetch for bytes 0..root-1. *)
+let initial_probe = 262144.
+
+(* A request that stalls (a phone losing its network) is given up, after what it takes on
+   a very slow one: else its tiles, or the whole directory, are waited for without end. *)
+let limited ?(abort = ignore) ~bytes p =
+  let late, _, reject = Promise.with_resolvers () in
+  let timer =
+    Dom_html.window##setTimeout
+      (Js.wrap_callback (fun () ->
+           abort ();
+           reject (js_error "DEM request timed out")))
+      (Js.float (20_000. +. (Float.max 0. bytes /. 10.)))
+  in
+  let settled () = Dom_html.window##clearTimeout timer in
+  Promise.race [ p; late ]
+  |> Promise.then_
+       ~on_error:(fun e ->
+         settled ();
+         Promise.reject e)
+       (fun v ->
+         settled ();
+         Promise.resolve v)
+
 let range url first last =
+  let controller = Js.Unsafe.new_obj Js.Unsafe.global##._AbortController [||] in
   let init : Fetch.requestInit Js.t = Js.Unsafe.obj [||] in
+  Js.Unsafe.set init (Js.string "signal") (field controller "signal");
   init##.headers :=
     Fetch.headers_of_list
       [ ("Range", Printf.sprintf "bytes=%.0f-%.0f" first last) ];
@@ -106,11 +138,12 @@ let range url first last =
       if r##.status <> 200 && r##.status <> 206 then
         reject_msg "DEM range request failed"
       else Promise.map (fun b -> (b, r##.status = 200)) r##arrayBuffer)
-
-(* Speculatively read up to 256 KiB on open so packs with up to ~8,190 pages
-   (8.38M runs at PAGE=1024, covering a latitude-capped planet) open in 1 RTT.
-   Only larger roots issue a second range fetch for bytes 0..root-1. *)
-let initial_probe = 262144.
+  |> fun p ->
+  (* A server without ranges sends the whole file: no limit then. *)
+  if last -. first >=. initial_probe -. 1. && first =. 0. then p
+  else
+    limited p ~bytes:(last -. first) ~abort:(fun () ->
+        ignore (Js.Unsafe.meth_call controller "abort" [||] : Js.Unsafe.any))
 
 let u32_le s i =
   Int64.to_float
@@ -188,9 +221,11 @@ let page_request worker dead store url parts msg =
             else None)
     | Some s ->
         let fetch () =
-          fst
-            (Store.fetch s ~url:part_url ~first:local_off ~last:local_last
-               [ (b.key, local_off, b.len) ])
+          let p, abort =
+            Store.fetch s ~url:part_url ~first:local_off ~last:local_last
+              [ (b.key, local_off, b.len) ]
+          in
+          limited p ~abort ~bytes:(float b.len)
           |> Promise.map (fun (r : Store.fetched) -> snd (List.hd r.chunks))
         in
         if not (Store.has s b.key) then fetch ()
@@ -286,55 +321,67 @@ let query t ~region ?(halo = false) boxes =
         blobs,
         pages ))
 
+(* One timer for the earliest retry: a later one asks again, at the frame it causes. *)
 let schedule_retry t ~on_change delay =
-  if not t.retry_timer then (
-    t.retry_timer <- true;
+  let delay = Float.max 10. delay in
+  let at = now () +. delay in
+  if at <. t.retry_at -. 5. then begin
+    t.retry_at <- at;
     ignore
       (Dom_html.window##setTimeout
          (Js.wrap_callback (fun () ->
-              t.retry_timer <- false;
-              if not !(t.dead) then on_change ()))
-         (Js.float (Float.max 10. delay))))
+              if t.retry_at =. at then begin
+                t.retry_at <- Float.infinity;
+                if not !(t.dead) then on_change ()
+              end))
+         (Js.float delay))
+  end
 
 (* Only one viewport query at a time. If the camera moved while waiting,
    the next frame asks for the latest rectangle. Region downloads use a
-   separate query and never replace the visible blob descriptors. *)
+   separate query and never replace the visible blob descriptors.
+   Each level fails and is tried again on its own: with a single delay for all,
+   those of a view failing in turn asked again at every frame, without a network. *)
 let window ?(aside = 0) t z left top right bottom ~on_change =
   let bounds = (left, top, right, bottom) in
   let place = z + (16 * aside) in
-  match t.views.(place) with
-  | Some v when Poly.(v.bounds = bounds) ->
+  (* Meanwhile, what the last rectangle had. *)
+  let last () =
+    match t.views.(place) with
+    | Some v -> Some (v.hits, Int_tbl.length v.payloads)
+    | None -> Some ([], 0)
+  in
+  match (t.views.(place), t.failures.(place)) with
+  | Some v, _ when Poly.(v.bounds = bounds) ->
       t.descriptors <- v.payloads;
-      t.fail_bounds <- None;
-      t.fail_attempts <- 0;
+      t.failures.(place) <- None;
       Some (v.hits, Int_tbl.length v.payloads)
+  | _, Some f when Poly.(f.f_bounds = bounds) && now () <. f.until ->
+      schedule_retry t ~on_change (f.until -. now () +. 5.);
+      last ()
   | _ when t.loading -> None
   | _ when !(t.dead) -> Some ([], 0)
-  | _ when Poly.(t.fail_bounds = Some (place, bounds)) && now () <. t.fail_until
-    ->
-      schedule_retry t ~on_change (t.fail_until -. now () +. 5.);
-      Some ([], 0)
-  | _ ->
+  | _, failure ->
       t.loading <- true;
       ignore
         (query t ~region:false [| box z left top right bottom |]
         |> Promise.map (fun (tiles, blobs, _) ->
             t.loading <- false;
-            t.fail_bounds <- None;
-            t.fail_attempts <- 0;
+            t.failures.(place) <- None;
             let payloads = Int_tbl.of_seq (Array.to_seq blobs) in
             t.views.(place) <- Some { bounds; hits = tiles; payloads };
             on_change ())
         |> Promise.catch (fun _ ->
             Gl.report "DEM directory page unavailable";
             t.loading <- false;
-            let attempts = min 5 (t.fail_attempts + 1) in
-            t.fail_attempts <- attempts;
+            let attempts =
+              match failure with Some f -> min 5 (f.attempts + 1) | None -> 1
+            in
             let delay =
               Float.min 30000. (1000. *. Float.ldexp 1. (attempts - 1))
             in
-            t.fail_bounds <- Some (place, bounds);
-            t.fail_until <- now () +. delay;
+            t.failures.(place) <-
+              Some { f_bounds = bounds; until = now () +. delay; attempts };
             schedule_retry t ~on_change (delay +. 5.);
             on_change ();
             Promise.resolve ()));
@@ -440,10 +487,8 @@ let open_pack ~labels ~include_flat ~store ~url ~on_ready ~on_tile ~on_failure
                   cached = 0;
                   requests = 0;
                   loading = false;
-                  fail_bounds = None;
-                  fail_until = 0.;
-                  fail_attempts = 0;
-                  retry_timer = false;
+                  failures = Array.make 48 None;
+                  retry_at = Float.infinity;
                   views = Array.make 48 None;
                   descriptors = Int_tbl.create 8;
                   unique =
@@ -557,9 +602,11 @@ let request t ~retain ~wanted indices =
                 (fun (_, b) -> (b.key, b.offset -. part_base, b.len))
                 r.items
             in
-            fst
-              (Store.fetch s ~url:part_url ~first:local_first ~last:local_last
-                 items)
+            let p, abort =
+              Store.fetch s ~url:part_url ~first:local_first ~last:local_last
+                items
+            in
+            limited p ~abort ~bytes:(local_last -. local_first)
             |> Promise.map (fun (res : Store.fetched) ->
                 List.map snd res.chunks)
         | None ->

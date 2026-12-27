@@ -61,7 +61,8 @@ type t = {
       (** Images it announced with a result, and drew after it; returns [true]
           if any matched a waiting slot. *)
   mutable img_box : float array;  (** The view's, grown (empty: none yet). *)
-  mutable img_inner : float array;
+  mutable img_inner : (float * float) array;  (** The corners of the view. *)
+  mutable img_view : float array;
   mutable img_sent : float array;  (** The box last sent. *)
   mutable ppu : float;
   mutable atlas_gen : int;
@@ -95,7 +96,9 @@ type t = {
   mutable reset_gen : int;
       (** The view message that last changed the ratio or the atlas height:
           results of before are dropped. *)
-  mutable result : (unit -> result) option;
+  mutable epoch : int;  (** Of what the page shows: {!restart}. *)
+  mutable epoch_sent : int;
+  mutable result : (int * (unit -> result)) option;  (** With its [gen]. *)
   mutable superseded : int;
       (** Results replaced by a newer one before a frame took them. *)
   mutable worker_stats : Js.Unsafe.any;
@@ -104,6 +107,9 @@ type t = {
   mutable last_check : float;
   mutable watching : bool;
   mutable waiting : bool;
+  mutable images_waited : bool;
+  mutable watch_ms : float;
+  mutable next_look_ms : float;  (** Of the timer last set. *)
   mutable ready_ms : float;  (** From [new Worker] to its first message. *)
   mutable init_ms : float;  (** The worker reading the manifest. *)
   mutable inited_at : float;
@@ -128,6 +134,10 @@ let fields = 16
    asked for labels has failed to start. *)
 let ping_after_ms = 1000.
 let dead_ms = 2000.
+
+(* Between two looks at a worker waited for, doubled each time. *)
+let watch_first_ms = 500.
+let watch_most_ms = 8000.
 let start_ms = 5000.
 let now () = Js.to_float Performance.performance##now
 let inj = Js.Unsafe.inject
@@ -239,9 +249,13 @@ let mark t name =
         +. now () )
       :: t.timeline
 
-let set_images t ~box ~inner ~ppu ~atlas_gen =
-  t.img_box <- box;
-  t.img_inner <- inner;
+let restart t = t.epoch <- t.epoch + 1
+
+let set_images t ~(box : Camera.region) ~(inner : Camera.region) ~ppu ~atlas_gen
+    =
+  t.img_box <- box.planes;
+  t.img_inner <- inner.corners;
+  t.img_view <- inner.planes;
   t.ppu <- ppu;
   t.atlas_gen <- atlas_gen
 
@@ -262,12 +276,11 @@ let offer t d =
 (* The view left the box last sent, or the atlas was emptied: sent again. *)
 let images_moved t =
   t.atlas_gen <> t.atlas_gen_sent
-  || Array.length t.img_inner = 4
-     && (Array.length t.img_sent <> 4
-        || t.img_inner.(0) <. t.img_sent.(0)
-        || t.img_inner.(1) <. t.img_sent.(1)
-        || t.img_inner.(2) >. t.img_sent.(2)
-        || t.img_inner.(3) >. t.img_sent.(3))
+  || Array.length t.img_inner > 0
+     && (Array.length t.img_sent = 0
+        || Array.exists
+             (fun (x, y) -> not (P.in_region t.img_sent ~r:0. x y))
+             t.img_inner)
 
 let end_frame t =
   t.read_max_ms <- Float.max t.read_max_ms t.read_frame_ms;
@@ -333,14 +346,15 @@ let view t ~key ~pages_ok ~map_ok ~zoom ~bearing ~dpr ~ah =
         || dpr <>. t.dpr || ah <> t.ah || t.theme != t.theme_sent
         || t.routes <> t.routes_sent
         || t.text_scale <>. t.text_scale_sent
-        || images_moved t
+        || t.epoch <> t.epoch_sent || images_moved t
       then begin
         let box =
-          if Array.length t.img_box = 4 then begin
-            let b = new%js Typed_array.float64Array 4 in
+          if Array.length t.img_box > 0 then begin
+            let both = Array.append t.img_box t.img_view in
+            let b = new%js Typed_array.float64Array (Array.length both) in
             Array.iteri
               (fun i v -> Typed_array.set b i (Js.number_of_float v))
-              t.img_box;
+              both;
             t.img_sent <- t.img_box;
             inj b
           end
@@ -361,6 +375,7 @@ let view t ~key ~pages_ok ~map_ok ~zoom ~bearing ~dpr ~ah =
             ("ah", inj ah);
             ("theme", str (Map_theme.to_string t.theme));
             ("routes", inj t.routes);
+            ("epoch", inj t.epoch);
             ("textScale", num t.text_scale);
           ]
         in
@@ -411,6 +426,7 @@ let view t ~key ~pages_ok ~map_ok ~zoom ~bearing ~dpr ~ah =
           dpr <>. t.dpr || ah <> t.ah || t.theme != t.theme_sent
           || t.routes <> t.routes_sent
           || t.text_scale <>. t.text_scale_sent
+          || t.epoch <> t.epoch_sent
         then t.reset_gen <- t.gen + 1;
         t.key <- Some key;
         t.zoom <- zoom;
@@ -421,6 +437,7 @@ let view t ~key ~pages_ok ~map_ok ~zoom ~bearing ~dpr ~ah =
         t.ah <- ah;
         t.theme_sent <- t.theme;
         t.routes_sent <- t.routes;
+        t.epoch_sent <- t.epoch;
         t.text_scale_sent <- t.text_scale;
         t.views <- t.views + 1;
         t.gen <- t.gen + 1;
@@ -541,7 +558,7 @@ let on_result t d =
   if gen < t.reset_gen then t.stale <- t.stale + 1
   else begin
     if Option.is_some t.result then t.superseded <- t.superseded + 1;
-    t.result <- Some make_result
+    t.result <- Some (gen, make_result)
   end;
   let placed : Typed_array.float64Array Js.t =
     Js.Unsafe.coerce (field d "placed")
@@ -626,6 +643,7 @@ let create ?pre ?hold ?(smooth_tier = -1) ~manifest (m : Map_manifest.t)
       on_offer = (fun _ -> false);
       img_box = [||];
       img_inner = [||];
+      img_view = [||];
       img_sent = [||];
       ppu = 1.;
       atlas_gen = 0;
@@ -655,6 +673,8 @@ let create ?pre ?hold ?(smooth_tier = -1) ~manifest (m : Map_manifest.t)
       first_want = nan;
       gen = 0;
       reset_gen = 0;
+      epoch = 0;
+      epoch_sent = 0;
       result = None;
       superseded = 0;
       worker_stats = inj Js.null;
@@ -663,6 +683,9 @@ let create ?pre ?hold ?(smooth_tier = -1) ~manifest (m : Map_manifest.t)
       last_check = nan;
       watching = false;
       waiting = false;
+      images_waited = false;
+      watch_ms = watch_first_ms;
+      next_look_ms = watch_first_ms;
       ready_ms = nan;
       init_ms = nan;
       inited_at = nan;
@@ -792,12 +815,23 @@ let create ?pre ?hold ?(smooth_tier = -1) ~manifest (m : Map_manifest.t)
           if not (Float.is_nan p.ready_at) then init ()));
   t
 
-(* Each frame while the page waits for labels: a worker silent too long is pinged,
-   one that does not answer (or never started) given up. A gap between two checks
-   (the page hidden, the machine asleep) starts the wait again. *)
-let schedule_watch t =
+(* While the page waits for labels: a worker silent too long is pinged, one that does
+   not answer (or never started) given up. A gap between two checks (the page hidden, the
+   machine asleep) starts the wait again. By a timer, without a frame, less and less often
+   while the worker answers: the labels of a place not stored are waited for as long as
+   there is no network. Only images waited for need a frame ({!Text_atlas.send} asks again
+   for those that did not come). *)
+
+let rec schedule_watch t =
   if not t.watching then begin
     t.watching <- true;
+    t.next_look_ms <-
+      (if
+         t.images_waited
+         || (not (Float.is_nan t.ping_at))
+         || match t.state with Starting -> true | _ -> false
+       then watch_first_ms
+       else t.watch_ms);
     ignore
       (Dom_html.window##setTimeout
          (Js.wrap_callback (fun () ->
@@ -805,16 +839,19 @@ let schedule_watch t =
               match t.state with
               | Failed _ -> ()
               | Starting | Ready ->
-                  if t.waiting || not (Float.is_nan t.ping_at) then
-                    t.on_change ()))
-         (Js.float 500.))
+                  t.watch_ms <- Float.min watch_most_ms (2. *. t.watch_ms);
+                  look t;
+                  if t.images_waited then t.on_change ()))
+         (Js.float t.next_look_ms))
   end
 
-let check t ~waiting =
-  t.waiting <- waiting;
+and look t =
+  let waiting = t.waiting || t.images_waited in
   let time = now () in
   let gap =
-    Float.is_nan t.last_check || time -. t.last_check >. ping_after_ms
+    Float.is_nan t.last_check
+    || time -. t.last_check
+       >. Float.max ping_after_ms (t.next_look_ms +. watch_first_ms)
   in
   t.last_check <- time;
   match t.state with
@@ -845,12 +882,25 @@ let check t ~waiting =
         schedule_watch t
       end
 
+let check t ~waiting ~images =
+  if not (t.waiting || t.images_waited) then t.watch_ms <- watch_first_ms;
+  t.waiting <- waiting;
+  t.images_waited <- images;
+  look t
+
 let take t =
   let r = t.result in
   t.result <- None;
   (* A label it names gone (its chunk dropped by a later result that was itself
      stale): no frame of it. *)
-  try Option.map (fun f -> f ()) r
+  try
+    match r with
+    (* Arrived before the change this frame's view message told of. *)
+    | Some (gen, _) when gen < t.reset_gen ->
+        t.stale <- t.stale + 1;
+        None
+    | Some (_, f) -> Some (f ())
+    | None -> None
   with Not_found ->
     t.stale <- t.stale + 1;
     None

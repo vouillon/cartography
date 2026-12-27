@@ -523,6 +523,18 @@ let draw_tilted app tilt r l ~h0 =
         s := !s + Relief.stamp (Lazy.force tilt.middle);
       !s + 1
   in
+  let distant_stamp =
+    Array.fold_left
+      (fun s d ->
+        if Lazy.is_val d then s + Relief.stamp (snd (Lazy.force d)) else s)
+      0 tilt.distant
+  in
+  (* The ends of a bridge, a cable or a row of buildings may be out of the two finest
+     reliefs; the tunnels follow the others on their own. *)
+  let near_stamp = ground_stamp in
+  let ground_stamp =
+    if app.relief_enabled then ground_stamp + distant_stamp else ground_stamp
+  in
   let ground_fn x y =
     cam.ground x y /. (Tree_layer.ground app.frame cam.cy *. Camera.rise cam)
   in
@@ -654,6 +666,7 @@ let draw_tilted app tilt r l ~h0 =
     ~dark:(app.theme == Map_theme.Dark)
     ~background:(Chunk_renderer.background r)
     ~haze;
+  let cover = Terrain_view.cover tilt.view v in
   let raised =
     has_tall
     || Tree_layer.opacity ~zoom:cam.zoom >. 0.
@@ -663,13 +676,11 @@ let draw_tilted app tilt r l ~h0 =
   if raised then begin
     let tunnel_context =
       let cs = ref (Chunk_loader.touched l) in
-      let ds = ref 0 in
       Array.iter
         (fun d ->
           if Lazy.is_val d then begin
-            let ld, rl = Lazy.force d in
-            cs := !cs + Chunk_loader.touched ld;
-            ds := !ds + Relief.stamp rl
+            let ld, _ = Lazy.force d in
+            cs := !cs + Chunk_loader.touched ld
           end)
         tilt.distant;
       let get_ctx () =
@@ -682,7 +693,7 @@ let draw_tilted app tilt r l ~h0 =
           tilt.distant;
         !acc
       in
-      (!cs, !ds, get_ctx)
+      (!cs, near_stamp, distant_stamp, get_ctx)
     in
     let st =
       Chunk_renderer.draw
@@ -693,7 +704,7 @@ let draw_tilted app tilt r l ~h0 =
            else
              (* All flat, at sea level. *)
              fun _ _ -> 0.)
-        ~ground_stamp ~tunnel_context ~h0 ~view_zoom:cam.zoom
+        ~cover ~ground_stamp ~tunnel_context ~h0 ~view_zoom:cam.zoom
         ~fast:(in_motion || Terrain_view.moving tilt.view)
         r v.pictures.(1) (Chunk_loader.passes l)
     in
@@ -718,7 +729,11 @@ let draw_tilted app tilt r l ~h0 =
             | Some _ as h -> h
             | None -> Tunnel_layer.deep_height_at tun ~x ~y ~tx ~ty);
         Label_layer.set_pylon_mask ll ~version:(Cable_layer.version cab)
-          (fun ~x ~y -> Cable_layer.has_pylon cab ~x ~y);
+          (fun ~x ~y ->
+            (* From almost above, a pylon is a point; further, the line is flat. *)
+            cam.pitch >. 15.
+            && Cable_layer.has_pylon cab ~x ~y
+            && Terrain_view.covers cover v x y);
         app.gl##disable app.gl##._DEPTH_TEST_;
         Label_layer.draw ~defer_layout:(in_motion && !redrew) ~h0
           ~tilt:(place (cam.width /. 2., cam.height /. 2., 0.))
@@ -728,7 +743,9 @@ let draw_tilted app tilt r l ~h0 =
      it is still. *)
   let late =
     Bridge_layer.stale (Chunk_renderer.bridges r)
-    || (raised && Tunnel_layer.stale (Chunk_renderer.tunnels r))
+    || raised
+       && (Tunnel_layer.stale (Chunk_renderer.tunnels r)
+          || Cable_layer.stale (Chunk_renderer.cables r))
   in
   ({ !stats with draw_calls = !stats.draw_calls + n + 1 }, pending || late)
 

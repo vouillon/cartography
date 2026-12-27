@@ -643,6 +643,7 @@ let visible l frame (cam : Camera.t) ~steady ~shift ~on_change =
     l.shade <- level l.shade cam.zoom;
     select (max lo (min hi z))
 
+(* False when every slot holds a tile wanted. *)
 let upload (gl : Gl.ctx) l ~z (d : Dem_source.decoded) =
   let slot =
     if Lru.length l.lru < l.capacity then Some (Lru.length l.lru)
@@ -659,7 +660,7 @@ let upload (gl : Gl.ctx) l ~z (d : Dem_source.decoded) =
       | [] -> None
   in
   match slot with
-  | None -> ()
+  | None -> false
   | Some slot ->
       let target = gl##._TEXTURE_2D_ARRAY_ in
       gl##activeTexture gl##._TEXTURE0;
@@ -700,7 +701,8 @@ let upload (gl : Gl.ctx) l ~z (d : Dem_source.decoded) =
              samples;
              anchors = d.labels;
              payload = d.payload;
-           })
+           });
+      true
 
 let iter_indices f tiles =
   List.iter
@@ -851,53 +853,36 @@ let update ?(reserve = false) ?(shift = 0) t frame cam =
         and next_retry = ref Float.infinity
         and time = now () in
         t.settled <- ready;
-        iter_indices_z
-          (fun i z ->
-            match status l i with
-            | Queued d when !budget > 0 ->
+        let get i z =
+          match status l i with
+          | Queued d when !budget > 0 ->
+              (* No slot free: it stays there, no frame asked for it. *)
+              if upload t.gl l ~z d then begin
                 decr budget;
-                upload t.gl l ~z d;
                 uploaded := true
-            | Queued _ ->
-                t.settled <- false;
-                t.on_change ()
-            | Pending _ -> t.settled <- false
-            | Missing ->
+              end
+          | Queued _ ->
+              t.settled <- false;
+              t.on_change ()
+          | Pending _ -> t.settled <- false
+          | Missing ->
+              t.settled <- false;
+              if l.pending < 12 then (
+                Int_tbl.replace l.states i (Pending 0);
+                l.pending <- l.pending + 1;
+                missing := i :: !missing)
+          | Failed { until; attempt } ->
+              if time >=. until then (
                 t.settled <- false;
                 if l.pending < 12 then (
-                  Int_tbl.replace l.states i (Pending 0);
+                  Int_tbl.replace l.states i (Pending attempt);
                   l.pending <- l.pending + 1;
-                  missing := i :: !missing)
-            | Failed _ | Resident _ -> ())
-          l.reserve;
-        if ready then
-          iter_indices_z
-            (fun i z ->
-              match status l i with
-              | Queued d when !budget > 0 ->
-                  decr budget;
-                  upload t.gl l ~z d;
-                  uploaded := true
-              | Queued _ ->
-                  t.settled <- false;
-                  t.on_change ()
-              | Pending _ -> t.settled <- false
-              | Missing ->
-                  t.settled <- false;
-                  if l.pending < 12 then (
-                    Int_tbl.replace l.states i (Pending 0);
-                    l.pending <- l.pending + 1;
-                    missing := i :: !missing)
-              | Failed { until; attempt } ->
-                  if time >=. until then (
-                    t.settled <- false;
-                    if l.pending < 12 then (
-                      Int_tbl.replace l.states i (Pending attempt);
-                      l.pending <- l.pending + 1;
-                      missing := i :: !missing))
-                  else next_retry := Float.min !next_retry until
-              | Resident _ -> ())
-            l.visible;
+                  missing := i :: !missing))
+              else next_retry := Float.min !next_retry until
+          | Resident _ -> ()
+        in
+        iter_indices_z get l.reserve;
+        if ready then iter_indices_z get l.visible;
         if !uploaded then t.stamp <- t.stamp + 1;
         (* Their heights can be read now ({!elevation_at}), not when they arrived. *)
         if !uploaded then t.on_change ();

@@ -2978,8 +2978,9 @@ let prepare_bridges ?(fast = false) t (cam : Camera.t) ~h0 ~ground ~ground_stamp
       ~routes_shown:0 ~chunks:[]
 
 let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
-    ?ground_nan ?(ground_stamp = -1) ?tunnel_context ?(h0 = 0.) ?view_zoom
-    ?(lod_bias = 0.) ?(distant = false) ?(fast = false)
+    ?ground_nan ?(ground_stamp = -1) ?tunnel_context
+    ?cover:(cables_cover = [||]) ?(h0 = 0.) ?view_zoom ?(lod_bias = 0.)
+    ?(distant = false) ?(fast = false)
     ?(on_job : (int * float * (ground_job -> unit)) option) t (cam : Camera.t)
     passes =
   let raised_only = match stage with Raised _ -> true | _ -> false in
@@ -3799,7 +3800,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
          ~max_y:(gr.max_y +. c.origin_y)
   in
   let skip_3d_cable (l : Map_manifest.layer) =
-    stage == Ground && l.cls >= 0
+    (* Further than the first pictures, they are on the ground: Cable_layer draws them
+       within those only. *)
+    stage == Ground && (not distant) && l.cls >= 0
     && (t.aerialway_class.(l.cls) || t.power_line_class.(l.cls))
   in
   let skip_3d_tunnel (l : Map_manifest.layer) =
@@ -5685,20 +5688,40 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
         let vz = Option.value ~default:cam.zoom view_zoom in
         match (stage, ground) with
         | Raised p, Some ground when vz >=. Cable_layer.aerialway_from_zoom ->
+            (* While some chunks of the tier are missing, the other tier is complete
+               and has them all: not both, nor what is there of the first only. A
+               coarse tier may be without one kind. *)
+            let of_kind kind =
+              List.find_map
+                (fun pass ->
+                  match
+                    List.filter_map
+                      (fun (c : chunk) ->
+                        match
+                          List.filter
+                            (fun (p : Cable_layer.polyline) -> p.kind == kind)
+                            c.cables
+                        with
+                        | [] -> None
+                        | l -> Some (c.index, l))
+                      pass
+                  with
+                  | [] -> None
+                  | l -> Some l)
+                passes
+              |> Option.value ~default:[]
+            in
             let chunks =
-              List.filter_map
-                (fun (c : chunk) ->
-                  if List.is_empty c.cables then None
-                  else Some (c.index, c.cables))
-                vis_chunks
+              of_kind Cable_layer.Aerialway @ of_kind Cable_layer.Power_line
             in
             if List.is_empty chunks then begin
               Cable_layer.hide t.cables;
               (0, 0)
             end
             else
-              Cable_layer.draw_3d t.cables cam ~view_zoom:vz ~tilt:p
-                ~theme:t.theme ~h0 ~ground ~ground_stamp ~chunks
+              Cable_layer.draw_3d ~fast t.cables cam ~view_zoom:vz ~tilt:p
+                ~cover:cables_cover ~theme:t.theme ~h0 ~ground ~ground_stamp
+                ~chunks
         | Raised _, _ ->
             Cable_layer.hide t.cables;
             (0, 0)
@@ -5729,10 +5752,11 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                 }
               in
               let visible = List.map to_data vis_chunks in
-              let context_stamp, distant_ground_stamp, context =
+              let context_stamp, ground_stamp, distant_ground_stamp, context =
                 match tunnel_context with
-                | Some (cs, ds, get_ctx) ->
+                | Some (cs, near, ds, get_ctx) ->
                     ( cs,
+                      near,
                       ds,
                       fun () ->
                         List.filter_map
@@ -5744,7 +5768,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                             then Some (to_data c)
                             else None)
                           (get_ctx ()) )
-                | None -> (0, 0, fun () -> visible)
+                | None -> (0, ground_stamp, 0, fun () -> visible)
               in
               let ground_nan =
                 match ground_nan with
@@ -5926,11 +5950,11 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   end
 
 let draw ?labels ?relief ?sides ?fbo ?size ?stage ?ground ?ground_nan
-    ?ground_stamp ?tunnel_context ?h0 ?view_zoom ?lod_bias ?distant ?fast t cam
-    passes =
+    ?ground_stamp ?tunnel_context ?cover ?h0 ?view_zoom ?lod_bias ?distant ?fast
+    t cam passes =
   draw_core ?labels ?relief ?sides ?fbo ?size ?stage ?ground ?ground_nan
-    ?ground_stamp ?tunnel_context ?h0 ?view_zoom ?lod_bias ?distant ?fast t cam
-    passes
+    ?ground_stamp ?tunnel_context ?cover ?h0 ?view_zoom ?lod_bias ?distant ?fast
+    t cam passes
 
 let start_ground ?relief ?sides ~fbo ~size ?lod_bias ?distant ~budget_calls
     ~budget_ms t cam passes =

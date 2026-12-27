@@ -781,6 +781,14 @@ let icon_box ?(icon_only = false) c x y =
   if icon_only || String.equal c.text "" then icon_part c x y
   else union (icon_part c x y) (text_part c x y)
 
+let in_region q ~r x y =
+  let ok = ref true and i = ref 0 in
+  while !ok && !i < Array.length q do
+    if (q.(!i) *. x) +. (q.(!i + 1) *. y) +. q.(!i + 2) <. -.r then ok := false;
+    i := !i + 3
+  done;
+  !ok
+
 let reach_placed ~icon_only ~icon ~width ~height =
   if icon >. 0. then
     if icon_only then icon /. 2.

@@ -416,7 +416,9 @@ type st = {
   shipped : unit Pair_tbl.t;
   mutable img_queue : img_item list list;
       (** Pre-draw batches queued for time-sliced drawing in {!tick}. *)
-  mutable img_box : (float * float * float * float) option;
+  mutable img_box : (float array * float array) option;
+      (** Where images are drawn in advance, and the view, in it. *)
+  mutable epoch : int;
   mutable ppu : float;
   mutable atlas_gen : int;
   mutable img_ms : float;
@@ -1270,15 +1272,9 @@ and prepare st (p : prep) ~deadline =
 and images_of st (j : job) own_placed poi_placed : img_item list =
   match st.img_box with
   | None -> []
-  | Some (x0, y0, x1, y1) ->
+  | Some (box, view) ->
       if Pair_tbl.length st.shipped > 16384 then Pair_tbl.reset st.shipped;
       let dpr = st.ms.dpr and icons = st.m.extras.icons in
-      let cx = (x0 +. x1) /. 2. and cy = (y0 +. y1) /. 2. in
-      let hx = (x1 -. x0) /. 3. and hy = (y1 -. y0) /. 3. in
-      let ix0 = cx -. hx
-      and iy0 = cy -. hy
-      and ix1 = cx +. hx
-      and iy1 = cy +. hy in
       let inner = ref [] and outer = ref [] in
       let emit ~in_view item =
         if in_view then inner := item :: !inner else outer := item :: !outer
@@ -1292,18 +1288,8 @@ and images_of st (j : job) own_placed poi_placed : img_item list =
                 ~height:c.height
               /. st.ppu
             in
-            if
-              p.x >=. x0 -. r
-              && p.x <=. x1 +. r
-              && p.y >=. y0 -. r
-              && p.y <=. y1 +. r
-            then begin
-              let in_view =
-                p.x >=. ix0 -. r
-                && p.x <=. ix1 +. r
-                && p.y >=. iy0 -. r
-                && p.y <=. iy1 +. r
-              in
+            if P.in_region box ~r p.x p.y then begin
+              let in_view = P.in_region view ~r p.x p.y in
               (if (not p.icon_only) && not (String.equal c.text "") then
                  let key = (c.cls, c.text) in
                  if not (Pair_tbl.mem st.shipped key) then begin
@@ -1746,6 +1732,10 @@ let on_view st (d : Js.Unsafe.any) =
     drop_chunks st (Int_tbl.create 1)
   end
   else if theme != st.theme || routes_changed then begin
+    (* Announced, not drawn: to announce again. *)
+    List.iter
+      (List.iter (fun (key, _, _, _, _) -> Pair_tbl.remove st.shipped key))
+      st.img_queue;
     (* Theme or routes changed: keep decoded label chunks & measured widths, rebuild zooms/chains. *)
     st.theme <- theme;
     st.img_queue <- [];
@@ -1818,8 +1808,12 @@ let on_view st (d : Js.Unsafe.any) =
   (let b = field d "box" in
    if present b then begin
      let b : Typed_array.float64Array Js.t = Js.Unsafe.coerce b in
-     let g i = Js.float_of_number (Typed_array.unsafe_get b i) in
-     st.img_box <- Some (g 0, g 1, g 2, g 3);
+     let part o =
+       Array.init
+         (b##.length / 2)
+         (fun i -> Js.float_of_number (Typed_array.unsafe_get b (o + i)))
+     in
+     st.img_box <- Some (part 0, part (b##.length / 2));
      st.ppu <- to_float (field d "ppu")
    end);
   (let g = field d "atlasGen" in
@@ -1827,6 +1821,12 @@ let on_view st (d : Js.Unsafe.any) =
      st.atlas_gen <- to_int g;
      Pair_tbl.reset st.shipped;
      st.img_queue <- []
+   end);
+  (let e = to_int (field d "epoch") in
+   if e <> st.epoch then begin
+     (* The page forgot what it showed. *)
+     st.epoch <- e;
+     st.shown <- None
    end);
   st.pages_ok <- to_bool (field d "pagesOk");
   let map_ok = to_bool (field d "mapOk") in
@@ -1972,6 +1972,7 @@ let on_init (d : Js.Unsafe.any) =
       shipped = Pair_tbl.create 1024;
       img_queue = [];
       img_box = None;
+      epoch = 0;
       ppu = 1.;
       atlas_gen = -1;
       img_ms = 0.;

@@ -34,10 +34,12 @@ val extract :
     point range into frame coordinates. *)
 
 val draw_3d :
+  ?fast:bool ->
   t ->
   Camera.t ->
   view_zoom:float ->
   tilt:Perspective.t ->
+  cover:(float * float * float) array ->
   theme:Map_theme.t ->
   h0:float ->
   ground:(float -> float -> float) ->
@@ -46,7 +48,12 @@ val draw_3d :
   int * int
 (** Draws 3D cables, thin pylons, and aerialway ticks for the visible chunks,
     rebuilding the GPU mesh only when visible chunks or ground heights change.
-    Returns [(draw_calls, triangles)]. *)
+    ([fast], the view moving: at most every 220 ms, see {!stale}). [cover]: as
+    {!Terrain_view.cover}, where they are drawn; further, the pictures of the
+    ground have them. Returns [(draw_calls, triangles)]. *)
+
+val stale : t -> bool
+(** The last {!draw_3d} put a build off: a frame is needed once it is still. *)
 
 val hide : t -> unit
 (** Marks 3D cables as not drawn on the current frame (so {!has_pylon} returns

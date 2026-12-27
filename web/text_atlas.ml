@@ -131,8 +131,12 @@ and img_slice = {
   by : int;
   bw : int;
   bh : int;
+  strip : strip;
 }
 
+(* The images of a batch share its buffer, freed with the last of them: that is what
+   those kept cost. *)
+and strip = { mutable held : int; size : int }
 and pre = Coming of float | Drawn of img_slice
 
 and request = {
@@ -1149,6 +1153,9 @@ let copy_rectangles t ~old (rects : (entry * int * int) list) =
   let target = constant "FRAMEBUFFER" in
   let previous = call "getParameter" [| constant "FRAMEBUFFER_BINDING" |] in
   let viewport = call "getParameter" [| constant "VIEWPORT" |] in
+  let mask = call "getParameter" [| constant "COLOR_WRITEMASK" |] in
+  let on = Js.Unsafe.inject Js._true in
+  ignore (call "colorMask" [| on; on; on; on |]);
   let enabled =
     List.filter
       (fun c -> Js.to_bool (Js.Unsafe.coerce (call "isEnabled" [| c |])))
@@ -1184,6 +1191,7 @@ let copy_rectangles t ~old (rects : (entry * int * int) list) =
   ignore (call "bindFramebuffer" [| target; previous |]);
   gl##deleteFramebuffer fbo;
   ignore (call "viewport" (Array.init 4 (fun i -> Js.Unsafe.get viewport i)));
+  ignore (call "colorMask" (Array.init 4 (fun i -> Js.Unsafe.get mask i)));
   List.iter (fun c -> ignore (call "enable" [| c |])) enabled
 
 (* The images [keep] accepts packed again, into the other texture (made the first time:
@@ -1269,14 +1277,23 @@ let fits_pre sl bw bh = bw = sl.iw + 1 && bh = sl.ih
    dropped so a cancelled pre-draw batch never stalls a future [obtain]. *)
 let coming_max_ms = 5000.
 
+let drop_pre t key (s : img_slice) =
+  Pair_tbl.remove t.pre key;
+  s.strip.held <- s.strip.held - 1;
+  if s.strip.held = 0 then t.pre_bytes <- t.pre_bytes - s.strip.size
+
+let hold_pre t key (s : img_slice) =
+  if s.strip.held = 0 then t.pre_bytes <- t.pre_bytes + s.strip.size;
+  s.strip.held <- s.strip.held + 1;
+  Pair_tbl.replace t.pre key (Drawn s)
+
 (* The image of [key], given a place: drawn in advance (queued for upload), coming
    (waited for), else asked of the drawer. *)
 let obtain t key s ~x ~y ~w ~h =
   let ((seq, sl) as r) = register t key s ~x ~y ~w ~h in
   match Pair_tbl.find_opt t.pre key with
   | Some (Drawn slice) when fits_pre sl slice.bw slice.bh ->
-      Pair_tbl.remove t.pre key;
-      t.pre_bytes <- t.pre_bytes - (4 * slice.bw * slice.bh);
+      drop_pre t key slice;
       t.predrawn <- t.predrawn + 1;
       Queue.add (seq, slice) t.arrived
   | Some (Coming at) when now () -. at <=. coming_max_ms ->
@@ -1286,8 +1303,7 @@ let obtain t key s ~x ~y ~w ~h =
       Pair_tbl.remove t.pre key;
       request t r
   | Some (Drawn slice) ->
-      Pair_tbl.remove t.pre key;
-      t.pre_bytes <- t.pre_bytes - (4 * slice.bw * slice.bh);
+      drop_pre t key slice;
       request t r
   | None -> request t r
 
@@ -1527,6 +1543,7 @@ let offer t (d : Js.Unsafe.any) =
       and stride =
         int_of_float (Js.float_of_number (Js.Unsafe.get d (Js.string "stripW")))
       in
+      let held = { held = 0; size = strip##.byteLength } in
       Array.iteri
         (fun i key ->
           let g j =
@@ -1534,7 +1551,7 @@ let offer t (d : Js.Unsafe.any) =
               (Js.float_of_number (Typed_array.unsafe_get rects ((5 * i) + j)))
           in
           let bw = g 1 and bh = g 2 and bx = g 3 and by = g 4 in
-          let slice = { buf = strip; stride; bx; by; bw; bh } in
+          let slice = { buf = strip; stride; bx; by; bw; bh; strip = held } in
           match Pair_tbl.find_opt t.promised key with
           | Some (seq, _) -> (
               Pair_tbl.remove t.promised key;
@@ -1549,28 +1566,21 @@ let offer t (d : Js.Unsafe.any) =
               | None -> ())
           | None ->
               (match Pair_tbl.find_opt t.pre key with
-              | Some (Drawn prev) ->
-                  t.pre_bytes <- t.pre_bytes - (4 * prev.bw * prev.bh)
+              | Some (Drawn prev) -> drop_pre t key prev
               | _ -> ());
               if Pair_tbl.mem t.entries key then Pair_tbl.remove t.pre key
-              else begin
-                Pair_tbl.replace t.pre key (Drawn slice);
-                t.pre_bytes <- t.pre_bytes + (4 * bw * bh)
-              end)
+              else hold_pre t key slice)
         keys;
       if t.pre_bytes > pre_max_bytes || Pair_tbl.length t.pre > 4096 then begin
         let cutoff = time -. coming_max_ms in
-        let kept_bytes = ref 0 in
+        let full = t.pre_bytes > pre_max_bytes in
         Pair_tbl.filter_map_inplace
           (fun _ p ->
             match p with
-            | Drawn s when t.pre_bytes <= pre_max_bytes ->
-                kept_bytes := !kept_bytes + (4 * s.bw * s.bh);
-                Some p
-            | Drawn _ -> None
+            | Drawn _ -> if full then None else Some p
             | Coming at -> if at >=. cutoff then Some p else None)
           t.pre;
-        t.pre_bytes <- !kept_bytes
+        if full then t.pre_bytes <- 0
       end
     end
   end;
@@ -1583,13 +1593,23 @@ let receive t (d : Js.Unsafe.any) =
   and stride =
     int_of_float (Js.float_of_number (Js.Unsafe.get d (Js.string "stripW")))
   in
+  let held = { held = 0; size = strip##.byteLength } in
   for i = 0 to (rects##.length / 5) - 1 do
     let g j =
       int_of_float
         (Js.float_of_number (Typed_array.unsafe_get rects ((5 * i) + j)))
     in
     Queue.add
-      (g 0, { buf = strip; stride; bx = g 3; by = g 4; bw = g 1; bh = g 2 })
+      ( g 0,
+        {
+          buf = strip;
+          stride;
+          bx = g 3;
+          by = g 4;
+          bw = g 1;
+          bh = g 2;
+          strip = held;
+        } )
       t.arrived
   done
 
@@ -1648,7 +1668,8 @@ let upload_arrived t ~max_bytes =
                 if t.zeros##.length < need then
                   t.zeros <- new%js Typed_array.uint8Array need;
                 row_length 0;
-                sub 0 sl.shelf.sy t.aw sh t.zeros
+                sub 0 sl.shelf.sy t.aw sh t.zeros;
+                bytes := !bytes + need
               end;
               let byte_off = 4 * ((slice.by * slice.stride) + slice.bx) in
               let byte_len = 4 * (((h - 1) * slice.stride) + w) in

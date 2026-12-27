@@ -196,6 +196,11 @@ val reach : icon:float -> width:float -> height:float -> float
     its padding): the larger of half its text's width and height; with an icon,
     also the icon's half and the text below it. *)
 
+val in_region : float array -> r:float -> float -> float -> bool
+(** [in_region q ~r x y]: the point is at most [r] out of the convex region of
+    the half-planes [q], three numbers each, [(nx, ny, c)]: inside,
+    [nx x + ny y + c >= 0], [(nx, ny)] of length 1. *)
+
 val reach_placed :
   icon_only:bool -> icon:float -> width:float -> height:float -> float
 (** Like {!reach}, taking into account whether a point of interest was placed as

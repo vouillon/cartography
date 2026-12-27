@@ -138,6 +138,19 @@ val view_box : t -> margin:float -> float * float * float * float
 (** The box [(min_x, min_y, max_x, max_y)], in the frame, around the view
     widened by [margin] of its size on each side. *)
 
+type region = {
+  planes : float array;  (** As {!Map_format.Label_place.in_region}. *)
+  corners : (float * float) array;
+}
+
+val region : t -> margin:float -> region
+(** Where labels may be seen: {!view_box} from above; tilted, only the ground
+    {!near_screen} accepts (its box is over a hundred screens large at 60°),
+    each side at least 100 pixels out unless [margin] is 0. *)
+
+val inside : region -> region -> bool
+(** The first is in the second. *)
+
 val meets :
   t ->
   margin:float ->

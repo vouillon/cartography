@@ -306,7 +306,7 @@ void main() {
   // Altitude-aware valley haze: slightly denser mist in deep valleys, clearer air on high peaks.
   float elev = float(u_shade.x + v_height);
   float valley_mist = 1.0
-    + 0.38 * smoothstep(0.0, -700.0, float(v_height))
+    + 0.38 * (1.0 - smoothstep(-700.0, 0.0, float(v_height)))
     - 0.30 * smoothstep(100.0, 1200.0, float(v_height)) * smoothstep(1200.0, 3200.0, elev);
   float haze = 1.0 - exp(-pow(float(max(0.0, v_away - u_line.z) / u_haze.w) * valley_mist, 1.3));
   float seen = 1.0 - left;
@@ -350,9 +350,10 @@ void main() {
       float ok;
       highp float h_occ = fast_ground(v_p + sun_p * d_px, ok);
       if (ok > 0.5) {
-        float d_m = d_px / max(u_line.x, 1e-4);
-        float excess = float(h_occ - v_height) - d_m * tan_alt;
-        float occ = clamp(excess / (d_m * 0.20 + 14.0), 0.0, 1.0);
+        // Over 65,504 when zoomed out: too much for 16 bits
+        highp float d_m = d_px / max(u_line.x, 1e-4);
+        highp float excess = h_occ - v_height - d_m * tan_alt;
+        float occ = float(clamp(excess / (d_m * 0.20 + 14.0), 0.0, 1.0));
         cast_shadow = max(cast_shadow, occ);
       }
     }
@@ -747,6 +748,28 @@ let affine (cam : Camera.t) (c : Camera.t) =
   let x0, y0 = at 0. 0. and x1, y1 = at 1000. 0. and x2, y2 = at 0. 1000. in
   ( ((x1 -. x0) /. 1000., (x2 -. x0) /. 1000., x0),
     ((y1 -. y0) /. 1000., (y2 -. y0) /. 1000., y0) )
+
+let drawn_or (t : t) (v : views) i =
+  match t.pictures.(i).drawn with Some (c, _) -> c | None -> v.pictures.(i)
+
+let cover (t : t) (v : views) =
+  let cam = v.pictures.(1) in
+  let row (a, b, c) = (0.5 *. a *. cam.width, 0.5 *. b *. cam.height, c) in
+  Array.concat
+    (List.map
+       (fun i ->
+         let x, y = affine cam (drawn_or t v i) in
+         [| row x; row y |])
+       [ 0; 1 ])
+
+let covers cover (v : views) x y =
+  let cam = v.pictures.(1) in
+  let s = Camera.pixels_per_unit cam in
+  let px, py = Camera.turn cam ((x -. cam.cx) *. s) ((y -. cam.cy) *. s) in
+  let px = 2. *. px /. cam.width and py = 2. *. py /. cam.height in
+  let at (a, b, c) = Float.abs ((a *. px) +. (b *. py) +. c) in
+  let inside i = Float.max (at cover.(i)) (at cover.(i + 1)) <. 0.94 in
+  inside 0 || inside 2
 
 let ahead (cam : Camera.t) up =
   let e, n = Camera.unturn cam 0. (up /. Camera.pixels_per_unit cam) in

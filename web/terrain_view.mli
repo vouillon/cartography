@@ -36,6 +36,14 @@ val perspective :
   Perspective.t
 (** For things placed in the box of a view. *)
 
+val cover : t -> views -> (float * float * float) array
+(** From the clip space of the second view to those of the first two pictures as
+    drawn, two rows each: they are seen up to 0.90 (none from 0.98), the next
+    ones further. *)
+
+val covers : (float * float * float) array -> views -> float -> float -> bool
+(** With {!cover}: whether a point of the frame is seen in one of them. *)
+
 type contents = { chunks : int list; tiles : Relief.shown list }
 
 val update :

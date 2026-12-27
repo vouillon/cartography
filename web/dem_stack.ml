@@ -107,9 +107,20 @@ let open_packs ~labels ~store ~urls ~on_ready ~on_tile ~on_failure ~on_error =
         on_error "could not mount terrain";
         Promise.resolve ()))
 
+(* Those of the reserve too ({!Relief.coarser}): there once the map is zoomed out. *)
 let find t z x y =
   if z < 0 || z >= 16 then None
-  else List.find_map (fun p -> Int_tbl.find_opt p.lookup.(z) (key x y)) t.packs
+  else
+    let k = key x y in
+    List.find_map
+      (fun p ->
+        match Int_tbl.find_opt p.lookup.(z) k with
+        | Some _ as hit -> hit
+        | None -> (
+            match Int_tbl.find_opt p.lookup.(z + 16) k with
+            | Some _ as hit -> hit
+            | None -> Int_tbl.find_opt p.lookup.(z + 32) k))
+      t.packs
 
 let prepare ~aside t p level left top right bottom ~on_change =
   if not (Dem_source.paged p.source) then true
@@ -122,7 +133,7 @@ let prepare ~aside t p level left top right bottom ~on_change =
         let place = level + (16 * aside) in
         if hits != p.previous.(place) then (
           p.previous.(place) <- hits;
-          if aside = 0 then t.changes <- t.changes + 1;
+          t.changes <- t.changes + 1;
           Int_tbl.clear p.lookup.(place);
           List.iter (add ~aside p) hits);
         true

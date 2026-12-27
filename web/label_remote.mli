@@ -95,10 +95,15 @@ val take : t -> result option
 (** The last result received, once. Results sent before the last change of ratio
     or atlas height (by their [gen]) are dropped. *)
 
-val check : t -> waiting:bool -> unit
-(** Each frame ([waiting]: the page waits for labels): a worker not started 5 s
-    after the page first asked, or not answering a ping (sent after 1 s of
-    silence while waiting) within 2 s, is given up. *)
+val restart : t -> unit
+(** The page forgot the labels shown: the worker sends them again, and results
+    on their way are dropped, even if nothing differs at the next {!view}. *)
+
+val check : t -> waiting:bool -> images:bool -> unit
+(** Each frame ([waiting]: the page waits for labels, [images]: for images,
+    which cause a frame every 500 ms): a worker not started 5 s after the page
+    first asked, or not answering a ping (sent after 1 s of silence while
+    waiting) within 2 s, is given up. *)
 
 val failed : t -> string option
 (** Why the worker was given up (it is terminated). *)
@@ -122,8 +127,8 @@ val set_on_offer : t -> (Js_of_ocaml.Js.Unsafe.any -> bool) -> unit
 
 val set_images :
   t ->
-  box:float array ->
-  inner:float array ->
+  box:Camera.region ->
+  inner:Camera.region ->
   ppu:float ->
   atlas_gen:int ->
   unit

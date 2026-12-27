@@ -1746,7 +1746,7 @@ Use a Range-capable server for large packs.
 The Wasm worker decodes on demand. A frame uploads up to four R16UI
 slices before drawing, keeping visible tiles in a GPU LRU. A resident
 ancestor can fill a quad until the finer tile arrives. `demslots=N`
-sets the capacity (1–256, default 128 or 17.3 MB, capped by the number of
+sets the capacity (1–256, default 256 or 34.6 MB, capped by the number of
 unique blobs). The viewer steps down to a coarser level if needed to fit
 the visible tiles and their blend partners. Paged and multi-pack views
 also step down above 1,024 cells to bound work when zoomed far out.
@@ -2978,6 +2978,14 @@ loader would. Without the store (`store=0`), plain range requests.
 to the next as on the main thread, and the first chain kept when only the sets change.
 A change of ratio or atlas height drops everything there (as `Text_atlas.set_dpr` does on
 the page).
+
+In a tilted view, "the box" is not the upright one around the ground seen (over a hundred
+screens at 60°, whose labels filled the atlas: those on the screen were refused) but the
+ground where a label may show, with a margin (`Camera.region`, four half-planes); the
+images of the labels on the screen come first when the atlas is full. A page that waits
+for labels asks for no frame: it looks at the worker by a timer, less and less often. The
+labels of a place not stored are waited for as long as there is no network
+(`web/test/idle.mjs`).
 
 **Measured** (`bench/m10-france.md`, "Label placement in a worker"): the same labels
 placed as the main thread at four views (wasm and js, network and store) and on screen at
