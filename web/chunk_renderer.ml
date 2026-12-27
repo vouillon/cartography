@@ -552,8 +552,8 @@ type chunk = {
   roads : Route_alignment.roads list;
   row_trees : float array;
       (** The trees along its lines of trees, frame coordinates ({!Trees}). *)
-  hedge_bushes : float array;
-      (** Bushes sampled along its hedges, frame coordinates ([x; y; ...]). *)
+  hedges : Tree_layer.hedge list;  (** The lines of its hedges. *)
+  mutable freed : bool;
   bytes : int;
 }
 
@@ -1676,17 +1676,24 @@ let row_trees t ~cls ~origin_x ~origin_y xy ~first ~count =
   end
   else [||]
 
-(* Bushes sampled along the hedges of a chunk, in the frame. *)
-let hedge_bushes t ~cls ~origin_x ~origin_y xy ~first ~count =
+(* The lines of the hedges, copied: the points are only lent. *)
+let hedge_lines t ~cls ~origin_x ~origin_y (xy : Map_pack.float32s) ~first
+    ~count =
   if t.hedge_class.(cls) && count > 1 then begin
-    let spacing =
-      Tree_layer.bush_spacing *. Tree_layer.ground t.manifest.frame origin_y
+    let points =
+      Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout (2 * count)
     in
-    let a = Trees.along xy ~first ~count ~spacing in
-    Array.init (Array.length a) (fun i ->
-        if i land 1 = 0 then origin_x +. a.(i) else origin_y +. a.(i))
+    for i = 0 to (2 * count) - 1 do
+      points.{i} <- xy.{(2 * first) + i}
+    done;
+    [ { Tree_layer.origin_x; origin_y; points } ]
   end
-  else [||]
+  else []
+
+let hedge_size l =
+  List.fold_left
+    (fun n (h : Tree_layer.hedge) -> n + (4 * Bigarray.Array1.dim h.points))
+    0 l
 
 (* The styles of the buildings: again after a change of theme, that makes new layers. *)
 let restyle_tall t ex =
@@ -1928,11 +1935,11 @@ let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
              row_trees t ~cls:g.cls ~origin_x ~origin_y xy ~first:g.point_first
                ~count:g.point_count)
            (Array.to_list groups));
-    hedge_bushes =
-      Array.concat
-        (List.map
+    freed = false;
+    hedges =
+      (List.concat_map
            (fun (g : Map_chunk.group) ->
-             hedge_bushes t ~cls:g.cls ~origin_x ~origin_y xy
+             hedge_lines t ~cls:g.cls ~origin_x ~origin_y xy
                ~first:g.point_first ~count:g.point_count)
            (Array.to_list groups));
     layered_mask;
@@ -2082,9 +2089,9 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
         :: !rows;
     if t.hedge_class.(cls) then
       hedges :=
-        hedge_bushes t ~cls ~origin_x:d.origin_x ~origin_y:d.origin_y xy
+        hedge_lines t ~cls ~origin_x:d.origin_x ~origin_y:d.origin_y xy
           ~first:point_first ~count:point_count
-        :: !hedges;
+        @ !hedges;
     let key = (cls * nbuckets) + bucket in
     if has_dist then begin
       let sf =
@@ -2214,9 +2221,10 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
       tall_runs;
       roads = !roads;
       row_trees = Array.concat !rows;
-      hedge_bushes = Array.concat !hedges;
+      hedges = !hedges;
+      freed = false;
       bytes =
-        (!road_bytes
+        (!road_bytes + hedge_size !hedges
         + (match tall_runs with Some r -> r.size | None -> 0)
         + Line_program.texture_bytes ~width ~points:d.point_count
         + (match distances with
@@ -2245,7 +2253,7 @@ let upload_v3 t w ~index ~expected_points ~expected_features buf ~pos ~len =
   upload_v3_decoded t ~index d
 
 let free t c =
-  t.free_gen <- t.free_gen + 1;
+  c.freed <- true;
   let gl = t.gl in
   gl##deleteTexture c.texture;
   Option.iter (fun (d, _) -> gl##deleteTexture d) c.distances;
@@ -3246,7 +3254,11 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                                     md.counts_shadow.(j) <- 0;
                                     Typed_array.set md.counts j
                                       (Js.number_of_float 0.)
-                                  end
+                                  end;
+                                  (* Checked even so: that of a chunk before may not
+                                     be aligned for the indices of this one. *)
+                                  Typed_array.set md.offsets j
+                                    (Js.number_of_float 0.)
                             done;
                             if !last_nz >= 0 then begin
                               gl##bindTexture gl##._TEXTURE_2D_ c.texture;
@@ -4754,7 +4766,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
       if raised_only || distant then 0
       else begin
         set_ground_blend ~shaded:ground_mask;
-        Tree_layer.draw ~shadows_only:ground_mask t.trees cam ~theme:t.theme
+        Tree_layer.draw ~shadows_only:ground_mask t.trees cam ~size:(bw, bh)
+          ~theme:t.theme
           ~rows:(tree_rows ()) ~mask:mask_buildings
       end
     in
@@ -4782,8 +4795,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
             ~hedges:
               (List.concat_map
                  (List.filter_map (fun c ->
-                      if Array.length c.hedge_bushes = 0 then None
-                      else Some (c.index, c.hedge_bushes)))
+                      if List.is_empty c.hedges then None
+                      else Some (c.index, c.hedges)))
                  passes)
       | _ -> 0
     in
@@ -4944,7 +4957,10 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
           {
             step =
               (fun ~budget_calls ~budget_ms ->
-                if t.free_gen <> saved_gen then None
+                if
+                  t.free_gen <> saved_gen
+                  || List.exists (List.exists (fun c -> c.freed)) passes
+                then None
                 else Some (run_slice ~is_first:false ~budget_calls ~budget_ms));
           };
       slice0

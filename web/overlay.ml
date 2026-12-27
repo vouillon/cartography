@@ -38,6 +38,7 @@ type prog3d = {
   u_width_mask : int WebGL.uniformLocation Js.t;
   u_width_shift : int WebGL.uniformLocation Js.t;
   u_first : int WebGL.uniformLocation Js.t;
+  u_last : int WebGL.uniformLocation Js.t;
   u_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_scale : [ `mat2 ] WebGL.uniformLocation Js.t;
   u_half_vp : [ `vec2 ] WebGL.uniformLocation Js.t;
@@ -267,6 +268,7 @@ uniform highp sampler2D u_dist;
 uniform int u_width_mask;
 uniform int u_width_shift;
 uniform int u_first;
+uniform int u_last;             // the last segment
 uniform int u_has_dist;
 uniform mediump int u_mode;
 uniform vec2 u_centre;
@@ -281,6 +283,9 @@ flat out highp float v_len;
 out highp vec2 v_d;
 flat out mediump vec4 v_arrow;  // (cl, cw, ct, 0)
 flat out mediump vec2 v_dash;   // (mod(first, 2.0), odd opacity)
+// Across the joins, along and beside the segment: what is beyond belongs to the next one.
+flat out highp vec2 v_cut_a;
+flat out highp vec2 v_cut_b;
 const int corners[6] = int[6](0, 1, 2, 2, 1, 3);
 vec2 point(int i) {
   return texelFetch(u_points, ivec2(i & u_width_mask, i >> u_width_shift), 0).xy;
@@ -290,7 +295,28 @@ vec2 dist_of(int i) {
     ? texelFetch(u_dist, ivec2(i & u_width_mask, i >> u_width_shift), 0).xy
     : vec2(0.0, 1.0);
 }
+// The bisector of the join of a segment (its direction and its normal) with that from p to
+// q, in pixels; 0 without one, or when the line turns back.
+vec2 cut(vec2 t_dir, vec2 n_dir, vec2 p, vec2 q) {
+  vec2 d = q - p;
+  float len = length(d);
+  if (len < 1e-3) return vec2(0.0);
+  vec2 n = t_dir + d / len;
+  if (dot(n, n) < 0.1) return vec2(0.0);
+  n = normalize(n);
+  return vec2(dot(n, t_dir), dot(n, n_dir));
+}
+bool on_screen(int i, out vec2 s) {
+  vec2 a = point(i);
+  if (abs(a.x) > 1e29) return false;
+  vec2 g = u_scale * (a - u_centre);
+  highp vec4 c = u_tilt * vec4(g, ground(g), 1.0);
+  if (c.w <= 0.05) return false;
+  s = (c.xy / c.w) * u_half_vp;
+  return true;
+}
 void cull() {
+  v_cut_a = v_cut_b = vec2(0.0);
   gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
   v_pos = vec2(0.0);
   v_len = 0.0;
@@ -314,6 +340,7 @@ void main() {
   vec2 db = dist_of(seg + 1);
   const float near_w = 0.05;
   if (ca.w <= near_w && cb.w <= near_w) { cull(); return; }
+  bool a_whole = ca.w >= near_w, b_whole = cb.w >= near_w;
   if (ca.w < near_w) {
     float t = (near_w - ca.w) / (cb.w - ca.w);
     ca = mix(ca, cb, t);
@@ -337,6 +364,12 @@ void main() {
   float len = length(d);
   vec2 t_dir = len > 1e-4 ? d / len : vec2(1.0, 0.0);
   vec2 n_dir = vec2(-t_dir.y, t_dir.x);
+  v_cut_a = v_cut_b = vec2(0.0);
+  if (u_mode != 3 && len > 1e-3) {
+    vec2 s;
+    if (seg > u_first && a_whole && on_screen(seg - 1, s)) v_cut_a = cut(t_dir, n_dir, s, sa);
+    if (seg < u_last && b_whole && on_screen(seg + 2, s)) v_cut_b = cut(t_dir, n_dir, sb, s);
+  }
   bool at_b = (corner & 1) == 1;
   float side = (corner & 2) == 2 ? 1.0 : -1.0;
   if (u_mode == 3) {
@@ -392,6 +425,8 @@ flat in highp float v_len;
 in highp vec2 v_d;
 flat in mediump vec4 v_arrow;
 flat in mediump vec2 v_dash;
+flat in highp vec2 v_cut_a;
+flat in highp vec2 v_cut_b;
 uniform mediump int u_mode;    // 0: stroke, 1: shadow, 2: ramp, 3: chevrons
 uniform mediump vec4 u_colour; // premultiplied
 uniform highp float u_half_width;
@@ -415,6 +450,11 @@ void main() {
     if (alpha <= 0.0) discard;
     o_colour = u_colour * alpha;
     return;
+  }
+  // Translucent, a pixel is only drawn once around a join.
+  if (u_mode == 1 || u_colour.a < 0.999) {
+    if (dot(v_pos, v_cut_a) < 0.0) discard;
+    if (v_cut_b != vec2(0.0) && dot(v_pos - vec2(v_len, 0.0), v_cut_b) >= 0.0) discard;
   }
   highp float ax = v_pos.x < 0.0 ? v_pos.x : (v_pos.x > v_len ? v_pos.x - v_len : 0.0);
   mediump float dist = length(vec2(ax, v_pos.y));
@@ -458,6 +498,7 @@ let get_prog3d t =
           u_width_mask = Gl.uniform gl prog "u_width_mask";
           u_width_shift = Gl.uniform gl prog "u_width_shift";
           u_first = Gl.uniform gl prog "u_first";
+          u_last = Gl.uniform gl prog "u_last";
           u_centre = Gl.uniform gl prog "u_centre";
           u_scale = Gl.uniform gl prog "u_scale";
           u_half_vp = Gl.uniform gl prog "u_half_vp";
@@ -545,6 +586,7 @@ let draw_3d t (cam : Camera.t) ~tilt ~ppu ~w ~h =
               gl##uniform1i p.u_width_mask (l.width - 1);
               gl##uniform1i p.u_width_shift (shift_of_pow2 l.width);
               gl##uniform1i p.u_first b.first;
+              gl##uniform1i p.u_last (b.first + b.count - 2);
               let hw = b.width_px *. dpr /. 2. in
               gl##uniform1f p.u_half_width (Js.float hw);
               let r, g, bl, a = Line_program.premultiplied b.colour in

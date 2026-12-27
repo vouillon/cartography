@@ -2626,7 +2626,13 @@ let draw ?tilt ?(defer_layout = false) t (cam : Camera.t) =
       t.dirty || ((not (Camera.tilted cam)) && t.tilt_pitch >. 0.)
     in
     let needs = needs_layout t cam in
-    let deferred = defer_layout && needs && not must_layout in
+    (* Not for long: a picture may be drawn over many frames. *)
+    let deferred =
+      defer_layout && needs && (not must_layout)
+      && now () -. t.tilt_at <. 250.
+      && Float.abs (Camera.difference cam.bearing t.layout_bearing) <. 15.
+      && Float.abs (cam.zoom -. t.layout_zoom) <. 0.15
+    in
     if needs && not deferred then layout t cam;
     t.tilt_behind <- behind_tilted t cam || deferred;
     if t.n_indices = 0 then 0

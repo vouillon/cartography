@@ -798,13 +798,17 @@ let make_pictures t n =
   let w = max 1 gl##.drawingBufferWidth and h = max 1 gl##.drawingBufferHeight in
   let hw = max 1 (w / 2) and hh = max 1 (h / 2) in
   let max_tex = gl##getParameter gl##._MAX_TEXTURE_SIZE_ in
-  let max_dim = min 2560 (max 512 max_tex) in
+  (* Sharper than the screen up to some size, and never less, but for a texture too large
+     for the GPU. *)
+  let within dim =
+    Float.min
+      (float dim /. float w)
+      (float dim /. (float h *. near_height_ratio))
+  in
   let boost =
-    Float.max 0.5
-      (Float.min 1.4
-         (Float.min
-            (float max_dim /. float w)
-            (float max_dim /. (float h *. near_height_ratio))))
+    Float.min
+      (Float.max 1. (Float.min 1.4 (within 2560)))
+      (within (max 512 max_tex))
   in
   let nw = max 1 (int_of_float (Float.round (float w *. boost)))
   and nh =
@@ -1399,6 +1403,9 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
         end
   end;
   Option.is_some t.job || not (List.for_all exact all)
+
+(* The textures a picture is drawn with are shared with the flat view. *)
+let abandon (t : t) = t.job <- None
 
 let moving (t : t) =
   Js.to_float Performance.performance##now -. t.moved <. 80.

@@ -6,6 +6,9 @@ type t
 
 val create : Gl.ctx -> t option
 
+val abandon : t -> unit
+(** Forgets the picture being drawn, if any: something else is drawn meanwhile. *)
+
 val moving : t -> bool
 (** [true] while the camera has moved within the last 120 ms. *)
 

@@ -8,6 +8,13 @@ let bush_radius = 0.88
 
 (* Metres on the ground: a tree of a line is left out this close to one mapped alone. *)
 let near = 5.
+
+type hedge = {
+  origin_x : float;
+  origin_y : float;
+  points : Map_pack.float32s;
+}
+
 let ground (f : Map_pack.frame) y = Float.cosh ((f.origin_y +. y) /. 6378137.)
 let opacity ~zoom = Float.max 0. (Float.min 1. ((zoom -. 16.5) /. 0.5))
 
@@ -605,6 +612,8 @@ type t = {
   mutable bush_ref_x : float;
   mutable bush_ref_y : float;
   mutable bush_count : int;
+  mutable bush_cut : float;  (** How far from there they go. *)
+  mutable bush_reach : float;  (** How far they could. *)
   mutable build_ms : float;
 }
 
@@ -682,6 +691,8 @@ let create (gl : Gl.ctx) frame =
     bush_ref_x = 0.;
     bush_ref_y = 0.;
     bush_count = 0;
+    bush_cut = 0.;
+    bush_reach = 0.;
     build_ms = 0.;
   }
 
@@ -770,41 +781,128 @@ let ensure_trees t cam rows =
       build t cam rows;
       t.built <- Some (t.version, key)
 
-let build_bushes t (cam : Camera.t) hedges =
-  let g = ground t.frame cam.cy in
-  let total =
-    List.fold_left (fun acc (_, a) -> acc + (Array.length a / 2)) 0 hedges
+(* As many bushes as a phone draws well: some regions have hundreds of thousands in a view.
+   Those nearest to the eye; the hedges are green lines on the ground further on. *)
+let max_bushes = 8000
+let bins = 64
+
+(* Calls [f first count] for each line of [h] that comes nearer than [reach] to (x, y). *)
+let near_lines (h : hedge) x y reach f =
+  let p = h.points in
+  let n = Bigarray.Array1.dim p / 2 in
+  let x = x -. h.origin_x and y = y -. h.origin_y in
+  let start = ref 0 in
+  let min_x = ref Float.infinity and max_x = ref Float.neg_infinity in
+  let min_y = ref Float.infinity and max_y = ref Float.neg_infinity in
+  let finish stop =
+    if
+      stop - !start > 1
+      && !min_x <=. x +. reach && !max_x >=. x -. reach
+      && !min_y <=. y +. reach && !max_y >=. y -. reach
+    then f !start (stop - !start);
+    start := stop + 1;
+    min_x := Float.infinity;
+    max_x := Float.neg_infinity;
+    min_y := Float.infinity;
+    max_y := Float.neg_infinity
   in
-  let data = new%js Typed_array.float32Array (4 * total) in
-  t.bush_ref_x <- cam.cx;
-  t.bush_ref_y <- cam.cy;
-  let idx = ref 0 in
-  List.iter
-    (fun (_, a) ->
-      let n = Array.length a / 2 in
-      for i = 0 to n - 1 do
-        let x = a.(2 * i) and y = a.((2 * i) + 1) in
-        let s = Float.min 0.999 (seed x y) in
-        let r = bush_radius *. (0.86 +. (0.28 *. seed y x)) in
-        let k = 4 * !idx in
-        Typed_array.set data k (Js.float (x -. t.bush_ref_x));
-        Typed_array.set data (k + 1) (Js.float (y -. t.bush_ref_y));
-        Typed_array.set data (k + 2) (Js.float (r *. g));
-        Typed_array.set data (k + 3) (Js.float s);
-        incr idx
-      done)
-    hedges;
+  for i = 0 to n - 1 do
+    let px = p.{2 * i} in
+    if Map_pack.is_break px then finish i
+    else begin
+      let py = p.{(2 * i) + 1} in
+      min_x := Float.min !min_x px;
+      max_x := Float.max !max_x px;
+      min_y := Float.min !min_y py;
+      max_y := Float.max !max_y py
+    end
+  done;
+  finish n
+
+let build_bushes t ~g ~x ~y ~reach hedges =
+  let spacing = bush_spacing *. g in
+  (* How many there would be, by distance. *)
+  let counts = Array.make bins 0. in
+  let each f = List.iter (fun (_, l) -> List.iter f l) hedges in
+  each (fun h ->
+      let p = h.points in
+      near_lines h x y reach (fun first count ->
+          for i = first to first + count - 2 do
+            let ax = p.{2 * i} and ay = p.{(2 * i) + 1} in
+            let dx = p.{(2 * i) + 2} -. ax and dy = p.{(2 * i) + 3} -. ay in
+            let len = Float.hypot dx dy in
+            (* In parts not longer than a bin. *)
+            let n = 1 + int_of_float (len *. float bins /. reach) in
+            for k = 0 to n - 1 do
+              let u = (float k +. 0.5) /. float n in
+              let d =
+                Float.hypot
+                  (h.origin_x +. ax +. (u *. dx) -. x)
+                  (h.origin_y +. ay +. (u *. dy) -. y)
+              in
+              let b = int_of_float (d *. float bins /. reach) in
+              if b < bins then
+                counts.(b) <- counts.(b) +. (len /. float n /. spacing)
+            done
+          done));
+  let rec upto b total =
+    if b >= bins then bins
+    else
+      let total = total +. counts.(b) in
+      if total >. float max_bushes then max 1 b else upto (b + 1) total
+  in
+  let cut = reach *. float (upto 0 0.) /. float bins in
+  let data = new%js Typed_array.float32Array (4 * max_bushes) in
+  let n = ref 0 in
+  each (fun h ->
+      near_lines h x y cut (fun first count ->
+          let a = Trees.along h.points ~first ~count ~spacing in
+          for i = 0 to (Array.length a / 2) - 1 do
+            let bx = h.origin_x +. a.(2 * i)
+            and by = h.origin_y +. a.((2 * i) + 1) in
+            let d = Float.hypot (bx -. x) (by -. y) in
+            if d <. cut && !n < max_bushes then begin
+              let r = bush_radius *. (0.86 +. (0.28 *. seed by bx)) in
+              (* Smaller and smaller, not to stop short. *)
+              let r = r *. Float.min 1. (5. *. (1. -. (d /. cut))) in
+              let k = 4 * !n in
+              Typed_array.set data k (Js.float (bx -. x));
+              Typed_array.set data (k + 1) (Js.float (by -. y));
+              Typed_array.set data (k + 2) (Js.float (r *. g));
+              Typed_array.set data (k + 3)
+                (Js.float (Float.min 0.999 (seed bx by)));
+              incr n
+            end
+          done));
   let gl = t.gl in
   gl##bindBuffer gl##._ARRAY_BUFFER_ t.bush_mesh.instance_buf;
-  gl##bufferData gl##._ARRAY_BUFFER_ data gl##._DYNAMIC_DRAW_;
-  t.bush_count <- total
+  gl##bufferData gl##._ARRAY_BUFFER_
+    (data##subarray 0 (4 * !n))
+    gl##._DYNAMIC_DRAW_;
+  t.bush_ref_x <- x;
+  t.bush_ref_y <- y;
+  t.bush_count <- !n;
+  t.bush_cut <- cut;
+  t.bush_reach <- reach
 
-let ensure_bushes t cam hedges =
+(* [cam] is that of the second picture, twice as high as the view, from above: the bottom
+   of the view, where the ground is nearest to the eye, is below its middle. *)
+let ensure_bushes t (cam : Camera.t) hedges =
+  let scale = Camera.pixels_per_unit cam in
+  let dx, dy = Camera.unturn cam 0. (-0.2 *. cam.height /. scale) in
+  let x = cam.cx +. dx and y = cam.cy +. dy in
+  let reach = 1.5 *. cam.height /. scale in
   let key = List.map fst hedges in
   match t.built_bushes with
-  | Some k when List.equal Int.equal k key -> ()
+  | Some k
+    when List.equal Int.equal k key
+         && Float.hypot (x -. t.bush_ref_x) (y -. t.bush_ref_y)
+            <=. 0.1 *. t.bush_cut
+         && reach <=. 1.2 *. t.bush_reach
+         && t.bush_reach <=. 1.2 *. reach ->
+      ()
   | _ ->
-      build_bushes t cam hedges;
+      build_bushes t ~g:(ground t.frame cam.cy) ~x ~y ~reach hedges;
       t.built_bushes <- Some key
 
 let leaves : Map_theme.t -> Map_pack.colour = function
@@ -813,8 +911,8 @@ let leaves : Map_theme.t -> Map_pack.colour = function
 
 let shadow : Map_theme.t -> float = function Dark -> 0.35 | _ -> 0.2
 
-let draw ?(shadows_only = false) t (cam : Camera.t) ~(theme : Map_theme.t) ~rows
-    ~mask =
+let draw ?(shadows_only = false) t (cam : Camera.t) ~size:(w, h)
+    ~(theme : Map_theme.t) ~rows ~mask =
   let o = opacity ~zoom:cam.zoom in
   if o <=. 0. then 0
   else begin
@@ -824,8 +922,7 @@ let draw ?(shadows_only = false) t (cam : Camera.t) ~(theme : Map_theme.t) ~rows
       let gl = t.gl in
       (* Before this layer's own state: it draws. *)
       let masked = mask () in
-      let w = float gl##.drawingBufferWidth
-      and h = float gl##.drawingBufferHeight in
+      let w = float w and h = float h in
       gl##useProgram t.program;
       gl##bindVertexArray t.vao;
       gl##uniform2f t.u_centre

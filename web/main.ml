@@ -683,6 +683,7 @@ let draw_scene app =
     if Option.is_none app.tilt then app.pitch <- 0.
   end;
   let draw_2d r l =
+    Option.iter (fun tilt -> Terrain_view.abandon tilt.view) app.tilt;
     sync_label_bearing app;
     Chunk_loader.set_hysteresis l 0.3;
     Chunk_loader.set_budget l app.chunk_budget;

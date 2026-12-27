@@ -21,6 +21,13 @@ val spacing : float
 val bush_spacing : float
 (** Metres on the ground between two bushes along a hedge. *)
 
+type hedge = {
+  origin_x : float;
+  origin_y : float;
+  points : Map_pack.float32s;
+}
+(** Lines of hedges from an origin in the frame, separated by breaks. *)
+
 val set_trees : t -> version:int -> (unit -> float array list) -> unit
 (** Those mapped one by one, in frame coordinates, read again when [version]
     changes. *)
@@ -35,6 +42,7 @@ val draw :
   ?shadows_only:bool ->
   t ->
   Camera.t ->
+  size:int * int ->
   theme:Map_theme.t ->
   rows:(int * float array) list ->
   mask:(unit -> bool) ->
@@ -51,10 +59,11 @@ val draw_3d :
   tilt:Perspective.t ->
   theme:Map_theme.t ->
   rows:(int * float array) list ->
-  hedges:(int * float array) list ->
+  hedges:(int * hedge list) list ->
   int
 (** Draws 3D trees (broadleaved and conifer) and 3D hedge bushes with depth
-    testing in the tilted view. Returns the number of draw calls. *)
+    testing in the tilted view; no more than some thousands of bushes, the nearest to
+    the eye. Returns the number of draw calls. *)
 
 val count : t -> int
 (** Trees in the last buffer. *)
