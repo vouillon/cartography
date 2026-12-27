@@ -116,8 +116,22 @@ val trees : t -> Tree_layer.t
 (** Drawn over the map, under the labels: the lines of trees of the chunks, and
     the trees given by {!Tree_layer.set_trees}. *)
 
+val bridges : t -> Bridge_layer.t
+(** 3D elevated bridges and viaducts drawn in the tilted view's raised pass. *)
+
 type chunk
 (** A chunk on the GPU. *)
+
+val prepare_bridges :
+  t ->
+  Camera.t ->
+  h0:float ->
+  ground:(float -> float -> float) ->
+  ground_stamp:int ->
+  chunk list list ->
+  unit
+(** Updates the 3D viaduct mesh and ground-skipping sets before the ground
+    pictures are updated in tilted mode. *)
 
 val upload :
   ?routes:string ->
@@ -245,6 +259,7 @@ val draw :
   ?ground:(float -> float -> float) ->
   ?ground_stamp:int ->
   ?h0:float ->
+  ?view_zoom:float ->
   ?lod_bias:float ->
   ?distant:bool ->
   ?fast:bool ->

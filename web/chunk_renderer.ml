@@ -453,6 +453,15 @@ type route_range = {
   bounds : Map_chunk.box;
 }
 
+type deck_piece = {
+  dp_first : int;
+  dp_count : int;
+  dp_min_x : float;
+  dp_min_y : float;
+  dp_max_x : float;
+  dp_max_y : float;
+}
+
 type group = {
   point_first : int;
   point_count : int;
@@ -464,6 +473,8 @@ type group = {
   max_y : float;
   offset_slices : offset_slice list option;
   route_ranges : route_range list;
+  deck_tris : deck_piece array option;
+  deck_lines : deck_piece array option;
 }
 
 (* Buildings drawn together with their height ({!Extrude}): groups one after the other. *)
@@ -556,6 +567,10 @@ type chunk = {
       (** The trees along its lines of trees, frame coordinates ({!Trees}). *)
   hedges : Tree_layer.hedge list;  (** The lines of its hedges. *)
   mutable freed : bool;
+  bridges : Bridge_layer.span list;
+      (** Whole bridge polylines (level > 0) for 3D viaduct/bridge rendering. *)
+  cables : Cable_layer.polyline list;
+      (** Whole aerialway and power=line polylines for 3D cable rendering. *)
   bytes : int;
 }
 
@@ -688,10 +703,21 @@ type t = {
   vao : WebGL2.vertexArrayObject Js.t;
   overlays : Overlay.t;
   trees : Tree_layer.t;
+  bridges : Bridge_layer.t;
+  cables : Cable_layer.t;
   row_codes : int array;
       (** By class: that of the trees along it ({!Trees.code}), or -1. *)
   hedge_class : bool array;
       (** By class: true for ["hedge"], sampled into 3D bushes. *)
+  bridge_deck_class : bool array;
+      (** By class: true for ["bridge_deck"] ([man_made=bridge]). *)
+  bridge_class : bool array;
+      (** By class: vehicular road and rail classes eligible for 3D viaducts
+          (excludes footways, sidewalks, steps, cycleways, crossings, etc.). *)
+  aerialway_class : bool array;
+      (** By class: true for ["aerialway"] ([aerialway=*]). *)
+  power_line_class : bool array;
+      (** By class: true for ["power_line"] ([power=line]). *)
   decoder : decoder;
   mutable kinds : Map_pack.kind list;
   mutable layering : bool;
@@ -1200,6 +1226,8 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       line;
       vao = gl##createVertexArray;
       trees = Tree_layer.create gl m.frame;
+      bridges = Bridge_layer.create gl m.frame;
+      cables = Cable_layer.create gl m.frame;
       row_codes =
         Array.map
           (fun c ->
@@ -1209,6 +1237,20 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
             else -1)
           m.classes;
       hedge_class = Array.map (String.equal "hedge") m.classes;
+      bridge_deck_class = Array.map (String.equal "bridge_deck") m.classes;
+      bridge_class =
+        Array.map
+          (function
+            | "motorway" | "motorway_link" | "trunk" | "trunk_link" | "primary"
+            | "primary_link" | "secondary" | "secondary_link" | "tertiary"
+            | "tertiary_link" | "minor" | "minor_private" | "minor_unpaved"
+            | "living_street" | "service" | "service_private" | "service_minor"
+            | "rail" | "rail_service" | "tram" | "subway" ->
+                true
+            | _ -> false)
+          m.classes;
+      aerialway_class = Array.map (String.equal "aerialway") m.classes;
+      power_line_class = Array.map (String.equal "power_line") m.classes;
       overlays =
         Overlay.create gl
           ?smoother:
@@ -1264,6 +1306,7 @@ let decoder_name t =
 let line t = t.line
 let overlays t = t.overlays
 let trees t = t.trees
+let bridges t = t.bridges
 let set_kinds t k =
   t.kinds <- k;
   t.free_gen <- t.free_gen + 1
@@ -1455,7 +1498,147 @@ let offset_rings t (xy : Map_pack.float32s) (gs : Map_chunk.group array) =
     (Some (otex, owidth), n, !slices_by_key)
   end
 
-let groups_by_key t (xy : Map_pack.float32s)
+let idx_reader (view : Typed_array.arrayBufferView Js.t) ~wide =
+  if wide then
+    let a : Typed_array.uint32Array Js.t = Js.Unsafe.coerce view in
+    fun i -> int_of_float (Js.float_of_number (Typed_array.unsafe_get a i))
+  else
+    let a : Typed_array.uint16Array Js.t = Js.Unsafe.coerce view in
+    fun i -> Typed_array.unsafe_get a i
+
+let split_deck_lines ~read ~first ~count =
+  if count < 2 then None
+  else
+    let pieces = ref [] in
+    let i = ref first in
+    let stop = first + count in
+    while !i < stop do
+      while
+        !i < stop
+        &&
+        let x = read (2 * !i) in
+        Map_pack.is_break x || not (Float.is_finite x)
+      do
+        incr i
+      done;
+      let start = !i in
+      let min_x = ref infinity
+      and min_y = ref infinity
+      and max_x = ref neg_infinity
+      and max_y = ref neg_infinity in
+      while
+        !i < stop
+        &&
+        let x = read (2 * !i) in
+        (not (Map_pack.is_break x)) && Float.is_finite x
+      do
+        let x = read (2 * !i) and y = read ((2 * !i) + 1) in
+        if x <. !min_x then min_x := x;
+        if x >. !max_x then max_x := x;
+        if y <. !min_y then min_y := y;
+        if y >. !max_y then max_y := y;
+        incr i
+      done;
+      let n = !i - start in
+      if n > 1 && !min_x <=. !max_x then
+        pieces :=
+          {
+            dp_first = start;
+            dp_count = n;
+            dp_min_x = !min_x;
+            dp_min_y = !min_y;
+            dp_max_x = !max_x;
+            dp_max_y = !max_y;
+          }
+          :: !pieces
+    done;
+    match !pieces with [] -> None | ps -> Some (Array.of_list (List.rev ps))
+
+module Int_tbl = Hashtbl.Make (Int)
+
+let split_deck_tris ~read_xy ~read_idx ~first ~count =
+  let n_tris = count / 3 in
+  if n_tris <= 0 then None
+  else
+    let pieces = ref [] in
+    let seen = Int_tbl.create 32 in
+    let cur_first = ref first in
+    let cur_count = ref 0 in
+    let min_x = ref infinity
+    and min_y = ref infinity
+    and max_x = ref neg_infinity
+    and max_y = ref neg_infinity in
+    let flush () =
+      if !cur_count > 0 && !min_x <=. !max_x then
+        pieces :=
+          {
+            dp_first = !cur_first;
+            dp_count = !cur_count;
+            dp_min_x = !min_x;
+            dp_min_y = !min_y;
+            dp_max_x = !max_x;
+            dp_max_y = !max_y;
+          }
+          :: !pieces
+    in
+    for k = 0 to n_tris - 1 do
+      let o = first + (3 * k) in
+      let i0 = read_idx o and i1 = read_idx (o + 1) and i2 = read_idx (o + 2) in
+      let x0 = read_xy (2 * i0) and y0 = read_xy ((2 * i0) + 1) in
+      let x1 = read_xy (2 * i1) and y1 = read_xy ((2 * i1) + 1) in
+      let x2 = read_xy (2 * i2) and y2 = read_xy ((2 * i2) + 1) in
+      let tx0 = Float.min x0 (Float.min x1 x2)
+      and tx1 = Float.max x0 (Float.max x1 x2)
+      and ty0 = Float.min y0 (Float.min y1 y2)
+      and ty1 = Float.max y0 (Float.max y1 y2) in
+      let same =
+        !cur_count = 0
+        || Int_tbl.mem seen i0 || Int_tbl.mem seen i1 || Int_tbl.mem seen i2
+        || (tx1 >=. !min_x -. 2. && tx0 <=. !max_x +. 2.
+           && ty1 >=. !min_y -. 2. && ty0 <=. !max_y +. 2.)
+      in
+      if not same then begin
+        flush ();
+        Int_tbl.clear seen;
+        cur_first := o;
+        cur_count := 0;
+        min_x := infinity;
+        min_y := infinity;
+        max_x := neg_infinity;
+        max_y := neg_infinity
+      end;
+      Int_tbl.replace seen i0 ();
+      Int_tbl.replace seen i1 ();
+      Int_tbl.replace seen i2 ();
+      if tx0 <. !min_x then min_x := tx0;
+      if tx1 >. !max_x then max_x := tx1;
+      if ty0 <. !min_y then min_y := ty0;
+      if ty1 >. !max_y then max_y := ty1;
+      cur_count := !cur_count + 3
+    done;
+    flush ();
+    match !pieces with [] -> None | ps -> Some (Array.of_list (List.rev ps))
+
+let subtract_ranges ~first ~count skips =
+  if List.is_empty skips then [ (first, count) ]
+  else
+    let stop = first + count in
+    let rec go cur acc = function
+      | [] ->
+          if stop - cur > 1 then List.rev ((cur, stop - cur) :: acc)
+          else List.rev acc
+      | (sf, sc) :: rest ->
+          let s0 = max cur sf and s1 = min stop (sf + sc) in
+          if s1 <= s0 then go cur acc rest
+          else
+            let acc =
+              if s0 - cur > 1 then (cur, s0 - cur) :: acc else acc
+            in
+            go s1 acc rest
+    in
+    go first [] skips
+
+let groups_by_key ?read_idx t (xy : Map_pack.float32s)
     (slices_by_key : offset_slice list option array option)
     (gs : Map_chunk.group array) =
   let m = t.manifest in
@@ -1487,6 +1670,20 @@ let groups_by_key t (xy : Map_pack.float32s)
       let offset_slices =
         match slices_by_key with Some a -> a.(key) | None -> None
       in
+      let is_deck = g.cls >= 0 && t.bridge_deck_class.(g.cls) in
+      let deck_tris =
+        match (is_deck, read_idx) with
+        | true, Some read_idx when g.index_count > 0 ->
+            split_deck_tris ~read_xy:(Bigarray.Array1.get xy) ~read_idx
+              ~first:g.index_first ~count:g.index_count
+        | _ -> None
+      in
+      let deck_lines =
+        if is_deck && g.point_count > 1 then
+          split_deck_lines ~read:(Bigarray.Array1.get xy) ~first:g.point_first
+            ~count:g.point_count
+        else None
+      in
       groups.(key) <-
         Some
           {
@@ -1500,6 +1697,8 @@ let groups_by_key t (xy : Map_pack.float32s)
             max_y = !max_y;
             route_ranges = [];
             offset_slices;
+            deck_tris;
+            deck_lines;
           })
     gs;
   groups
@@ -1543,6 +1742,8 @@ let add_route t groups get flags key first count =
                 max_y = neg_infinity;
                 offset_slices = None;
                 route_ranges = [];
+                deck_tris = None;
+                deck_lines = None;
               }
           | Some g -> g
         in
@@ -1925,8 +2126,8 @@ let tall_runs ?pre_rows ?pre_corners ?pre_bases t ~origin_y read
           ground_high = 0.;
         }
 
-let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
-    ~xy ~routes ~feat_point groups =
+let make ?read_idx t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements
+    ~indices ~xy ~routes ~feat_point groups =
   let distances, dist_shift, dist_points = distances t ~routes xy groups in
   let offset_tex, offset_points, slices_by_key = offset_rings t xy groups in
   if t.check_uploads then begin
@@ -1935,7 +2136,7 @@ let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
     t.last_check_ms <- now () -. t0
   end
   else t.last_check_ms <- 0.;
-  let groups_arr = groups_by_key t xy slices_by_key groups in
+  let groups_arr = groups_by_key ?read_idx t xy slices_by_key groups in
   if String.length routes > 0 then
     Array.iter
       (fun (g : Map_chunk.group) ->
@@ -1989,6 +2190,31 @@ let make t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements ~indices
              hedge_lines t ~cls:g.cls ~origin_x ~origin_y xy
                ~first:g.point_first ~count:g.point_count)
            (Array.to_list groups));
+    bridges =
+      List.concat_map
+        (fun (g : Map_chunk.group) ->
+          let lvl = Map_manifest.level g.bucket in
+          if lvl > 0 && g.index_count = 0 && t.bridge_class.(g.cls) then
+            Bridge_layer.extract ~cls:g.cls ~bucket:g.bucket ~level:lvl
+              ~origin_x ~origin_y ~read:(Bigarray.Array1.get xy)
+              ~first:g.point_first ~count:g.point_count
+          else [])
+        (Array.to_list groups);
+    cables =
+      List.concat_map
+        (fun (g : Map_chunk.group) ->
+          if g.index_count = 0 && g.cls >= 0 then
+            if t.aerialway_class.(g.cls) then
+              Cable_layer.extract ~kind:Aerialway ~origin_x ~origin_y
+                ~read:(Bigarray.Array1.get xy) ~first:g.point_first
+                ~count:g.point_count
+            else if t.power_line_class.(g.cls) then
+              Cable_layer.extract ~kind:Power_line ~origin_x ~origin_y
+                ~read:(Bigarray.Array1.get xy) ~first:g.point_first
+                ~count:g.point_count
+            else []
+          else [])
+        (Array.to_list groups);
     layered_mask;
     flat_mask;
     distances;
@@ -2017,11 +2243,11 @@ let upload ?(routes = "") ?raw t ~index (c : Map_chunk.t) =
      (or into bytes, then copied: [decoder=bytes], to compare), or by the Rust decoder
      from the chunk's bytes as fetched. *)
   t.last_decode_ms <- 0.;
-  let elements =
-    if Map_chunk.triangle_count c = 0 then None
+  let elements, read_idx =
+    if Map_chunk.triangle_count c = 0 then (None, None)
     else begin
       let t0 = now () in
-      let a =
+      let ((view, wide) as a) =
         match (t.decoder, raw) with
         | Direct, _ | Wasm _, None -> (
             match Tri_codec.decode c with
@@ -2048,11 +2274,16 @@ let upload ?(routes = "") ?raw t ~index (c : Map_chunk.t) =
               ~indices:(3 * Map_chunk.triangle_count c)
       in
       t.last_decode_ms <- now () -. t0;
-      Some (element_buffer t a)
+      let read_idx =
+        match t.decoder with
+        | Via_bytes -> None
+        | Direct | Wasm _ -> Some (idx_reader view ~wide)
+      in
+      (Some (element_buffer t a), read_idx)
     end
   in
-  make t ~index ~tier:c.tier ~origin_x:c.origin_x ~origin_y:c.origin_y ~texture
-    ~points:n ~elements
+  make ?read_idx t ~index ~tier:c.tier ~origin_x:c.origin_x ~origin_y:c.origin_y
+    ~texture ~points:n ~elements
     ~indices:(3 * Map_chunk.triangle_count c)
     ~xy:c.points ~routes ~feat_point:c.feat_point c.groups
 
@@ -2114,8 +2345,12 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
     int_of_float (Js.float_of_number (Typed_array.unsafe_get a i))
   in
   let get_f32 a i = Js.float_of_number (Typed_array.unsafe_get a i) in
-  let roads = ref [] and road_bytes = ref 0 and rows = ref [] and hedges = ref [] in
+  let roads = ref [] and road_bytes = ref 0 and rows = ref [] and hedges = ref [] and bridges = ref [] and cables = ref [] in
   let xy = Bigarray.array1_of_genarray (Typed_array.to_genarray d.points) in
+  let read_idx =
+    if d.index_count > 0 then Some (idx_reader d.indices ~wide:d.wide)
+    else None
+  in
   for k = 0 to d.group_count - 1 do
     let o = 9 * k in
     let cls = get_i32 d.groups o
@@ -2153,6 +2388,27 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
         hedge_lines t ~cls ~origin_x:d.origin_x ~origin_y:d.origin_y xy
           ~first:point_first ~count:point_count
         @ !hedges;
+    let br_lvl = Map_manifest.level bucket in
+    if br_lvl > 0 && index_count = 0 && t.bridge_class.(cls) then
+      bridges :=
+        Bridge_layer.extract ~cls ~bucket ~level:br_lvl ~origin_x:d.origin_x
+          ~origin_y:d.origin_y ~read:(Bigarray.Array1.get xy)
+          ~first:point_first ~count:point_count
+        @ !bridges;
+    if index_count = 0 then begin
+      if t.aerialway_class.(cls) then
+        cables :=
+          Cable_layer.extract ~kind:Aerialway ~origin_x:d.origin_x
+            ~origin_y:d.origin_y ~read:(Bigarray.Array1.get xy)
+            ~first:point_first ~count:point_count
+          @ !cables
+      else if t.power_line_class.(cls) then
+        cables :=
+          Cable_layer.extract ~kind:Power_line ~origin_x:d.origin_x
+            ~origin_y:d.origin_y ~read:(Bigarray.Array1.get xy)
+            ~first:point_first ~count:point_count
+          @ !cables
+    end;
     let key = (cls * nbuckets) + bucket in
     if has_dist then begin
       let sf =
@@ -2179,6 +2435,20 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
                    }))
     in
     let bo = 4 * k in
+    let is_deck = t.bridge_deck_class.(cls) in
+    let deck_tris =
+      match (is_deck, read_idx) with
+      | true, Some read_idx when index_count > 0 ->
+          split_deck_tris ~read_xy:(Bigarray.Array1.get xy) ~read_idx
+            ~first:index_first ~count:index_count
+      | _ -> None
+    in
+    let deck_lines =
+      if is_deck && point_count > 1 then
+        split_deck_lines ~read:(Bigarray.Array1.get xy) ~first:point_first
+          ~count:point_count
+      else None
+    in
     groups_arr.(key) <-
       Some
         {
@@ -2192,6 +2462,8 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
           max_y = get_f32 d.group_boxes (bo + 3);
           route_ranges = [];
           offset_slices;
+          deck_tris;
+          deck_lines;
         }
   done;
   for i = 0 to (d.route_ranges##.length / 4) - 1 do
@@ -2285,6 +2557,8 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
       row_trees = Array.concat !rows;
       hedges = !hedges;
       freed = false;
+      bridges = !bridges;
+      cables = !cables;
       bytes =
         (!road_bytes + hedge_size !hedges
         + (match tall_runs with Some r -> r.size | None -> 0)
@@ -2430,10 +2704,84 @@ type ground_job = {
 
 let step_ground job ~budget_calls ~budget_ms = job.step ~budget_calls ~budget_ms
 
+let bridge_style_table t (cam : Camera.t) =
+  let m = t.manifest in
+  let is_rail_cls cls =
+    cls >= 0 && cls < Array.length t.rail_class && t.rail_class.(cls)
+  in
+  let table =
+    lazy
+      (let nkeys = Array.length m.classes * m.buckets in
+       let inline_col = Array.make nkeys None
+       and casing_col = Array.make nkeys None
+       and max_w = Array.make nkeys 0. in
+       let layers = m.layers in
+       for i = 0 to Array.length layers - 1 do
+         let l = layers.(i) in
+         if
+           l.kind == Segments && level m l > 0 && Option.is_none l.paint.offset
+           && l.pass != Arrows
+           && cam.zoom >=. l.paint.min_zoom
+           && l.paint.colour.a >. 0.
+         then begin
+           let key = (l.cls * m.buckets) + l.bucket in
+           let w_px = Appear.width_px t.appear m.frame l ~zoom:cam.zoom in
+           if w_px >. max_w.(key) then max_w.(key) <- w_px;
+           if l.pass == Inline then inline_col.(key) <- Some l.paint.colour
+           else if l.pass == Casing then casing_col.(key) <- Some l.paint.colour
+         end
+       done;
+       let inv_ppu = 1. /. Camera.pixels_per_unit cam in
+       fun ~cls ~bucket ->
+         let key = (cls * m.buckets) + bucket in
+         let w_px = max_w.(key) in
+         if w_px <=. 0. then None
+         else
+           match (inline_col.(key), casing_col.(key)) with
+           | Some inline, casing_opt ->
+               let casing =
+                 match casing_opt with
+                 | Some c -> c
+                 | None ->
+                     {
+                       inline with
+                       r = inline.r *. 0.72;
+                       g = inline.g *. 0.72;
+                       b = inline.b *. 0.72;
+                     }
+               in
+               Some
+                 {
+                   Bridge_layer.width_merc = w_px *. inv_ppu;
+                   inline;
+                   casing;
+                   is_rail = is_rail_cls cls;
+                 }
+           | None, _ -> None)
+  in
+  fun ~cls ~bucket -> (Lazy.force table) ~cls ~bucket
+
+let bridge_chunks passes =
+  List.concat_map
+    (List.filter_map (fun (c : chunk) ->
+         if List.is_empty c.bridges then None else Some (c.index, c.bridges)))
+    passes
+
+let prepare_bridges t (cam : Camera.t) ~h0 ~ground ~ground_stamp passes =
+  if t.layering && cam.zoom >=. Bridge_layer.from_zoom then
+    Bridge_layer.prepare t.bridges cam ~theme:t.theme ~h0 ~ground ~ground_stamp
+      ~style:(bridge_style_table t cam)
+      ~chunks:(bridge_chunks passes)
+  else
+    Bridge_layer.prepare t.bridges cam ~theme:t.theme ~h0 ~ground ~ground_stamp
+      ~style:(fun ~cls:_ ~bucket:_ -> None)
+      ~chunks:[]
+
 let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
-    ?(ground_stamp = -1) ?(h0 = 0.) ?(lod_bias = 0.) ?(distant = false)
-    ?(fast = false) ?(on_job : (int * float * (ground_job -> unit)) option) t
-    (cam : Camera.t) passes =
+    ?(ground_stamp = -1) ?(h0 = 0.) ?view_zoom ?(lod_bias = 0.)
+    ?(distant = false) ?(fast = false)
+    ?(on_job : (int * float * (ground_job -> unit)) option) t (cam : Camera.t)
+    passes =
   let raised_only = match stage with Raised _ -> true | _ -> false in
   let kinds = stage == Kinds in
   let gl = t.gl and m = t.manifest in
@@ -3217,6 +3565,50 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   let deferred_runs : (int * (int -> unit) * (unit -> unit)) option ref =
     ref None
   in
+  let check_viaducts =
+    stage == Ground && (not distant) && t.layering
+    && cam.zoom >=. Bridge_layer.from_zoom
+  in
+  let viaduct_seg_skips (c : chunk) (l : Map_manifest.layer) =
+    if check_viaducts && level m l > 0 then
+      Bridge_layer.skip_ground_ranges t.bridges ~chunk:c.index
+        ~key:((l.cls lsl 16) lor l.bucket)
+    else []
+  in
+  let skip_viaduct_deck (c : chunk) (is_deck : bool) (gr : group) =
+    check_viaducts && is_deck
+    && Bridge_layer.skip_ground_deck t.bridges
+         ~min_x:(gr.min_x +. c.origin_x) ~min_y:(gr.min_y +. c.origin_y)
+         ~max_x:(gr.max_x +. c.origin_x) ~max_y:(gr.max_y +. c.origin_y)
+  in
+  let skip_3d_cable (l : Map_manifest.layer) =
+    stage == Ground && (not distant) && l.cls >= 0
+    && (t.aerialway_class.(l.cls) || t.power_line_class.(l.cls))
+  in
+  let kept_seg_ranges (c : chunk) (lj : Map_manifest.layer) (gr : group) =
+    if skip_3d_cable lj then []
+    else
+      let is_deck = lj.cls >= 0 && t.bridge_deck_class.(lj.cls) in
+    if is_deck && skip_viaduct_deck c true gr then
+      match gr.deck_lines with
+      | None -> []
+      | Some pieces ->
+          let ox = c.origin_x and oy = c.origin_y in
+          let acc = ref [] in
+          for k = Array.length pieces - 1 downto 0 do
+            let dp = pieces.(k) in
+            if
+              not
+                (Bridge_layer.skip_ground_deck t.bridges
+                   ~min_x:(dp.dp_min_x +. ox) ~min_y:(dp.dp_min_y +. oy)
+                   ~max_x:(dp.dp_max_x +. ox) ~max_y:(dp.dp_max_y +. oy))
+            then acc := (dp.dp_first, dp.dp_count) :: !acc
+          done;
+          !acc
+    else
+      subtract_ranges ~first:gr.point_first ~count:gr.point_count
+        (viaduct_seg_skips c lj)
+  in
   let draw_layers ?(prepare = false) ?(defer = false) accept =
     (* The parts of the buildings are only drawn with their height. *)
     let accept l =
@@ -3255,7 +3647,10 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                 then begin
                   let key = (l.cls * m.buckets) + l.bucket in
                   let unshaded = ground_mask && not (landcover l) in
-                  acc := (key, l.paint.colour, ndc_z_f (eff_r r l), unshaded) :: !acc
+                  let is_deck = l.cls >= 0 && t.bridge_deck_class.(l.cls) in
+                  acc :=
+                    (key, l.paint.colour, ndc_z_f (eff_r r l), unshaded, is_deck)
+                    :: !acc
                 end
               end
             done;
@@ -3272,11 +3667,12 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
             (match t.multi_draw with
             | Some md ->
                 use `Multi_fill;
+                let partial_decks = ref [] in
                 let rec batch base =
                   if base < n_opaque then begin
                     let len = min max_multi_batch (n_opaque - base) in
                     for j = 0 to len - 1 do
-                      let key, colour, z, unshaded = opaque_runs.(base + j) in
+                      let key, colour, z, unshaded, _ = opaque_runs.(base + j) in
                       let cr, cg, cb, ca = fill_rgba ~unshaded key colour in
                       let o = 4 * j in
                       Typed_array.set md.colours o (Js.float cr);
@@ -3308,23 +3704,50 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                             and vy1 = cy +. fill_hh in
                             let last_nz = ref (-1) in
                             for j = 0 to len - 1 do
-                              let key, _, _, _ = opaque_runs.(base + j) in
+                              let key, colour, z, unshaded, is_deck =
+                                opaque_runs.(base + j)
+                              in
                               match c.groups.(key) with
                               | Some gr
                                 when gr.index_count > 0 && gr.max_x >=. vx0
                                      && gr.min_x <=. vx1 && gr.max_y >=. vy0
                                      && gr.min_y <=. vy1 ->
-                                  let cnt = gr.index_count in
-                                  if md.counts_shadow.(j) <> cnt then begin
-                                    md.counts_shadow.(j) <- cnt;
-                                    Typed_array.set md.counts j
-                                      (Js.number_of_float (float cnt))
-                                  end;
-                                  Typed_array.set md.offsets j
-                                    (Js.number_of_float
-                                       (float (size * gr.index_first)));
-                                  last_nz := j;
-                                  triangles := !triangles + (cnt / 3)
+                                  if skip_viaduct_deck c is_deck gr then begin
+                                    if md.counts_shadow.(j) <> 0 then begin
+                                      md.counts_shadow.(j) <- 0;
+                                      Typed_array.set md.counts j
+                                        (Js.number_of_float 0.)
+                                    end;
+                                    Option.iter
+                                      (fun pieces ->
+                                        partial_decks :=
+                                          ( c,
+                                            buf,
+                                            ty,
+                                            size,
+                                            cx,
+                                            cy,
+                                            key,
+                                            colour,
+                                            z,
+                                            unshaded,
+                                            pieces )
+                                          :: !partial_decks)
+                                      gr.deck_tris
+                                  end
+                                  else begin
+                                    let cnt = gr.index_count in
+                                    if md.counts_shadow.(j) <> cnt then begin
+                                      md.counts_shadow.(j) <- cnt;
+                                      Typed_array.set md.counts j
+                                        (Js.number_of_float (float cnt))
+                                    end;
+                                    Typed_array.set md.offsets j
+                                      (Js.number_of_float
+                                         (float (size * gr.index_first)));
+                                    last_nz := j;
+                                    triangles := !triangles + (cnt / 3)
+                                  end
                               | _ ->
                                   if md.counts_shadow.(j) <> 0 then begin
                                     md.counts_shadow.(j) <- 0;
@@ -3360,7 +3783,50 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                     batch (base + len)
                   end
                 in
-                batch 0
+                batch 0;
+                if not (List.is_empty !partial_decks) then begin
+                  use `Fill;
+                  List.iter
+                    (fun ( c,
+                           buf,
+                           ty,
+                           size,
+                           cx,
+                           cy,
+                           key,
+                           colour,
+                           z,
+                           unshaded,
+                           pieces ) ->
+                      let ox = c.origin_x and oy = c.origin_y in
+                      let bound = ref false in
+                      Array.iter
+                        (fun dp ->
+                          if
+                            not
+                              (Bridge_layer.skip_ground_deck t.bridges
+                                 ~min_x:(dp.dp_min_x +. ox)
+                                 ~min_y:(dp.dp_min_y +. oy)
+                                 ~max_x:(dp.dp_max_x +. ox)
+                                 ~max_y:(dp.dp_max_y +. oy))
+                          then begin
+                            if not !bound then begin
+                              gl##bindTexture gl##._TEXTURE_2D_ c.texture;
+                              gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+                              gl##uniform2f t.fp.f_centre (Js.float cx)
+                                (Js.float cy);
+                              set_fill ~unshaded key colour;
+                              gl##uniform1f t.fp.f_depth (Js.float z);
+                              bound := true
+                            end;
+                            gl##drawElements gl##._TRIANGLES dp.dp_count ty
+                              (size * dp.dp_first);
+                            incr calls;
+                            triangles := !triangles + (dp.dp_count / 3)
+                          end)
+                        pieces)
+                    !partial_decks
+                end
             | None ->
                 use `Fill;
                 List.iter
@@ -3374,26 +3840,66 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                         and vy0 = cy -. fill_hh
                         and vy1 = cy +. fill_hh in
                         let bound = ref false in
+                        let ensure_bound () =
+                          if not !bound then begin
+                            gl##bindTexture gl##._TEXTURE_2D_ c.texture;
+                            gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+                            gl##uniform2f t.fp.f_centre (Js.float cx)
+                              (Js.float cy);
+                            bound := true
+                          end
+                        in
                         for j = 0 to n_opaque - 1 do
-                          let key, colour, z, unshaded = opaque_runs.(j) in
+                          let key, colour, z, unshaded, is_deck =
+                            opaque_runs.(j)
+                          in
                           match c.groups.(key) with
                           | Some gr
                             when gr.index_count > 0 && gr.max_x >=. vx0
                                  && gr.min_x <=. vx1 && gr.max_y >=. vy0
                                  && gr.min_y <=. vy1 ->
-                              if not !bound then begin
-                                gl##bindTexture gl##._TEXTURE_2D_ c.texture;
-                                gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
-                                gl##uniform2f t.fp.f_centre (Js.float cx)
-                                  (Js.float cy);
-                                bound := true
-                              end;
-                              set_fill ~unshaded key colour;
-                              gl##uniform1f t.fp.f_depth (Js.float z);
-                              gl##drawElements gl##._TRIANGLES gr.index_count ty
-                                (size * gr.index_first);
-                              incr calls;
-                              triangles := !triangles + (gr.index_count / 3)
+                              if skip_viaduct_deck c is_deck gr then
+                                Option.iter
+                                  (fun pieces ->
+                                    let ox = c.origin_x and oy = c.origin_y in
+                                    let styled = ref false in
+                                    Array.iter
+                                      (fun dp ->
+                                        if
+                                          not
+                                            (Bridge_layer.skip_ground_deck
+                                               t.bridges
+                                               ~min_x:(dp.dp_min_x +. ox)
+                                               ~min_y:(dp.dp_min_y +. oy)
+                                               ~max_x:(dp.dp_max_x +. ox)
+                                               ~max_y:(dp.dp_max_y +. oy))
+                                        then begin
+                                          ensure_bound ();
+                                          if not !styled then begin
+                                            set_fill ~unshaded key colour;
+                                            gl##uniform1f t.fp.f_depth
+                                              (Js.float z);
+                                            styled := true
+                                          end;
+                                          gl##drawElements gl##._TRIANGLES
+                                            dp.dp_count ty
+                                            (size * dp.dp_first);
+                                          incr calls;
+                                          triangles :=
+                                            !triangles + (dp.dp_count / 3)
+                                        end)
+                                      pieces)
+                                  gr.deck_tris
+                              else begin
+                                ensure_bound ();
+                                set_fill ~unshaded key colour;
+                                gl##uniform1f t.fp.f_depth (Js.float z);
+                                gl##drawElements gl##._TRIANGLES gr.index_count
+                                  ty
+                                  (size * gr.index_first);
+                                incr calls;
+                                triangles := !triangles + (gr.index_count / 3)
+                              end
                           | _ -> ()
                         done)
                   chunks);
@@ -4357,7 +4863,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                               when gr.point_count > 1 && gr.max_x >=. vx0
                                    && gr.min_x <=. vx1 && gr.max_y >=. vy0
                                    && gr.min_y <=. vy1 ->
-                                draw_range gr.point_first gr.point_count
+                                List.iter
+                                  (fun (f, n) -> draw_range f n)
+                                  (kept_seg_ranges c l gr)
                             | _ -> ()
                           else
                             let ranges = ref [] in
@@ -4368,14 +4876,14 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                               | Some gr
                                 when gr.point_count > 1 && gr.max_x >=. vx0
                                      && gr.min_x <=. vx1 && gr.max_y >=. vy0
-                                     && gr.min_y <=. vy1 -> (
-                                  match !ranges with
-                                  | (f, n) :: rest when f + n = gr.point_first
-                                    ->
-                                      ranges := (f, n + gr.point_count) :: rest
-                                  | rs ->
-                                      ranges :=
-                                        (gr.point_first, gr.point_count) :: rs)
+                                     && gr.min_y <=. vy1 ->
+                                  List.iter
+                                    (fun (pf, pc) ->
+                                      match !ranges with
+                                      | (f, n) :: rest when f + n = pf ->
+                                          ranges := (f, n + pc) :: rest
+                                      | rs -> ranges := (pf, pc) :: rs)
+                                    (kept_seg_ranges c lj gr)
                               | _ -> ()
                             done;
                             List.iter
@@ -4464,70 +4972,87 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                         and vy0 = cy -. hh_pad
                         and vy1 = cy +. hh_pad in
                         if first_layer = last then
-                          begin match c.groups.(key) with
+                          match c.groups.(key) with
                           | Some gr
                             when gr.point_count > 1 && gr.max_x >=. vx0
                                  && gr.min_x <=. vx1 && gr.max_y >=. vy0
                                  && gr.min_y <=. vy1 -> (
                               match (offset, gr.offset_slices) with
                               | Some _, Some slices ->
-                                  draw_offset_slices c cx cy key slices
+                                  if not (List.is_empty (kept_seg_ranges c l gr)) then
+                                    draw_offset_slices c cx cy key slices
                               | _ -> (
-                                  begin_cov ();
-                                  use stroke;
-                                  Line_program.bind_points t.line
-                                    ~texture:c.texture ~width:c.width;
-                                  Line_program.set_centre t.line cx cy;
-                                  (* Arrows are never coalesced with another layer.
-                                     Let the segment containing each centre draw it. *)
-                                  let arrow_shift =
-                                    match
-                                      (l.pass, t.smoothing, c.distances)
-                                    with
-                                    | Arrows, Some s, Some (texture, width)
-                                      when c.tier = s.smooth_tier
-                                           && c.dist_shift.(key) <> min_int ->
-                                        Line_program.bind_distances t.line
-                                          ~texture ~width;
-                                        Some c.dist_shift.(key)
-                                    | _ -> None
+                                  let seg_ranges =
+                                    match gr.route_ranges with
+                                    | [] ->
+                                        List.map
+                                          (fun (f, n) -> (key, f, n))
+                                          (kept_seg_ranges c l gr)
+                                    | ranges ->
+                                        let skips = viaduct_seg_skips c l in
+                                        List.concat_map
+                                          (fun r ->
+                                            let b = r.bounds in
+                                            if
+                                              b.max_x >=. vx0 && b.min_x <=. vx1
+                                              && b.max_y >=. vy0
+                                              && b.min_y <=. vy1
+                                            then
+                                              List.map
+                                                (fun (f, n) ->
+                                                  (r.source_key, f, n))
+                                                (subtract_ranges ~first:r.start
+                                                   ~count:r.count skips)
+                                            else [])
+                                          ranges
                                   in
-                                  (match (dash, c.distances) with
-                                  | Some _, Some (texture, width) ->
-                                      Line_program.bind_distances t.line
-                                        ~texture ~width
-                                  | _ -> ());
-                                  let draw key first count =
-                                    let dash =
-                                      match (dash, c.distances) with
-                                      | Some d, Some _ ->
-                                          Some (d, c.dist_shift.(key))
+                                  if not (List.is_empty seg_ranges) then begin
+                                    begin_cov ();
+                                    use stroke;
+                                    Line_program.bind_points t.line
+                                      ~texture:c.texture ~width:c.width;
+                                    Line_program.set_centre t.line cx cy;
+                                    (* Arrows are never coalesced with another layer.
+                                       Let the segment containing each centre draw it. *)
+                                    let arrow_shift =
+                                      match
+                                        (l.pass, t.smoothing, c.distances)
+                                      with
+                                      | Arrows, Some s, Some (texture, width)
+                                        when c.tier = s.smooth_tier
+                                             && c.dist_shift.(key) <> min_int ->
+                                          Line_program.bind_distances t.line
+                                            ~texture ~width;
+                                          Some c.dist_shift.(key)
                                       | _ -> None
                                     in
-                                    Line_program.draw t.line ~butt:(butt l)
-                                      ?arrows:(arrows l) ?arrow_shift
-                                      ~double_arrows:(double_arrows l) ?dash
-                                      ?offset ~depth:(seg_depth ()) ~first
-                                      ~count ~colour:(seg_colour ())
-                                      ~hedge:hedge_flat ?crossing
-                                      ~half_width:stroke_half;
-                                    incr calls;
-                                    segments := !segments + count - 1
-                                  in
-                                  match gr.route_ranges with
-                                  | [] -> draw key gr.point_first gr.point_count
-                                  | ranges ->
-                                      List.iter
-                                        (fun r ->
-                                          let b = r.bounds in
-                                          if
-                                            b.max_x >=. vx0 && b.min_x <=. vx1
-                                            && b.max_y >=. vy0
-                                            && b.min_y <=. vy1
-                                          then draw r.source_key r.start r.count)
-                                        ranges))
+                                    (match (dash, c.distances) with
+                                    | Some _, Some (texture, width) ->
+                                        Line_program.bind_distances t.line
+                                          ~texture ~width
+                                    | _ -> ());
+                                    let draw key first count =
+                                      let dash =
+                                        match (dash, c.distances) with
+                                        | Some d, Some _ ->
+                                            Some (d, c.dist_shift.(key))
+                                        | _ -> None
+                                      in
+                                      Line_program.draw t.line ~butt:(butt l)
+                                        ?arrows:(arrows l) ?arrow_shift
+                                        ~double_arrows:(double_arrows l) ?dash
+                                        ?offset ~depth:(seg_depth ()) ~first
+                                        ~count ~colour:(seg_colour ())
+                                        ~hedge:hedge_flat ?crossing
+                                        ~half_width:stroke_half;
+                                      incr calls;
+                                      segments := !segments + count - 1
+                                    in
+                                    List.iter
+                                      (fun (k, f, n) -> draw k f n)
+                                      seg_ranges
+                                  end))
                           | _ -> ()
-                          end
                         else begin
                           (* The ranges of points to draw: the run's visible groups,
                              adjacent ones coalesced. *)
@@ -4540,21 +5065,19 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                               when gr.point_count > 1 && gr.max_x >=. vx0
                                    && gr.min_x <=. vx1 && gr.max_y >=. vy0
                                    && gr.min_y <=. vy1 -> (
-                                match (offset, gr.offset_slices) with
-                                | Some _, Some slices ->
-                                    draw_offset_slices c cx cy key slices
-                                | _ -> (
-                                    (* Adjacent groups of a dashed run are adjacent in the
-                                       distances too (packed in group order). *)
-                                    match !ranges with
-                                    | (f, n, k) :: rest
-                                      when f + n = gr.point_first ->
-                                        ranges :=
-                                          (f, n + gr.point_count, k) :: rest
-                                    | rs ->
-                                        ranges :=
-                                          (gr.point_first, gr.point_count, key)
-                                          :: rs))
+                                let kept = kept_seg_ranges c lj gr in
+                                if not (List.is_empty kept) then
+                                  match (offset, gr.offset_slices) with
+                                  | Some _, Some slices ->
+                                      draw_offset_slices c cx cy key slices
+                                  | _ ->
+                                      List.iter
+                                        (fun (pf, pc) ->
+                                          match !ranges with
+                                          | (f, n, k) :: rest when f + n = pf ->
+                                              ranges := (f, n + pc, k) :: rest
+                                          | rs -> ranges := (pf, pc, key) :: rs)
+                                        kept)
                             | _ -> ()
                           done;
                           if not (List.is_empty !ranges) then begin
@@ -4862,6 +5385,19 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
           (c, s)
       | _ -> (0, 0)
     in
+    let bc, bt =
+      match (stage, ground) with
+      | Raised p, Some ground
+        when t.layering && cam.zoom >=. Bridge_layer.from_zoom ->
+          let chunks = bridge_chunks passes in
+          if List.is_empty chunks then (0, 0)
+          else
+            Bridge_layer.draw_3d t.bridges cam ~tilt:p ~theme:t.theme ~h0
+              ~ground ~ground_stamp
+              ~style:(bridge_style_table t cam)
+              ~chunks
+      | _ -> (0, 0)
+    in
     Option.iter (fun (_, draw) -> draw ()) raised_buildings;
     let tc3 =
       match stage with
@@ -4875,6 +5411,23 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                       else Some (c.index, c.hedges)))
                  passes)
       | _ -> 0
+    in
+    let cc, ct =
+      let vz = Option.value ~default:cam.zoom view_zoom in
+      match (stage, ground) with
+      | Raised p, Some ground when vz >=. Cable_layer.aerialway_from_zoom ->
+          let chunks =
+            List.concat_map
+              (List.filter_map (fun (c : chunk) ->
+                   if List.is_empty c.cables then None
+                   else Some (c.index, c.cables)))
+              passes
+          in
+          if List.is_empty chunks then (0, 0)
+          else
+            Cable_layer.draw_3d t.cables cam ~view_zoom:vz ~tilt:p
+              ~theme:t.theme ~h0 ~ground ~ground_stamp ~chunks
+      | _ -> (0, 0)
     in
     let lc = match labels with Some f -> f () | None -> 0 in
     let oc, os =
@@ -4899,8 +5452,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     (* No getError here: it waits for the GPU process, 1 to 5 ms on a computer and up to 90
        on a phone. The errors are kept by WebGL until they are read (__map.errors). *)
     {
-      Renderer.draw_calls = !calls + tc + tc3 + lc + oc;
-      triangles = !triangles;
+      Renderer.draw_calls = !calls + tc + tc3 + bc + cc + lc + oc;
+      triangles = !triangles + bt + ct;
       segments = !segments + os;
     }
   in
@@ -5044,9 +5597,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   end
 
 let draw ?labels ?relief ?sides ?fbo ?size ?stage ?ground ?ground_stamp ?h0
-    ?lod_bias ?distant ?fast t cam passes =
+    ?view_zoom ?lod_bias ?distant ?fast t cam passes =
   draw_core ?labels ?relief ?sides ?fbo ?size ?stage ?ground ?ground_stamp ?h0
-    ?lod_bias ?distant ?fast t cam passes
+    ?view_zoom ?lod_bias ?distant ?fast t cam passes
 
 let start_ground ?relief ?sides ~fbo ~size ?lod_bias ?distant ~budget_calls
     ~budget_ms t cam passes =

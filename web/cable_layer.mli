@@ -1,0 +1,50 @@
+open Map_format
+
+(** 3D aerialways ([aerialway=*]) and high-voltage power lines ([power=line])
+    rendered in the tilted view's raised pass as elevated cables with parabolic
+    catenary sag across valleys, thin vertical pylons at support vertices, and
+    ground-pinned cross-ticks along aerialways. *)
+
+type kind = Aerialway | Power_line
+
+type polyline = {
+  kind : kind;
+  pts : float array;
+      (** Interleaved frame coordinates [x0; y0; x1; y1; ...]. *)
+}
+
+type t
+
+val aerialway_from_zoom : float
+(** Minimum zoom at which aerialways are drawn (matches 2D style: 12.0). *)
+
+val power_from_zoom : float
+(** Minimum zoom at which power lines are drawn (matches 2D style: 14.0). *)
+
+val create : Gl.ctx -> Map_pack.frame -> t
+
+val extract :
+  kind:kind ->
+  origin_x:float ->
+  origin_y:float ->
+  read:(int -> float) ->
+  first:int ->
+  count:int ->
+  polyline list
+(** Extracts whole cable polylines (split on break markers) from a chunk
+    group's point range into frame coordinates. *)
+
+val draw_3d :
+  t ->
+  Camera.t ->
+  view_zoom:float ->
+  tilt:Perspective.t ->
+  theme:Map_theme.t ->
+  h0:float ->
+  ground:(float -> float -> float) ->
+  ground_stamp:int ->
+  chunks:(int * polyline list) list ->
+  int * int
+(** Draws 3D cables, thin pylons, and aerialway ticks for the visible chunks,
+    rebuilding the GPU mesh only when visible chunks or ground heights change.
+    Returns [(draw_calls, triangles)]. *)

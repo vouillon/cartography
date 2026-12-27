@@ -18,6 +18,7 @@ uniform vec2 u_since;      // of what the view turned by since the layout
 uniform vec2 u_half;       // half the drawing buffer, device pixels
 uniform float u_now;       // ms
 uniform vec2 u_atlas;      // atlas size, pixels
+uniform float u_h0;        // reference elevation in tilted view, metres
 layout(std140) uniform Styles {
   vec4 u_fill[%d];         // premultiplied
   vec4 u_halo[%d];
@@ -26,6 +27,7 @@ in vec2 a_anchor;          // frame metres - reference point
 in vec2 a_offset;          // device pixels, y down
 in vec2 a_uv;              // atlas pixels
 in vec4 a_misc;            // class, fade start (ms), fade direction, mode (0 ribbon, 1 snap mask, 2 snap RGBA)
+in float a_lift;           // > -1e8: exact absolute elevation (m) on a lifted 3D bridge; else ground
 out vec2 v_uv;
 flat out vec4 v_fill;
 flat out vec4 v_halo;
@@ -50,10 +52,12 @@ void main() {
   if (u_tilted == 1) {
     vec2 flip = vec2(1.0, -1.0);
     vec2 at = p * flip / u_half;
-    // Along a line, the text lies on the ground; else it stands.
+    // Along a line, the text lies on the ground (or lifted bridge deck); else it stands.
     vec2 o = a_offset * flip;
     o = vec2(o.x * u_since.x - o.y * u_since.y, o.x * u_since.y + o.y * u_since.x);
-    vec4 c = tilted(a_misc.w > 0.5 ? at : at + o / u_half, 0.0);
+    vec2 q_pos = a_misc.w > 0.5 ? at : at + o / u_half;
+    highp float z_m = a_lift > -1e8 ? (a_lift - u_h0) : ground(q_pos);
+    vec4 c = u_tilt * vec4(q_pos, z_m, 1.0);
     if (c.w <= 0.0 || alpha <= 0.0) { alpha = 0.0; gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }
     else {
       if (a_misc.w > 0.5) {
@@ -273,6 +277,7 @@ type t = {
   u_half : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_now : Js.number_t WebGL.uniformLocation Js.t;
   u_atlas : [ `vec2 ] WebGL.uniformLocation Js.t;
+  u_h0 : Js.number_t WebGL.uniformLocation Js.t;
   persp : Perspective.locs;
   vao : WebGL2.vertexArrayObject Js.t;
   vbuf : WebGL.buffer Js.t;
@@ -420,6 +425,9 @@ type t = {
   mutable width_checks : int;
   mutable width_mismatches : int;
   mutable width_max_diff : float;
+  mutable bridge_version : int;
+  mutable bridge_height :
+    x:float -> y:float -> tx:float -> ty:float -> float option;
   mutable verts :
     (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t;
   mutable idx : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t;
@@ -437,7 +445,8 @@ let fade_out_ms = 150.
 let hidden_now = -.fade_out_ms -. 1.
 let hide_margin = 0.02
 let fade_in_ms = 200.
-let floats = 10
+let floats = 11
+let ground_sentinel = -1e9
 
 let contour_style : Map_labels.style =
   {
@@ -522,7 +531,13 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
       let a = Gl.attrib gl p name in
       gl##enableVertexAttribArray a;
       gl##vertexAttribPointer a size gl##._FLOAT Js._false (4 * floats) (4 * off))
-    [ ("a_anchor", 2, 0); ("a_offset", 2, 2); ("a_uv", 2, 4); ("a_misc", 4, 6) ];
+    [
+      ("a_anchor", 2, 0);
+      ("a_offset", 2, 2);
+      ("a_uv", 2, 4);
+      ("a_misc", 4, 6);
+      ("a_lift", 1, 10);
+    ];
   gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ ibuf;
   gl##bindVertexArray_ Js.null;
   {
@@ -545,6 +560,7 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     u_half = Gl.uniform gl p "u_half";
     u_now = Gl.uniform gl p "u_now";
     u_atlas = Gl.uniform gl p "u_atlas";
+    u_h0 = Gl.uniform gl p "u_h0";
     persp = Perspective.locs gl p;
     vao;
     vbuf;
@@ -660,6 +676,8 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     width_checks = 0;
     width_mismatches = 0;
     width_max_diff = 0.;
+    bridge_version = 0;
+    bridge_height = (fun ~x:_ ~y:_ ~tx:_ ~ty:_ -> None);
     verts =
       Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout (floats * 4096);
     idx = Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout 8192;
@@ -669,6 +687,56 @@ let set_enabled t b =
   t.trees_version <- t.trees_version + 1;
   t.enabled <- b;
   t.dirty <- true
+
+let set_bridge_height t ~version f =
+  if version <> t.bridge_version then begin
+    t.bridge_version <- version;
+    t.bridge_height <- f;
+    t.dirty <- true
+  end
+  else t.bridge_height <- f
+
+let path_tangent (c : P.candidate) x y =
+  let n = Array.length c.xs in
+  if n < 2 then (1., 0.)
+  else begin
+    let best_d2 = ref Float.infinity and bx = ref 1. and by = ref 0. in
+    for i = 0 to n - 2 do
+      let x0 = c.xs.(i) and y0 = c.ys.(i) in
+      let vx = c.xs.(i + 1) -. x0 and vy = c.ys.(i + 1) -. y0 in
+      let l2 = (vx *. vx) +. (vy *. vy) in
+      if l2 >. 1e-6 then begin
+        let f =
+          Float.max 0.
+            (Float.min 1. ((((x -. x0) *. vx) +. ((y -. y0) *. vy)) /. l2))
+        in
+        let rx = x -. (x0 +. (f *. vx)) and ry = y -. (y0 +. (f *. vy)) in
+        let d2 = (rx *. rx) +. (ry *. ry) in
+        if d2 <. !best_d2 then begin
+          best_d2 := d2;
+          let inv = 1. /. Float.sqrt l2 in
+          bx := vx *. inv;
+          by := vy *. inv
+        end
+      end
+    done;
+    (!bx, !by)
+  end
+
+let strip_tangent (strips : P.strip array) k =
+  let n = Array.length strips in
+  if n < 2 then (1., 0.)
+  else
+    let i0 = if k < n - 1 then k else n - 2 in
+    let dx = strips.(i0 + 1).px -. strips.(i0).px
+    and dy = strips.(i0 + 1).py -. strips.(i0).py in
+    let l = Float.hypot dx dy in
+    if l >. 1e-5 then (dx /. l, dy /. l) else (1., 0.)
+
+let lift_of t ~x ~y ~tx ~ty =
+  match t.bridge_height ~x ~y ~tx ~ty with
+  | Some h -> h
+  | None -> ground_sentinel
 
 let upload_palette t =
   Array.iteri
@@ -2256,7 +2324,7 @@ let layout_lines_only t (cam : Camera.t) t0 =
     ~vertices:(t.static_nv + extra_v) ~indices:(t.static_ni + extra_i);
   let v = t.verts and ix = t.idx in
   let nv = ref t.static_nv and ni = ref t.static_ni in
-  let vert ~ax ~ay ~ox ~oy ~u ~w ~cls ~t0 ~dir ~snap =
+  let vert ~ax ~ay ~ox ~oy ~u ~w ~cls ~t0 ~dir ~snap ~lift =
     let o = floats * !nv in
     v.{o} <- ax -. t.ref_x;
     v.{o + 1} <- ay -. t.ref_y;
@@ -2268,6 +2336,7 @@ let layout_lines_only t (cam : Camera.t) t0 =
     v.{o + 7} <- t0;
     v.{o + 8} <- dir;
     v.{o + 9} <- snap;
+    v.{o + 10} <- lift;
     incr nv
   in
   let quad a b c d =
@@ -2294,10 +2363,12 @@ let layout_lines_only t (cam : Camera.t) t0 =
       Array.iteri
         (fun k (s : P.strip) ->
           let u = x0 +. (s.u *. float e.w) in
+          let tx, ty = strip_tangent strips k in
+          let lift = lift_of t ~x:s.px ~y:s.py ~tx ~ty in
           vert ~ax:s.px ~ay:s.py ~ox:(-.s.nx *. hh) ~oy:(-.s.ny *. hh) ~u ~w:y0
-            ~cls ~t0 ~dir ~snap:0.;
+            ~cls ~t0 ~dir ~snap:0. ~lift;
           vert ~ax:s.px ~ay:s.py ~ox:(s.nx *. hh) ~oy:(s.ny *. hh) ~u ~w:y1 ~cls
-            ~t0 ~dir ~snap:0.;
+            ~t0 ~dir ~snap:0. ~lift;
           if k > 0 then
             let b = !nv - 4 in
             quad b (b + 2) (b + 3) (b + 1))
@@ -2446,7 +2517,7 @@ let layout t (cam : Camera.t) =
     ~vertices:(vertices + (4 * number_count))
     ~indices:(indices + (6 * number_count));
   let v = t.verts and ix = t.idx in
-  let vert ~ax ~ay ~ox ~oy ~u ~w ~cls ~t0 ~dir ~snap =
+  let vert ~ax ~ay ~ox ~oy ~u ~w ~cls ~t0 ~dir ~snap ~lift =
     let o = floats * !nv in
     v.{o} <- ax -. t.ref_x;
     v.{o + 1} <- ay -. t.ref_y;
@@ -2458,6 +2529,7 @@ let layout t (cam : Camera.t) =
     v.{o + 7} <- t0;
     v.{o + 8} <- dir;
     v.{o + 9} <- snap;
+    v.{o + 10} <- lift;
     incr nv
   in
   let quad a b c d =
@@ -2486,7 +2558,7 @@ let layout t (cam : Camera.t) =
           ~oy:((dx *. ty) +. (dy *. tx))
           ~u:(float (e.x + x))
           ~w:(float (e.y + y))
-          ~cls ~t0:(-.fade_in_ms) ~dir:1. ~snap:0.
+          ~cls ~t0:(-.fade_in_ms) ~dir:1. ~snap:0. ~lift:ground_sentinel
       in
       let b = !nv in
       corner 0 0;
@@ -2503,6 +2575,12 @@ let layout t (cam : Camera.t) =
       let t0, dir =
         if Float.is_nan it.hid then (it.t0, it.dir) else (it.hid, -1.)
       in
+      let lift =
+        if c.line then
+          let tx, ty = path_tangent c it.p.x it.p.y in
+          lift_of t ~x:it.p.x ~y:it.p.y ~tx ~ty
+        else ground_sentinel
+      in
       let image ?(snap = 1.) (e : Text_atlas.entry) ~ox ~oy =
         let x0 = float e.x
         and y0 = float e.y
@@ -2510,13 +2588,15 @@ let layout t (cam : Camera.t) =
         and y1 = float (e.y + e.h) in
         let ax = it.p.x and ay = it.p.y in
         let b = !nv in
-        vert ~ax ~ay ~ox ~oy ~u:x0 ~w:y0 ~cls ~t0 ~dir ~snap;
-        vert ~ax ~ay ~ox:(ox +. float e.w) ~oy ~u:x1 ~w:y0 ~cls ~t0 ~dir ~snap;
+        vert ~ax ~ay ~ox ~oy ~u:x0 ~w:y0 ~cls ~t0 ~dir ~snap ~lift;
+        vert ~ax ~ay ~ox:(ox +. float e.w) ~oy ~u:x1 ~w:y0 ~cls ~t0 ~dir ~snap
+          ~lift;
         vert ~ax ~ay
           ~ox:(ox +. float e.w)
           ~oy:(oy +. float e.h)
-          ~u:x1 ~w:y1 ~cls ~t0 ~dir ~snap;
-        vert ~ax ~ay ~ox ~oy:(oy +. float e.h) ~u:x0 ~w:y1 ~cls ~t0 ~dir ~snap;
+          ~u:x1 ~w:y1 ~cls ~t0 ~dir ~snap ~lift;
+        vert ~ax ~ay ~ox ~oy:(oy +. float e.h) ~u:x0 ~w:y1 ~cls ~t0 ~dir ~snap
+          ~lift;
         quad b (b + 1) (b + 2) (b + 3)
       in
       let centred ?(snap = 1.) (e : Text_atlas.entry) =
@@ -2559,10 +2639,12 @@ let layout t (cam : Camera.t) =
       Array.iteri
         (fun k (s : P.strip) ->
           let u = x0 +. (s.u *. float e.w) in
+          let tx, ty = strip_tangent strips k in
+          let lift = lift_of t ~x:s.px ~y:s.py ~tx ~ty in
           vert ~ax:s.px ~ay:s.py ~ox:(-.s.nx *. hh) ~oy:(-.s.ny *. hh) ~u ~w:y0
-            ~cls ~t0 ~dir ~snap:0.;
+            ~cls ~t0 ~dir ~snap:0. ~lift;
           vert ~ax:s.px ~ay:s.py ~ox:(s.nx *. hh) ~oy:(s.ny *. hh) ~u ~w:y1 ~cls
-            ~t0 ~dir ~snap:0.;
+            ~t0 ~dir ~snap:0. ~lift;
           if k > 0 then
             let b = !nv - 4 in
             quad b (b + 2) (b + 3) (b + 1))
@@ -2614,7 +2696,7 @@ let contour_gaps t (cam : Camera.t) =
     t.gaps
   end
 
-let draw ?tilt ?(defer_layout = false) t (cam : Camera.t) =
+let draw ?tilt ?(h0 = 0.) ?(defer_layout = false) t (cam : Camera.t) =
   let t_start = now () in
   t.draw_ms <- 0.;
   if not t.enabled then 0
@@ -2666,6 +2748,7 @@ let draw ?tilt ?(defer_layout = false) t (cam : Camera.t) =
         gl##uniform2f t.u_atlas
           (Js.float (float (Text_atlas.width t.atlas)))
           (Js.float (float (Text_atlas.height t.atlas)));
+        gl##uniform1f t.u_h0 (Js.float h0);
         gl##drawElements gl##._TRIANGLES t.n_indices gl##._UNSIGNED_INT_ 0;
         gl##bindVertexArray_ Js.null;
         t.draw_ms <- now () -. t_start;
