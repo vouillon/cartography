@@ -55,7 +55,22 @@ let int_tag key ~low ~high = Int_tag (key, low, high)
 let in_tunnel = is "tunnel" [ "yes"; "culvert"; "building_passage"; "flooded" ]
 let minor_service = is "service" [ "parking_aisle"; "driveway" ]
 let rail_service_tag = is "service" [ "spur"; "siding"; "yard"; "crossover" ]
-let private_access = is "access" [ "private"; "no" ]
+
+(* The ways closed to all, by the rule of the routing profiles (Osm_base.Access).
+   access=no or private often comes with keys that open the way to some all the same: more
+   than half of the paths with access=no in France are open on foot. *)
+module Access = Osm_base.Access
+
+let closed_to keys tags =
+  match Access.decision (fun k -> assoc_str k tags) keys with
+  | Some false -> true
+  | Some true | None -> false
+
+let closed_path tags =
+  closed_to Access.foot tags && closed_to Access.bicycle tags
+
+(* A road closed to the cars only (motor_vehicle=no) is not private. *)
+let closed_road tags = closed_to Access.car tags && closed_to [ "access" ] tags
 
 let unpaved_surface_values =
   [
@@ -160,6 +175,9 @@ let above_ground_building pred =
       not_ (is "location" [ "underground" ]);
       not_ (int_tag "layer" ~low:min_int ~high:(-1));
     ]
+
+(* Often natural=water too, not always: a class of their own either way. *)
+let salt_pond = is "landuse" [ "salt_pond" ]
 
 let major_building_values =
   [
@@ -587,9 +605,11 @@ let class_defs =
         pattern ~min_zoom:12. ~z:20 (hex ~a:0.65 0x6ba6c4)
           (hatch ~angle:45. ~spacing:7. 1.2);
       ];
-    area "water" water_pred [ fill ~z:20 (hex 0xaad3df) ];
+    area "water"
+      (all [ water_pred; not_ salt_pond ])
+      [ fill ~z:20 (hex 0xaad3df) ];
     area "wetland"
-      (is "natural" [ "wetland"; "mud"; "shoal" ])
+      (is "natural" [ "wetland" ])
       [
         fill ~min_zoom:10. ~z:21 (hex 0xc8e4d8);
         (* Marsh: rows of short blue bars, staggered. *)
@@ -625,8 +645,8 @@ let class_defs =
         fill ~min_zoom:14. ~z:16 (hex 0xf2d9b1);
         stroke ~pass:Outline ~min_zoom:15.5 ~z:16 (hex 0xc8a878) (pixels 1.);
       ];
-    area "sport"
-      (is "leisure" [ "pitch"; "sports_centre"; "stadium" ])
+    (* Pitches: what holds them is "sports_centre", below. *)
+    area "sport" (is "leisure" [ "pitch" ])
       [
         fill ~min_zoom:10. ~z:16 (hex 0xaae0cb);
         stroke ~pass:Outline ~min_zoom:16. ~z:16 (hex 0x7cb8a1) (pixels 1.);
@@ -681,13 +701,14 @@ let class_defs =
            is "natural" [ "grassland" ];
          ])
       [ fill ~min_zoom:10. ~z:12 (hex 0xcdebb0) ];
-    area "heath" (is "natural" [ "heath" ])
+    area "heath"
+      (is "natural" [ "heath"; "fell" ])
       [ fill ~min_zoom:10. ~z:12 (hex 0xd6d99f) ];
     area "rock"
-      (is "natural" [ "bare_rock" ])
+      (is "natural" [ "bare_rock"; "rock" ])
       [ fill ~min_zoom:10. ~z:14 (hex 0xe4dcd3) ];
     area "sand"
-      (is "natural" [ "beach"; "sand" ])
+      (any [ is "natural" [ "beach"; "sand" ]; is "golf" [ "bunker" ] ])
       [
         fill ~min_zoom:10. ~z:14 (hex 0xfff1ba);
         (* Stipple: fine dots. *)
@@ -704,7 +725,7 @@ let class_defs =
           (hatch ~angle:0. ~spacing:7. 1.);
       ];
     area "aerodrome"
-      (is "aeroway" [ "aerodrome"; "apron"; "helipad" ])
+      (is "aeroway" [ "aerodrome" ])
       [ fill ~min_zoom:10. ~z:11 (hex 0xe9e7e2) ];
     area "allotments"
       (is "landuse" [ "allotments" ])
@@ -714,8 +735,7 @@ let class_defs =
           (grid Bars ~stagger:true ~thickness:1. ~spacing:12. ~row:8. 5.);
       ];
     area "farmland"
-      (is "landuse"
-         [ "farmland"; "farmyard"; "greenhouse_horticulture"; "plant_nursery" ])
+      (is "landuse" [ "farmland"; "greenhouse_horticulture"; "plant_nursery" ])
       [ fill ~min_zoom:10. ~z:10 (hex 0xeef0d5) ];
     area "residential"
       (is "landuse" [ "residential" ])
@@ -734,7 +754,11 @@ let class_defs =
       (is "landuse" [ "construction"; "brownfield" ])
       [ fill ~min_zoom:11. ~z:10 (hex 0xc7c7b4) ];
     area "industrial"
-      (is "landuse" [ "industrial"; "railway"; "garages" ])
+      (any
+         [
+           is "landuse" [ "industrial"; "railway"; "garages" ];
+           is "man_made" [ "wastewater_plant" ];
+         ])
       [ fill ~min_zoom:10. ~z:10 (hex 0xebdbe8) ];
     area "military"
       (is "landuse" [ "military" ])
@@ -873,13 +897,8 @@ let class_defs =
           (metres 6.5 ~min_px:0.8 ~max_px:17.);
       ];
     line "minor_private"
-      (all
-         [
-           is "highway"
-             [ "residential"; "unclassified"; "living_street"; "road" ];
-           private_access;
-           not_ in_tunnel;
-         ])
+      (* No tags select it, nor "service_private": {!private_kinds}. *)
+      (any [])
       [
         stroke ~pass:Casing ~min_zoom:13. ~extra_px:2.5 ~z:62 (hex 0xb0b0b0)
           (metres 6.5 ~min_px:0.8 ~max_px:17.);
@@ -917,8 +936,7 @@ let class_defs =
         stroke ~min_zoom:15. ~z:70 (hex 0xffffff)
           (metres 2.75 ~min_px:0.6 ~max_px:7.);
       ];
-    line "service_private"
-      (all [ is "highway" [ "service" ]; private_access; not_ in_tunnel ])
+    line "service_private" (any [])
       [
         stroke ~pass:Casing ~min_zoom:15. ~extra_px:2. ~z:60 (hex 0xb5b5b5)
           (metres 3.5 ~min_px:0.6 ~max_px:9.);
@@ -1024,13 +1042,21 @@ let class_defs =
           (metres 2.5 ~min_px:1.4 ~max_px:7.);
       ];
     line "rail_service"
-      (all [ is "railway" [ "rail" ]; rail_service_tag; not_ in_tunnel ])
+      (all
+         [
+           is "railway" [ "rail"; "narrow_gauge" ];
+           rail_service_tag;
+           not_ in_tunnel;
+         ])
       [
         stroke ~min_zoom:13. ~z:80 (hex 0x888888)
           (metres 1.6 ~min_px:0.8 ~max_px:3.);
       ];
     line "rail"
-      (all [ is "railway" [ "rail" ]; not_ in_tunnel ])
+      (all
+         [
+           is "railway" [ "rail"; "narrow_gauge"; "funicular" ]; not_ in_tunnel;
+         ])
       [
         stroke ~min_zoom:8. ~z:80 (hex 0x6e6e6e)
           (metres 2.6 ~min_px:1.2 ~max_px:5.);
@@ -1047,11 +1073,7 @@ let class_defs =
           (metres 1.2 ~min_px:0.8 ~max_px:2.2);
       ];
     line "subway"
-      (all
-         [
-           is "railway" [ "subway"; "narrow_gauge"; "funicular"; "monorail" ];
-           not_ in_tunnel;
-         ])
+      (all [ is "railway" [ "subway"; "monorail" ]; not_ in_tunnel ])
       [
         stroke ~min_zoom:13. ~z:80 (hex 0x808080)
           (metres 1.8 ~min_px:0.9 ~max_px:3.2);
@@ -1360,7 +1382,8 @@ let class_defs =
   (* Split out of rock. Append to preserve existing class ids. *)
   |> Fun.flip Array.append
        [|
-         area "scree" (is "natural" [ "scree" ])
+         area "scree"
+           (is "natural" [ "scree"; "blockfield" ])
            [ fill ~min_zoom:10. ~z:14 (hex 0xe7e4df) ];
          area "shingle"
            (is "natural" [ "shingle" ])
@@ -1388,6 +1411,111 @@ let class_defs =
             List.exists (String.equal c.name)
               [ "building"; "building_major"; "building_light" ])
           (Array.to_list defs)))
+  (* Split out of wetland. Append to preserve existing class ids. *)
+  |> Fun.flip Array.append
+       [|
+         area "mud" (is "natural" [ "mud" ])
+           [
+             fill ~min_zoom:10. ~z:21 (hex 0xe0d3c3);
+             (* Bare and wet: sparse dots, no tufts. *)
+             pattern ~min_zoom:12. ~z:21 (hex ~a:0.6 0x8f7b66)
+               (grid Dots ~stagger:true ~spacing:10. ~row:7. 1.6);
+           ];
+         (* As sand, but over the water. *)
+         area "shoal" (is "natural" [ "shoal" ])
+           [
+             fill ~min_zoom:10. ~z:21 (hex 0xfff1ba);
+             pattern ~min_zoom:14. ~z:21 (hex ~a:0.6 0xc2a25c)
+               (grid Dots ~stagger:true ~spacing:6. ~row:5. 1.2);
+           ];
+         (* Shallow: paler than the water. The outline tells the pans apart. *)
+         area "salt_pond" salt_pond
+           [
+             fill ~min_zoom:10. ~z:20 (hex 0xcbe5ea);
+             stroke ~pass:Outline ~min_zoom:14.5 ~z:20 (hex 0x8fbccb)
+               (pixels 0.8);
+           ];
+         (* Oyster beds and the like, on the mud or in the sea. *)
+         area "aquaculture"
+           (is "landuse" [ "aquaculture" ])
+           [
+             fill ~min_zoom:11. ~z:21 (hex 0xbfd3d6);
+             pattern ~min_zoom:14. ~z:21 (hex ~a:0.6 0x5a8794)
+               (hatch ~angle:90. ~spacing:6. 1.);
+           ];
+         (* Under the pitches, over the trees. *)
+         area "sports_centre"
+           (is "leisure" [ "sports_centre"; "stadium" ])
+           [
+             fill ~min_zoom:10. ~z:15 (hex 0xdffce2);
+             stroke ~pass:Outline ~min_zoom:16. ~z:15 (hex 0x9ccfae) (pixels 1.);
+           ];
+         area "apron"
+           (is "aeroway" [ "apron"; "helipad" ])
+           [ fill ~min_zoom:11. ~z:15 (hex 0xd3d3dd) ];
+         area "farmyard"
+           (is "landuse" [ "farmyard" ])
+           [ fill ~min_zoom:11. ~z:10 (hex 0xf0dcc0) ];
+         area "golf_fairway"
+           (is "golf" [ "fairway"; "driving_range" ])
+           [ fill ~min_zoom:12. ~z:13 (hex 0xb4eab0) ];
+         area "golf_green"
+           (is "golf" [ "green"; "tee" ])
+           [
+             fill ~min_zoom:13. ~z:13 (hex 0x8fdc97);
+             stroke ~pass:Outline ~min_zoom:16. ~z:13 (hex 0x6dbb78) (pixels 1.);
+           ];
+         area "camp_site"
+           (is "tourism" [ "camp_site"; "caravan_site" ])
+           [
+             fill ~min_zoom:12. ~z:13 (hex 0xdef6c0);
+             stroke ~pass:Outline ~min_zoom:14. ~z:15 (hex 0x9cc06a) (pixels 1.);
+           ];
+         area "dam_area" (is "waterway" [ "dam" ])
+           [ fill ~min_zoom:13. ~z:26 (hex 0xb5b5b5) ];
+         area "landfill"
+           (is "landuse" [ "landfill" ])
+           [
+             fill ~min_zoom:10. ~z:10 (hex 0xbdb59a);
+             pattern ~min_zoom:13. ~z:10 (hex ~a:0.5 0x7d745c)
+               (grid Dots ~stagger:true ~spacing:11. ~row:9. 2.5);
+           ];
+         (* The ways closed to all ({!private_kinds}): no tags select them. Greyed, with
+            longer gaps, a zoom level later than the others. *)
+         line "path_private" (any [])
+           [
+             stroke ~min_zoom:15. ~z:50
+               ~dash:(dashes ~widths:(2., 2.5) 2.5 3.5)
+               (hex 0x8c7773)
+               (metres 1.5 ~min_px:0.8 ~max_px:2.2);
+           ];
+         line "track_private" (any [])
+           [
+             stroke ~min_zoom:14. ~z:52
+               ~dash:(dashes ~widths:(2.5, 2.5) 4. 5.)
+               (hex 0x8d7f62)
+               (metres 2.5 ~min_px:0.8 ~max_px:4.);
+           ];
+         line "steps_private" (any [])
+           [
+             stroke ~min_zoom:16. ~z:53 ~dash:(dashes 2. 1.5) (hex 0x95827e)
+               (metres 2. ~min_px:1.5 ~max_px:6.);
+           ];
+         (* Kinds of wetland ({!wetland_kinds}): no tags select them. The ground of a
+            wood or of a meadow under the bars of the marshes. *)
+         area "swamp" (any [])
+           [
+             fill ~min_zoom:10. ~z:21 (hex 0xadd19e);
+             pattern ~min_zoom:12. ~z:21 (hex ~a:0.7 0x4d8fb8)
+               (grid Bars ~stagger:true ~thickness:1. ~spacing:12. ~row:6. 6.);
+           ];
+         area "wet_meadow" (any [])
+           [
+             fill ~min_zoom:10. ~z:21 (hex 0xcdebb0);
+             pattern ~min_zoom:12. ~z:21 (hex ~a:0.7 0x4d8fb8)
+               (grid Bars ~stagger:true ~thickness:1. ~spacing:12. ~row:6. 6.);
+           ];
+       |]
 
 let classes = Array.map snd class_defs
 
@@ -1408,15 +1536,77 @@ let name i = classes.(i).name
 let geometry_equal a b =
   match (a, b) with Area, Area | Line, Line -> true | _ -> false
 
+let class_named name =
+  Option.get (Array.find_index (fun c -> String.equal c.name name) classes)
+
+(* The classes of some kinds of wetland, by the value of the key "wetland": looked at
+   once the class is "wetland", so that a wet meadow that is landuse=meadow too stays
+   one, though its class is at the end of the table. *)
+let wetland = class_named "wetland"
+
+let wetland_kinds =
+  [
+    ("tidalflat", class_named "mud");
+    ("swamp", class_named "swamp");
+    ("wet_meadow", class_named "wet_meadow");
+  ]
+
+(* The class of a way that is private, by the class it would have had: also looked at
+   once that one is known, whatever it was told by (its surface, its bicycles). *)
+let private_kinds =
+  let to_ name is_private from =
+    let cls = Some (class_named name) in
+    List.map (fun n -> (class_named n, (is_private, cls))) from
+  in
+  let with_lanes n = [ n; n ^ "_lanes"; n ^ "_lane_right"; n ^ "_lane_left" ] in
+  let kinds = Array.make (Array.length classes) ((fun _ -> false), None) in
+  to_ "path_private" closed_path
+    [ "footway"; "cycle_path"; "cycleway"; "alpine_path" ]
+  @ to_ "track_private" closed_path [ "track"; "track_paved" ]
+  @ to_ "steps_private" (closed_to Access.foot) [ "steps" ]
+  @ to_ "service_private" closed_path [ "pedestrian" ]
+  @ to_ "service_private" closed_road [ "service" ]
+  @ to_ "minor_private" closed_road
+      ([ "minor_unpaved"; "living_street"; "tertiary_link" ]
+      @ with_lanes "minor" @ with_lanes "tertiary")
+  |> List.iter (fun (i, k) -> kinds.(i) <- k);
+  kinds
+
 let classify geometry tags =
   let rec go i =
     if i = count then -1
     else
       let c = classes.(i) in
-      if geometry_equal c.geometry geometry && c.select tags then i
+      if geometry_equal c.geometry geometry && c.select tags then
+        if i = wetland then
+          Option.value ~default:i
+            (Option.bind (assoc_str "wetland" tags) (fun v ->
+                 assoc_str v wetland_kinds))
+        else
+          match private_kinds.(i) with
+          | is_private, Some cls when is_private tags -> cls
+          | _ -> i
       else go (i + 1)
   in
   go 0
+
+(* The track laid in a road mapped as one way with it (highway=tertiary and
+   railway=tram): the way has the class of the road, first in the table, and its track
+   is a line of its own, of the class it would have without the road. *)
+let track_names = [ "tram"; "rail"; "rail_service"; "subway"; "tunnel_rail" ]
+
+let is_track =
+  Array.map (fun c -> List.exists (String.equal c.name) track_names) classes
+
+let track_class tags cls =
+  let has k = Option.is_some (assoc_str k tags) in
+  if cls < 0 || is_track.(cls) || not (has "highway" && has "railway") then -1
+  else
+    let c =
+      classify Line
+        (List.filter (fun (k, _) -> not (String.equal k "highway")) tags)
+    in
+    if c >= 0 && is_track.(c) then c else -1
 
 module C = Engine.Slice.String_list_codes
 
@@ -1498,6 +1688,7 @@ let build_line_classifier kc vc =
   let k_svc = C.find_code kc "service" in
   let k_fw = C.find_code kc "footway" in
   let k_acc = C.find_code kc "access" in
+  let k_foot = C.find_code kc "foot" in
   let k_surf = C.find_code kc "surface" in
   let k_tt = C.find_code kc "tracktype" in
   let k_int = C.find_code kc "intermittent" in
@@ -1515,11 +1706,9 @@ let build_line_classifier kc vc =
   let k_leaf = C.find_code kc "leaf_type" in
   let k_genus = C.find_code kc "genus" in
   let v_yes = C.find_code vc "yes" in
-  let v_no = C.find_code vc "no" in
   let v_tree_row = C.find_code vc "tree_row" in
   let v_platform = C.find_code vc "platform" in
   let v_underground = C.find_code vc "underground" in
-  let v_private = C.find_code vc "private" in
   let v_designated = C.find_code vc "designated" in
   let v_stepping_stones = C.find_code vc "stepping_stones" in
   let v_culvert = C.find_code vc "culvert" in
@@ -1547,6 +1736,7 @@ let build_line_classifier kc vc =
   let unpaved_surf = make_code_set unpaved_surface_values in
   let paved_surf = make_code_set paved_surface_values in
   let alpine_sac_set = make_code_set alpine_sac_values in
+  let denied = make_code_set Access.denied_values in
   let make_val_map key extra =
     let vals = collect_values Line key in
     let pairs =
@@ -1632,6 +1822,7 @@ let build_line_classifier kc vc =
     add k_abandoned 28;
     add k_leaf 29;
     add k_genus 29;
+    add k_foot 30;
     make_int_map !pairs
   in
   let lane_base =
@@ -1660,7 +1851,8 @@ let build_line_classifier kc vc =
     let v_ford = ref (-1) and v_cs = ref (-1) and v_br = ref (-1) in
     let has_subsurface = ref false
     and has_disused = ref false
-    and has_tree_tag = ref false in
+    and has_tree_tag = ref false
+    and foot_denied = ref false in
     for j = 0 to len - 1 do
       let k = C.code kc (k0 + j) in
       if k = k_hw then (if !v_hw < 0 then v_hw := C.code vc (v0 + j))
@@ -1698,6 +1890,9 @@ let build_line_classifier kc vc =
           | 27 -> cycle := true
           | 28 -> if C.code vc (v0 + j) = v_yes then has_disused := true
           | 29 -> has_tree_tag := true
+          | 30 ->
+              if map_find denied (C.code vc (v0 + j)) >= 0 then
+                foot_denied := true
           | _ -> ()
     done;
     let is_platform_cand =
@@ -1706,7 +1901,8 @@ let build_line_classifier kc vc =
       || (!v_hw >= 0 && !v_hw = v_platform)
     in
     let needs_slow =
-      (!v_acc >= 0 && (!v_acc = v_private || !v_acc = v_no))
+      !foot_denied
+      || (!v_acc >= 0 && map_find denied !v_acc >= 0)
       || (!has_subsurface && is_platform_cand)
       || !v_surf >= 0
          && (map_find unpaved_surf !v_surf >= 0
@@ -1814,9 +2010,6 @@ let build_line_classifier kc vc =
                           else if !v_leis >= 0 then map_find leis_map !v_leis
                           else -1
 
-let area_class name =
-  Option.get (Array.find_index (fun c -> String.equal c.name name) classes)
-
 let build_area_classifier kc vc =
   let v_no = C.find_code vc "no" in
   let v_yes = C.find_code vc "yes" in
@@ -1835,9 +2028,15 @@ let build_area_classifier kc vc =
   let k_leaf = C.find_code kc "leaf_type" in
   let v_needle = C.find_code vc "needleleaved" in
   let v_mixed = C.find_code vc "mixed" in
-  let wood = area_class "wood"
-  and wood_conifer = area_class "wood_conifer"
-  and wood_mixed = area_class "wood_mixed" in
+  let k_wetland = C.find_code kc "wetland" in
+  let wetland_kinds =
+    make_int_map
+      (List.map (fun (v, cls) -> (C.find_code vc v, cls)) wetland_kinds)
+  in
+  let v_salt_pond = C.find_code vc "salt_pond" in
+  let wood = class_named "wood"
+  and wood_conifer = class_named "wood_conifer"
+  and wood_mixed = class_named "wood_mixed" in
   let key_info : (int ref * int Int_tbl.t) String_tbl.t =
     String_tbl.create 32
   in
@@ -1903,6 +2102,9 @@ let build_area_classifier kc vc =
         register cls p
     | All [ p; Not (Is ("tunnel", _)) ] ->
         (* Exact fallback for the rows in a tunnel. *)
+        register cls p
+    | All [ p; Not (Is ("landuse", [ "salt_pond" ])) ] ->
+        (* Exact fallback for the salt ponds. *)
         register cls p
     | All [ _; Is ("leaf_type", _) ] ->
         (* The kinds of wood: after the class, below. *)
@@ -1996,6 +2198,7 @@ let build_area_classifier kc vc =
     let has_admin = ref false in
     let admin_lv_code = ref (-1) in
     let leaf = ref (-1) in
+    let wetland_kind = ref (-1) and salt_pond = ref false in
     for idx = 0 to len - 1 do
       let k = C.code kc (k0 + idx) in
       if k = k_building then
@@ -2016,6 +2219,8 @@ let build_area_classifier kc vc =
         end
       else if k = k_level then has_subsurface := true
       else if k = k_leaf then leaf := C.code vc (v0 + idx)
+      else if k = k_wetland then
+        wetland_kind := map_find wetland_kinds (C.code vc (v0 + idx))
       else if k = k_tunnel then begin
         let v = C.code vc (v0 + idx) in
         if v = v_yes || v = v_culvert || v = v_bldg_pass || v = v_flooded then
@@ -2034,6 +2239,7 @@ let build_area_classifier kc vc =
           if !seen land bit = 0 then begin
             seen := !seen lor bit;
             let v = C.code vc (v0 + idx) in
+            if v = v_salt_pond then salt_pond := true;
             if slot = slot_admin_level then admin_lv_code := v
             else begin
               if slot = slot_boundary && v = v_admin then has_admin := true;
@@ -2049,7 +2255,7 @@ let build_area_classifier kc vc =
       end
     done;
     if
-      !has_intermittent || !has_subsurface
+      !has_intermittent || !has_subsurface || !salt_pond
       || !layer_code >= 0
          && (!building_val < 0 || !best < max_int || !has_admin)
     then classify Area (row_tags kc vc k0 v0 len)
@@ -2086,6 +2292,7 @@ let build_area_classifier kc vc =
         if !leaf = v_needle then wood_conifer
         else if !leaf = v_mixed then wood_mixed
         else wood
+      else if !best = wetland && !wetland_kind >= 0 then !wetland_kind
       else !best
     end
 
@@ -2137,6 +2344,25 @@ let compile_classifier geometry ~keys:kc ~values:vc =
     let k0 = C.row_start kc row and k1 = C.row_end kc row in
     let v0 = C.row_start vc row in
     run kc vc k0 v0 (k1 - k0)
+
+let compile_track_class ~keys:kc ~values:vc =
+  let k_hw = C.find_code kc "highway" and k_rw = C.find_code kc "railway" in
+  if k_hw < 0 || k_rw < 0 then fun _ _ -> -1
+  else fun row cls ->
+    let k0 = C.row_start kc row and k1 = C.row_end kc row in
+    let hw = ref false and rw = ref false in
+    for k = k0 to k1 - 1 do
+      let c = C.code kc k in
+      if c = k_hw then hw := true else if c = k_rw then rw := true
+    done;
+    if !hw && !rw then
+      let v0 = C.row_start vc row in
+      track_class
+        (List.init (k1 - k0) (fun j ->
+             ( C.get_string kc (C.code kc (k0 + j)),
+               C.get_string vc (C.code vc (v0 + j)) )))
+        cls
+    else -1
 
 let route_class =
   let classes cycle =

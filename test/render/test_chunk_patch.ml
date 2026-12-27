@@ -69,6 +69,7 @@ let sample n =
 
 let test_zlib () =
   let differ = ref 0
+  and rust_differ = ref 0
   and inflate_err = ref 0
   and total = ref 0
   and size = ref 0 in
@@ -76,6 +77,14 @@ let test_zlib () =
     incr total;
     size := !size + String.length s;
     let z = Zlib_deflate.raw s in
+    let z_rust =
+      Engine_kernels.Active.zlib_deflate_raw ~fallback:Zlib_deflate.raw s
+    in
+    if z_rust <> z then begin
+      if !rust_differ = 0 then
+        Printf.printf "     first rust difference: %d bytes\n" (String.length s);
+      incr rust_differ
+    end;
     let z6 = Deflate.deflate_raw ~level:6 s in
     if z <> z6 then begin
       if !differ = 0 then
@@ -134,6 +143,11 @@ let test_zlib () =
        (!size / 1_000_000))
     (!differ = 0)
     (Printf.sprintf "%d differ" !differ);
+  check
+    (Printf.sprintf "zlib level 6 (Rust kernel): exact parity on %d strings"
+       !total)
+    (!rust_differ = 0)
+    (Printf.sprintf "%d differ" !rust_differ);
   check
     (Printf.sprintf "Zlib_inflate: round-trip on %d strings (levels 6 & 9)"
        !total)
@@ -985,7 +999,8 @@ let check_chunks name map =
 
 (* ---- Routing chunks ---- *)
 
-(* The four kinds, as routing-rs/cch/src/cells.rs writes them: of [n] vertices, the first
+(* The four kinds, and those with arcs moved by turn restrictions, as
+   routing-rs/cch/src/cells.rs writes them: of [n] vertices, the first
    ones below the others, arcs to 0-3 vertices drawn at random and those that the
    hierarchy implies. *)
 let synthetic_chunks n =
@@ -996,9 +1011,8 @@ let synthetic_chunks n =
         (Bigarray.Array1.of_array Bigarray.int32 Bigarray.c_layout
            (Array.of_list (List.map Int32.of_int l))) )
   in
-  let write magic sections =
-    Bytes.to_string
-      (Container.to_bytes ~magic ~version:Route_pack.cells_version sections)
+  let write ?(version = Route_pack.plain_version) magic sections =
+    Bytes.to_string (Container.to_bytes ~magic ~version sections)
   in
   let ints k f = Array.init k (fun _ -> f ()) in
   let some () = if int 4 = 0 then int 300_000 else int 200 in
@@ -1022,7 +1036,8 @@ let synthetic_chunks n =
         packed "pt_deltas" (ints (2 * (points - n)) (fun () -> int 300));
       ]
   in
-  let part ~drop ~cell =
+  let part ?(moved = false) ~drop ~cell () =
+    let moved = moved && n > 0 in
     let up = Array.make n [] in
     for x = 0 to n - 1 do
       let own =
@@ -1083,17 +1098,36 @@ let synthetic_chunks n =
     in
     let listed = if cell then 12 else n in
     let h = if cell then [ 1; 2; 3; n; listed; ne ] else [ 1; 2; n; ne ] in
+    let counted name per a =
+      let n = Bytes.create 4 in
+      Bytes.set_int32_le n 0 (Int32.of_int (Array.length a / per));
+      (name, Container.Bytes (Bytes.to_string n ^ Bp32.encode a))
+    in
+    let moved_arcs =
+      if not moved then []
+      else
+        let dirs = 1 + int (2 * n) in
+        let count = ints dirs (fun () -> int 3) in
+        let ends = Array.fold_left (fun k c -> k + c + 1) 0 count in
+        [
+          counted "m_dir" 1 (ints dirs (fun () -> int 9));
+          packed "m_count" count;
+          counted "m_ends" 2 (ints (2 * ends) (fun () -> int 12));
+        ]
+    in
     write
+      ~version:Route_pack.(if moved then cells_version else plain_version)
       (if cell then "OSMRCELL" else "OSMRSEPP")
       (head h
-      :: packed (if cell then "boundary" else "rank") (ints listed some)
-      :: packed "up_degree" degree :: ("up_head", Bytes svb)
-      :: packed "e_arc" e_arc
-      :: packed "e_loop" (ints loops (fun () -> int n))
-      :: packed "e_flags" (ints ne (fun () -> int 4))
-      :: List.map
-           (fun name -> packed ("e_w:" ^ name) (ints (2 * ne) some))
-           [ "car"; "foot" ])
+       :: packed (if cell then "boundary" else "rank") (ints listed some)
+       :: packed "up_degree" degree :: ("up_head", Bytes svb)
+       :: packed "e_arc" e_arc
+       :: packed "e_loop" (ints loops (fun () -> int n))
+       :: packed "e_flags" (ints ne (fun () -> int 4))
+       :: List.map
+            (fun name -> packed ("e_w:" ^ name) (ints (2 * ne) some))
+            [ "car"; "foot" ]
+      @ moved_arcs)
   in
   let metric =
     let up = ints n some in
@@ -1111,9 +1145,14 @@ let synthetic_chunks n =
       ]
   in
   ( [
-      geometry; part ~drop:false ~cell:false; metric; part ~drop:false ~cell:true;
+      geometry;
+      part ~drop:false ~cell:false ();
+      metric;
+      part ~drop:false ~cell:true ();
+      part ~moved:true ~drop:false ~cell:false ();
+      part ~moved:true ~drop:false ~cell:true ();
     ],
-    part ~drop:true ~cell:true )
+    part ~drop:true ~cell:true () )
 
 let corrupt_routing name chunks =
   let n = Array.length chunks and gave = ref 0 in
@@ -2591,6 +2630,91 @@ let test_regressions () =
   check "Route_unpack.repack: rejects 31-bit overflow edge/metric values"
     (refused (U.repack U.Routing) bad_geom
     && refused (U.repack U.Routing) bad_metric)
+    "";
+  (* Planet-scale u32 values (> 2^29 and > 2^30) round-trip bit-identically through
+     Route_unpack.unpack and Route_unpack.repack, while out-of-u32 values are refused. *)
+  let u32_arr a =
+    Bigarray.Array1.of_array Bigarray.int32 Bigarray.c_layout
+      (Array.map Int32.of_int a)
+  in
+  let planet_geom =
+    let ids =
+      Bp32.encode_deltas64
+        [| 600_000_000L; 1_200_000_000L; 600_000_001L; 2_100_000_000L |]
+    in
+    Bytes.unsafe_to_string
+      (Container.to_bytes ~magic:"OSMRGEOM" ~version:Route_pack.plain_version
+         [
+           ("head", Container.U32 (u32_arr [| 0; 4; 8; 100; -50; -60; 50; 60 |]));
+           ("e_mask", Container.Bytes "\x03\x03\x03\x03");
+           ("e_len", Container.Bytes (Bp32.encode [| 10; 20; 30; 40 |]));
+           ("e_id", Container.Bytes ids);
+           ("shape_counts", Container.Bytes (Bp32.encode [| 2; 2; 2; 2 |]));
+           ( "pt_anchors",
+             Container.Bytes (Bp32.encode [| 0; 0; 1; 1; 2; 2; 3; 3 |]) );
+           ( "pt_deltas",
+             Container.Bytes (Bp32.encode [| 1; 1; 2; 2; 3; 3; 4; 4 |]) );
+         ])
+  in
+  let planet_metric =
+    let w_up = [| 0L; 100L; 0xFFFF_FFFEL; 0xFFFF_FFFFL |]
+    and w_down = [| 0xFFFF_FFFFL; 250L; 0L; 0x8000_0000L |]
+    and how_up = [| 0L; 1_200_000_001L; 1_200_000_002L; 3_000_000_002L |]
+    and how_down = [| 0L; 1_200_000_001L; 2_400_000_002L; 3_000_000_002L |] in
+    Bytes.unsafe_to_string
+      (Container.to_bytes ~magic:"OSMRSEPM" ~version:Route_pack.plain_version
+         [
+           ("head", Container.U32 (u32_arr [| 0; 0; 4 |]));
+           ("w_up", Container.Bytes (Bp32.encode_u32 w_up));
+           ("w_down", Container.Bytes (Bp32.encode_u32 w_down));
+           ("how_up", Container.Bytes (Bp32.encode_u32 how_up));
+           ("how_down", Container.Bytes (Bp32.encode_u32 how_down));
+         ])
+  in
+  let planet_piece =
+    Bytes.unsafe_to_string
+      (Container.to_bytes ~magic:"OSMRSEPP" ~version:Route_pack.plain_version
+         [
+           ("head", Container.U32 (u32_arr [| 0; 0; 2; 1 |]));
+           ( "rank",
+             Container.Bytes
+               (Bp32.encode_u32 [| 600_000_000L; 1_500_000_000L |]) );
+           ("up_degree", Container.Bytes (Bp32.encode [| 1; 0 |]));
+           ("up_head", Container.Bytes "\x00");
+           ("e_arc", Container.Bytes (Bp32.encode [| 1 |]));
+           ("e_loop", Container.Bytes (Bp32.encode [||]));
+           ("e_flags", Container.Bytes (Bp32.encode [| 0 |]));
+           ( "e_w:car",
+             Container.Bytes (Bp32.encode_u32 [| 0xFFFF_FFFEL; 0xFFFF_FFFFL |])
+           );
+         ])
+  in
+  let roundtrip s =
+    String.equal (U.repack U.Routing (U.unpack U.Routing s)) s
+  in
+  check "Route_unpack: Planet-scale >2^29 geometry/metric/piece round-trip"
+    (roundtrip planet_geom && roundtrip planet_metric && roundtrip planet_piece)
+    "";
+  let bad_u32_geom =
+    let b = Buffer.create 64 in
+    Buffer.add_uint8 b 0;
+    List.iter (Bp32.put_uleb_int b) [ 0; 1; 2; 0 ];
+    List.iter (fun v -> Bp32.put_uleb_int b (Bp32.zigzag32 v)) [ 0; 0; 0; 0 ];
+    Bp32.put_uleb_int b 0;
+    Bp32.put_uleb128 b 0x1_0000_0000L;
+    Buffer.contents b
+  in
+  let bad_u32_metric =
+    let b = Buffer.create 64 in
+    Buffer.add_uint8 b 2;
+    List.iter (Bp32.put_uleb_int b) [ 0; 0; 1; 0; 0; 1 ];
+    Bp32.put_uleb128 b 0x8000_0000L;
+    Bp32.put_uleb_int b 0;
+    Buffer.contents b
+  in
+  check "Route_unpack.repack: rejects >u32 edge id and >=2^31 how values"
+    (refused (U.repack U.Routing) bad_u32_geom
+    && refused (U.repack U.Routing) bad_u32_metric)
     "";
   (* Patch_plan.windows: float accumulation avoids 31-bit int overflow. *)
   let big_plan = Plan.create ~steps:1 [ 0; 1 ] in

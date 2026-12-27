@@ -201,8 +201,78 @@ let of_packed_strings ~(data : string) ~(offsets : Engine_buffer.int32s) =
     persistent = false;
   }
 
+let id d = d.id
 let size d = d.base + d.tail_size
 let base_size d = d.base
+
+let payload_bytes d =
+  let base_b = A.dim d.data + (8 * d.base) in
+  let tail_b =
+    if d.tail_size = 0 then 0
+    else if d.offheap_tail then d.tail_bytes + (8 * d.tail_size)
+    else
+      let sum = ref (8 * d.tail_size) in
+      for i = 0 to d.tail_size - 1 do
+        sum := !sum + String.length (Array.unsafe_get d.small_tail i)
+      done;
+      !sum
+  in
+  base_b + tail_b
+
+let snapshot_buffers d =
+  if d.tail_size = 0 then (d.data, A.dim d.data, d.ends, d.base)
+  else
+    Mutex.protect d.lock (fun () ->
+        let n = d.base + d.tail_size in
+        if d.tail_size = 0 then (d.data, A.dim d.data, d.ends, d.base)
+        else if d.base = 0 && d.offheap_tail then
+          let tb = d.tail_buf in
+          (tb.tdata, d.tail_bytes, tb.tends, d.tail_size)
+        else
+          let base_bytes =
+            if d.base = 0 then 0
+            else Int64.to_int (A.unsafe_get d.ends (d.base - 1))
+          in
+          let tail_bytes =
+            if d.offheap_tail then d.tail_bytes
+            else
+              let sum = ref 0 in
+              for i = 0 to d.tail_size - 1 do
+                sum := !sum + String.length (Array.unsafe_get d.small_tail i)
+              done;
+              !sum
+          in
+          let total_bytes = base_bytes + tail_bytes in
+          let data = A.create Bigarray.char Bigarray.c_layout total_bytes in
+          let ends = Engine_buffer.create Engine_buffer.int64 n in
+          if base_bytes > 0 then
+            A.blit (A.sub d.data 0 base_bytes) (A.sub data 0 base_bytes);
+          if d.base > 0 then
+            Engine_buffer.unsafe_blit_i64 d.ends 0 ends 0 d.base;
+          if d.offheap_tail then begin
+            let tb = d.tail_buf in
+            if tail_bytes > 0 then
+              A.blit
+                (A.sub tb.tdata 0 tail_bytes)
+                (A.sub data base_bytes tail_bytes);
+            let bb = Int64.of_int base_bytes in
+            for j = 0 to d.tail_size - 1 do
+              A.unsafe_set ends (d.base + j)
+                (Int64.add bb (A.unsafe_get tb.tends j))
+            done
+          end
+          else begin
+            let pos = ref base_bytes in
+            for j = 0 to d.tail_size - 1 do
+              let s = Array.unsafe_get d.small_tail j in
+              let slen = String.length s in
+              if slen > 0 then
+                Engine_kernels.Active.blit_string_to_chars s data ~dpos:!pos;
+              pos := !pos + slen;
+              A.unsafe_set ends (d.base + j) (Int64.of_int !pos)
+            done
+          end;
+          (data, total_bytes, ends, n))
 
 let start_in (ends : Engine_buffer.int64s) i =
   if i = 0 then 0 else Int64.to_int (A.unsafe_get ends (i - 1))
@@ -537,8 +607,9 @@ let append_tail d s =
   end
 
 let rehash_slots d ix code =
+  let old_slots = ix.slots in
   let slots =
-    Engine_buffer.create Engine_buffer.int32 (capacity_for (2 * (ix.count + 1)))
+    Engine_buffer.create Engine_buffer.int32 (capacity_for (ix.count + 1))
   in
   if d.base = 0 && d.offheap_tail then begin
     let tb = d.tail_buf in
@@ -562,7 +633,8 @@ let rehash_slots d ix code =
       insert_new slots (hash_code d c) c
     done
   end;
-  ix.slots <- slots
+  ix.slots <- slots;
+  ignore (Engine_buffer.try_destroy old_slots : bool)
 
 let append_offheap_chars d (src : chars) ~pos ~len =
   let tb =
@@ -871,7 +943,7 @@ let probe_scratch_dls =
 let maybe_publish_hot_snap d =
   if
     d.offheap_tail && d.persistent
-    && d.hot_snap_next <= 4_194_304
+    && d.hot_snap_next <= 16_777_216
     && size d >= d.hot_snap_next
   then
     match d.index with
@@ -976,6 +1048,7 @@ let intern_codes ~dst ~src ~(src_codes : Engine_buffer.int32s) ~pos ~len
                   let c =
                     if
                       ix.slots == orig_slots
+                      && orig_cap <= 1 lsl 31
                       && Int32.equal (A.unsafe_get orig_slots slot) empty_slot
                       && 2 * (ix.count + 1) <= orig_cap
                     then begin

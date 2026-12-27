@@ -14,7 +14,7 @@ type section = {
   name : string;  (** At most 24 bytes, distinct in a file. *)
   dtype : int;
       (** {!Map_format.Container.dtype_code}: 1 = u8, 4 = u32, 5 = i32, 6 = f32,
-          7 = f64. *)
+          7 = f64, 8 = u64. *)
   count : int;  (** Elements. *)
   write : Out_channel.t -> unit;  (** Writes exactly [count] elements. *)
 }
@@ -50,6 +50,11 @@ val ints_u32 : int array -> Out_channel.t -> unit
 
 val int32s :
   (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  Out_channel.t ->
+  unit
+
+val int64s :
+  (int64, Bigarray.int64_elt, Bigarray.c_layout) Bigarray.Array1.t ->
   Out_channel.t ->
   unit
 

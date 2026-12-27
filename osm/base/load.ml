@@ -400,7 +400,7 @@ let read_blocks ?domains ~db ~check file w =
       let prev_pool_domains = Engine_pool.Pool.domains () in
       let pool_d =
         if use_pool && d >= 3 && d >= Domain.recommended_domain_count () then
-          if use_three_lanes then max 2 (d - 2) else d - 1
+          if use_three_lanes then max 2 (d - 3) else d - 1
         else d
       in
       if use_pool && pool_d <> prev_pool_domains then
@@ -545,8 +545,8 @@ let sort_keys =
 
 (* An unsorted file: every block into staged tables, then each base table written from
    its staged table sorted by the engine (an external sort under the memory budget),
-   through writers that verify the declared order and keys. The staged tables are
-   dropped in every case. *)
+   through writers that verify the declared order and keys. Each staged table is released
+   and dropped immediately after its final sorted table commits to halve peak disk usage. *)
 let load_unsorted ?domains db file =
   let drop_staging () =
     List.iter
@@ -561,27 +561,91 @@ let load_unsorted ?domains db file =
         read_blocks ?domains ~db ~check:false file
           (create_writers ~staged:true db)
       in
-      let w = create_writers db in
-      (try
-         List.iter2
-           (fun (path, def, keys) (writer : Db.Writer.t) ->
-             Db.table db (staged_path path) ~def
-             |> Q.scan |> Q.order_by keys
-             |> Q.iter_batches (Db.Writer.add_batch writer))
-           sort_keys (all w);
-         List.iter Db.Writer.commit (all w)
-       with
-      | Storage_error msg ->
-          List.iter Db.Writer.abort (all w);
-          raise
-            (Error
-               (Printf.sprintf "%s (not sorted, loaded through a sort): %s" file
-                  msg))
-      | e ->
-          List.iter Db.Writer.abort (all w);
-          raise e);
+      let sort_one ~sorted_by ?unique path def keys =
+        let writer =
+          Db.Writer.create ~sorted_by ?unique ~trusted_order:false db path def
+        in
+        let sp = staged_path path in
+        let staged_tbl = Db.table db sp ~def in
+        (try
+           Q.scan staged_tbl |> Q.order_by keys
+           |> Q.iter_batches (Db.Writer.add_batch writer);
+           Db.Writer.commit writer
+         with
+        | Storage_error msg ->
+            Table.release staged_tbl;
+            Db.Writer.abort writer;
+            raise
+              (Error
+                 (Printf.sprintf "%s (not sorted, loaded through a sort): %s"
+                    file msg))
+        | e ->
+            Table.release staged_tbl;
+            Db.Writer.abort writer;
+            raise e);
+        Table.release staged_tbl;
+        if Db.mem db sp then Db.drop db sp;
+        Db.Writer.rows writer
+      in
+      let nodes =
+        sort_one ~sorted_by:[ Nodes.id ] ~unique:[ Nodes.id ] Nodes.path
+          Nodes.def
+          Exprs.[ Nodes.id ]
+      in
+      let node_tags =
+        sort_one
+          ~sorted_by:[ Node_tags.node; Node_tags.key ]
+          Node_tags.path Node_tags.def
+          Exprs.[ Node_tags.node; Node_tags.key ]
+      in
+      let ways =
+        sort_one ~sorted_by:[ Ways.id ] ~unique:[ Ways.id ] Ways.path Ways.def
+          Exprs.[ Ways.id ]
+      in
+      let way_nodes =
+        sort_one
+          ~sorted_by:[ Way_nodes.way; Way_nodes.seq ]
+          ~unique:[ Way_nodes.way; Way_nodes.seq ]
+          Way_nodes.path Way_nodes.def
+          Exprs.[ Way_nodes.way; Way_nodes.seq ]
+      in
+      let way_tags =
+        sort_one
+          ~sorted_by:[ Way_tags.way; Way_tags.key ]
+          Way_tags.path Way_tags.def
+          Exprs.[ Way_tags.way; Way_tags.key ]
+      in
+      let relations =
+        sort_one ~sorted_by:[ Relations.id ] ~unique:[ Relations.id ]
+          Relations.path Relations.def
+          Exprs.[ Relations.id ]
+      in
+      let rel_members =
+        sort_one
+          ~sorted_by:[ Rel_members.rel; Rel_members.seq ]
+          ~unique:[ Rel_members.rel; Rel_members.seq ]
+          Rel_members.path Rel_members.def
+          Exprs.[ Rel_members.rel; Rel_members.seq ]
+      in
+      let rel_tags =
+        sort_one
+          ~sorted_by:[ Rel_tags.rel; Rel_tags.key ]
+          Rel_tags.path Rel_tags.def
+          Exprs.[ Rel_tags.rel; Rel_tags.key ]
+      in
       write_header db header;
-      stats_of header blocks w)
+      {
+        header;
+        blocks;
+        nodes;
+        node_tags;
+        ways;
+        way_nodes;
+        way_tags;
+        relations;
+        rel_members;
+        rel_tags;
+      })
 
 let load ?domains db file =
   Config.set_memory_budget (Config.memory_budget ());

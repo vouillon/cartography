@@ -292,6 +292,12 @@ let test_crossings () =
               (String.concat "," (List.map string_of_int y)))
           got))
 
+let test_empty () =
+  let rows = ref 0 in
+  Osm_render.Markings.empty ()
+  |> Engine.Q.iter_batches (fun b -> rows := !rows + Engine.Batch.length b);
+  check "no marking: an empty query" (!rows = 0) ""
+
 let test_wood () =
   let c l = Style.name (Style.classify Area l) in
   check "wood: by leaf type"
@@ -312,6 +318,7 @@ let () =
   test_rectangle ();
   test_striped ();
   test_crossings ();
+  test_empty ();
   test_wood ();
   if !failures > 0 then begin
     Printf.printf "%d failures\n" !failures;

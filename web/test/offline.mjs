@@ -1969,7 +1969,9 @@ async function pairMeasured() {
   const put = (target, f) => { try { unlinkSync(data(f)); } catch {} if (existsSync(target)) symlinkSync(target, data(f)); };
   const use = (f) => {
     put(join(dir, f), 'pair.map');
-    if (routing) for (const x of ['rcells', 'rcellsidx', 'rchunks']) put(join(f === old ? routing.old : routing.next, `pair.${x}`), `pair.${x}`);
+    if (!routing) return;
+    const from = f === old ? routing.old : routing.next;
+    for (const x of readdirSync(from)) put(join(from, x), x);
   };
   const q = (v, extra = '') => `map=data/pair.map${routing ? '&routing=data/pair.rcells' : ''}&view=${v.join(',')}${extra}`;
   // A view with a route, of another profile for each.

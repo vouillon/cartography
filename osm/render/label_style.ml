@@ -231,7 +231,7 @@ let place_class tags =
 
 let area_class cls =
   match Style.name cls with
-  | "water" | "water_intermittent" -> Some (index "water")
+  | "water" | "water_intermittent" | "salt_pond" -> Some (index "water")
   | "glacier" -> Some (index "glacier")
   | "protected_area" -> Some (index "protected_area")
   | "park" | "wood" | "wood_conifer" | "wood_mixed" | "scrub" | "grass"
@@ -240,8 +240,9 @@ let area_class cls =
   | "pedestrian_area" -> Some (index "pedestrian_area")
   | "sand" -> Some (index "beach")
   | "pier" -> Some (index "pier")
-  | "commercial" | "industrial" | "farmland" | "rock" | "orchard" | "vineyard"
-  | "quarry" | "brownfield" | "scree" | "shingle" ->
+  | "commercial" | "industrial" | "farmland" | "farmyard" | "landfill"
+  | "aquaculture" | "rock" | "orchard" | "vineyard" | "quarry" | "brownfield"
+  | "scree" | "shingle" ->
       Some (index "landuse")
   | "building" | "building_major" | "building_light" -> Some (index "building")
   | _ -> None
@@ -257,11 +258,11 @@ let line_class cls =
   | "minor" | "minor_unpaved" | "minor_private" | "living_street"
   | "cyclestreet" ->
       Some (index "road_minor")
-  | "track" | "track_paved" | "cycleway" | "cycle_path" | "ford"
-  | "tunnel_track" | "tunnel_cycleway" ->
+  | "track" | "track_paved" | "track_private" | "cycleway" | "cycle_path"
+  | "ford" | "tunnel_track" | "tunnel_cycleway" ->
       Some (index "road_track")
-  | "pedestrian" | "footway" | "alpine_path" | "steps" | "service"
-  | "service_private" | "tunnel_footway" ->
+  | "pedestrian" | "footway" | "alpine_path" | "steps" | "path_private"
+  | "steps_private" | "service" | "service_private" | "tunnel_footway" ->
       Some (index "road_path")
   (* Pavements ("sidewalk") are drawn from zoom 18 only, beside a street carrying the
      name: no label. *)

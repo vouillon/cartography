@@ -11906,3 +11906,400 @@ Not measured: the routing (one France pack only), an update of the OSM data, a p
 
 The patches aside were removed after these measurements: a chunk whose patch needs an old one
 that the client lacks is fetched whole.
+
+## Realistic times: speeds and delays (December 24, 2026)
+
+The weights of the routing were length / speed, with the speed limit for cars. They now
+take more tags into account and bear the delays of the lights and of the busy roads to
+cross (`osm/routing/profile.mli` and `delay.mli`; `web/README.md`, "Travel times"). Same
+graph: only the weights change. Real routes, before and after (`bench/routes.py`; Paris is
+2.25,48.80,2.42,48.91 cut from Île-de-France):
+
+| | from | to | km | min | km/h | km | min | km/h |
+|---|---|---|---|---|---|---|---|---|
+| car | Luxembourg, Gare | Luxembourg, Kirchberg | 5.7 | 7.0 | 49.4 | 6.0 | 13.2 | 27.3 |
+| car | Luxembourg, Gare | Luxembourg, Limpertsberg | 3.1 | 4.1 | 45.3 | 3.1 | 7.9 | 23.5 |
+| car | Luxembourg, Gare | Esch-sur-Alzette | 18.3 | 12.0 | 91.2 | 18.3 | 16.6 | 66.2 |
+| car | Luxembourg, Gare | Clervaux | 69.0 | 49.9 | 82.9 | 73.5 | 56.3 | 78.3 |
+| car | Echternach | Diekirch | 29.3 | 24.3 | 72.3 | 28.8 | 29.7 | 58.2 |
+| car | Wiltz | Vianden | 33.9 | 25.9 | 78.4 | 33.9 | 31.8 | 64.0 |
+| bike | Luxembourg, Gare | Luxembourg, Kirchberg | 5.2 | 18.0 | 17.3 | 5.0 | 19.7 | 15.4 |
+| bike | Luxembourg, Gare | Esch-sur-Alzette | 17.7 | 59.8 | 17.8 | 17.8 | 61.5 | 17.4 |
+| bike | Ettelbruck | Diekirch | 5.6 | 18.5 | 18.0 | 5.4 | 19.0 | 17.1 |
+| bike | Echternach | Diekirch | 25.9 | 89.5 | 17.4 | 26.0 | 91.7 | 17.0 |
+| foot | Luxembourg, Gare | Luxembourg, Kirchberg | 4.5 | 53.8 | 5.0 | 4.5 | 54.8 | 4.9 |
+| foot | Luxembourg, Gare | Luxembourg, Limpertsberg | 2.5 | 29.8 | 5.0 | 2.5 | 30.5 | 4.9 |
+| foot | Echternach | Berdorf | 6.1 | 73.3 | 5.0 | 6.1 | 73.7 | 5.0 |
+| car | Nation | Etoile | 8.7 | 14.7 | 35.3 | 9.2 | 28.8 | 19.1 |
+| car | Gare du Nord | Place d'Italie | 6.1 | 12.3 | 30.0 | 7.0 | 22.2 | 19.0 |
+| car | Porte de Vincennes | Porte d'Orleans | 8.5 | 10.3 | 49.5 | 9.1 | 15.4 | 35.5 |
+| car | Montparnasse | Republique | 5.4 | 10.7 | 30.1 | 6.1 | 21.7 | 17.0 |
+| bike | Nation | Etoile | 8.1 | 27.6 | 17.7 | 9.1 | 34.8 | 15.7 |
+| bike | Bastille | Republique | 1.7 | 6.3 | 16.3 | 2.0 | 7.3 | 16.1 |
+| bike | Gare du Nord | Place d'Italie | 6.1 | 21.7 | 16.9 | 6.6 | 25.7 | 15.5 |
+| bike | Porte de Vincennes | Hotel de Ville | 4.8 | 16.1 | 18.0 | 5.0 | 17.9 | 16.6 |
+| bike | Montparnasse | Republique | 4.8 | 17.0 | 17.1 | 5.1 | 20.2 | 15.1 |
+| bike | Nation | Porte d'Orleans | 6.6 | 22.8 | 17.3 | 7.0 | 27.0 | 15.6 |
+| bike | Bastille | Porte d'Orleans | 5.3 | 18.2 | 17.6 | 5.6 | 20.3 | 16.5 |
+| foot | Bastille | Republique | 1.7 | 20.9 | 5.0 | 1.7 | 21.1 | 4.9 |
+| foot | Montparnasse | Hotel de Ville | 3.3 | 40.0 | 5.0 | 3.3 | 40.3 | 5.0 |
+| foot | Gare du Nord | Etoile | 4.7 | 56.0 | 5.0 | 4.7 | 56.4 | 5.0 |
+
+Plausible against the usual averages: by car 20 to 25 km/h in town (Paris: 17 to 19, the
+ring road at 35), 60 to 70 on rural roads; by bicycle 14 to 16 in town. Pedestrians avoid
+nearly all the delays: the lengths do not change, the times by a minute at most. The last
+two bicycle routes of Paris pass lights with `red_turn:*:bicycle=yes`. The hills are not counted, nor the traffic of the rush hours.
+
+**The road to cross** at a vertex is the second busiest of the ends of edges there: one that
+passes through has two. Taking the busiest charged those who came where a larger road only
+ends or changes class. Arcs charged, by bicycle and on foot: 23,443 and 25,510 with the
+busiest, 22,940 and 24,896 with the second in Luxembourg; 24,207 and 31,907, then 24,030 and
+31,511 in Paris. Of the arcs freed, 62 and 69 of 503 and 614 (Luxembourg), 15 and 24 of 177
+and 396 (Paris) were at vertices with two ends, the others at junctions; 600 to 1,400 more
+pay less, the road that passes being smaller.
+
+**The lights of one junction** are several nodes. Along 60 random car routes in each region,
+charges for each passage by a group of lights (nodes at most 30 m apart, one after the
+other), by a prototype of the three rules:
+
+| | rule | passages | charges | charged twice or more | not charged |
+|---|---|---|---|---|---|
+| Paris | every light | 1,043 | 1,171 | 11% | 0 |
+| | not within 30 m of the one before, on the same edge | 1,037 | 1,138 | 9% | 0 |
+| | nor after an edge with a light in its last 30 m | 1,046 | 1,071 | 5% | 2% |
+| Luxembourg | every light | 218 | 225 | 3% | 0 |
+| | on the same edge | 218 | 225 | 3% | 0 |
+| | and after another edge (kept) | 219 | 220 | 2% | 2% |
+
+With 50 m instead of 30, Paris has as many double charges and 6% of the passages free. What
+is left: junctions with two edges or more between their lights.
+
+**Sizes and times**, Luxembourg:
+
+| | before | after |
+|---|---|---|
+| vertices, edges, arcs | 179,725, 228,060, 452,165 | the same |
+| `.rchunks` | 9,702,722 | 9,719,207 (+0.2%) |
+| extraction (`osmq routing-graph`, 1 domain, median of 5) | 0.71 s | 0.91 s |
+| peak memory of the extraction | 0.25 GB | 0.31 GB |
+| route by car, by bicycle, on foot (`cch bench-pack`) | 37, 98, 99 µs | 38, 98, 99 µs |
+
+`.rchunks` of Paris: 14,503,470 then 14,545,495 bytes (+0.3%). The extraction reads more tags,
+and joins the lights, signs and crossings where it only joined the barriers, by the same
+merge join in the order of the nodes; the tables are the same with 1, 3 and 4 domains.
+France was not built.
+
+## Slopes in the travel times (December 24, 2026)
+
+With `--dem` (`web/README.md`, "Slopes"), the times by bicycle and on foot follow the slopes
+of the terrain (`osm/routing/slope.mli`, `dem.mli`); cars, and everything without `--dem`, do
+not change by a byte. Before (flat) and after, `bench/routes.py`; climbs in metres, as the
+elevation profile of the page gives them; the terrain is `france.dempack`, and that of the
+Canary Islands:
+
+| | from | to | km | up, down | min | km | up, down | min |
+|---|---|---|---|---|---|---|---|---|
+| bike | Santa Brigida | Cruz de Tejeda | 14.7 | 1226, 211 | 54.3 | 15.0 | 1204, 189 | 126.2 |
+| bike | Cruz de Tejeda | Santa Brigida | 14.5 | 195, 1206 | 53.6 | 15.3 | 173, 1184 | 55.9 |
+| foot | Santa Brigida | Cruz de Tejeda | 13.5 | 1129, 114 | 163.9 | 13.5 | 1129, 114 | 224.2 |
+| foot | Cruz de Tejeda | Santa Brigida | 13.5 | 107, 1121 | 163.8 | 13.5 | 107, 1121 | 171.7 |
+| bike | Michelau | Bourscheid | 3.4 | 286, 43 | 15.5 | 3.4 | 286, 43 | 31.5 |
+| bike | Bourscheid | Michelau | 3.4 | 40, 284 | 15.4 | 3.8 | 45, 289 | 16.5 |
+| bike | Echternach | Diekirch | 26.0 | 722, 689 | 91.7 | 27.6 | 446, 413 | 97.8 |
+| bike | Luxembourg, Gare | Luxembourg, Kirchberg | 5.0 | 202, 137 | 19.7 | 5.0 | 201, 137 | 24.6 |
+| foot | Luxembourg, Gare | Luxembourg, Kirchberg | 4.5 | 185, 122 | 54.8 | 4.5 | 155, 91 | 62.0 |
+| foot | Echternach | Berdorf | 6.1 | 295, 84 | 73.7 | 6.1 | 295, 84 | 83.9 |
+| bike | Gare du Nord | Sacre-Coeur | 2.0 | 99, 28 | 8.9 | 2.0 | 99, 28 | 12.0 |
+| bike | Remich | Schengen (riverside) | 8.6 | 18, 19 | 29.8 | 8.6 | 19, 20 | 30.1 |
+| bike | Ettelbruck | Diekirch (riverside) | 5.4 | 17, 21 | 19.0 | 5.4 | 17, 21 | 19.1 |
+| bike | Pont de Bercy | Pont d'Iena (riverside) | 7.3 | 105, 104 | 27.9 | 7.2 | 109, 109 | 28.4 |
+| foot | Pont de Bercy | Pont d'Iena (riverside) | 7.1 | 170, 170 | 86.2 | 7.2 | 114, 114 | 87.0 |
+
+**Against signposts** (`tourism=information` of Liechtenstein, in the style of the Swiss
+ones; the last is a published time). Minutes, flat and
+with the slopes at 5 km/h, with the slopes at 4.5 (kept, see "Walking at 4.5 km/h"), on the post:
+
+| from | to | flat | slopes | at 4.5 | post |
+|---|---|---|---|---|---|
+| Triesenberg | Steinort | 12 | 18 | 20 | 30 |
+| Steinort | Triesenberg | 12 | 13 | 14 | 25 |
+| Triesenberg | Schloss Vaduz | 40 | 42 | 47 | 70 |
+| Triesenberg | Vaduz | 53 | 58 | 65 | 90 |
+| Triesenberg | Silum | 61 | 97 | 108 | 135 |
+| Triesenberg | Gaflei | 64 | 97 | 108 | 160 |
+| Steinort | Silum | 49 | 80 | 89 | 120 |
+| Steinort | Gaflei | 54 | 84 | 93 | 150 |
+| Planken | Gafadurahütte | 41 | 91 | 101 | 110 |
+| Planken | Schaan | 53 | 56 | 62 | 80 |
+| Planken | Vaduz | 80 | 89 | 98 | 110 |
+| Sareis | Pfälzerhütte | 71 | 100 | 109 | 120 |
+
+All of them: 49% of the time of the posts on the flat, 69% with the slopes, 76% at 4.5 km/h.
+The formula of the posts has 4.2 km/h on the flat: that is 5 points of the 24 missing. The
+posts may also follow other paths than the shortest one.
+
+**The noise.** Heights every 20 m along bicycle routes, climb in metres by the deviation of
+the average around (sigma) and along the route:
+
+| | none | 30 | 45 | 60 | 45, 50 along | page |
+|---|---|---|---|---|---|---|
+| Remich, Schengen | 89 | 43 | 35 | 30 | 25 | 18 |
+| Ettelbruck, Diekirch | 83 | 36 | 31 | 30 | 19 | 17 |
+| Pont de Bercy, Pont d'Iena | 206 | 88 | 66 | 52 | 43 | 109 |
+| Triesenberg, Silum (on foot) | 623 | 622 | 626 | 634 | 599 | 608 |
+| Cruz de Tejeda, Santa Brigida (down) | 1270 | 1262 | 1274 | 1275 | 1165 | 1187 |
+
+Kept: 45 m around, 60 along each edge, whose ends stay where they are. Without the average
+along the edges, a tenth of the 20 m steps of the road from Santa Brigida to Cruz de Tejeda
+are beyond 20%, which is its hillside and not the road; with it (50 m), beyond 16%. That and
+160 W uphill instead of 142, together, took this route from 149 to 126 minutes. A top is cut, by 0.8 times
+60 m times the slope. At the ends of bridges of 40 m or more over valleys deeper than 8 m, the
+height is 3 m too low on average in Luxembourg (132 ends) and 5 in the Canary Islands (168).
+
+**Sizes and times** of `osmq routing-graph` and of the pack:
+
+| | Luxembourg | Canary Islands | Paris | Liechtenstein |
+|---|---|---|---|---|
+| edges in the pack | 225,415 | 397,030 | 327,228 | 26,611 |
+| `.rchunks`, flat | 9,719,207 | 16,987,419 | 14,545,495 | 966,136 |
+| `.rchunks`, slopes | 9,748,406 (+0.3%) | 17,087,194 (+0.6%) | 14,562,168 (+0.1%) | 971,813 (+0.6%) |
+| graph, flat | 0.98 s, 395 MB | 1.70 s, 579 MB | 1.16 s, 344 MB | 0.12 s, 100 MB |
+| graph, slopes | 2.80 s, 323 MB | 4.78 s, 523 MB | 1.72 s, 289 MB | 0.28 s, 99 MB |
+| tiles decoded | 438 | 732 | 25 | 28 |
+| route by bicycle, flat, slopes | 101, 104 µs | 25, 19 µs | 370, 406 µs | 28, 33 µs |
+
+The queries differ by no more than two runs of the same pack do. The graph of the Canary
+Islands is the same with 1, 3 and 4 domains and with the terrain pack split in three.
+With 3 domains instead of 1: 3.9 s instead of 5.2, the decoder being one process.
+
+France, not built, by the edges (22.4 million, some 8 µs more each): 3 minutes more on one
+domain, for an extraction that takes 12 to 22; the caches of tiles are bounded, only the
+edges of the bridges and tunnels are held in memory (some 0.1 to 0.2 GB, not measured).
+
+## Three profiles by bicycle (December 24, 2026)
+
+`bicycle_fast` is the profile `bicycle` of before, to the byte of its weights; `bicycle`
+(balanced, the default) and `bicycle_safe` weigh the time by the traffic
+(`web/README.md`, "Three profiles by bicycle"). The metric `length`, which nothing used but the
+tests, is no longer in the packs. `bench/routes.py --roads`, distances, real times and the
+share of the distance on busy roads (tertiary and more, above 30 km/h, without a cycle lane or
+track):
+
+| from | to | fast: km | min | busy | balanced: km | min | busy | safe: km | min | busy |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Luxembourg, Gare | Luxembourg, Kirchberg | 5.0 | 24.6 | 9% | 5.0 | 24.8 | 1% | 5.2 | 25.0 | 1% |
+| Luxembourg, Gare | Esch-sur-Alzette | 17.8 | 63.5 | 67% | 18.7 | 66.7 | 45% | 21.8 | 79.4 | 10% |
+| Ettelbruck | Diekirch | 5.4 | 19.1 | 73% | 5.7 | 20.9 | 5% | 5.7 | 20.9 | 5% |
+| Echternach | Diekirch | 27.6 | 97.8 | 78% | 28.2 | 101.2 | 5% | 28.6 | 103.3 | 2% |
+| Remich | Schengen | 8.6 | 30.1 | 72% | 8.6 | 30.4 | 1% | 8.7 | 30.5 | 2% |
+| Michelau | Bourscheid | 3.4 | 31.5 | 34% | 3.4 | 32.5 | 16% | 3.4 | 32.5 | 16% |
+| Bourscheid | Michelau | 3.8 | 16.5 | 52% | 3.4 | 16.6 | 34% | 3.4 | 17.8 | 19% |
+| Santa Brigida | Cruz de Tejeda | 15.0 | 126.2 | 56% | 15.6 | 130.1 | 18% | 16.1 | 134.4 | 7% |
+| Cruz de Tejeda | Santa Brigida | 15.3 | 55.9 | 58% | 15.1 | 56.2 | 58% | 16.0 | 70.7 | 6% |
+| Teror | Cruz de Tejeda | 12.5 | 109.3 | 39% | 12.2 | 111.8 | 26% | 12.6 | 115.1 | 18% |
+| Nation | Etoile | 8.9 | 35.7 | 0% | 9.0 | 35.8 | 0% | 9.3 | 37.7 | 1% |
+
+All the bicycle routes of each set, the times against the fast ones:
+
+| | busy: fast | balanced | safe | time: balanced | safe | most: balanced | safe |
+|---|---|---|---|---|---|---|---|
+| Luxembourg (8) | 60.0% | 15.0% | 5.4% | +3% | +9% | +9% | +25% |
+| Canary Islands (4) | 50.7% | 33.7% | 10.8% | +2% | +9% | +3% | +26% |
+| Paris (9) | 0.4% | 0.3% | 0.4% | +1% | +2% | +2% | +6% |
+| Paris, the roads at 30 km/h too | 9.7% | 3.8% | 2.3% | | | | |
+
+**The balanced setting.** The safe profile counts the whole stress of the roads (an aversion of
+100%), the balanced one a part of it, chosen by the detours between random points 1.5 to 20 km
+apart (12 in Paris; 691 routes in Luxembourg, 1010 in Paris, 499 in the Canary Islands). Real
+times against the fast route: mean, 99% below, most; and the share on busy roads of the first
+40 routes:
+
+| aversion | Luxembourg: mean | 99% | most | busy | Paris: mean | 99% | most | busy | Canary: mean | 99% | most | busy |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0, fast | 1 | 1 | 1 | 64.5% | 1 | 1 | 1 | 2.2% | 1 | 1 | 1 | 45.6% |
+| 15% | 1.02 | 1.14 | 1.17 | 45.1% | 1.00 | 1.03 | 1.05 | 1.2% | 1.01 | 1.14 | 1.17 | 33.9% |
+| 20% | 1.04 | 1.17 | 1.19 | 37.6% | 1.01 | 1.04 | 1.05 | 1.1% | 1.02 | 1.17 | 1.20 | 30.1% |
+| **25%, balanced** | 1.05 | 1.20 | 1.31 | 32.9% | 1.01 | 1.04 | 1.07 | 1.0% | 1.03 | 1.24 | 1.47 | 28.8% |
+| 30% | 1.06 | 1.24 | 1.31 | 30.8% | 1.01 | 1.05 | 1.07 | 1.0% | 1.04 | 1.26 | 1.47 | 27.7% |
+| 35% | 1.07 | 1.29 | 1.34 | 29.8% | 1.01 | 1.06 | 1.12 | 1.0% | 1.04 | 1.30 | 1.47 | 24.0% |
+| 40% | 1.08 | 1.31 | 1.36 | 27.6% | 1.01 | 1.07 | 1.12 | 0.9% | 1.05 | 1.32 | 1.47 | 23.4% |
+| 50% | 1.10 | 1.36 | 1.76 | 24.5% | 1.02 | 1.09 | 1.14 | 0.9% | 1.06 | 1.36 | 1.47 | 20.3% |
+| 100%, safe | 1.16 | 1.57 | 1.76 | 15.9% | 1.03 | 1.15 | 1.20 | 0.3% | 1.10 | 1.47 | 1.68 | 12.7% |
+
+At 25% the distance on busy roads is halved in Luxembourg for 5% more time; beyond, each point costs
+more. From 40% up, the route to Esch-sur-Alzette is nearly the safe one (78.3 minutes against 79.4).
+
+**Sizes** of `.rchunks`, in bytes, against the packs before the slopes and the delays:
+
+| | before | slopes | three profiles | with `length` too | without `bicycle_safe` |
+|---|---|---|---|---|---|
+| Luxembourg | 9,702,722 | 9,748,406 | 11,546,923 (+19.0%) | 11,923,908 (+22.9%) | 10,368,418 (+6.9%) |
+| Paris | 14,503,470 | 14,562,168 | 18,273,047 (+26.0%) | 20,313,064 (+40.1%) | 15,419,722 (+6.3%) |
+| Canary Islands | | 17,087,194 | 19,851,679 (+16.2%) | | |
+| Liechtenstein | | 971,813 | 1,137,558 (+17.1%) | | |
+
+(the last two against the slopes). A bicycle route fetches 669 kB in Luxembourg (`cch
+cell-fetch`, 1.5 km; 669 before) and 994 in Paris (1,094): the metrics of the pieces are chunks of their own, only that of
+the profile is fetched, and the cells, larger with two more weights by edge, are cut smaller. A
+route of 100 km, 1,982 kB instead of 1,857, through 15 cells instead of 14. The time of a route comes from the cells that it has already loaded. Graph
+and pack: 3.1 and 1.9 s in Luxembourg, 2.0 and 3.1 in Paris, 5.3 and 3.4 in the Canary
+Islands (graph with the slopes only: 2.8, 1.7 and 4.8). A query takes the same time for the
+three profiles.
+
+## Walking at 4.5 km/h (December 24, 2026)
+
+The speed on foot is 4.5 km/h on the flat instead of 5, the slopes following
+(`osm/routing/profile.mli`,
+speeds in tenths of km/h; `slope.mli`). Steps (3 km/h), ferries, gravel (4) and the difficult
+paths (`sac_scale`, 4 to 1) keep theirs. The weights of cars and of the three bicycle profiles
+are the same to the byte in the five extracts built. With the slopes, minutes:
+
+| from | to | km | at 5 | at 4.5 |
+|---|---|---|---|---|
+| Luxembourg, Gare | Luxembourg, Kirchberg | 4.5 | 62.0 | 68.8 |
+| Echternach | Berdorf | 6.1 | 83.9 | 93.1 |
+| Berdorf | Echternach | 6.1 | 73.0 | 81.1 |
+| Remich | Schengen (riverside) | 8.6 | 103.1 | 114.5 |
+| Michelau | Bourscheid | 3.4 | 56.4 | 62.6 |
+| Montparnasse | Hotel de Ville | 3.3 | 41.3 | 45.9 |
+| Pont de Bercy | Pont d'Iena | 7.2 | 87.0 | 96.7 |
+| Gare du Nord | Sacre-Coeur | 1.4 | 19.8 | 21.8 |
+| Santa Brigida | Cruz de Tejeda | 13.5 | 224.2 | 248.9 |
+| Cruz de Tejeda | Santa Brigida | 13.5 | 171.7 | 190.4 |
+| La Goleta | Roque Nublo | 1.9 | 34.7 | 38.5 |
+
+The packs grow by 0.1% (`.rchunks`: Luxembourg 11,556,771 bytes, Paris 18,293,755, Canary
+Islands 19,867,811, Liechtenstein 1,138,646).
+
+## Turn restrictions (December 25, 2026)
+
+The car obeys the relations `type=restriction` (`web/README.md`, "Turn restrictions"), and makes no
+U-turn that would evade one in less than 5 minutes, but at dead ends. The topology of the car
+has copies of the vertices concerned; the graph, the weights and the topology of the bicycle and
+foot group are the same to the byte in the five extracts below.
+
+| | sequences of edges | turns forbidden | U-turns | copies of vertices | arcs, for | roads closed off |
+|---|---|---|---|---|---|---|
+| Luxembourg | 1,591 | 1,727 | 9,248 | 9,760 | 27,720 for 14,818 | 25 |
+| Paris | 681 | 683 | 2,588 | 2,882 | 7,663 for 4,200 | 78 |
+| Canary Islands | 3,986 | 4,423 | 11,753 | 13,126 | 37,635 for 20,965 | 46 |
+| Liechtenstein | 83 | 85 | 733 | 796 | 2,303 for 1,190 | 0 |
+| Monaco | 43 | 49 | 153 | 170 | 421 for 242 | 9 |
+
+A sequence is a turn forbidden or imposed between two roads, or through a way. No route starts or
+ends on the roads closed off.
+
+**Routes that change** (`bench/routes.py --modes car`, the same graph without and with the
+restrictions). Between all the places of that script, 40 routes out of 210 change in Luxembourg,
+11 of 132 in Paris, none of 42 in the Canary Islands; all of them together take 0.06% and 0.3%
+longer.
+
+| from | to | without: km | min | with: km | min |
+|---|---|---|---|---|---|
+| Luxembourg, Gare | Luxembourg, Kirchberg | 6.0 | 13.2 | 6.2 | 13.7 |
+| Luxembourg, Gare | Luxembourg, Limpertsberg | 3.1 | 7.9 | 3.7 | 8.5 |
+| Clervaux | Ettelbruck | 32.3 | 28.7 | 32.3 | 29.1 |
+| Diekirch | Luxembourg, Gare | 46.2 | 34.1 | 46.3 | 34.3 |
+| Hotel de Ville | Bastille | 1.6 | 6.0 | 1.9 | 7.1 |
+| Hotel de Ville | Nation | 4.5 | 13.2 | 4.7 | 14.2 |
+| Hotel de Ville | Republique | 2.9 | 10.3 | 2.5 | 11.0 |
+| Hotel de Ville | Porte d'Orleans | 10.4 | 20.5 | 6.1 | 20.6 |
+| Place d'Italie | Etoile | 7.6 | 25.5 | 7.9 | 25.8 |
+
+**Sizes** of `.rchunks` in bytes, and what a car route fetches (`cch cell-fetch`, manifest and
+index pages included; as many requests as before):
+
+| | without | with | short route | long route |
+|---|---|---|---|---|
+| Luxembourg | 11,556,791 | 11,671,031 (+1.0%) | 285 kB, then 322 | 959, then 1,019 |
+| Paris | 18,293,755 | 18,352,802 (+0.3%) | 375, then 405 | 759, then 798 |
+| Canary Islands | 19,867,811 | 20,033,586 (+0.8%) | 389, then 416 | 946, then 984 |
+| Liechtenstein | 1,138,646 | 1,145,990 (+0.6%) | | |
+
+(the short route of the Canary Islands is itself longer, 3.7 km instead of 2.2). The two
+routes by bicycle in Luxembourg fetch the same bytes.
+
+**Times**, native, one thread, the best of 3 to 11 runs on a busy machine, so approximate:
+snapping both points and the route on the cells, the customisation of all the cells for the car, and the route on the
+monolithic pack.
+
+| | cells: without | with | customisation: without | with | monolithic: without | with |
+|---|---|---|---|---|---|---|
+| Luxembourg | 109 µs | 135 | 5.1 ms | 7.8 | 40 µs | 59 |
+| Paris | 90 | 123 | 6.8 | 7.6 | 50 | 88 |
+| Canary Islands | 254 | 259 | 29.8 | 38.8 | | |
+| Liechtenstein | 112 | 116 | 1.1 | 1.4 | | |
+
+In the page (`web/test/route.sh`, the five profiles together, Monaco and Liechtenstein), the queries on the
+cells take no more time than on cells without restrictions, to within the noise of the machine.
+
+`cch build` of the topology of the car: 0.28 s, then 1.16 s with the restrictions (Luxembourg),
+0.32 and 0.62 s (Paris), 0.91 and 1.99 s (Canary Islands); at most 34 MB, then 43.
+The relations take 0.09 s of the 7.4 s of processor of `osmq routing-graph` for Luxembourg, under its
+peak of memory; 0.17 s for the Canary Islands.
+
+**Updates.** One restriction removed from the pack, then added again, the partition of the build before
+reused (`--previous`): all the cells are kept. Patches with their index:
+
+| restriction | chunks changed, index pages | patches: removed | added |
+|---|---|---|---|
+| Luxembourg, a first one | 1, 1 | 1.2 kB | 1.2 kB |
+| a second one | 1, 1 | 1.2 kB | 1.2 kB |
+| a third one | 12, 4 | 3.1 kB | 3.2 kB |
+| Paris | 16, 5 | 4.0 kB | 4.1 kB |
+
+From format 7 to 9, the same roads (`osmq map-patch`), 39 chunks of 793 change in Luxembourg, and
+their patches take 212 kB instead of 954; in Paris, 39 of 834, 132 kB instead of 927; in
+Liechtenstein, 7 of 87, 18 kB instead of 85. The page updated a region of all of Luxembourg
+stored with cells of version 7 to version 9 (`OFFLINE_PAIR_ROUTING`, older weights too: 0.97 MB of patches
+instead of 4.91 MB), and gave the native routes offline.
+
+## Alternative routes (December 25, 2026)
+
+`routing-rs/cch/src/alt.rs`: at most two other ways between two points, by way of a vertex of the
+search space of the route. In the runtime only, not in the page yet. Limits: 25% of extra cost,
+70% shared, a part of its own at most 50% dearer than what it replaces, no detour within
+stretches of 25% of the cost of the route, 16 candidates unpacked.
+
+Share of the routes with one alternative or more, and with two (200 random pairs for each length,
+as the crow flies; from 0.5 km for the first; 50 car routes from 50 to 100 km):
+
+| | 1 km | 1-2 | 2-5 | 5-10 | 10-20 | 20-50 | 50-100 |
+|---|---|---|---|---|---|---|---|
+| Luxembourg, car | 10, 2% | 20, 2 | 43, 12 | 50, 13 | 67, 28 | 68, 36 | 38, 6 |
+| bicycle, balanced | 18, 2 | 31, 6 | 52, 16 | 56, 26 | 72, 35 | 74, 38 | 78, 35 |
+| foot | 18, 2 | 36, 8 | 53, 13 | 66, 26 | 73, 34 | 67, 34 | 72, 34 |
+| Paris, car | 34, 8 | 62, 18 | 74, 38 | 67, 50 | 59, 23 | | |
+| bicycle, balanced | 48, 14 | 66, 23 | 68, 26 | 68, 35 | 74, 30 | | |
+| foot | 58, 18 | 70, 32 | 68, 34 | 64, 26 | 65, 22 | | |
+
+They cost 3 to 13% more on average, and share 18 to 48% with the route. Most of the candidates
+refused share too much of it, or make a detour at their vertex. Other limits (all lengths together, 360
+to 405 pairs in Luxembourg, 300 in Paris; one alternative or more, two):
+
+| | Luxembourg, car | bicycle | Paris, car | bicycle |
+|---|---|---|---|---|
+| as chosen | 40, 18% | 54, 25 | 58, 28 | 66, 26 |
+| 50% shared | 36, 9 | 51, 17 | 50, 20 | 61, 21 |
+| 80% shared | 40, 19 | 54, 26 | 58, 30 | 66, 26 |
+| no detour within 15% | 43, 20 | 68, 37 | 64, 38 | 80, 50 |
+| within 35% | 31, 8 | 40, 9 | 45, 15 | 44, 10 |
+| 8 candidates | 40, 17 | 52, 22 | 58, 26 | 63, 20 |
+| all of them | 40, 18 | 54, 25 | 58, 28 | 69, 30 |
+
+With 15%, a path could pass twice at a vertex (the loop costs at most the 25% of extra cost). With the
+distances of the search space as they are, without going down it again, there are 0 to 6 points more
+routes with an alternative, but up to 12 alternatives in 350 have a detour elsewhere than at their vertex.
+
+On cells, bytes fetched from nothing for a route, then for its alternatives (25 pairs for each):
+
+| | car | bicycle | foot |
+|---|---|---|---|
+| Luxembourg, 1 to 5 km | 266 kB, + 8 | 641, + 22 | 687, + 17 |
+| 5 to 20 km | 409, + 44 | 909, + 100 | 866, + 174 |
+| 20 to 60 km | 583, + 307 | 1429, + 799 | 1385, + 732 |
+| Paris, 1 to 5 km | 456, + 57 | 1243, + 239 | 1387, + 210 |
+| 5 to 20 km | 657, + 249 | 2065, + 946 | 2232, + 996 |
+
+At most 2.7 MB, in up to 4 rounds of requests on average. The machine was too loaded for exact times: looking for
+the alternatives took 1 to 5 times as long as the route.

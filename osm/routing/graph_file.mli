@@ -4,11 +4,11 @@
 
     Each edge of [routing/edges] gives up to two directed edges, source to
     target and target to source, kept when open for at least one profile.
-    Attributes: [length_dm], and one metric per profile named after it ([car],
-    [bicycle], [foot]): the travel time in deciseconds, or [0xFFFFFFFF] (the
-    CCH's infinity) where that profile may not use the edge in that direction.
-    Nodes are the vertices of [routing/vertices], by dense id; that table maps
-    them back to OSM node ids. *)
+    Attributes: [length_dm], and the costs of {!Profile.metrics} under their
+    names ([car], [bicycle], ...): deciseconds, or [0xFFFFFFFF] (the CCH's
+    infinity) where that profile may not use the edge in that direction. Nodes
+    are the vertices of [routing/vertices], by dense id; that table maps them
+    back to OSM node ids. *)
 
 open Engine
 

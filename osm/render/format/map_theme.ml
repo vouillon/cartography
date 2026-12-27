@@ -98,6 +98,10 @@ let outdoor_paint cls (l : Map_manifest.layer) =
   | "grass" when is_fill -> { p with colour = hex 0xd9efc4 }
   | "heath" when is_fill -> { p with colour = hex 0xe0e2b5 }
   | "farmland" when is_fill -> { p with colour = hex 0xf3f4df }
+  | "farmyard" when is_fill -> { p with colour = hex 0xf4e6d2 }
+  | "swamp" when is_fill && not is_pattern -> { p with colour = hex 0xc0ddad }
+  | "wet_meadow" when is_fill && not is_pattern ->
+      { p with colour = hex 0xd9efc4 }
   | "allotments" when is_fill && not is_pattern ->
       { p with colour = hex 0xd6e8ce }
   | "alpine_path" when is_inline ->
@@ -257,7 +261,9 @@ let dark_paint cls (l : Map_manifest.layer) =
   else if is_pattern then
     match cls with
     | "military" -> { p with colour = hex ~a:0.55 0xc45a64 }
-    | "wetland" -> { p with colour = hex ~a:0.5 0x4d82a8 }
+    | "wetland" | "swamp" | "wet_meadow" ->
+        { p with colour = hex ~a:0.5 0x4d82a8 }
+    | "mud" -> { p with colour = hex ~a:0.5 0x7d6d5c }
     | "cemetery" | "orchard" | "vineyard" | "scrub" | "allotments" ->
         { p with colour = hex ~a:0.45 0x4a6b4e }
     | _ -> { p with colour = hex ~a:0.4 0x5c6675 }
@@ -293,7 +299,20 @@ let dark_paint cls (l : Map_manifest.layer) =
       when is_fill ->
         { p with colour = hex 0x223326 }
     | "wetland" when is_fill -> { p with colour = hex 0x1d2d34 }
+    | "swamp" when is_fill -> { p with colour = hex 0x1f2e23 }
+    | "wet_meadow" when is_fill -> { p with colour = hex 0x223326 }
+    | "landfill" when is_fill -> { p with colour = hex 0x2b2a22 }
+    | "mud" when is_fill -> { p with colour = hex 0x2d2823 }
     | "farmland" when is_fill -> { p with colour = hex 0x222621 }
+    | "farmyard" when is_fill -> { p with colour = hex 0x2c2822 }
+    | "salt_pond" when is_fill -> { p with colour = hex 0x20384a }
+    | "aquaculture" when is_fill -> { p with colour = hex 0x26343a }
+    | ("camp_site" | "sports_centre") when is_fill ->
+        { p with colour = hex 0x273a2a }
+    | "sport" when is_fill -> { p with colour = hex 0x2f4f45 }
+    | "golf_fairway" when is_fill -> { p with colour = hex 0x2a4230 }
+    | "golf_green" when is_fill -> { p with colour = hex 0x345639 }
+    | "dam_area" when is_fill -> { p with colour = hex 0x434956 }
     | "residential" when is_fill -> { p with colour = hex 0x21252c }
     | "commercial" when is_fill -> { p with colour = hex 0x2a2329 }
     | ("industrial" | "power_substation" | "brownfield" | "quarry") when is_fill
@@ -342,6 +361,9 @@ let dark_paint cls (l : Map_manifest.layer) =
         { p with colour = hex 0x4c8bf5 }
     | ("footway" | "alpine_path" | "steps" | "tunnel_footway") when is_inline ->
         { p with colour = hex 0x9e6052 }
+    | ("path_private" | "steps_private") when is_inline ->
+        { p with colour = hex 0x5f5654 }
+    | "track_private" when is_inline -> { p with colour = hex 0x5a5345 }
     | ("track" | "track_paved" | "tunnel_track") when is_inline ->
         { p with colour = hex 0x826a47 }
     | ("tunnel_cycleway" | "tunnel_track" | "tunnel_footway") when is_casing ->

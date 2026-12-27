@@ -247,6 +247,15 @@ let ring_coords (members : member array) steps =
 
 (* ---------- Nesting ---------- *)
 
+type y_index = {
+  ymin : int;
+  span : int;
+  nbuckets : int;
+  offs : int array;
+  edges : int array;
+  tall : int array;
+}
+
 type ring = {
   coords : Geom.Coords.t;
   steps : int list;
@@ -254,36 +263,263 @@ type ring = {
   area : float; (* absolute, doubled, approximate: for ordering only *)
   sign : int;
   self_intersects : bool;
+  mutable y_index : y_index option;
   mutable parent : int;
   mutable depth : int;
 }
+
+let[@inline] y_bucket ymin span nb y =
+  let b = (y - ymin) * nb / span in
+  if b < 0 then 0 else if b >= nb then nb - 1 else b
+
+let build_y_index (c : Geom.Coords.t) (bb : P.bbox) =
+  let n = C.length c in
+  let nb = min 4096 (max 32 (n / 16)) in
+  let ymin = bb.ymin in
+  let span = max 1 (bb.ymax - ymin + 1) in
+  let counts = Array.make nb 0 in
+  let tall_rev = ref [] in
+  for k = 0 to n - 1 do
+    let k1 = if k + 1 = n then 0 else k + 1 in
+    let ay = C.y c k and by = C.y c k1 in
+    let lo = if ay <= by then ay else by and hi = if ay <= by then by else ay in
+    let s0 = y_bucket ymin span nb lo and s1 = y_bucket ymin span nb hi in
+    if s1 - s0 > 32 then tall_rev := k :: !tall_rev
+    else
+      for s = s0 to s1 do
+        Array.unsafe_set counts s (Array.unsafe_get counts s + 1)
+      done
+  done;
+  let offs = Array.make (nb + 1) 0 in
+  let cur = Array.make nb 0 in
+  let total = ref 0 in
+  for s = 0 to nb - 1 do
+    Array.unsafe_set offs s !total;
+    Array.unsafe_set cur s !total;
+    total := !total + Array.unsafe_get counts s
+  done;
+  Array.unsafe_set offs nb !total;
+  let edges = Array.make !total 0 in
+  for k = 0 to n - 1 do
+    let k1 = if k + 1 = n then 0 else k + 1 in
+    let ay = C.y c k and by = C.y c k1 in
+    let lo = if ay <= by then ay else by and hi = if ay <= by then by else ay in
+    let s0 = y_bucket ymin span nb lo and s1 = y_bucket ymin span nb hi in
+    if s1 - s0 <= 32 then
+      for s = s0 to s1 do
+        let p = Array.unsafe_get cur s in
+        Array.unsafe_set edges p k;
+        Array.unsafe_set cur s (p + 1)
+      done
+  done;
+  { ymin; span; nbuckets = nb; offs; edges; tall = Array.of_list !tall_rev }
+
+let get_y_index (r : ring) =
+  match r.y_index with
+  | Some ix -> ix
+  | None ->
+      let ix = build_y_index r.coords r.bbox in
+      r.y_index <- Some ix;
+      ix
+
+let locate_indexed (ix : y_index) (c : Geom.Coords.t) s px py =
+  let n = C.length c in
+  let y_orig = if s = 1 then py else if py >= 0 then py / 2 else (py - 1) / 2 in
+  let sl = y_bucket ix.ymin ix.span ix.nbuckets y_orig in
+  let inside = ref false in
+  let boundary = ref false in
+  let[@inline] test_edge k =
+    let k1 = if k + 1 = n then 0 else k + 1 in
+    let ax = s * C.x c k
+    and ay = s * C.y c k
+    and bx = s * C.x c k1
+    and by = s * C.y c k1 in
+    let lo_y = if ay <= by then ay else by
+    and hi_y = if ay <= by then by else ay in
+    if py >= lo_y && py <= hi_y then begin
+      let lo_x = if ax <= bx then ax else bx
+      and hi_x = if ax <= bx then bx else ax in
+      if px >= lo_x && px <= hi_x && P.orient ax ay bx by px py = 0 then
+        boundary := true
+      else if ay <= py && py < by then
+        begin if P.orient ax ay bx by px py > 0 then inside := not !inside
+        end
+      else if by <= py && py < ay then
+        begin if P.orient bx by ax ay px py > 0 then inside := not !inside
+        end
+    end
+  in
+  let edges = ix.edges in
+  let lo = Array.unsafe_get ix.offs sl
+  and hi = Array.unsafe_get ix.offs (sl + 1) in
+  let i = ref lo in
+  while !i < hi && not !boundary do
+    test_edge (Array.unsafe_get edges !i);
+    incr i
+  done;
+  if !boundary then P.Boundary
+  else begin
+    let tall = ix.tall in
+    let nt = Array.length tall in
+    let j = ref 0 in
+    while !j < nt && not !boundary do
+      test_edge (Array.unsafe_get tall !j);
+      incr j
+    done;
+    if !boundary then P.Boundary else if !inside then P.Inside else P.Outside
+  end
 
 (* Does ring [outer] contain ring [inner]? [`Coincident] if every vertex and
    edge midpoint of [inner] lies on the boundary of [outer]. *)
 let contains outer inner =
   let n = C.length inner.coords in
-  let rec vertices i =
-    if i = n then midpoints 0
-    else
-      match
-        P.point_in_ring outer.coords (C.x inner.coords i) (C.y inner.coords i)
-      with
-      | P.Inside -> `Yes
-      | P.Outside -> `No
-      | P.Boundary -> vertices (i + 1)
-  and midpoints i =
-    if i = n then `Coincident
-    else
-      let j = if i + 1 = n then 0 else i + 1 in
-      match
-        P.midpoint_in_ring outer.coords (C.x inner.coords i)
-          (C.y inner.coords i) (C.x inner.coords j) (C.y inner.coords j)
-      with
-      | P.Inside -> `Yes
-      | P.Outside -> `No
-      | P.Boundary -> midpoints (i + 1)
+  if C.length outer.coords > 256 then
+    let ix = get_y_index outer in
+    let rec vertices i =
+      if i = n then midpoints 0
+      else
+        match
+          locate_indexed ix outer.coords 1 (C.x inner.coords i)
+            (C.y inner.coords i)
+        with
+        | P.Inside -> `Yes
+        | P.Outside -> `No
+        | P.Boundary -> vertices (i + 1)
+    and midpoints i =
+      if i = n then `Coincident
+      else
+        let j = if i + 1 = n then 0 else i + 1 in
+        match
+          locate_indexed ix outer.coords 2
+            (C.x inner.coords i + C.x inner.coords j)
+            (C.y inner.coords i + C.y inner.coords j)
+        with
+        | P.Inside -> `Yes
+        | P.Outside -> `No
+        | P.Boundary -> midpoints (i + 1)
+    in
+    vertices 0
+  else
+    let rec vertices i =
+      if i = n then midpoints 0
+      else
+        match
+          P.point_in_ring outer.coords (C.x inner.coords i) (C.y inner.coords i)
+        with
+        | P.Inside -> `Yes
+        | P.Outside -> `No
+        | P.Boundary -> vertices (i + 1)
+    and midpoints i =
+      if i = n then `Coincident
+      else
+        let j = if i + 1 = n then 0 else i + 1 in
+        match
+          P.midpoint_in_ring outer.coords (C.x inner.coords i)
+            (C.y inner.coords i) (C.x inner.coords j) (C.y inner.coords j)
+        with
+        | P.Inside -> `Yes
+        | P.Outside -> `No
+        | P.Boundary -> midpoints (i + 1)
+    in
+    vertices 0
+
+type bvh =
+  | BLeaf of {
+      xmin : int;
+      ymin : int;
+      xmax : int;
+      ymax : int;
+      min_ord : int;
+      items : int array;
+    }
+  | BNode of {
+      xmin : int;
+      ymin : int;
+      xmax : int;
+      ymax : int;
+      min_ord : int;
+      left : bvh;
+      right : bvh;
+    }
+
+let build_bvh (rings : ring array) (order : int array) =
+  let nr = Array.length order in
+  let ords = Array.init nr Fun.id in
+  let rec go lo hi =
+    let xmin = ref max_int
+    and ymin = ref max_int
+    and xmax = ref min_int
+    and ymax = ref min_int
+    and min_ord = ref max_int in
+    for p = lo to hi - 1 do
+      let ord = Array.unsafe_get ords p in
+      if ord < !min_ord then min_ord := ord;
+      let bb = rings.(Array.unsafe_get order ord).bbox in
+      if bb.xmin < !xmin then xmin := bb.xmin;
+      if bb.ymin < !ymin then ymin := bb.ymin;
+      if bb.xmax > !xmax then xmax := bb.xmax;
+      if bb.ymax > !ymax then ymax := bb.ymax
+    done;
+    let count = hi - lo in
+    if count <= 8 then
+      BLeaf
+        {
+          xmin = !xmin;
+          ymin = !ymin;
+          xmax = !xmax;
+          ymax = !ymax;
+          min_ord = !min_ord;
+          items = Array.sub ords lo count;
+        }
+    else begin
+      let slice = Array.sub ords lo count in
+      let split_x = !xmax - !xmin >= !ymax - !ymin in
+      Array.sort
+        (fun a b ->
+          let ba = rings.(Array.unsafe_get order a).bbox
+          and bb = rings.(Array.unsafe_get order b).bbox in
+          if split_x then Int.compare (ba.xmin + ba.xmax) (bb.xmin + bb.xmax)
+          else Int.compare (ba.ymin + ba.ymax) (bb.ymin + bb.ymax))
+        slice;
+      Array.blit slice 0 ords lo count;
+      let mid = lo + (count / 2) in
+      let left = go lo mid and right = go mid hi in
+      BNode
+        {
+          xmin = !xmin;
+          ymin = !ymin;
+          xmax = !xmax;
+          ymax = !ymax;
+          min_ord = !min_ord;
+          left;
+          right;
+        }
+    end
   in
-  vertices 0
+  go 0 nr
+
+let rec query_bvh (rings : ring array) (order : int array) (rbb : P.bbox)
+    max_ord acc = function
+  | BLeaf { xmin; ymin; xmax; ymax; min_ord; items } ->
+      if
+        min_ord < max_ord && xmin <= rbb.xmin && ymin <= rbb.ymin
+        && rbb.xmax <= xmax && rbb.ymax <= ymax
+      then
+        for k = 0 to Array.length items - 1 do
+          let ord = Array.unsafe_get items k in
+          if
+            ord < max_ord
+            && P.bbox_contains rings.(Array.unsafe_get order ord).bbox rbb
+          then acc := ord :: !acc
+        done
+  | BNode { xmin; ymin; xmax; ymax; min_ord; left; right } ->
+      if
+        min_ord < max_ord && xmin <= rbb.xmin && ymin <= rbb.ymin
+        && rbb.xmax <= xmax && rbb.ymax <= ymax
+      then begin
+        query_bvh rings order rbb max_ord acc left;
+        query_bvh rings order rbb max_ord acc right
+      end
 
 let reverse_coords c =
   let n = C.length c in
@@ -419,6 +655,7 @@ let assemble (members : member array) =
                   (match P.ring_self_intersects coords with
                   | Some true -> true
                   | _ -> false);
+                y_index = None;
                 parent = -1;
                 depth = 0;
               })
@@ -431,26 +668,60 @@ let assemble (members : member array) =
       (fun a b -> Float.compare rings.(b).area rings.(a).area)
       order;
     let coincident = ref [] in
-    for i = 0 to nr - 1 do
-      let r = rings.(order.(i)) in
-      let j = ref (i - 1) in
-      while !j >= 0 do
-        let cand = order.(!j) in
-        let o = rings.(cand) in
-        if P.bbox_contains o.bbox r.bbox then (
-          match contains o r with
-          | `Yes ->
-              r.parent <- cand;
-              r.depth <- o.depth + 1;
-              j := -1
-          | `No -> decr j
-          | `Coincident ->
-              coincident := (order.(i), cand) :: !coincident;
-              decr j)
-        else decr j
+    if nr > 32 then begin
+      let tree = build_bvh rings order in
+      for i = 0 to nr - 1 do
+        let r = rings.(order.(i)) in
+        let cands = ref [] in
+        query_bvh rings order r.bbox i cands tree;
+        if not (List.is_empty !cands) then begin
+          let sorted = List.sort (fun a b -> Int.compare b a) !cands in
+          let rec check = function
+            | [] -> ()
+            | j :: rest -> (
+                let cand = order.(j) in
+                let o = rings.(cand) in
+                match contains o r with
+                | `Yes ->
+                    r.parent <- cand;
+                    r.depth <- o.depth + 1
+                | `No -> check rest
+                | `Coincident ->
+                    coincident := (order.(i), cand) :: !coincident;
+                    check rest)
+          in
+          check sorted
+        end
       done
-    done;
+    end
+    else
+      for i = 0 to nr - 1 do
+        let r = rings.(order.(i)) in
+        let j = ref (i - 1) in
+        while !j >= 0 do
+          let cand = order.(!j) in
+          let o = rings.(cand) in
+          if P.bbox_contains o.bbox r.bbox then (
+            match contains o r with
+            | `Yes ->
+                r.parent <- cand;
+                r.depth <- o.depth + 1;
+                j := -1
+            | `No -> decr j
+            | `Coincident ->
+                coincident := (order.(i), cand) :: !coincident;
+                decr j)
+          else decr j
+        done
+      done;
     (* Output: outer rings by decreasing area, each followed by its holes. *)
+    let children = Array.make nr [] in
+    for k = nr - 1 downto 0 do
+      let h = order.(k) in
+      let p = rings.(h).parent in
+      if p >= 0 && rings.(h).depth = rings.(p).depth + 1 then
+        children.(p) <- h :: children.(p)
+    done;
     let b = Geom.Builder.create () in
     let infos = ref [] and out_index = Array.make nr (-1) and count = ref 0 in
     let emit idx outer =
@@ -476,11 +747,7 @@ let assemble (members : member array) =
         let r = rings.(idx) in
         if r.depth land 1 = 0 then begin
           emit idx true;
-          Array.iter
-            (fun h ->
-              if rings.(h).parent = idx && rings.(h).depth = r.depth + 1 then
-                emit h false)
-            order;
+          List.iter (fun h -> emit h false) children.(idx);
           Geom.Builder.end_polygon b
         end)
       order;

@@ -111,7 +111,8 @@ def uleb(n):
     return out + bytes([n])
 
 
-def make(folder, name, kind, *, seed="", parts=2, icons=None, data_name=None):
+def make(folder, name, kind, *, seed="", parts=2, icons=None, data_name=None,
+         restrictions=False):
     """A version: its manifest and its data. [seed] makes the contents."""
     folder.mkdir(exist_ok=True)
     seed = f"{seed or name} {kind}"
@@ -143,7 +144,7 @@ def make(folder, name, kind, *, seed="", parts=2, icons=None, data_name=None):
             sections["data_file"] = u8(data_name)
         if cuts:
             sections["chunk_parts"] = f64(*cuts)
-        body = container(b"OSMRCMAN", 8 if data_name else 7, sections)
+        body = container(b"OSMRCMAN", 9 if restrictions else 8 if data_name else 7, sections)
     path = folder / (name + map_files.MANIFEST[kind])
     path.write_bytes(body)
     return path
@@ -436,8 +437,9 @@ def test_checks(d):
     bad("after its date", make(d / "b", "france-latest", "map"))
     bad("after its date", make(d / "b", "france-20261322", "map"))
     bad("does not name", make(d / "b", "france-20261222", "map", data_name="france.chunks"))
-    bad("cch cell-split --name france-20261222",
-        make(d / "b", "france-20261222", "routing", data_name=""))
+    for restrictions in False, True:
+        bad("cch cell-split --name france-20261222",
+            make(d / "b", "france-20261222", "routing", data_name="", restrictions=restrictions))
     bad("same kind", m, make(d / "b", "france-20261223", "map"))
     for public in "france-20261222", "a/b", "../x", "":
         bad("--as", m, public=public)
@@ -548,6 +550,27 @@ def test_warnings(d):
     assert "warning" not in out, out
     equal(log[-2], "data/france.rcells")
     assert "data/france.rchunks" in client.objects
+
+
+def test_restrictions(d):
+    """Turn restrictions (version 9), named, after a version without: published, then cleaned, as
+    the others."""
+    client = Client()
+    versions = [make(d / str(i), f"france-2026{date}", "routing", restrictions=i > 0)
+                for i, date in enumerate(("0601", "0701", "0801"))]
+    equal([p.read_bytes()[8] for p in versions], [8, 9, 9])
+    for old, new in zip([None, *versions], versions):
+        if old:
+            patch(old, new)
+        client.now = NOW - timedelta(days=30 * (len(versions) + 1 - versions.index(new)))
+        log, out = deploy(client, new)
+        assert not old or "warning" not in out, out
+        assert log.index("data/france.rcells") > max(
+            log.index(f"data/{p.name}") for p in new.parent.glob("*.rc*") if p != new), log
+        equal(client.bucket_get("data/france.rcells"), new.read_bytes())
+    client.now = NOW
+    _, out = clean(client)
+    equal(data_only(proposed(out)), of("france-20260601", kinds=["routing"]))
 
 
 def test_copied(d):

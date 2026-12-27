@@ -266,7 +266,11 @@ fn ocaml_float_cmp(a: f64, b: f64) -> Ordering {
     let an = a.is_nan();
     let bn = b.is_nan();
     if an {
-        if bn { Ordering::Equal } else { Ordering::Less }
+        if bn {
+            Ordering::Equal
+        } else {
+            Ordering::Less
+        }
     } else if bn {
         Ordering::Greater
     } else if a < b {
@@ -596,7 +600,11 @@ impl EarcutState {
         } else {
             let c = (((x as i64 - self.minx as i64) as f64) * self.grid_inv_x) as usize;
             let max_c = self.grid_g - 1;
-            if c > max_c { max_c } else { c }
+            if c > max_c {
+                max_c
+            } else {
+                c
+            }
         }
     }
 
@@ -607,7 +615,11 @@ impl EarcutState {
         } else {
             let c = (((y as i64 - self.miny as i64) as f64) * self.grid_inv_y) as usize;
             let max_c = self.grid_g - 1;
-            if c > max_c { max_c } else { c }
+            if c > max_c {
+                max_c
+            } else {
+                c
+            }
         }
     }
 
@@ -2097,6 +2109,166 @@ fn try_triangulate_small_single_ring<O: TriOut>(
                     dst.write_tri(3, base_v + 3, base_v + 2, base_v + 1);
                 }
                 return Some(6);
+            }
+        }
+    }
+    if len == 5 {
+        let (x0, y0) = (rxs[0] as i64, rys[0] as i64);
+        let (x4, y4) = (rxs[4] as i64, rys[4] as i64);
+        if !(x4 == x0 && y4 == y0) {
+            let (x1, y1) = (rxs[1] as i64, rys[1] as i64);
+            let (x2, y2) = (rxs[2] as i64, rys[2] as i64);
+            let (x3, y3) = (rxs[3] as i64, rys[3] as i64);
+            let (dx1, dy1) = (x1 - x0, y1 - y0);
+            let (dx2, dy2) = (x2 - x0, y2 - y0);
+            let (dx3, dy3) = (x3 - x0, y3 - y0);
+            let (dx4, dy4) = (x4 - x0, y4 - y0);
+            let m = dx1.unsigned_abs()
+                | dy1.unsigned_abs()
+                | dx2.unsigned_abs()
+                | dy2.unsigned_abs()
+                | dx3.unsigned_abs()
+                | dy3.unsigned_abs()
+                | dx4.unsigned_abs()
+                | dy4.unsigned_abs();
+            if m <= 0x1fff_ffff {
+                let (e0x, e0y) = (dx1, dy1);
+                let (e1x, e1y) = (dx2 - dx1, dy2 - dy1);
+                let (e2x, e2y) = (dx3 - dx2, dy3 - dy2);
+                let (e3x, e3y) = (dx4 - dx3, dy4 - dy3);
+                let (e4x, e4y) = (-dx4, -dy4);
+                let t0 = e4x * e0y - e4y * e0x;
+                let t1 = e0x * e1y - e0y * e1x;
+                let t2 = e1x * e2y - e1y * e2x;
+                let t3 = e2x * e3y - e2y * e3x;
+                let t4 = e3x * e4y - e3y * e4x;
+                let all_pos = t0 > 0 && t1 > 0 && t2 > 0 && t3 > 0 && t4 > 0;
+                let all_neg = !all_pos && t0 < 0 && t1 < 0 && t2 < 0 && t3 < 0 && t4 < 0;
+                if all_pos || all_neg {
+                    let mut rev = 0u32;
+                    let mut first = 0i32;
+                    let mut prev = 0i32;
+                    for ex in [e0x, e1x, e2x, e3x, e4x] {
+                        let s = if ex > 0 {
+                            1
+                        } else if ex < 0 {
+                            -1
+                        } else {
+                            0
+                        };
+                        if s != 0 {
+                            if first == 0 {
+                                first = s;
+                            } else if prev != 0 && s != prev {
+                                rev += 1;
+                            }
+                            prev = s;
+                        }
+                    }
+                    if first != 0 && prev != 0 && first != prev {
+                        rev += 1;
+                    }
+                    if rev <= 2 {
+                        if all_pos {
+                            unsafe {
+                                dst.write_tri(0, base_v + 3, base_v + 4, base_v);
+                                dst.write_tri(3, base_v, base_v + 1, base_v + 2);
+                                dst.write_tri(6, base_v + 2, base_v + 3, base_v);
+                            }
+                        } else {
+                            unsafe {
+                                dst.write_tri(0, base_v + 1, base_v, base_v + 4);
+                                dst.write_tri(3, base_v + 4, base_v + 3, base_v + 2);
+                                dst.write_tri(6, base_v + 2, base_v + 1, base_v + 4);
+                            }
+                        }
+                        return Some(9);
+                    }
+                }
+            }
+        }
+    }
+    if len == 6 {
+        let (x0, y0) = (rxs[0] as i64, rys[0] as i64);
+        let (x5, y5) = (rxs[5] as i64, rys[5] as i64);
+        if !(x5 == x0 && y5 == y0) {
+            let (x1, y1) = (rxs[1] as i64, rys[1] as i64);
+            let (x2, y2) = (rxs[2] as i64, rys[2] as i64);
+            let (x3, y3) = (rxs[3] as i64, rys[3] as i64);
+            let (x4, y4) = (rxs[4] as i64, rys[4] as i64);
+            let (dx1, dy1) = (x1 - x0, y1 - y0);
+            let (dx2, dy2) = (x2 - x0, y2 - y0);
+            let (dx3, dy3) = (x3 - x0, y3 - y0);
+            let (dx4, dy4) = (x4 - x0, y4 - y0);
+            let (dx5, dy5) = (x5 - x0, y5 - y0);
+            let m = dx1.unsigned_abs()
+                | dy1.unsigned_abs()
+                | dx2.unsigned_abs()
+                | dy2.unsigned_abs()
+                | dx3.unsigned_abs()
+                | dy3.unsigned_abs()
+                | dx4.unsigned_abs()
+                | dy4.unsigned_abs()
+                | dx5.unsigned_abs()
+                | dy5.unsigned_abs();
+            if m <= 0x1fff_ffff {
+                let (e0x, e0y) = (dx1, dy1);
+                let (e1x, e1y) = (dx2 - dx1, dy2 - dy1);
+                let (e2x, e2y) = (dx3 - dx2, dy3 - dy2);
+                let (e3x, e3y) = (dx4 - dx3, dy4 - dy3);
+                let (e4x, e4y) = (dx5 - dx4, dy5 - dy4);
+                let (e5x, e5y) = (-dx5, -dy5);
+                let t0 = e5x * e0y - e5y * e0x;
+                let t1 = e0x * e1y - e0y * e1x;
+                let t2 = e1x * e2y - e1y * e2x;
+                let t3 = e2x * e3y - e2y * e3x;
+                let t4 = e3x * e4y - e3y * e4x;
+                let t5 = e4x * e5y - e4y * e5x;
+                let all_pos = t0 > 0 && t1 > 0 && t2 > 0 && t3 > 0 && t4 > 0 && t5 > 0;
+                let all_neg = !all_pos && t0 < 0 && t1 < 0 && t2 < 0 && t3 < 0 && t4 < 0 && t5 < 0;
+                if all_pos || all_neg {
+                    let mut rev = 0u32;
+                    let mut first = 0i32;
+                    let mut prev = 0i32;
+                    for ex in [e0x, e1x, e2x, e3x, e4x, e5x] {
+                        let s = if ex > 0 {
+                            1
+                        } else if ex < 0 {
+                            -1
+                        } else {
+                            0
+                        };
+                        if s != 0 {
+                            if first == 0 {
+                                first = s;
+                            } else if prev != 0 && s != prev {
+                                rev += 1;
+                            }
+                            prev = s;
+                        }
+                    }
+                    if first != 0 && prev != 0 && first != prev {
+                        rev += 1;
+                    }
+                    if rev <= 2 {
+                        if all_pos {
+                            unsafe {
+                                dst.write_tri(0, base_v + 4, base_v + 5, base_v);
+                                dst.write_tri(3, base_v, base_v + 1, base_v + 2);
+                                dst.write_tri(6, base_v + 2, base_v + 3, base_v + 4);
+                                dst.write_tri(9, base_v + 4, base_v, base_v + 2);
+                            }
+                        } else {
+                            unsafe {
+                                dst.write_tri(0, base_v + 1, base_v, base_v + 5);
+                                dst.write_tri(3, base_v + 5, base_v + 4, base_v + 3);
+                                dst.write_tri(6, base_v + 3, base_v + 2, base_v + 1);
+                                dst.write_tri(9, base_v + 1, base_v + 5, base_v + 3);
+                            }
+                        }
+                        return Some(12);
+                    }
+                }
             }
         }
     }
@@ -3789,7 +3961,11 @@ unsafe fn locate_scaled_i32_avx2(xs: &[i32], ys: &[i32], s: i64, px: i64, py: i6
         }
         i += 1;
     }
-    if inside { 2 } else { 0 }
+    if inside {
+        2
+    } else {
+        0
+    }
 }
 
 /// Exact point-in-ring crossing test on scaled (`s` = 1 or 2) `i32` coordinates.
@@ -3825,7 +4001,11 @@ pub unsafe extern "C" fn osmk_locate_scaled_i32(
         ax = bx;
         ay = by;
     }
-    if inside { 2 } else { 0 }
+    if inside {
+        2
+    } else {
+        0
+    }
 }
 
 /// Ring self-intersection on OCaml tagged `int array`s (already deduplicated).
@@ -4407,7 +4587,11 @@ impl SimplifyState {
             }
         } else {
             let d = Self::dist2(xs, ys, p, a, b);
-            if d > tol2 { d } else { -1.0 }
+            if d > tol2 {
+                d
+            } else {
+                -1.0
+            }
         }
     }
 
@@ -4755,7 +4939,11 @@ pub unsafe extern "C" fn osmk_simplify_ring_tagged(
 fn round_div(n: i64, d: i64) -> i64 {
     let q = if n >= 0 { n / d } else { -((-n + d - 1) / d) };
     let r = n - q * d;
-    if 2 * r >= d { q + 1 } else { q }
+    if 2 * r >= d {
+        q + 1
+    } else {
+        q
+    }
 }
 
 const SMALL_INTERP: i64 = 0x8000_0000;
@@ -5463,7 +5651,8 @@ impl PolylabelState {
             let ay_gt = _mm256_cmp_pd::<_CMP_GT_OQ>(ay, vy);
             let by_gt = _mm256_cmp_pd::<_CMP_GT_OQ>(by, vy);
             let straddle = _mm256_xor_pd(ay_gt, by_gt);
-            if _mm256_movemask_pd(straddle) != 0 {
+            let smask = _mm256_movemask_pd(straddle);
+            if smask != 0 {
                 let x_cross = _mm256_add_pd(
                     _mm256_div_pd(_mm256_mul_pd(dx, _mm256_sub_pd(vy, ay)), dy),
                     ax,
@@ -5716,15 +5905,13 @@ impl PolylabelState {
             let ay_gt = _mm256_cmp_pd::<_CMP_GT_OQ>(ay, vy);
             let by_gt = _mm256_cmp_pd::<_CMP_GT_OQ>(by, vy);
             let straddle = _mm256_xor_pd(ay_gt, by_gt);
-            if _mm256_movemask_pd(straddle) != 0 {
-                let x_cross = _mm256_add_pd(
-                    _mm256_div_pd(_mm256_mul_pd(dx, _mm256_sub_pd(vy, ay)), dy),
-                    ax,
-                );
-                let x_lt = _mm256_cmp_pd::<_CMP_LT_OQ>(vx, x_cross);
-                let hit = _mm256_and_pd(straddle, x_lt);
-                inside_bits ^= _mm256_movemask_pd(hit) as u32;
-            }
+            let x_cross = _mm256_add_pd(
+                _mm256_div_pd(_mm256_mul_pd(dx, _mm256_sub_pd(vy, ay)), dy),
+                ax,
+            );
+            let x_lt = _mm256_cmp_pd::<_CMP_LT_OQ>(vx, x_cross);
+            let hit = _mm256_and_pd(straddle, x_lt);
+            inside_bits ^= _mm256_movemask_pd(hit) as u32;
 
             let len2_s = unsafe { *elen2.add(e) };
             let d2 = if len2_s == 0.0 {
@@ -5737,15 +5924,8 @@ impl PolylabelState {
                     _mm256_mul_pd(_mm256_sub_pd(vx, ax), dx),
                     _mm256_mul_pd(_mm256_sub_pd(vy, ay), dy),
                 );
-                let gt0 = _mm256_cmp_pd::<_CMP_GT_OQ>(num, vzero);
-                let lt1 = _mm256_cmp_pd::<_CMP_LT_OQ>(num, len2);
-                let in_seg = _mm256_and_pd(gt0, lt1);
-                let t = if _mm256_movemask_pd(in_seg) != 0 {
-                    let t0 = _mm256_div_pd(num, len2);
-                    _mm256_max_pd(_mm256_min_pd(t0, vone), vzero)
-                } else {
-                    _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(num, len2), vone)
-                };
+                let t0 = _mm256_div_pd(num, len2);
+                let t = _mm256_max_pd(_mm256_min_pd(t0, vone), vzero);
                 let qx = _mm256_sub_pd(_mm256_add_pd(ax, _mm256_mul_pd(t, dx)), vx);
                 let qy = _mm256_sub_pd(_mm256_add_pd(ay, _mm256_mul_pd(t, dy)), vy);
                 _mm256_add_pd(_mm256_mul_pd(qx, qx), _mm256_mul_pd(qy, qy))
@@ -5827,15 +6007,8 @@ impl PolylabelState {
                         _mm256_mul_pd(_mm256_sub_pd(vx, ax), dx),
                         _mm256_mul_pd(_mm256_sub_pd(vy, ay), dy),
                     );
-                    let gt0 = _mm256_cmp_pd::<_CMP_GT_OQ>(num, vzero);
-                    let lt1 = _mm256_cmp_pd::<_CMP_LT_OQ>(num, len2);
-                    let in_seg = _mm256_and_pd(gt0, lt1);
-                    let t = if _mm256_movemask_pd(in_seg) != 0 {
-                        let t0 = _mm256_div_pd(num, len2);
-                        _mm256_max_pd(_mm256_min_pd(t0, vone), vzero)
-                    } else {
-                        _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(num, len2), vone)
-                    };
+                    let t0 = _mm256_div_pd(num, len2);
+                    let t = _mm256_max_pd(_mm256_min_pd(t0, vone), vzero);
                     let qx = _mm256_sub_pd(_mm256_add_pd(ax, _mm256_mul_pd(t, dx)), vx);
                     let qy = _mm256_sub_pd(_mm256_add_pd(ay, _mm256_mul_pd(t, dy)), vy);
                     _mm256_add_pd(_mm256_mul_pd(qx, qx), _mm256_mul_pd(qy, qy))
@@ -6475,15 +6648,8 @@ impl PolylabelState {
                         _mm256_mul_pd(_mm256_sub_pd(vx, ax), dx),
                         _mm256_mul_pd(_mm256_sub_pd(vy, ay), dy),
                     );
-                    let gt0 = _mm256_cmp_pd::<_CMP_GT_OQ>(num, vzero);
-                    let lt1 = _mm256_cmp_pd::<_CMP_LT_OQ>(num, len2);
-                    let in_seg = _mm256_and_pd(gt0, lt1);
-                    let t = if _mm256_movemask_pd(in_seg) != 0 {
-                        let t0 = _mm256_div_pd(num, len2);
-                        _mm256_max_pd(_mm256_min_pd(t0, vone), vzero)
-                    } else {
-                        _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(num, len2), vone)
-                    };
+                    let t0 = _mm256_div_pd(num, len2);
+                    let t = _mm256_max_pd(_mm256_min_pd(t0, vone), vzero);
                     let qx = _mm256_sub_pd(_mm256_add_pd(ax, _mm256_mul_pd(t, dx)), vx);
                     let qy = _mm256_sub_pd(_mm256_add_pd(ay, _mm256_mul_pd(t, dy)), vy);
                     _mm256_add_pd(_mm256_mul_pd(qx, qx), _mm256_mul_pd(qy, qy))
@@ -6546,15 +6712,8 @@ impl PolylabelState {
                         _mm256_mul_pd(_mm256_sub_pd(vx, ax), dx),
                         _mm256_mul_pd(_mm256_sub_pd(vy, ay), dy),
                     );
-                    let gt0 = _mm256_cmp_pd::<_CMP_GT_OQ>(num, vzero);
-                    let lt1 = _mm256_cmp_pd::<_CMP_LT_OQ>(num, len2);
-                    let in_seg = _mm256_and_pd(gt0, lt1);
-                    let t = if _mm256_movemask_pd(in_seg) != 0 {
-                        let t0 = _mm256_div_pd(num, len2);
-                        _mm256_max_pd(_mm256_min_pd(t0, vone), vzero)
-                    } else {
-                        _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(num, len2), vone)
-                    };
+                    let t0 = _mm256_div_pd(num, len2);
+                    let t = _mm256_max_pd(_mm256_min_pd(t0, vone), vzero);
                     let qx = _mm256_sub_pd(_mm256_add_pd(ax, _mm256_mul_pd(t, dx)), vx);
                     let qy = _mm256_sub_pd(_mm256_add_pd(ay, _mm256_mul_pd(t, dy)), vy);
                     _mm256_add_pd(_mm256_mul_pd(qx, qx), _mm256_mul_pd(qy, qy))
@@ -6650,7 +6809,11 @@ fn locate_ring_tagged(
         ax = bx;
         ay = by;
     }
-    if inside { 2 } else { 0 }
+    if inside {
+        2
+    } else {
+        0
+    }
 }
 
 #[inline(always)]
@@ -7005,7 +7168,15 @@ mod tests {
         if std::is_x86_feature_detected!("avx2") {
             let xs4 = [12.25, 45.5, 85.75, -5.0];
             let ys4 = [15.5, 35.25, 75.0, 50.0];
-            let d4 = unsafe { st.signed_distance_4pts_avx2(xs4, ys4) };
+            let x_lo = xs4.iter().copied().fold(f64::INFINITY, f64::min);
+            let x_hi = xs4.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let y_lo = ys4.iter().copied().fold(f64::INFINITY, f64::min);
+            let y_hi = ys4.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let d4 = unsafe {
+                st.signed_distance_4pts_avx2(xs4, ys4, x_lo, x_hi, y_lo, y_hi, u32::MAX, -1.0)
+            }
+            .0
+            .unwrap();
             for k in 0..4 {
                 let sc = st.signed_distance_scalar(xs4[k], ys4[k]);
                 assert_eq!(sc.to_bits(), d4[k].to_bits(), "4pts mismatch lane {k}");
@@ -7145,6 +7316,66 @@ mod tests {
             assert_eq!(out64[i], expected, "i64 batch mismatch at {i}");
             assert_eq!(osmk_hilbert_of_lon_lat(lons64[i], lats64[i]), expected);
         }
+        // Out-of-range coordinates clamp to [-180°, 180°] x [-90°, 90°].
+        let oob_lons32 = [
+            -1_800_000_001i32,
+            1_800_000_001,
+            i32::MIN,
+            i32::MAX,
+            0,
+            0,
+            -2_000_000_000,
+            2_000_000_000,
+            -1_900_000_000,
+        ];
+        let oob_lats32 = [
+            -900_000_001i32,
+            900_000_001,
+            i32::MIN,
+            i32::MAX,
+            -900_000_001,
+            900_000_001,
+            -1_000_000_000,
+            1_000_000_000,
+            950_000_000,
+        ];
+        let oob_lons64: Vec<i64> = oob_lons32.iter().map(|&v| v as i64).collect();
+        let oob_lats64: Vec<i64> = oob_lats32.iter().map(|&v| v as i64).collect();
+        let mut oob_out32 = vec![0i64; oob_lons32.len()];
+        let mut oob_out64 = vec![0i64; oob_lons64.len()];
+        assert_eq!(
+            unsafe {
+                osmk_hilbert_of_lon_lat_i32_batch(
+                    oob_lons32.as_ptr(),
+                    oob_lats32.as_ptr(),
+                    oob_out32.as_mut_ptr(),
+                    oob_lons32.len(),
+                )
+            },
+            1
+        );
+        assert_eq!(
+            unsafe {
+                osmk_hilbert_of_lon_lat_i64_batch(
+                    oob_lons64.as_ptr(),
+                    oob_lats64.as_ptr(),
+                    oob_out64.as_mut_ptr(),
+                    oob_lons64.len(),
+                )
+            },
+            1
+        );
+        for i in 0..oob_lons32.len() {
+            let cl_lon = oob_lons64[i].clamp(-1_800_000_000, 1_800_000_000);
+            let cl_lat = oob_lats64[i].clamp(-900_000_000, 900_000_000);
+            let expected = osmk_hilbert_of_lon_lat(cl_lon, cl_lat);
+            assert_eq!(oob_out32[i], expected);
+            assert_eq!(oob_out64[i], expected);
+            assert_eq!(
+                osmk_hilbert_of_lon_lat(oob_lons64[i], oob_lats64[i]),
+                expected
+            );
+        }
     }
 }
 
@@ -7237,6 +7468,8 @@ pub extern "C" fn osmk_hilbert_key(order: u32, x: u32, y: u32) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn osmk_hilbert_of_lon_lat(lon: i64, lat: i64) -> i64 {
+    let lon = lon.clamp(-1_800_000_000, 1_800_000_000);
+    let lat = lat.clamp(-900_000_000, 900_000_000);
     let x = ((lon + 1_800_000_000) / 2) as u32;
     let y = (lat + 900_000_000) as u32;
     let (i1, i0) = hilbert_i1_i0_scalar(31, x, y);
@@ -7257,8 +7490,9 @@ unsafe fn hilbert_of_lon_lat_i32_batch_avx2(
 ) -> i32 {
     use std::arch::x86_64::*;
     let vmin_lon = _mm256_set1_epi32(-1_800_000_000);
+    let vmax_lon = _mm256_set1_epi32(1_800_000_000);
     let vmin_lat = _mm256_set1_epi32(-900_000_000);
-    let vmax_lat = _mm256_set1_epi32(1_247_483_647);
+    let vmax_lat = _mm256_set1_epi32(900_000_000);
     let voff_lon = _mm256_set1_epi32(1_800_000_000);
     let voff_lat = _mm256_set1_epi32(900_000_000);
     let vmask = _mm256_set1_epi32(0x7FFF_FFFF);
@@ -7267,16 +7501,8 @@ unsafe fn hilbert_of_lon_lat_i32_batch_avx2(
     while i + 8 <= len {
         let vlon = unsafe { _mm256_loadu_si256(lons.add(i) as *const __m256i) };
         let vlat = unsafe { _mm256_loadu_si256(lats.add(i) as *const __m256i) };
-        let oob = _mm256_or_si256(
-            _mm256_cmpgt_epi32(vmin_lon, vlon),
-            _mm256_or_si256(
-                _mm256_cmpgt_epi32(vmin_lat, vlat),
-                _mm256_cmpgt_epi32(vlat, vmax_lat),
-            ),
-        );
-        if _mm256_testz_si256(oob, oob) == 0 {
-            return 0;
-        }
+        let vlon = _mm256_min_epi32(_mm256_max_epi32(vlon, vmin_lon), vmax_lon);
+        let vlat = _mm256_min_epi32(_mm256_max_epi32(vlat, vmin_lat), vmax_lat);
         let vx = _mm256_srli_epi32::<1>(_mm256_add_epi32(vlon, voff_lon));
         let vy = _mm256_add_epi32(vlat, voff_lat);
 
@@ -7370,13 +7596,10 @@ unsafe fn hilbert_of_lon_lat_i32_batch_avx2(
     }
 
     while i < len {
-        let lon = unsafe { *lons.add(i) } as i64;
-        let lat = unsafe { *lats.add(i) } as i64;
+        let lon = (unsafe { *lons.add(i) } as i64).clamp(-1_800_000_000, 1_800_000_000);
+        let lat = (unsafe { *lats.add(i) } as i64).clamp(-900_000_000, 900_000_000);
         let x_off = lon + 1_800_000_000;
         let y_off = lat + 900_000_000;
-        if (x_off as u64) >= (1u64 << 32) || (y_off as u64) >= (1u64 << 31) {
-            return 0;
-        }
         let (i1, i0) = hilbert_i1_i0_scalar(31, (x_off as u64 >> 1) as u32, y_off as u32);
         unsafe {
             *dst.add(i) = (_pdep_u64(i1 as u64, 0xAAAA_AAAA_AAAA_AAAA)
@@ -7387,7 +7610,7 @@ unsafe fn hilbert_of_lon_lat_i32_batch_avx2(
     1
 }
 
-/// Batch `Hilbert.of_lon_lat` over `i32` Bigarrays. Returns 1 on success, 0 if any coord is out of bounds.
+/// Batch `Hilbert.of_lon_lat` over `i32` Bigarrays (clamping coordinates to WGS-84 bounds).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn osmk_hilbert_of_lon_lat_i32_batch(
     lons: *const i32,
@@ -7406,18 +7629,17 @@ pub unsafe extern "C" fn osmk_hilbert_of_lon_lat_i32_batch(
     let lats = unsafe { std::slice::from_raw_parts(lats, len) };
     let dst = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     for i in 0..len {
-        let x_off = lons[i] as i64 + 1_800_000_000;
-        let y_off = lats[i] as i64 + 900_000_000;
-        if (x_off as u64) >= (1u64 << 32) || (y_off as u64) >= (1u64 << 31) {
-            return 0;
-        }
+        let lon = (lons[i] as i64).clamp(-1_800_000_000, 1_800_000_000);
+        let lat = (lats[i] as i64).clamp(-900_000_000, 900_000_000);
+        let x_off = lon + 1_800_000_000;
+        let y_off = lat + 900_000_000;
         let (i1, i0) = hilbert_i1_i0_scalar(31, (x_off as u64 >> 1) as u32, y_off as u32);
         dst[i] = interleave_scalar(i1, i0);
     }
     1
 }
 
-/// Batch `Hilbert.of_lon_lat` over `i64` Bigarrays. Returns 1 on success, 0 if any coord is out of bounds.
+/// Batch `Hilbert.of_lon_lat` over `i64` Bigarrays (clamping coordinates to WGS-84 bounds).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn osmk_hilbert_of_lon_lat_i64_batch(
     lons: *const i64,
@@ -7436,15 +7658,10 @@ pub unsafe extern "C" fn osmk_hilbert_of_lon_lat_i64_batch(
     #[cfg(not(target_arch = "x86_64"))]
     let use_bmi2 = false;
     for i in 0..len {
-        let x_off = lons[i].wrapping_add(1_800_000_000);
-        let y_off = lats[i].wrapping_add(900_000_000);
-        if lons[i] < -1_800_000_000
-            || (x_off as u64) >= (1u64 << 32)
-            || lats[i] < -900_000_000
-            || (y_off as u64) >= (1u64 << 31)
-        {
-            return 0;
-        }
+        let lon = lons[i].clamp(-1_800_000_000, 1_800_000_000);
+        let lat = lats[i].clamp(-900_000_000, 900_000_000);
+        let x_off = lon + 1_800_000_000;
+        let y_off = lat + 900_000_000;
         let (i1, i0) = hilbert_i1_i0_scalar(31, (x_off as u64 >> 1) as u32, y_off as u32);
         #[cfg(target_arch = "x86_64")]
         if use_bmi2 {
@@ -8092,7 +8309,11 @@ pub unsafe extern "C" fn osmk_tier_snap_single_i32(
                                 y1 = y;
                             }
                         }
-                        if ok { Some((x0, y0, x1, y1)) } else { None }
+                        if ok {
+                            Some((x0, y0, x1, y1))
+                        } else {
+                            None
+                        }
                     }
                 }
                 #[cfg(not(target_arch = "x86_64"))]
@@ -8139,7 +8360,11 @@ pub unsafe extern "C" fn osmk_tier_snap_single_i32(
                             y1 = y;
                         }
                     }
-                    if ok { Some((x0, y0, x1, y1)) } else { None }
+                    if ok {
+                        Some((x0, y0, x1, y1))
+                    } else {
+                        None
+                    }
                 }
             };
 
@@ -9350,7 +9575,11 @@ pub unsafe extern "C" fn osmk_tri_fast_walk_i32(
                 st.stack.push((i << 32) | k_val);
             }
         }
-        if visited == nt { dir } else { 0 }
+        if visited == nt {
+            dir
+        } else {
+            0
+        }
     })
 }
 
@@ -9430,12 +9659,20 @@ thread_local! {
 
 #[inline(always)]
 fn half_next(h: usize) -> usize {
-    if h % 3 == 2 { h - 2 } else { h + 1 }
+    if h % 3 == 2 {
+        h - 2
+    } else {
+        h + 1
+    }
 }
 
 #[inline(always)]
 fn half_prev(h: usize) -> usize {
-    if h % 3 == 0 { h + 2 } else { h - 1 }
+    if h % 3 == 0 {
+        h + 2
+    } else {
+        h - 1
+    }
 }
 
 #[inline(always)]
@@ -10652,7 +10889,11 @@ mod small_self_intersect_tests {
                     }
                 }
             }
-            if inside { 2 } else { 0 }
+            if inside {
+                2
+            } else {
+                0
+            }
         };
         for case in 0..300 {
             let n = 3 + (next_u64() as usize % 120);

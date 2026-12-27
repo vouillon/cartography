@@ -177,6 +177,7 @@ val of_offsets_unchecked :
 (** Growable columns. *)
 module Builder : sig
   type 'col column := 'col t
+  type any_column := any
   type 'a t
   type any = Any : 'a t -> any
 
@@ -197,13 +198,21 @@ module Builder : sig
   val add_int_subarray : int list t -> int array -> pos:int -> len:int -> unit
   val add_float_array : float list t -> float array -> unit
 
+  type 'a slice_cache
+  type any_slice_cache = Any_slice_cache : 'a slice_cache -> any_slice_cache
+
+  val make_slice_cache : unit -> 'a slice_cache
+  val clear_slice_cache : any_slice_cache -> unit
+
   val commit_ints :
     int t array ->
     int array ->
     int array ->
     int array ->
     int ->
-    (int -> int -> unit) ->
+    int slice_cache array ->
+    any_column array ->
+    int array ->
     unit
 
   val commit_bools :
@@ -212,7 +221,9 @@ module Builder : sig
     int array ->
     int array ->
     int ->
-    (int -> int -> unit) ->
+    bool slice_cache array ->
+    any_column array ->
+    int array ->
     unit
 
   val commit_floats :
@@ -221,7 +232,9 @@ module Builder : sig
     int array ->
     float array ->
     int ->
-    (int -> int -> unit) ->
+    float slice_cache array ->
+    any_column array ->
+    int array ->
     unit
 
   val commit_strings :
@@ -230,7 +243,9 @@ module Builder : sig
     int array ->
     string array ->
     int ->
-    (int -> int -> unit) ->
+    string slice_cache array ->
+    any_column array ->
+    int array ->
     unit
 
   val commit_int_lists :
@@ -242,7 +257,9 @@ module Builder : sig
     int array ->
     (unit -> unit) array ->
     int ->
-    (int -> int -> unit) ->
+    int list slice_cache array ->
+    any_column array ->
+    int array ->
     unit
 
   val add_list_from_column :

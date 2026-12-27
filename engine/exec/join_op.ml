@@ -1412,12 +1412,150 @@ let part_macro_dls =
   Domain.DLS.new_key (fun () ->
       { part_ids = B.create B.int32 0; counts = B.create B.int32 0 })
 
+let dedup_sorted_keys ~scratch ~batch_size (build : Store.t) right_key =
+  let dedup = Store.create scratch [| Type.Any Type.Int |] in
+  let bld = ref (Column.Builder.create ~capacity:batch_size Type.Int) in
+  let has_prev = ref false and prev = ref min_int in
+  let flush_bld () =
+    if Column.Builder.length !bld > 0 then begin
+      let col = Column.Builder.finish !bld in
+      bld := Column.Builder.create ~capacity:batch_size Type.Int;
+      Store.add_columns dedup [| Column.Any col |]
+    end
+  in
+  let push_col (kc : int Column.t) =
+    let n = Column.length kc in
+    let kval = Column.validity kc in
+    match Column.data kc with
+    | Column.Ints xs ->
+        for i = 0 to n - 1 do
+          let valid =
+            match kval with None -> true | Some v -> A.unsafe_get v i <> 0
+          in
+          if valid then begin
+            let v = Int64.to_int (A.unsafe_get xs i) in
+            if (not !has_prev) || v <> !prev then begin
+              has_prev := true;
+              prev := v;
+              Column.Builder.add_int !bld v;
+              if Column.Builder.length !bld >= batch_size then flush_bld ()
+            end
+          end
+        done
+    | Column.Ints32 xs ->
+        for i = 0 to n - 1 do
+          let valid =
+            match kval with None -> true | Some v -> A.unsafe_get v i <> 0
+          in
+          if valid then begin
+            let v = Int32.to_int (A.unsafe_get xs i) in
+            if (not !has_prev) || v <> !prev then begin
+              has_prev := true;
+              prev := v;
+              Column.Builder.add_int !bld v;
+              if Column.Builder.length !bld >= batch_size then flush_bld ()
+            end
+          end
+        done
+  in
+  let nchunks = Store.chunk_count build in
+  for c = 0 to nchunks - 1 do
+    let cols = Store.read_columns build c [ right_key ] in
+    push_col (int_column cols 0);
+    if not (Store.resident build c) then
+      Array.iter (fun (Column.Any col) -> Column.try_destroy col) cols
+  done;
+  flush_bld ();
+  Store.free build;
+  dedup
+
 let lookup_join_partitioned ?(sorted = false) ?out_left ?out_right ~batch_size
     ~scratch ~budget kind left_key right_key (left_types : Type.any array)
     (right_types : Type.any array) (build : Store.t) (sink : Sink.t) =
-  (* The build side in key order (known, or checked). *)
-  let build =
-    if sorted || sorted_by_key build right_key then build
+  let is_semi_anti =
+    match kind with Logical.Semi | Logical.Anti -> true | _ -> false
+  in
+  (* The build side in key order (known, or checked). For Semi/Anti on unsorted inputs,
+     sort only the key column and drop NULLs/duplicates on the fly so skewed keys never
+     bloat or overflow a partition's 32-bit Key_index. *)
+  let build, right_types, right_key =
+    if sorted || sorted_by_key build right_key then
+      (build, right_types, right_key)
+    else if is_semi_anti then begin
+      let key_types = [| Type.Any Type.Int |] in
+      let dedup = Store.create scratch key_types in
+      let bld = ref (Column.Builder.create ~capacity:batch_size Type.Int) in
+      let has_prev = ref false and prev = ref min_int in
+      let flush_bld () =
+        if Column.Builder.length !bld > 0 then begin
+          let col = Column.Builder.finish !bld in
+          bld := Column.Builder.create ~capacity:batch_size Type.Int;
+          Store.add_columns dedup [| Column.Any col |]
+        end
+      in
+      let s =
+        Sort_op.sort ~batch_size ~scratch ~keys:[ 0 ] key_types
+          {
+            push =
+              (fun (b : Batch.t) ->
+                let b = Keys.compact b in
+                let kc = int_column b.columns 0 in
+                let n = Column.length kc in
+                let kval = Column.validity kc in
+                match Column.data kc with
+                | Column.Ints xs ->
+                    for i = 0 to n - 1 do
+                      let valid =
+                        match kval with
+                        | None -> true
+                        | Some v -> A.unsafe_get v i <> 0
+                      in
+                      if valid then begin
+                        let v = Int64.to_int (A.unsafe_get xs i) in
+                        if (not !has_prev) || v <> !prev then begin
+                          has_prev := true;
+                          prev := v;
+                          Column.Builder.add_int !bld v;
+                          if Column.Builder.length !bld >= batch_size then
+                            flush_bld ()
+                        end
+                      end
+                    done
+                | Column.Ints32 xs ->
+                    for i = 0 to n - 1 do
+                      let valid =
+                        match kval with
+                        | None -> true
+                        | Some v -> A.unsafe_get v i <> 0
+                      in
+                      if valid then begin
+                        let v = Int32.to_int (A.unsafe_get xs i) in
+                        if (not !has_prev) || v <> !prev then begin
+                          has_prev := true;
+                          prev := v;
+                          Column.Builder.add_int !bld v;
+                          if Column.Builder.length !bld >= batch_size then
+                            flush_bld ()
+                        end
+                      end
+                    done);
+            finish = flush_bld;
+          }
+      in
+      let nchunks = Store.chunk_count build in
+      for c = 0 to nchunks - 1 do
+        let cols = Store.read_columns build c [ right_key ] in
+        s.push
+          {
+            Batch.length = Store.columns_length cols;
+            columns = cols;
+            selection = None;
+          }
+      done;
+      s.finish ();
+      Store.free build;
+      (dedup, key_types, 0)
+    end
     else begin
       let sorted = Store.create scratch right_types in
       let s =
@@ -1433,152 +1571,182 @@ let lookup_join_partitioned ?(sorted = false) ?out_left ?out_right ~batch_size
             });
       s.finish ();
       Store.free build;
-      sorted
+      (sorted, right_types, right_key)
     end
   in
+  let d = Engine_pool.Pool.domains () in
   (* Partitions: consecutive chunks of at most [budget / (2 * domains)] bytes with their index, cut where the key
      increases strictly, so that each key is in one partition. *)
-  let chunks = Store.chunk_count build in
-  let firsts = Array.make chunks 0
-  and lasts = Array.make chunks 0
-  and sizes = Array.make chunks 0 in
-  let chunk_lens = Store.chunk_lengths build in
-  let fixed_bytes =
-    let ok = ref true and sum = ref 0 in
-    Array.iter
-      (fun (Type.Any ty) ->
-        match ty with
-        | Type.Int | Type.Float -> sum := !sum + 8
-        | Type.Bool -> sum := !sum + 1
-        | Type.String -> sum := !sum + 4
-        | Type.List _ -> ok := false)
-      right_types;
-    if !ok then Some (!sum + Array.length right_types) else None
-  in
-  (match (Store.table_key_zone build right_key, fixed_bytes) with
-  | Some zone_of, Some est_row_bytes ->
-      (* Stored table with fixed-width columns: sample chunk 0 once for exact decoded
-         width (e.g. Ints32 coordinates without validity), then read partition boundaries
-         from column-file zone maps without decoding further pages from disk. *)
-      let row_bytes =
-        if chunks > 0 && chunk_lens.(0) > 0 then begin
-          let c0 = Store.read build 0 in
-          let b =
-            max 1
-              ((Store.columns_bytes c0 + chunk_lens.(0) - 1) / chunk_lens.(0))
-          in
-          if not (Store.resident build 0) then
-            Array.iter (fun (Column.Any col) -> Column.try_destroy col) c0;
-          b
-        end
-        else est_row_bytes
-      in
-      let zones = Array.init chunks zone_of in
-      let unknown_ids = ref [] in
-      for c = 0 to chunks - 1 do
-        sizes.(c) <- chunk_lens.(c) * (row_bytes + Key_index.bytes_per_row);
-        match Array.unsafe_get zones c with
-        | Table.Unknown -> unknown_ids := c :: !unknown_ids
-        | _ -> ()
-      done;
-      let unknown_arr = Array.of_list (List.rev !unknown_ids) in
-      let nu = Array.length unknown_arr in
-      if nu > 1 && Engine_pool.Pool.parallel () then
-        Engine_pool.Pool.iter ~n:nu (fun k ->
+  let rec plan_partitions ~can_dedup build right_types right_key =
+    let chunks = Store.chunk_count build in
+    let firsts = Array.make chunks 0
+    and lasts = Array.make chunks 0
+    and sizes = Array.make chunks 0 in
+    let chunk_lens = Store.chunk_lengths build in
+    let fixed_bytes =
+      let ok = ref true and sum = ref 0 in
+      Array.iter
+        (fun (Type.Any ty) ->
+          match ty with
+          | Type.Int | Type.Float -> sum := !sum + 8
+          | Type.Bool -> sum := !sum + 1
+          | Type.String -> sum := !sum + 4
+          | Type.List _ -> ok := false)
+        right_types;
+      if !ok then Some (!sum + Array.length right_types) else None
+    in
+    (match (Store.table_key_zone build right_key, fixed_bytes) with
+    | Some zone_of, Some est_row_bytes ->
+        (* Stored table with fixed-width columns: sample first and last chunks for exact
+           decoded width (catching Ints32 -> Ints widening on Planet IDs > 2^31), then read
+           partition boundaries from column-file zone maps without decoding further pages. *)
+        let sample_chunk c =
+          if c >= 0 && c < chunks && chunk_lens.(c) > 0 then begin
+            let cols = Store.read build c in
+            let b =
+              max 1
+                ((Store.columns_bytes cols + chunk_lens.(c) - 1)
+                / chunk_lens.(c))
+            in
+            if not (Store.resident build c) then
+              Array.iter (fun (Column.Any col) -> Column.try_destroy col) cols;
+            b
+          end
+          else est_row_bytes
+        in
+        let row_bytes =
+          if chunks > 1 then max (sample_chunk 0) (sample_chunk (chunks - 1))
+          else sample_chunk 0
+        in
+        let zones = Array.init chunks zone_of in
+        let unknown_ids = ref [] in
+        for c = 0 to chunks - 1 do
+          sizes.(c) <- chunk_lens.(c) * (row_bytes + Key_index.bytes_per_row);
+          match Array.unsafe_get zones c with
+          | Table.Unknown -> unknown_ids := c :: !unknown_ids
+          | _ -> ()
+        done;
+        let unknown_arr = Array.of_list (List.rev !unknown_ids) in
+        let nu = Array.length unknown_arr in
+        if nu > 1 && Engine_pool.Pool.parallel () then
+          Engine_pool.Pool.iter ~n:nu (fun k ->
+              let c = Array.unsafe_get unknown_arr k in
+              let cols = Store.read_columns build c [ right_key ] in
+              let a, b = key_range cols 0 in
+              if not (Store.resident build c) then
+                Array.iter (fun (Column.Any col) -> Column.try_destroy col) cols;
+              firsts.(c) <- a;
+              lasts.(c) <- b)
+        else
+          for k = 0 to nu - 1 do
             let c = Array.unsafe_get unknown_arr k in
             let cols = Store.read_columns build c [ right_key ] in
             let a, b = key_range cols 0 in
             if not (Store.resident build c) then
               Array.iter (fun (Column.Any col) -> Column.try_destroy col) cols;
             firsts.(c) <- a;
-            lasts.(c) <- b)
-      else
-        for k = 0 to nu - 1 do
-          let c = Array.unsafe_get unknown_arr k in
-          let cols = Store.read_columns build c [ right_key ] in
-          let a, b = key_range cols 0 in
-          if not (Store.resident build c) then
-            Array.iter (fun (Column.Any col) -> Column.try_destroy col) cols;
-          firsts.(c) <- a;
-          lasts.(c) <- b
-        done;
-      let prev_all_null = ref true in
-      for c = 0 to chunks - 1 do
-        match Array.unsafe_get zones c with
-        | Table.No_value ->
-            firsts.(c) <- min_int;
-            lasts.(c) <- min_int
-        | Table.Range (mn, mx) ->
-            if c = 0 then begin
+            lasts.(c) <- b
+          done;
+        let prev_all_null = ref true in
+        for c = 0 to chunks - 1 do
+          match Array.unsafe_get zones c with
+          | Table.No_value ->
               firsts.(c) <- min_int;
-              lasts.(c) <- Int64.to_int mx
-            end
-            else if not !prev_all_null then begin
-              firsts.(c) <- Int64.to_int mn;
-              lasts.(c) <- Int64.to_int mx
-            end
-            else begin
-              let cols = Store.read_columns build c [ right_key ] in
-              let a, b = key_range cols 0 in
-              if not (Store.resident build c) then
-                Array.iter (fun (Column.Any col) -> Column.try_destroy col) cols;
-              firsts.(c) <- a;
-              lasts.(c) <- b
-            end;
-            prev_all_null := false
-        | Table.Unknown -> if lasts.(c) > min_int then prev_all_null := false
-      done
-  | _ ->
-      Engine_pool.Pool.iter ~n:chunks (fun c ->
-          let cols = Store.read build c in
-          let a, b = key_range cols right_key in
-          firsts.(c) <- a;
-          lasts.(c) <- b;
-          sizes.(c) <-
-            Store.columns_bytes cols
-            + (Key_index.bytes_per_row * Store.columns_length cols);
-          if not (Store.resident build c) then
-            Array.iter (fun (Column.Any col) -> Column.try_destroy col) cols));
-  let d = Engine_pool.Pool.domains () in
-  let total_build = Array.fold_left ( + ) 0 sizes in
-  let target_by_d = max 1 (budget * 2 / (5 * d)) in
-  (* Scale [max_parts] up to 2048 for Planet-scale builds and 32-64+ core servers
-     (safe because Scratch.writer pools FDs) so partitions still fit [target_by_d]
-     without throttling [max_conc]. *)
-  let max_parts =
-    max 256
-      (min 2048 (max (4 * d) ((total_build + target_by_d - 1) / target_by_d)))
+              lasts.(c) <- min_int
+          | Table.Range (mn, mx) ->
+              if c = 0 then begin
+                firsts.(c) <- min_int;
+                lasts.(c) <- Int64.to_int mx
+              end
+              else if not !prev_all_null then begin
+                firsts.(c) <- Int64.to_int mn;
+                lasts.(c) <- Int64.to_int mx
+              end
+              else begin
+                let cols = Store.read_columns build c [ right_key ] in
+                let a, b = key_range cols 0 in
+                if not (Store.resident build c) then
+                  Array.iter
+                    (fun (Column.Any col) -> Column.try_destroy col)
+                    cols;
+                firsts.(c) <- a;
+                lasts.(c) <- b
+              end;
+              prev_all_null := false
+          | Table.Unknown -> if lasts.(c) > min_int then prev_all_null := false
+        done
+    | _ ->
+        Engine_pool.Pool.iter ~n:chunks (fun c ->
+            let cols = Store.read build c in
+            let a, b = key_range cols right_key in
+            firsts.(c) <- a;
+            lasts.(c) <- b;
+            sizes.(c) <-
+              Store.columns_bytes cols
+              + (Key_index.bytes_per_row * Store.columns_length cols);
+            if not (Store.resident build c) then
+              Array.iter (fun (Column.Any col) -> Column.try_destroy col) cols));
+    let total_build = Array.fold_left ( + ) 0 sizes in
+    let target_by_d = max 1 (budget * 2 / (5 * d)) in
+    (* Scale [max_parts] up to 2048 for Planet-scale builds and 32-64+ core servers
+       (safe because Scratch.writer pools FDs) so partitions still fit [target_by_d]
+       without throttling [max_conc]. *)
+    let max_parts =
+      max 256
+        (min 2048 (max (4 * d) ((total_build + target_by_d - 1) / target_by_d)))
+    in
+    (* Aim for at least ~2 * d partitions when partitioning so LPT scheduling avoids
+       single-wave tail stragglers across domains while staying below [max_parts]. *)
+    let target_bal =
+      if d > 1 && total_build > target_by_d then
+        min target_by_d (max (8 lsl 20) (total_build / (2 * d)))
+      else target_by_d
+    in
+    let target_by_cap = (total_build + max_parts - 1) / max_parts in
+    let target =
+      max 1 (min (max 1 (budget / 2)) (max target_bal target_by_cap))
+    in
+    (* Keep every partition well below Key_index's 2^31 - 1 row-index ceiling even on
+       high-RAM Planet servers. *)
+    let max_part_rows = 1_000_000_000 in
+    let cuts = ref [ 0 ]
+    and acc = ref 0
+    and acc_rows = ref 0
+    and uncut_overflow = ref false in
+    for c = 0 to chunks - 1 do
+      if
+        c > 0
+        && (!acc + sizes.(c) > target
+           || !acc_rows + chunk_lens.(c) > max_part_rows)
+      then
+        if firsts.(c) > lasts.(c - 1) then begin
+          cuts := c :: !cuts;
+          acc := 0;
+          acc_rows := 0
+        end
+        else if
+          !acc_rows + chunk_lens.(c) > max_part_rows
+          || !acc + sizes.(c) > max (2 * target) (budget / 2)
+        then uncut_overflow := true;
+      acc := !acc + sizes.(c);
+      acc_rows := !acc_rows + chunk_lens.(c)
+    done;
+    if !uncut_overflow && can_dedup && is_semi_anti then
+      let dedup = dedup_sorted_keys ~scratch ~batch_size build right_key in
+      plan_partitions ~can_dedup:false dedup [| Type.Any Type.Int |] 0
+    else
+      ( build,
+        right_types,
+        right_key,
+        chunks,
+        firsts,
+        Array.of_list (List.rev !cuts),
+        max_parts,
+        target )
   in
-  (* Aim for at least ~2 * d partitions when partitioning so LPT scheduling avoids
-     single-wave tail stragglers across domains while staying below [max_parts]. *)
-  let target_bal =
-    if d > 1 && total_build > target_by_d then
-      min target_by_d (max (8 lsl 20) (total_build / (2 * d)))
-    else target_by_d
+  let build, right_types, right_key, chunks, firsts, cuts, max_parts, target =
+    plan_partitions ~can_dedup:true build right_types right_key
   in
-  let target_by_cap = (total_build + max_parts - 1) / max_parts in
-  let target =
-    max 1 (min (max 1 (budget / 2)) (max target_bal target_by_cap))
-  in
-  (* Keep every partition well below Key_index's 2^31 - 1 row-index ceiling even on
-     high-RAM Planet servers. *)
-  let max_part_rows = 1_000_000_000 in
-  let cuts = ref [ 0 ] and acc = ref 0 and acc_rows = ref 0 in
-  for c = 0 to chunks - 1 do
-    if
-      c > 0
-      && (!acc + sizes.(c) > target
-         || !acc_rows + chunk_lens.(c) > max_part_rows)
-      && firsts.(c) > lasts.(c - 1)
-    then begin
-      cuts := c :: !cuts;
-      acc := 0;
-      acc_rows := 0
-    end;
-    acc := !acc + sizes.(c);
-    acc_rows := !acc_rows + chunk_lens.(c)
-  done;
-  let cuts = Array.of_list (List.rev !cuts) in
   let parts = Array.length cuts in
   (* Cap concurrent active partitions when [target] grew above [budget * 2 / (5 * d)]
      so capping [parts <= 256] on high-core Planet runs never overshoots RAM. *)
@@ -1600,10 +1768,20 @@ let lookup_join_partitioned ?(sorted = false) ?out_left ?out_right ~batch_size
   let probes = Array.init parts (fun _ -> Store.create scratch probe_types) in
   let part_builders = Array.make parts None in
   let pending_rows = Array.make parts 0 in
+  let pending_bytes = Array.make parts 0 in
   let part_rows = Array.init parts (fun _ -> Ivec.create ()) in
+  let has_list_probe =
+    Array.exists
+      (fun (Type.Any ty) -> match ty with Type.List _ -> true | _ -> false)
+      probe_types
+  in
   let probe_row_bytes = max 8 (8 * Array.length probe_types) in
+  let probe_flush_bytes =
+    max (64 lsl 10) (min Store.disk_chunk_bytes (budget / max 1 (16 * parts)))
+  in
+  let min_flush_rows = if has_list_probe then 256 else min batch_size 1024 in
   let probe_flush_rows =
-    max batch_size (min 65_536 (budget / max 1 (16 * parts * probe_row_bytes)))
+    max min_flush_rows (min 65_536 (probe_flush_bytes / probe_row_bytes))
   in
   let builder_cap = max 256 (min batch_size probe_flush_rows) in
   let get_builders p (cols : Column.any array) =
@@ -1631,6 +1809,7 @@ let lookup_join_partitioned ?(sorted = false) ?out_left ?out_right ~batch_size
         in
         Array.unsafe_set part_builders p None;
         Array.unsafe_set pending_rows p 0;
+        Array.unsafe_set pending_bytes p 0;
         if Budget.available () < join_headroom then begin
           Store.spill_destroy probes.(p);
           Store.add_to_disk_destroy probes.(p) chunk
@@ -1725,6 +1904,13 @@ let lookup_join_partitioned ?(sorted = false) ?out_left ?out_right ~batch_size
     (item_cols, item_offs, item_scatter)
   in
   let apply_macro nb item_cols item_offs item_scatter =
+    let item_col_bytes =
+      Array.init nb (fun bi ->
+          Store.columns_bytes (Array.unsafe_get item_cols bi))
+    and item_col_lens =
+      Array.init nb (fun bi ->
+          Store.columns_length (Array.unsafe_get item_cols bi))
+    in
     Engine_pool.Pool.iter ~n:parts (fun p ->
         let iv = Array.unsafe_get part_rows p in
         for bi = 0 to nb - 1 do
@@ -1745,8 +1931,17 @@ let lookup_join_partitioned ?(sorted = false) ?out_left ?out_right ~batch_size
                 iv.a cnt
             done;
             let nr = Array.unsafe_get pending_rows p + cnt in
+            let col_len = Array.unsafe_get item_col_lens bi in
+            let added_b =
+              max (cnt * probe_row_bytes)
+                (if col_len > 0 then
+                   Array.unsafe_get item_col_bytes bi * cnt / col_len
+                 else 0)
+            in
+            let nb_p = Array.unsafe_get pending_bytes p + added_b in
             Array.unsafe_set pending_rows p nr;
-            if nr >= probe_flush_rows then flush p
+            Array.unsafe_set pending_bytes p nb_p;
+            if nr >= probe_flush_rows || nb_p >= probe_flush_bytes then flush p
           end
         done);
     (* Destroy the temporary sequence-number Bigarrays allocated for this macro-batch
@@ -1840,6 +2035,7 @@ let lookup_join_partitioned ?(sorted = false) ?out_left ?out_right ~batch_size
           iv.n <- k + 1
         done;
         let ncols = Array.length cols in
+        let col_bytes = Store.columns_bytes cols in
         for p = 0 to parts - 1 do
           let iv = Array.unsafe_get part_rows p in
           if iv.n > 0 then begin
@@ -1851,8 +2047,13 @@ let lookup_join_partitioned ?(sorted = false) ?out_left ?out_right ~batch_size
                 iv.a iv.n
             done;
             let nr = Array.unsafe_get pending_rows p + iv.n in
+            let added_b =
+              max (iv.n * probe_row_bytes) (col_bytes * iv.n / max 1 n)
+            in
+            let nb_p = Array.unsafe_get pending_bytes p + added_b in
             Array.unsafe_set pending_rows p nr;
-            if nr >= probe_flush_rows then flush p
+            Array.unsafe_set pending_bytes p nb_p;
+            if nr >= probe_flush_rows || nb_p >= probe_flush_bytes then flush p
           end
         done
       end

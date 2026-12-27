@@ -1932,9 +1932,9 @@ let hilbert_key ~order x y =
   hilbert_key_unsafe order x y
 
 let hilbert_of_lon_lat lon lat =
+  let lon = max (-1_800_000_000) (min 1_800_000_000 lon)
+  and lat = max (-900_000_000) (min 900_000_000 lat) in
   let x = (lon + 1_800_000_000) / 2 and y = lat + 900_000_000 in
-  if x < 0 || x >= 0x8000_0000 || y < 0 || y >= 0x8000_0000 then
-    invalid_arg "Hilbert.key: coordinates";
   hilbert_key_unsafe 31 x y
 
 let hilbert_of_lon_lat_i32_batch ~lons ~lats ~dst ~len =
@@ -2671,3 +2671,8 @@ let pbf_sort_tags ~sdata ~soffs ~ns ~offsets ~keys ~vals =
     pbf_sort_tags_unsafe sdata (String.length sdata) soffs ns offsets n_entities
       keys vals total
   end
+
+external zlib_deflate_raw_unsafe : string -> string
+  = "caml_osmk_zlib_deflate_raw"
+
+let zlib_deflate_raw ~fallback:_ s = zlib_deflate_raw_unsafe s

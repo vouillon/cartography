@@ -103,9 +103,10 @@ val draw :
     vertices. With [~arrows:(spacing, dpr)] (spacing in device pixels), one-way
     arrows instead of the stroke: within a road of [half_width] (half a CSS
     pixel of road left on each side of the head), in the direction of the
-    points, 10 to 15 CSS pixels long, about one per [spacing] pixels (at least 8
-    lengths) of each segment at least 0.4 [spacing] long (none on shorter
-    segments: arrows are placed per segment, in the fragment shader, so the cost
+    points, 10 to 15 CSS pixels long, at the middle of each segment, then its
+    quarters, its eighths... so that they are 0.6 to 1.2 [spacing] (at least 8
+    lengths) apart: zooming never moves them, the new ones fade in between the
+    others (none on segments under 0.4 [spacing]: arrows are placed per segment, in the fragment shader, so the cost
     is that of a stroke). With [~arrow_shift:shift], arrows are spaced along the
     whole polyline using the bound distances at [i + shift]. With
     [~chevrons:(spacing, dpr)], chevrons at fixed distances from the polyline's

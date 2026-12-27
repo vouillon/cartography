@@ -23,6 +23,15 @@ val decode : string -> count:int -> int array
     {!Format_error}; a [count] the string cannot hold (one header byte per 32
     values) is refused before anything is allocated. *)
 
+val encode_u32 : int64 array -> string
+(** Like {!encode}, for unsigned 32-bit values held in [int64] (works for the
+    full [0 .. 2{^32} - 1] range on 31- and 32-bit platforms as well).
+    @raise Invalid_argument if any value is outside [0 .. 2{^32} - 1] *)
+
+val decode_u32 : string -> count:int -> int64 array
+(** Like {!decode}, returning unsigned 32-bit values in [0 .. 2{^32} - 1] as
+    [int64]. *)
+
 val decode_into :
   string -> pos:int -> len:int -> count:int -> int array -> dst:int -> unit
 (** [decode] of the bytes [pos .. pos + len - 1] into
@@ -43,6 +52,8 @@ val zigzag32 : int -> int
     @raise Invalid_argument outside the [i32] range *)
 
 val unzigzag32 : int -> int
+val zigzag64 : int64 -> int64
+val unzigzag64 : int64 -> int64
 
 val put_uleb128 : Buffer.t -> int64 -> unit
 (** The value as unsigned (up to 10 bytes). *)

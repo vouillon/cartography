@@ -2,11 +2,19 @@
    queue-mutex contention on 32-64+ cores), sharded promise completion condvars,
    lock-free atomic [iter], and batch worker wakeup. *)
 
+(* Separate hot cross-domain atomics onto distinct 64-byte cache lines to avoid
+   false sharing on 32-64+ core servers. *)
+let padded_atomic v =
+  ignore (Sys.opaque_identity (Bytes.create 64) : bytes);
+  let a = Atomic.make v in
+  ignore (Sys.opaque_identity (Bytes.create 64) : bytes);
+  a
+
 let done_shards = 16
 let queue_shards = 8
 let queue_mask = queue_shards - 1
-let next_promise_id = Atomic.make 0
-let next_submit_shard = Atomic.make 0
+let next_promise_id = padded_atomic 0
+let next_submit_shard = padded_atomic 0
 
 type done_shard = { d_lock : Mutex.t; d_cond : Condition.t }
 
@@ -39,15 +47,15 @@ let state =
             q_lock = Mutex.create ();
             urgent = Queue.create ();
             queue = Queue.create ();
-            q_urgent = Atomic.make 0;
-            q_normal = Atomic.make 0;
+            q_urgent = padded_atomic 0;
+            q_normal = padded_atomic 0;
           });
     done_ =
       Array.init done_shards (fun _ ->
           { d_lock = Mutex.create (); d_cond = Condition.create () });
-    pending_tasks = Atomic.make 0;
-    idle_workers = Atomic.make 0;
-    stop = Atomic.make false;
+    pending_tasks = padded_atomic 0;
+    idle_workers = padded_atomic 0;
+    stop = padded_atomic false;
     workers = [];
   }
 

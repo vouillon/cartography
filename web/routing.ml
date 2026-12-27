@@ -3,8 +3,8 @@ module Route_pack = Map_format.Route_pack
 
 type exports = Js.Unsafe.any
 
-(* Indices of the result record: mirrors of routing-rs/cch/src/ffi.rs (ABI 4). *)
-let abi_version = 4
+(* Indices of the result record: mirrors of routing-rs/cch/src/ffi.rs (ABI 6). *)
+let abi_version = 6
 let out_len = 64
 let out_version = 0
 let out_poly_capacity = 2
@@ -19,6 +19,8 @@ let out_snap = 16
 let snap_len = 16
 let out_custom_cells = 52
 let out_need_count = 57
+let out_time = 58
+let out_alternatives = 59
 
 type float64s =
   (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Array1.t
@@ -137,7 +139,7 @@ let open_ exports (pack : Typed_array.arrayBuffer Js.t) =
       poly = new%js Typed_array.float32Array 0;
       poly_xy = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout 0;
       views = 0;
-      customized = Array.make (Array.length header.h_profiles + 1) false;
+      customized = Array.make (Array.length header.h_groups) false;
     }
   in
   make_views t;
@@ -150,7 +152,7 @@ let open_ exports (pack : Typed_array.arrayBuffer Js.t) =
   end;
   t
 
-(* ---- Cell packs (format 7) ---- *)
+(* ---- Cell packs (formats 7 to 9) ---- *)
 
 let open_cells ?store exports (manifest : Typed_array.arrayBuffer Js.t) ~url =
   let src = Pack_source.of_array_buffer manifest in
@@ -177,6 +179,7 @@ let open_cells ?store exports (manifest : Typed_array.arrayBuffer Js.t) ~url =
       h_frame = m.c_frame;
       h_profiles = m.c_profiles;
       h_groups = m.c_metric_group;
+      h_time_metric = m.c_time_metric;
       h_bytes = m.c_bytes;
       h_arcs = 0;
       h_edges = m.c_edges;
@@ -225,7 +228,7 @@ let open_cells ?store exports (manifest : Typed_array.arrayBuffer Js.t) ~url =
       poly = new%js Typed_array.float32Array 0;
       poly_xy = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout 0;
       views = 0;
-      customized = Array.make (Array.length m.c_profiles + 1) false;
+      customized = Array.make (Array.length m.c_metric_group) false;
     }
   in
   make_views t;
@@ -910,8 +913,14 @@ let route ?(cost_only = false) t ~metric =
   | None -> ());
   s
 
+let alternatives t ~metric ~max =
+  let s = status t "rt_alternatives" [| num t.handle; int metric; int max |] in
+  (s, if s = 0 then int_of_float t.out.{out_alternatives} else 0)
+
+let alternative t i = status t "rt_alternative" [| num t.handle; int i |]
 let record t i = t.out.{i}
 let cost t = t.out.{out_cost}
+let time t = t.out.{out_time}
 let length_dm t = t.out.{out_length_dm}
 let points t = int_of_float t.out.{out_points}
 let path_arcs t = int_of_float t.out.{out_path_arcs}

@@ -168,7 +168,6 @@ type chain = {
   closed : bool;
   xs : int array;  (** Closed: without the closing vertex. *)
   ys : int array;
-  members : int list;  (** Ids of the ways, in chain order. *)
 }
 
 let table_add t k v =
@@ -229,9 +228,7 @@ let stitch (ways : way array) diag =
   let chains = ref [] in
   let follow w0 =
     let v = V.create () in
-    let members = ref [] in
     let append (w : way) =
-      members := w.id :: !members;
       for k = 0 to C.length w.coords - 1 do
         V.add v (C.x w.coords k) (C.y w.coords k)
       done
@@ -256,16 +253,7 @@ let stitch (ways : way array) diag =
     let end_node, closed = go ways.(w0).last_node in
     if closed then V.unclose v;
     let xs, ys = V.to_arrays v in
-    chains :=
-      {
-        start_node = start;
-        end_node;
-        closed;
-        xs;
-        ys;
-        members = List.rev !members;
-      }
-      :: !chains
+    chains := { start_node = start; end_node; closed; xs; ys } :: !chains
   in
   let starts phase =
     Array.iteri
@@ -1093,10 +1081,117 @@ let vertex_bits = 20
 let fragment_id way v = ((way + id_bias) lsl vertex_bits) lor v
 
 let cut_node way v ~at_end =
-  -(1 + ((fragment_id way v lsl 1) lor if at_end then 1 else 0))
+  let fid = fragment_id way v in
+  let raw = (fid lsl 1) lor if at_end then 1 else 0 in
+  if raw >= 0 then -(1 + raw)
+  else
+    (* Negative [fid] (way < -id_bias): keep bit 62 and bit 59 set so the result is
+       always strictly negative and disjoint from positive OSM ids and [border_node]. *)
+    min_int lor (1 lsl 59) lor (raw land ((1 lsl 59) - 1))
 
 let border_node k = min_int + k
 let way_of_fragment id = (id asr vertex_bits) - id_bias
+let antimeridian = 1_800_000_000
+let world_lon = 3_600_000_000
+
+(* Synthetic node/way ids for antimeridian splits: positive synthetic way ids above
+   2^38 keep [fragment_id] positive and preserve [way_of_fragment] round-tripping. *)
+let antimeridian_node wid seg ~east =
+  -((wid lsl 12) + (seg lsl 1) + (if east then 1 else 0) + (1 lsl 40))
+
+let antimeridian_way_id wid part =
+  if part = 0 then wid else (wid lsl 4) + part + (1 lsl 38)
+
+let split_antimeridian (w : way) =
+  let c = w.coords in
+  let n = C.length c in
+  if n < 2 then [ w ]
+  else
+    let rec has_jump k =
+      k < n - 1
+      && (abs (C.x c (k + 1) - C.x c k) > antimeridian || has_jump (k + 1))
+    in
+    if not (has_jump 0) then [ w ]
+    else begin
+      let parts = ref [] in
+      let part_idx = ref 0 in
+      let xs = ref [ C.x c 0 ] and ys = ref [ C.y c 0 ] in
+      let cur_first = ref w.first_node in
+      for k = 0 to n - 2 do
+        let ax = C.x c k
+        and ay = C.y c k
+        and bx = C.x c (k + 1)
+        and by = C.y c (k + 1) in
+        let dx = bx - ax in
+        if dx < -antimeridian then begin
+          (* Eastbound crossing: ax > 0 -> +180°, then -180° -> bx < 0. *)
+          let dx_u = dx + world_lon in
+          let y_cut =
+            ay
+            + Float.to_int
+                (Float.round
+                   (float (by - ay) *. float (antimeridian - ax) /. float dx_u))
+          in
+          xs := antimeridian :: !xs;
+          ys := y_cut :: !ys;
+          let ax_arr = Array.of_list (List.rev !xs)
+          and ay_arr = Array.of_list (List.rev !ys) in
+          parts :=
+            {
+              id = antimeridian_way_id w.id !part_idx;
+              first_node = !cur_first;
+              last_node = antimeridian_node w.id k ~east:true;
+              coords = C.of_arrays ax_arr ay_arr;
+            }
+            :: !parts;
+          incr part_idx;
+          cur_first := antimeridian_node w.id k ~east:false;
+          xs := [ bx; -antimeridian ];
+          ys := [ by; y_cut ]
+        end
+        else if dx > antimeridian then begin
+          (* Westbound crossing: ax < 0 -> -180°, then +180° -> bx > 0. *)
+          let dx_u = dx - world_lon in
+          let y_cut =
+            ay
+            + Float.to_int
+                (Float.round
+                   (float (by - ay) *. float (-antimeridian - ax) /. float dx_u))
+          in
+          xs := -antimeridian :: !xs;
+          ys := y_cut :: !ys;
+          let ax_arr = Array.of_list (List.rev !xs)
+          and ay_arr = Array.of_list (List.rev !ys) in
+          parts :=
+            {
+              id = antimeridian_way_id w.id !part_idx;
+              first_node = !cur_first;
+              last_node = antimeridian_node w.id k ~east:false;
+              coords = C.of_arrays ax_arr ay_arr;
+            }
+            :: !parts;
+          incr part_idx;
+          cur_first := antimeridian_node w.id k ~east:true;
+          xs := [ bx; antimeridian ];
+          ys := [ by; y_cut ]
+        end
+        else begin
+          xs := bx :: !xs;
+          ys := by :: !ys
+        end
+      done;
+      let ax_arr = Array.of_list (List.rev !xs)
+      and ay_arr = Array.of_list (List.rev !ys) in
+      parts :=
+        {
+          id = antimeridian_way_id w.id !part_idx;
+          first_node = !cur_first;
+          last_node = w.last_node;
+          coords = C.of_arrays ax_arr ay_arr;
+        }
+        :: !parts;
+      List.rev !parts
+    end
 
 let fragments g (w : way) =
   let c = w.coords in
@@ -1225,19 +1320,24 @@ type summary = {
 
 let side_code = function Some true -> 1 | Some false -> 0 | None -> -1
 
-let summary (r : rect) (w : way) =
-  let c = w.coords in
-  let n = C.length c in
+let summary_arrays (r : rect) ~id ~first_node ~last_node (xs : int array)
+    (ys : int array) n =
   let any_inside = ref false and any_outside = ref false in
   for k = 0 to n - 1 do
-    if inside r (C.x c k) (C.y c k) then any_inside := true
+    if inside r (Array.unsafe_get xs k) (Array.unsafe_get ys k) then
+      any_inside := true
     else any_outside := true
   done;
-  let xs, ys = C.to_arrays c in
+  let xs_use, ys_use =
+    if n = Array.length xs && n = Array.length ys then (xs, ys)
+    else (Array.sub xs 0 n, Array.sub ys 0 n)
+  in
   let near_d, near_side, near_end =
-    match nearest_segment ~closed:false xs ys r.xmin r.ymin with
+    match nearest_segment ~closed:false xs_use ys_use r.xmin r.ymin with
     | Some ((_, k, where) as hit) ->
-        let d, side = side_of_nearest ~closed:false xs ys r.xmin r.ymin hit in
+        let d, side =
+          side_of_nearest ~closed:false xs_use ys_use r.xmin r.ymin hit
+        in
         (* At the way's first or last vertex, the side depends on the next way. *)
         let near_end =
           if where = 1 && k = 0 then 1
@@ -1247,12 +1347,12 @@ let summary (r : rect) (w : way) =
         (d, side_code side, near_end)
     | None -> (infinity, -1, 0)
   in
-  let vx i = if n > 0 then C.x c (max 0 (min (n - 1) i)) else 0 in
-  let vy i = if n > 0 then C.y c (max 0 (min (n - 1) i)) else 0 in
+  let vx i = if n > 0 then Array.unsafe_get xs (max 0 (min (n - 1) i)) else 0 in
+  let vy i = if n > 0 then Array.unsafe_get ys (max 0 (min (n - 1) i)) else 0 in
   {
-    sid = w.id;
-    sfirst = w.first_node;
-    slast = w.last_node;
+    sid = id;
+    sfirst = first_node;
+    slast = last_node;
     vertices = n;
     fx = vx 0;
     fy = vy 0;
@@ -1268,6 +1368,11 @@ let summary (r : rect) (w : way) =
     px = vx (n - 2);
     py = vy (n - 2);
   }
+
+let summary (r : rect) (w : way) =
+  let xs, ys = C.to_arrays w.coords in
+  summary_arrays r ~id:w.id ~first_node:w.first_node ~last_node:w.last_node xs
+    ys (Array.length xs)
 
 type dangling = {
   node : int;
@@ -1289,38 +1394,141 @@ type ends = {
   ediagnostics : diagnostic list;
 }
 
+type summary_chain = {
+  sc_start_node : int;
+  sc_end_node : int;
+  sc_closed : bool;
+  sc_fx : int;
+  sc_fy : int;
+  sc_lx : int;
+  sc_ly : int;
+  sc_members : int array;
+}
+
+(* Stitch way summaries directly without allocating per-way Bigarray stubs. *)
+let stitch_summaries (summaries : summary array) diag =
+  let seen = Int_tbl.create (max 16 (Array.length summaries)) in
+  let sorted = Array.copy summaries in
+  Array.stable_sort (fun (a : summary) b -> Int.compare a.sid b.sid) sorted;
+  let ways_rev = ref [] in
+  for k = 0 to Array.length sorted - 1 do
+    let s = Array.unsafe_get sorted k in
+    if Int_tbl.mem seen s.sid then diag (Duplicate_way { way = s.sid })
+    else begin
+      Int_tbl.add seen s.sid ();
+      if s.vertices < 2 then diag (Short_way { way = s.sid })
+      else ways_rev := s :: !ways_rev
+    end
+  done;
+  let ways = Array.of_list (List.rev !ways_rev) in
+  let n = Array.length ways in
+  let outgoing = Int_tbl.create ((2 * n) + 1)
+  and incoming = Int_tbl.create ((2 * n) + 1) in
+  for i = n - 1 downto 0 do
+    table_add outgoing ways.(i).sfirst i;
+    table_add incoming ways.(i).slast i
+  done;
+  let degree t node =
+    List.length (Option.value ~default:[] (Int_tbl.find_opt t node))
+  in
+  let reported = Int_tbl.create 16 in
+  for i = 0 to n - 1 do
+    let s = Array.unsafe_get ways i in
+    let check_node node =
+      if
+        (not (Int_tbl.mem reported node))
+        && (degree outgoing node > 1 || degree incoming node > 1)
+      then begin
+        Int_tbl.add reported node ();
+        let ids t =
+          List.map
+            (fun idx -> ways.(idx).sid)
+            (Option.value ~default:[] (Int_tbl.find_opt t node))
+        in
+        diag
+          (Branching_node
+             { node; incoming = ids incoming; outgoing = ids outgoing })
+      end
+    in
+    check_node s.sfirst;
+    check_node s.slast
+  done;
+  let used = Array.make n false in
+  let chains = ref [] in
+  let follow w0 =
+    let s0 = ways.(w0) in
+    let members = ref [ s0.sid ] in
+    let last_s = ref s0 in
+    used.(w0) <- true;
+    let start = s0.sfirst in
+    let rec go node =
+      if node = start then (node, true)
+      else
+        match
+          List.find_opt
+            (fun i -> not used.(i))
+            (Option.value ~default:[] (Int_tbl.find_opt outgoing node))
+        with
+        | None -> (node, false)
+        | Some i ->
+            used.(i) <- true;
+            let si = ways.(i) in
+            members := si.sid :: !members;
+            last_s := si;
+            go si.slast
+    in
+    let end_node, closed = go s0.slast in
+    let sl = !last_s in
+    chains :=
+      {
+        sc_start_node = start;
+        sc_end_node = end_node;
+        sc_closed = closed;
+        sc_fx = s0.fx;
+        sc_fy = s0.fy;
+        sc_lx = sl.lx;
+        sc_ly = sl.ly;
+        sc_members = Array.of_list (List.rev !members);
+      }
+      :: !chains
+  in
+  let starts phase =
+    for i = 0 to n - 1 do
+      if (not used.(i)) && phase ways.(i).sfirst then follow i
+    done
+  in
+  starts (fun node -> degree incoming node = 0);
+  starts (fun node -> degree incoming node < degree outgoing node);
+  starts (fun _ -> true);
+  (n, ways, List.rev !chains)
+
 let ends (r : rect) (summaries : summary array) =
   let diagnostics = ref [] in
   let diag d = diagnostics := d :: !diagnostics in
-  let stub s =
-    let coords =
-      if s.vertices >= 2 then C.of_arrays [| s.fx; s.lx |] [| s.fy; s.ly |]
-      else if s.vertices = 1 then C.of_arrays [| s.fx |] [| s.fy |]
-      else C.empty
-    in
-    { id = s.sid; first_node = s.sfirst; last_node = s.slast; coords }
-  in
-  let nways, chains = stitch (Array.map stub summaries) diag in
-  let by_id = Int_tbl.create (Array.length summaries) in
-  Array.iter
-    (fun s -> if not (Int_tbl.mem by_id s.sid) then Int_tbl.add by_id s.sid s)
-    summaries;
+  let nways, ways, chains = stitch_summaries summaries diag in
+  let by_id = Int_tbl.create (max 16 nways) in
+  for i = 0 to nways - 1 do
+    let s = Array.unsafe_get ways i in
+    Int_tbl.add by_id s.sid s
+  done;
   let outside = ref 0 and crosses = ref false and dangling = ref [] in
   List.iter
-    (fun (ch : chain) ->
-      let members = List.map (Int_tbl.find by_id) ch.members in
-      let any_in = List.exists (fun s -> s.any_inside) members in
-      let any_out = List.exists (fun s -> s.any_outside) members in
-      if not any_in then incr outside;
-      if any_in && any_out then crosses := true;
-      if not ch.closed then begin
-        let n = Array.length ch.xs in
+    (fun (ch : summary_chain) ->
+      let any_in = ref false and any_out = ref false in
+      for k = 0 to Array.length ch.sc_members - 1 do
+        let s = Int_tbl.find by_id (Array.unsafe_get ch.sc_members k) in
+        if s.any_inside then any_in := true;
+        if s.any_outside then any_out := true
+      done;
+      if not !any_in then incr outside;
+      if !any_in && !any_out then crosses := true;
+      if not ch.sc_closed then begin
         let check ~at_start x y =
           if inside r x y && not (on_border r x y) then begin
             crosses := true;
             dangling :=
               {
-                node = (if at_start then ch.start_node else ch.end_node);
+                node = (if at_start then ch.sc_start_node else ch.sc_end_node);
                 at_start;
                 x;
                 y;
@@ -1329,30 +1537,13 @@ let ends (r : rect) (summaries : summary array) =
               :: !dangling
           end
         in
-        check ~at_start:true ch.xs.(0) ch.ys.(0);
-        check ~at_start:false ch.xs.(n - 1) ch.ys.(n - 1)
+        check ~at_start:true ch.sc_fx ch.sc_fy;
+        check ~at_start:false ch.sc_lx ch.sc_ly
       end)
     chains;
   (* The fallback: the side of the nearest segment to the rectangle's corner (ties: the
      smallest way id); at a way's end vertex, with the segment of the adjacent way of
      its chain. *)
-  let pred = Int_tbl.create 64 and succ = Int_tbl.create 64 in
-  List.iter
-    (fun (ch : chain) ->
-      let m = Array.of_list ch.members in
-      let k = Array.length m in
-      Array.iteri
-        (fun i id ->
-          if i + 1 < k then begin
-            Int_tbl.replace succ id m.(i + 1);
-            Int_tbl.replace pred m.(i + 1) id
-          end
-          else if ch.closed then begin
-            Int_tbl.replace succ id m.(0);
-            Int_tbl.replace pred m.(0) id
-          end)
-        m)
-    chains;
   let nearest =
     Array.fold_left
       (fun best s ->
@@ -1369,22 +1560,37 @@ let ends (r : rect) (summaries : summary array) =
     | None -> false
     | Some s -> (
         let x = r.xmin and y = r.ymin in
+        let adj_neighbor ~want_pred target_id =
+          let found = ref None in
+          List.iter
+            (fun (ch : summary_chain) ->
+              if Option.is_none !found then
+                let m = ch.sc_members in
+                let k = Array.length m in
+                for i = 0 to k - 1 do
+                  if Array.unsafe_get m i = target_id then
+                    if want_pred then
+                      begin if i > 0 then
+                        found := Some (Array.unsafe_get m (i - 1))
+                      else if ch.sc_closed && k > 0 then
+                        found := Some (Array.unsafe_get m (k - 1))
+                      end
+                    else if i + 1 < k then
+                      found := Some (Array.unsafe_get m (i + 1))
+                    else if ch.sc_closed && k > 0 then
+                      found := Some (Array.unsafe_get m 0)
+                done)
+            chains;
+          Option.bind !found (Int_tbl.find_opt by_id)
+        in
         let side =
           match s.near_end with
           | 1 -> (
-              match
-                Option.bind
-                  (Int_tbl.find_opt pred s.sid)
-                  (Int_tbl.find_opt by_id)
-              with
+              match adj_neighbor ~want_pred:true s.sid with
               | Some p -> vertex_side x y (p.px, p.py) (s.fx, s.fy) (s.sx, s.sy)
               | None -> segment_side x y (s.fx, s.fy) (s.sx, s.sy))
           | 2 -> (
-              match
-                Option.bind
-                  (Int_tbl.find_opt succ s.sid)
-                  (Int_tbl.find_opt by_id)
-              with
+              match adj_neighbor ~want_pred:false s.sid with
               | Some q -> vertex_side x y (s.px, s.py) (s.lx, s.ly) (q.sx, q.sy)
               | None -> segment_side x y (s.px, s.py) (s.lx, s.ly))
           | _ -> (
@@ -1399,7 +1605,9 @@ let ends (r : rect) (summaries : summary array) =
     erect = r;
     e_ways = nways;
     e_chains = List.length chains;
-    e_closed = List.length (List.filter (fun (ch : chain) -> ch.closed) chains);
+    e_closed =
+      List.length
+        (List.filter (fun (ch : summary_chain) -> ch.sc_closed) chains);
     e_outside = !outside;
     crosses = !crosses;
     dangling = Array.of_list (List.rev !dangling);
@@ -1754,6 +1962,33 @@ let fill g ~cells ~background =
     in
     below (j - 1)
   in
+  (* Resolve horizontal side-agreement conflicts (broken coastline cell where
+     west cell's east side disagrees with east cell's west side) via vertical
+     neighbors in adjacent rows so a single broken cell cannot flip a whole band. *)
+  let row_status_at j' col ~upper =
+    let rec scan prev_east = function
+      | [] -> prev_east
+      | (i, (s : bool array)) :: rest ->
+          if col < i then
+            match prev_east with Some e -> Some e | None -> Some s.(0)
+          else if col = i then Some (if upper then s.(3) else s.(2))
+          else scan (Some s.(1)) rest
+    in
+    scan None rows.(j')
+  in
+  let resolve_gap j col west_e east_w =
+    if Bool.equal west_e east_w then west_e
+    else
+      match if j > 0 then row_status_at (j - 1) col ~upper:true else None with
+      | Some v -> v
+      | None -> (
+          match
+            if j + 1 < nrows then row_status_at (j + 1) col ~upper:false
+            else None
+          with
+          | Some v -> v
+          | None -> west_e)
+  in
   let runs = ref [] in
   let emit j a b water =
     if water && a <= b then runs := (j + g.j0, a, b) :: !runs
@@ -1766,7 +2001,9 @@ let fill g ~cells ~background =
         let rec go prev (ps : bool array) = function
           | [] -> emit j (prev + 1) g.i1 ps.(1)
           | (i, s) :: rest ->
-              emit j (prev + 1) (i - 1) ps.(1);
+              if prev + 1 <= i - 1 then
+                emit j (prev + 1) (i - 1)
+                  (resolve_gap j (prev + 1) ps.(1) s.(0));
               go i s rest
         in
         go i s rest
@@ -1834,6 +2071,19 @@ let sea_grid (r : rect) ~cell (ways : way array) =
       gdiagnostics = [ Invalid_rectangle ];
     }
   else begin
+    let ways =
+      let needs_split = ref false in
+      for k = 0 to Array.length ways - 1 do
+        let c = ways.(k).coords in
+        for m = 0 to C.length c - 2 do
+          if abs (C.x c (m + 1) - C.x c m) > antimeridian then
+            needs_split := true
+        done
+      done;
+      if not !needs_split then ways
+      else
+        Array.of_list (List.concat_map split_antimeridian (Array.to_list ways))
+    in
     let e = ends r (Array.map (summary r) ways) in
     let exts, xdiag =
       extend e (List.concat_map (blocked e) (Array.to_list ways))

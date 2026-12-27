@@ -2,11 +2,12 @@ open Bigarray
 open Unpacked
 
 let fail fmt = Printf.ksprintf (fun s -> raise (Container.Format_error s)) fmt
-let version = Route_pack.cells_version
 
 (* What an int of the browser holds, there and here; and once signed. *)
 let max_value = (1 lsl 30) - 1
 let half = 1 lsl 29
+let max_u32 = 0xFFFF_FFFFL
+let max_u31 = 0x7FFF_FFFFL
 
 let uleb b v =
   if v < 0 || v > max_value then fail "routing chunk: a value of %d" v;
@@ -14,9 +15,24 @@ let uleb b v =
 
 let ulebs b a = Array.iter (uleb b) a
 
+let uleb64 b v =
+  if Int64.compare v 0L < 0 || Int64.compare v max_u32 > 0 then
+    fail "routing chunk: a value of %Ld" v;
+  Bp32.put_uleb128 b v
+
+let ulebs64 b a = Array.iter (uleb64 b) a
+
+let get_u32 r =
+  let v = get64 r in
+  if Int64.compare v 0L < 0 || Int64.compare v max_u32 > 0 then
+    fail "unpacked chunk: a value of %Lu" v;
+  v
+
 let zigzag b v =
   if v >= half || v < -half then fail "routing chunk: a value of %d" v;
   Bp32.put_uleb_int b (Bp32.zigzag32 v)
+
+let zigzag64 b v = Bp32.put_uleb128 b (Bp32.zigzag64 v)
 
 (* ---- The sections ---- *)
 
@@ -43,9 +59,15 @@ let bp32 c name count =
     fail "routing chunk: %d values of %s" count name;
   Bp32.decode (Container.bytes c name) ~count
 
-let packed name a = (name, Container.Bytes (Bp32.encode a))
+let bp32_u32 c name count =
+  if count < 0 || count > max_count then
+    fail "routing chunk: %d values of %s" count name;
+  Bp32.decode_u32 (Container.bytes c name) ~count
 
-let to_string kind head sections =
+let packed name a = (name, Container.Bytes (Bp32.encode a))
+let packed_u32 name a = (name, Container.Bytes (Bp32.encode_u32 a))
+
+let to_string ?(version = Route_pack.plain_version) kind head sections =
   let head =
     Container.U32 (Array1.of_array int32 c_layout (Array.map Int32.of_int head))
   in
@@ -123,9 +145,29 @@ let encode_near t v =
   (!j, d)
 
 let decode_near t j d =
-  if j >= lasts then fail "unpacked chunk: near %d" j;
+  if j < 0 || j >= lasts then fail "unpacked chunk: near %d" j;
   let v = t.(j) + d in
   if v < 0 || v > max_value then fail "unpacked chunk: a value of %d" v;
+  use t j v;
+  v
+
+let near64 () = Array.make lasts 0L
+
+let encode_near64 t v =
+  let j = ref 0 in
+  let dist i = Int64.abs (Int64.sub v t.(i)) in
+  for i = 1 to lasts - 1 do
+    if Int64.compare (dist i) (dist !j) < 0 then j := i
+  done;
+  let d = Int64.sub v t.(!j) in
+  use t !j v;
+  (!j, d)
+
+let decode_near64 t j d =
+  if j < 0 || j >= lasts then fail "unpacked chunk: near %d" j;
+  let v = Int64.add t.(j) d in
+  if Int64.compare v 0L < 0 || Int64.compare v max_u32 > 0 then
+    fail "unpacked chunk: a value of %Ld" v;
   use t j v;
   v
 
@@ -150,20 +192,22 @@ let unpack_geometry b c =
   let mask = Container.bytes c "e_mask" in
   uleb b (String.length mask);
   Buffer.add_string b mask;
-  let bytes = Container.bytes c "e_id" and pos = ref 0 and id = ref 0 in
+  let bytes = Container.bytes c "e_id" and pos = ref 0 and id = ref 0L in
   if h.(1) > String.length bytes then fail "routing chunk: e_id";
   let ids =
     Array.init h.(1) (fun _ ->
-        id := !id + Bp32.unzigzag32 (Bp32.get_uleb_int bytes ~pos);
+        id := Int64.add !id (Bp32.unzigzag64 (Bp32.get_uleb128 bytes ~pos));
+        if Int64.compare !id 0L < 0 || Int64.compare !id max_u32 > 0 then
+          fail "routing chunk: e_id %Ld" !id;
         !id)
   in
   let order = Array.init h.(1) Fun.id in
-  Array.stable_sort (fun i j -> Int.compare ids.(i) ids.(j)) order;
-  let place = Array.make h.(1) 0 and before = ref 0 in
+  Array.stable_sort (fun i j -> Int64.compare ids.(i) ids.(j)) order;
+  let place = Array.make h.(1) 0 and before = ref 0L in
   Array.iteri
     (fun k i ->
       place.(i) <- k;
-      uleb b (ids.(i) - !before);
+      uleb64 b (Int64.sub ids.(i) !before);
       before := ids.(i))
     order;
   let from = Buffer.create h.(1) and t = near () in
@@ -182,22 +226,23 @@ let repack_geometry r =
   let h = values r 4 get in
   let box = values r 4 signed in
   let mask = bytes r (get r) in
-  let id = ref 0 in
+  let id = ref 0L in
   let sorted =
     values r h.(1) (fun r ->
-        let d = get r in
-        if d >= half - !id then fail "unpacked chunk: edge %d" d;
-        id := !id + d;
+        let d = get_u32 r in
+        if Int64.compare d (Int64.sub max_u32 !id) > 0 then
+          fail "unpacked chunk: edge %Ld" d;
+        id := Int64.add !id d;
         !id)
   in
   let places = values r h.(1) get in
   let from = values r h.(1) signed in
-  let ids = Buffer.create (2 * h.(1)) and before = ref 0 and t = near () in
+  let ids = Buffer.create (2 * h.(1)) and before = ref 0L and t = near () in
   Array.iteri
     (fun i j ->
       let k = decode_near t j from.(i) in
       if k >= h.(1) then fail "unpacked chunk: edge %d of %d" k h.(1);
-      zigzag ids (sorted.(k) - !before);
+      zigzag64 ids (Int64.sub sorted.(k) !before);
       before := sorted.(k))
     places;
   if h.(1) > left r || h.(2) > left r then
@@ -214,6 +259,44 @@ let repack_geometry r =
         :: ("e_id", Bytes (Buffer.contents ids))
         :: rest)
   | [] -> assert false
+
+(* ---- The arcs moved by turn restrictions ---- *)
+
+(* Of a piece or a cell of format 9 (cells.rs, Moved): their values as they are. The
+   copies of a vertex are next to it, and an arc is given from the ends of its edge, so
+   that what changes elsewhere moves none of them. *)
+let moved = "m_dir"
+
+let counted c name per =
+  let s = Container.bytes c name in
+  if String.length s < 4 then fail "routing chunk: %s" name;
+  let n = Int32.to_int (String.get_int32_le s 0) in
+  if n < 0 || n > max_count then fail "routing chunk: %d values of %s" n name;
+  Bp32.decode (String.sub s 4 (String.length s - 4)) ~count:(per * n)
+
+let unpack_moved b c =
+  let dir = counted c moved 1 in
+  let count = bp32 c "m_count" (Array.length dir) in
+  let ends = counted c "m_ends" 2 in
+  uleb b (Array.length dir);
+  ulebs b dir;
+  ulebs b count;
+  uleb b (Array.length ends / 2);
+  ulebs b ends
+
+let repack_moved r =
+  let counted name per a =
+    let n = Bytes.create 4 in
+    Bytes.set_int32_le n 0 (Int32.of_int (Array.length a / per));
+    (name, Container.Bytes (Bytes.to_string n ^ Bp32.encode a))
+  in
+  let n = get r in
+  let dir = values r n get in
+  let count = values r n get in
+  let arcs = get r in
+  if arcs > max_count then fail "unpacked chunk: %d arcs moved" arcs;
+  let ends = values r (2 * arcs) get in
+  [ counted moved 1 dir; packed "m_count" count; counted "m_ends" 2 ends ]
 
 (* ---- Pieces and cells ---- *)
 
@@ -298,7 +381,7 @@ let unpack_part kind b c =
       0 degree
   in
   uleb b arcs;
-  ulebs b (bp32 c (list_name kind) listed);
+  ulebs64 b (bp32_u32 c (list_name kind) listed);
   let gaps = svb_decode (Container.bytes c "up_head") ~count:arcs in
   let inner = Array.make n 0 and outer = Array.make n 0 in
   let inner_heads = Buffer.create 4096 and outer_heads = Buffer.create 4096 in
@@ -366,9 +449,9 @@ let unpack_part kind b c =
   Buffer.add_buffer b places;
   ulebs b (bp32 c "e_loop" !loops);
   ulebs b (bp32 c "e_flags" ne);
-  List.iter (fun name -> ulebs b (bp32 c name (2 * ne))) profiles
+  List.iter (fun name -> ulebs64 b (bp32_u32 c name (2 * ne))) profiles
 
-let repack_part kind r =
+let repack_part ~restricted kind r =
   let h = values r (head_length kind) get in
   let n, ne, listed = shape kind h in
   let count = get r in
@@ -377,7 +460,7 @@ let repack_part kind r =
   in
   let arcs = get r in
   if arcs > max_count then fail "unpacked chunk: %d arcs" arcs;
-  let list = values r listed get in
+  let list = values r listed get_u32 in
   let inner = values r n get in
   let outer = values r n get in
   let total a =
@@ -468,13 +551,19 @@ let repack_part kind r =
   in
   let e_loop = values r (ne - straight) get in
   let e_flags = values r ne get in
-  let w = List.map (fun name -> packed name (values r (2 * ne) get)) profiles in
-  to_string kind h
-    (packed (list_name kind) list
+  let w =
+    List.map (fun name -> packed_u32 name (values r (2 * ne) get_u32)) profiles
+  in
+  let moved = if restricted then repack_moved r else [] in
+  let version =
+    if restricted then Route_pack.cells_version else Route_pack.plain_version
+  in
+  to_string ~version kind h
+    (packed_u32 (list_name kind) list
     :: packed "up_degree" degree
     :: ("up_head", Container.Bytes (svb_encode gaps))
     :: packed "e_arc" e_arc :: packed "e_loop" e_loop
-    :: packed "e_flags" e_flags :: w)
+    :: packed "e_flags" e_flags :: (w @ moved))
 
 (* ---- The metrics of the pieces ---- *)
 
@@ -484,75 +573,90 @@ let unpack_metric b c =
   let h = head c 3 in
   let n = h.(2) in
   ulebs b h;
-  let up = bp32 c "w_up" n in
-  ulebs b up;
-  Array.iteri (fun i w -> zigzag b (w - up.(i))) (bp32 c "w_down" n);
+  let up = bp32_u32 c "w_up" n in
+  ulebs64 b up;
+  Array.iteri
+    (fun i w -> zigzag64 b (Int64.sub w up.(i)))
+    (bp32_u32 c "w_down" n);
   let how t values v =
-    if v = 0 then 0
-    else if v land 1 = 1 then begin
-      uleb values (v lsr 1);
+    if Int64.equal v 0L then 0
+    else if Int64.equal (Int64.logand v 1L) 1L then begin
+      uleb64 values (Int64.shift_right_logical v 1);
       1
     end
     else begin
-      let j, d = encode_near t ((v lsr 1) - 1) in
-      zigzag values d;
+      let j, d = encode_near64 t (Int64.pred (Int64.shift_right_logical v 1)) in
+      zigzag64 values d;
       2 + j
     end
   in
-  let up = bp32 c "how_up" n and down = bp32 c "how_down" n in
-  let values = Buffer.create n and t = near () in
+  let up = bp32_u32 c "how_up" n and down = bp32_u32 c "how_down" n in
+  let values = Buffer.create n and t = near64 () in
   Array.iter (fun v -> uleb b (how t values v)) up;
   Buffer.add_buffer b values;
-  let values = Buffer.create n and t = near () in
+  let values = Buffer.create n and t = near64 () in
   Array.iteri
-    (fun i v -> uleb b (if v = up.(i) then 0 else 1 + how t values v))
+    (fun i v -> uleb b (if Int64.equal v up.(i) then 0 else 1 + how t values v))
     down;
   Buffer.add_buffer b values
 
 let repack_metric r =
   let h = values r 3 get in
   let n = h.(2) in
-  let w_up = values r n get in
-  let w_down = Array.mapi (fun i d -> w_up.(i) + d) (values r n signed) in
+  let w_up = values r n get_u32 in
+  let w_down =
+    Array.mapi
+      (fun i d ->
+        let w = Int64.add w_up.(i) d in
+        if Int64.compare w 0L < 0 || Int64.compare w max_u32 > 0 then
+          fail "unpacked chunk: a weight of %Ld" w;
+        w)
+      (values r n signed64)
+  in
   (* [same]: what a code of none stands for. *)
   let hows ~first ~same =
     let codes = values r n get in
     let valued =
       Array.fold_left (fun k c -> if c > first then k + 1 else k) 0 codes
     in
-    let given = values r valued get in
-    let t = near () and k = ref 0 in
+    let given = values r valued get64 in
+    let t = near64 () and k = ref 0 in
     Array.mapi
       (fun i c ->
         if c < first then same i
-        else if c = first then 0
+        else if c = first then 0L
         else begin
           let v = given.(!k) in
           incr k;
-          if v > max_value then fail "unpacked chunk: a value of %d" v;
           if c = first + 1 then begin
-            if v >= half then fail "unpacked chunk: a value of %d" v;
-            (2 * v) + 1
+            if Int64.compare v 0L < 0 || Int64.compare v max_u31 > 0 then
+              fail "unpacked chunk: a value of %Lu" v;
+            Int64.add (Int64.shift_left v 1) 1L
           end
           else begin
-            let u = decode_near t (c - first - 2) (Bp32.unzigzag32 v) in
-            if u >= half - 1 then fail "unpacked chunk: a value of %d" u;
-            (2 * u) + 2
+            let u = decode_near64 t (c - first - 2) (Bp32.unzigzag64 v) in
+            if Int64.compare u (Int64.pred max_u31) > 0 then
+              fail "unpacked chunk: a value of %Ld" u;
+            Int64.add (Int64.shift_left u 1) 2L
           end
         end)
       codes
   in
-  let how_up = hows ~first:0 ~same:(fun _ -> 0) in
+  let how_up = hows ~first:0 ~same:(fun _ -> 0L) in
   let how_down = hows ~first:1 ~same:(fun i -> how_up.(i)) in
   to_string 2 h
     [
-      packed "w_up" w_up;
-      packed "w_down" w_down;
-      packed "how_up" how_up;
-      packed "how_down" how_down;
+      packed_u32 "w_up" w_up;
+      packed_u32 "w_down" w_down;
+      packed_u32 "how_up" how_up;
+      packed_u32 "how_down" how_down;
     ]
 
 (* ---- *)
+
+(* Added to the kind of a piece or a cell that has arcs moved; the unpacked form of the
+   others is that of format 7. *)
+let with_moved = 4
 
 let unpack s =
   let kind =
@@ -565,15 +669,18 @@ let unpack s =
     | None -> fail "not a routing chunk"
   in
   let c =
-    Container.read ~magic:magic_of_kind.(kind) ~version
+    Route_pack.read_cells_container ~magic:magic_of_kind.(kind)
       (Container.source_of_string s)
   in
+  let restricted = Option.is_some (Container.find c moved) in
   let b = Buffer.create (2 * String.length s) in
-  Buffer.add_uint8 b kind;
+  Buffer.add_uint8 b (if restricted then kind + with_moved else kind);
   (match kind with
   | 0 -> unpack_geometry b c
   | 2 -> unpack_metric b c
-  | _ -> unpack_part kind b c);
+  | _ ->
+      unpack_part kind b c;
+      if restricted then unpack_moved b c);
   Buffer.contents b
 
 let repack s =
@@ -582,7 +689,8 @@ let repack s =
     match byte r with
     | 0 -> repack_geometry r
     | 2 -> repack_metric r
-    | (1 | 3) as kind -> repack_part kind r
+    | (1 | 3) as kind -> repack_part ~restricted:false kind r
+    | (5 | 7) as kind -> repack_part ~restricted:true (kind - with_moved) r
     | k -> fail "unpacked chunk: a routing chunk of kind %d" k
   in
   finish r;

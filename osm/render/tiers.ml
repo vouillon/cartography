@@ -214,11 +214,13 @@ let areas ?keep ?(heights = false) ?(by_parts = Building_parts.none) table ~keys
          let building = Style.compile_building_bucket ~id ~keys:kc ~values:vc in
          fun row ->
            let c = classify row in
-           if keep c then
-             Rows.add out (fun o ->
-                 Record.set o Cls_out.cls c;
-                 Record.set o Cls_out.bucket
-                   (if heights && Style.is_building c then building row else 0)))
+           if keep c then begin
+             let o = Rows.record out in
+             Record.set_int o Cls_out.cls c;
+             Record.set_int o Cls_out.bucket
+               (if heights && Style.is_building c then building row else 0);
+             Rows.commit out
+           end)
   |> common
        ~cls:(Building_parts.cls by_parts Cls_out.cls)
        ~bucket:(Building_parts.bucket by_parts ~cls:Cls_out.cls Cls_out.bucket)
@@ -266,9 +268,8 @@ let raw_lines ?route_flags ?tier (module M : F.LINES) table =
   in
   let one_part = one_part_of M.lons in
   Q.scan table
-  |> Q.flat_map_batch ~at_most_one:(Option.is_none route_flags)
-       "classify_line" Raw_line_out.def [ M.osm_id; M.tag_keys; M.tag_values ]
-       (fun b out ->
+  |> Q.flat_map_batch "classify_line" Raw_line_out.def
+       [ M.osm_id; M.tag_keys; M.tag_values ] (fun b out ->
          let osm_id_v = Slice.Int.of_slice (Batch.column b M.osm_id) in
          let kc =
            Slice.String_list_codes.of_slice (Batch.column b M.tag_keys)
@@ -277,6 +278,7 @@ let raw_lines ?route_flags ?tier (module M : F.LINES) table =
            Slice.String_list_codes.of_slice (Batch.column b M.tag_values)
          in
          let classify = Style.compile_classifier Line ~keys:kc ~values:vc in
+         let track_class = Style.compile_track_class ~keys:kc ~values:vc in
          fun row ->
            let c = classify row in
            if c >= 0 then begin
@@ -285,6 +287,14 @@ let raw_lines ?route_flags ?tier (module M : F.LINES) table =
              Record.set_int o Raw_line_out.cls c;
              Record.set_int o Raw_line_out.out_osm_id oid;
              Rows.commit out;
+             let tc = track_class row c in
+             if tc >= 0 then begin
+               let o = Rows.record out in
+               Record.set_int o Raw_line_out.cls tc;
+               Record.set_int o Raw_line_out.out_osm_id
+                 (Line_merge.track_id oid);
+               Rows.commit out
+             end;
              match route_flags with
              | Some rf_fn ->
                  let rf = rf_fn oid in
@@ -544,10 +554,12 @@ let materialize_coarse_polygons db (t : Build.tables) (tiers : tier array) =
                    in
                    fun row ->
                      let c = classify row in
-                     if keep c then
-                       Rows.add out (fun o ->
-                           Record.set o Cls_out.cls c;
-                           Record.set o Cls_out.bucket 0))
+                     if keep c then begin
+                       let o = Rows.record out in
+                       Record.set_int o Cls_out.cls c;
+                       Record.set_int o Cls_out.bucket 0;
+                       Rows.commit out
+                     end)
             |> Q.select
                  [
                    Cls_out.cls;
@@ -643,12 +655,14 @@ let sources_with ?(shared_routes = false) ~filter_tier ?coarse_polygons ?lines
                   in
                   (tbl, cls, E.int 0)
             in
-            Q.scan poly_tbl
-            |> common
-                 ~cls:(Building_parts.cls by_parts poly_cls)
-                 ~bucket:(Building_parts.bucket by_parts ~cls:poly_cls bucket)
-                 ~osm_type:P.osm_type ~osm_id:P.osm_id ~closed:(E.bool true)
-                 ~lons:P.lons ~lats:P.lats ~parts:P.rings ~polygons:P.polygons
+            let poly_q, cls_e, bucket_e =
+              Building_parts.remap_poly by_parts ~cls:poly_cls ~bucket
+                (Q.scan poly_tbl)
+            in
+            poly_q
+            |> common ~cls:cls_e ~bucket:bucket_e ~osm_type:P.osm_type
+                 ~osm_id:P.osm_id ~closed:(E.bool true) ~lons:P.lons
+                 ~lats:P.lats ~parts:P.rings ~polygons:P.polygons
                  ~box:(P.min_lon, P.min_lat, P.max_lon, P.max_lat)
                  ~hilbert:P.hilbert
         | None ->

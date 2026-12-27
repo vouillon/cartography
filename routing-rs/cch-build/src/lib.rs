@@ -25,6 +25,8 @@ pub mod rng;
 pub mod runtime;
 pub mod stats;
 pub mod synth;
+pub mod turn_oracle;
+pub mod turns;
 pub mod two_level;
 pub mod undirected;
 

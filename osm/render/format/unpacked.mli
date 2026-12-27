@@ -15,8 +15,14 @@ val byte : reader -> int
 val get : reader -> int
 (** An unsigned LEB128 value. *)
 
+val get64 : reader -> int64
+(** An unsigned LEB128 value as [int64]. *)
+
 val signed : reader -> int
 (** A zigzag one. *)
+
+val signed64 : reader -> int64
+(** A zigzag-encoded signed 64-bit value. *)
 
 val values : reader -> int -> (reader -> 'a) -> 'a array
 (** [values r n f]: [n] values of a byte at least each, refused if there are

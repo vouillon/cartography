@@ -484,6 +484,7 @@ let ordered_tasks ?(finish_piece = false) ~scratch make (sink : Sink.t) =
   in
   let pending = ref [] and rows = ref 0 and bytes = ref 0 in
   let in_flight = Queue.create () in
+  let last_out_bytes = ref 0 in
   let drain_one () =
     let task, n = Queue.pop in_flight in
     let outputs, out_bytes =
@@ -491,6 +492,7 @@ let ordered_tasks ?(finish_piece = false) ~scratch make (sink : Sink.t) =
         ~finally:(fun () -> Scratch.release scratch n)
         (fun () -> Engine_pool.Pool.await task)
     in
+    last_out_bytes := out_bytes;
     Fun.protect
       ~finally:(fun () -> Scratch.release scratch out_bytes)
       (fun () -> List.iter sink.push outputs)
@@ -524,7 +526,15 @@ let ordered_tasks ?(finish_piece = false) ~scratch make (sink : Sink.t) =
             (List.rev !out, out_bytes))
       in
       Queue.push (task, n) in_flight;
-      while Queue.length in_flight > Engine_pool.Pool.domains () do
+      let d = Engine_pool.Pool.domains () in
+      let max_in_flight =
+        match Settings.memory () with
+        | Some _ ->
+            let est_piece = max (max 1 n) !last_out_bytes in
+            max 1 (min d (Budget.available () / max 1 (2 * est_piece)))
+        | None -> d
+      in
+      while Queue.length in_flight > max_in_flight do
         drain_one ()
       done
     end
@@ -1277,33 +1287,59 @@ and run_sequential ctx (p : Physical.t) sink =
           let is_sort (n : Physical.t) =
             match n.op with Physical.Sort _ -> true | _ -> false
           in
-          let stream_idx =
-            let rec find pred i =
-              if i >= k then None
-              else if pred inp.(i) then Some i
-              else find pred (i + 1)
+          let all_scans = Array.for_all is_scan inp in
+          if all_scans && Engine_pool.Pool.parallel () then begin
+            let scan_stores =
+              Array.map
+                (fun (n : Physical.t) ->
+                  match n.op with
+                  | Physical.Scan { table; columns } ->
+                      Store.of_table ctx.scratch ts table columns
+                  | _ -> assert false)
+                inp
             in
-            match find (fun n -> (not (is_scan n)) && not (is_sort n)) 0 with
-            | Some i -> i
-            | None -> (
-                match find (fun n -> not (is_scan n)) 0 with
-                | Some i -> i
-                | None -> 0)
-          in
-          let stores = Array.make k None in
-          let free_stores () = Array.iter (Option.iter Store.free) stores in
-          Fun.protect ~finally:free_stores (fun () ->
+            let total_rows =
+              Array.fold_left (fun s st -> s + Store.length st) 0 scan_stores
+            in
+            if total_rows >= 262_144 then begin
+              let runs = Array.map (Merge.run_of_store ~keys) scan_stores in
+              let total_bytes =
+                Array.fold_left
+                  (fun s st ->
+                    let r = Store.length st in
+                    if r = 0 then s
+                    else
+                      let c0 = Store.read st 0 in
+                      let b0 = Store.columns_bytes c0
+                      and n0 = max 1 (Store.columns_length c0) in
+                      Array.iter (fun (Column.Any c) -> Column.try_destroy c) c0;
+                      s + (r * ((b0 + n0 - 1) / n0)))
+                  0 scan_stores
+              in
+              let sources () =
+                Array.map
+                  (fun st ->
+                    let nchunks = Store.chunk_count st in
+                    let c = ref 0 in
+                    Merge.source (fun () ->
+                        if !c < nchunks then begin
+                          let cols = Store.read st !c in
+                          incr c;
+                          Some cols
+                        end
+                        else None))
+                  scan_stores
+              in
+              Sort_op.merge_runs ~batch_size ~scratch:ctx.scratch ~keys
+                ~rows:total_rows ~bytes:total_bytes ts runs sources sink.push;
+              sink.finish ()
+            end
+            else begin
               let sources =
                 Array.init k (fun j ->
-                    if j = stream_idx then Merge.source (fun () -> None)
+                    if j = 0 then Merge.source (fun () -> None)
                     else
-                      let st =
-                        match inp.(j).op with
-                        | Physical.Scan { table; columns } ->
-                            Store.of_table ctx.scratch ts table columns
-                        | _ -> store ctx inp.(j)
-                      in
-                      stores.(j) <- Some st;
+                      let st = scan_stores.(j) in
                       let nchunks = Store.chunk_count st in
                       let c = ref 0 in
                       Merge.source (fun () ->
@@ -1314,9 +1350,53 @@ and run_sequential ctx (p : Physical.t) sink =
                           end
                           else None))
               in
-              run_ctx ctx inp.(stream_idx)
-                (Merge.merge_sink ~batch_size ~keys ~stream_idx ts sources sink))
-      )
+              run_ctx ctx inp.(0)
+                (Merge.merge_sink ~batch_size ~keys ~stream_idx:0 ts sources
+                   sink)
+            end
+          end
+          else begin
+            let stream_idx =
+              let rec find pred i =
+                if i >= k then None
+                else if pred inp.(i) then Some i
+                else find pred (i + 1)
+              in
+              match find (fun n -> (not (is_scan n)) && not (is_sort n)) 0 with
+              | Some i -> i
+              | None -> (
+                  match find (fun n -> not (is_scan n)) 0 with
+                  | Some i -> i
+                  | None -> 0)
+            in
+            let stores = Array.make k None in
+            let free_stores () = Array.iter (Option.iter Store.free) stores in
+            Fun.protect ~finally:free_stores (fun () ->
+                let sources =
+                  Array.init k (fun j ->
+                      if j = stream_idx then Merge.source (fun () -> None)
+                      else
+                        let st =
+                          match inp.(j).op with
+                          | Physical.Scan { table; columns } ->
+                              Store.of_table ctx.scratch ts table columns
+                          | _ -> store ctx inp.(j)
+                        in
+                        stores.(j) <- Some st;
+                        let nchunks = Store.chunk_count st in
+                        let c = ref 0 in
+                        Merge.source (fun () ->
+                            if !c < nchunks then begin
+                              let cols = Store.read st !c in
+                              incr c;
+                              Some cols
+                            end
+                            else None))
+                in
+                run_ctx ctx inp.(stream_idx)
+                  (Merge.merge_sink ~batch_size ~keys ~stream_idx ts sources
+                     sink))
+          end)
   | _ -> invalid_arg "Exec.run: malformed plan"
 
 (* A plain scan of a stored table (several chunks) whose rows and index would take more

@@ -2,26 +2,43 @@ open Bigarray
 
 type float32s = Container.float32s
 type int32s = Container.int32s
+type int64s = Container.int64s
 
 type t = {
   frame : Map_pack.frame;
   profiles : string array;
   graph : string;
   groups : int array;
+  time_metric : int array;
   cchs : string array;
+  copies : (int32s * int32s) option array;
+  restrictions : int32s;
   arc_edge : int32s;
-  shape_first : int32s;
-  shape_xy : float32s;
-  snap_seg : int32s;
+  shape_first : int64s;
+  shape_xy : int32s;
+  snap_seg : int64s;
 }
 
 let magic = "OSMROUTE"
-let version = 3
+let version = 5
+let version_v4 = 4
+let version_v3 = 3
+
+(* The version of a container (0 when it is too short to have one). *)
+let version_of (src : Container.source) =
+  if src.length < 12 then 0
+  else Int32.to_int (String.get_int32_le (src.sub_string ~pos:8 ~len:4) 0)
+
+(* A container of format [version] or [previous], the one without turn restrictions. *)
+let read_container ?older ~previous ~magic ~version src =
+  let version = if version_of src = previous then previous else version in
+  Container.read ?older ~magic ~version src
 
 let older =
   "an older routing pack (format 1: one topology for every profile; 2: its \
-   cells); rebuild it with osmq routing-pack (format 3: one topology per \
-   profile group)"
+   cells); rebuild it with osmq routing-pack (format 5: one topology per \
+   profile group, turn restrictions, u64 shape/segment indices, 0.1 m i32 \
+   coordinates)"
 
 let fail fmt = Printf.ksprintf (fun s -> raise (Container.Format_error s)) fmt
 
@@ -39,21 +56,38 @@ let to_bytes t =
        ( "groups",
          U32 (Array1.of_array int32 c_layout (Array.map Int32.of_int t.groups))
        );
+       ( "time_metric",
+         U32
+           (Array1.of_array int32 c_layout
+              (Array.map Int32.of_int t.time_metric)) );
      ]
-    @ List.mapi
-        (fun g c -> (Printf.sprintf "cch:%d" g, Container.Bytes c))
-        (Array.to_list t.cchs)
+    @ List.concat
+        (List.mapi
+           (fun g c ->
+             (Printf.sprintf "cch:%d" g, Container.Bytes c)
+             ::
+             (match t.copies.(g) with
+             | None -> []
+             | Some (copy_of, arcs) ->
+                 [
+                   (Printf.sprintf "copy_of:%d" g, Container.U32 copy_of);
+                   (Printf.sprintf "copy_arcs:%d" g, U32 arcs);
+                 ]))
+           (Array.to_list t.cchs))
+    @ (if Array1.dim t.restrictions = 0 then []
+       else [ ("restrictions", Container.U32 t.restrictions) ])
     @ [
         ("arc_edge", Container.U32 t.arc_edge);
-        ("shape_first", U32 t.shape_first);
-        ("shape_xy", F32 t.shape_xy);
-        ("snap_seg", U32 t.snap_seg);
+        ("shape_first", U64 t.shape_first);
+        ("shape_xy", I32 t.shape_xy);
+        ("snap_seg", U64 t.snap_seg);
       ])
 
 type header = {
   h_frame : Map_pack.frame;
   h_profiles : string array;
   h_groups : int array;
+  h_time_metric : int array;
   h_bytes : int;
   h_arcs : int;
   h_edges : int;
@@ -76,22 +110,45 @@ let profiles_of c =
 let groups_of c profiles =
   let n = Array.length profiles in
   let a = Container.u32s c "groups" in
-  if Array1.dim a <> n + 1 then
-    fail "groups: %d values for %d metrics" (Array1.dim a) (n + 1);
-  let g = Array.init (n + 1) (fun i -> Container.to_u32 a.{i}) in
+  let metrics = Array1.dim a in
+  if metrics <> n && metrics <> n + 1 then
+    fail "groups: %d values for %d profiles" metrics n;
+  let g = Array.init metrics (fun i -> Container.to_u32 a.{i}) in
   let ng = Array.fold_left max (-1) (Array.sub g 0 n) + 1 in
   for i = 0 to ng - 1 do
     if not (Array.exists (( = ) i) (Array.sub g 0 n)) then
       fail "groups: group %d has no profile" i
   done;
-  if g.(n) >= max ng 1 then fail "groups: the length metric in no group";
+  if metrics > n && g.(n) >= max ng 1 then
+    fail "groups: the length metric in no group";
   g
 
-let group_count groups =
-  Array.fold_left max (-1) (Array.sub groups 0 (Array.length groups - 1)) + 1
+let group_count groups = Array.fold_left max (-1) groups + 1
 
-let read_header (src : Container.source) =
-  let c = Container.read ~older ~magic ~version src in
+(* The section [time_metric], of the metrics of the groups [groups]. *)
+let time_metric_of c groups =
+  let n = Array.length groups in
+  match Container.find c "time_metric" with
+  | None -> Array.init n Fun.id
+  | Some _ ->
+      let a = Container.u32s c "time_metric" in
+      if Array1.dim a <> n then
+        fail "time_metric: %d values for %d metrics" (Array1.dim a) n;
+      Array.init n (fun k ->
+          let t = Container.to_u32 a.{k} in
+          if t >= n || groups.(t) <> groups.(k) then
+            fail "time_metric: that of metric %d is not in its group" k;
+          t)
+
+let open_route_container (src : Container.source) =
+  let v =
+    match version_of src with
+    | v when v = version_v3 || v = version_v4 -> v
+    | _ -> version
+  in
+  (v, Container.read ~older ~magic ~version:v src)
+
+let read_header_from v c (src : Container.source) =
   let frame = Map_pack.frame_of_floats (Container.f64s c "frame") in
   let profiles = profiles_of c in
   let groups = groups_of c profiles in
@@ -99,48 +156,106 @@ let read_header (src : Container.source) =
   for g = 0 to group_count groups - 1 do
     ignore (count c (Printf.sprintf "cch:%d" g) Container.U8)
   done;
-  let edges = count c "shape_first" U32 - 1
-  and points = count c "shape_xy" F32 in
+  let legacy = v < version in
+  let idx_dt : Container.dtype = if legacy then U32 else U64 in
+  let xy_dt : Container.dtype = if legacy then F32 else I32 in
+  let edges = count c "shape_first" idx_dt - 1
+  and points = count c "shape_xy" xy_dt in
   if edges < 0 then fail "shape_first: empty";
   if points mod 2 <> 0 then fail "shape_xy: odd length";
   {
     h_frame = frame;
     h_profiles = profiles;
     h_groups = groups;
+    h_time_metric = time_metric_of c groups;
     h_bytes = src.length;
     h_arcs = count c "arc_edge" U32;
     h_edges = edges;
     h_shape_points = points / 2;
-    h_segments = count c "snap_seg" U32;
+    h_segments = count c "snap_seg" idx_dt;
   }
 
+let read_header (src : Container.source) =
+  let v, c = open_route_container src in
+  read_header_from v c src
+
+let widen_u32 (a : int32s) =
+  let n = Array1.dim a in
+  let out = Array1.create int64 c_layout n in
+  for i = 0 to n - 1 do
+    Array1.unsafe_set out i
+      (Int64.logand (Int64.of_int32 (Array1.unsafe_get a i)) 0xFFFF_FFFFL)
+  done;
+  out
+
+let quantise_f32s (a : float32s) =
+  let n = Array1.dim a in
+  let out = Array1.create int32 c_layout n in
+  for i = 0 to n - 1 do
+    let v = Array1.unsafe_get a i in
+    let q = Float.round (v *. 10.) in
+    if (not (Float.is_finite q)) || q <. -2147483648. || q >. 2147483647. then
+      fail "shape_xy: coordinate %g out of i32 0.1 m grid range" v;
+    Array1.unsafe_set out i (Int32.of_float q)
+  done;
+  out
+
 let read (src : Container.source) =
-  let h = read_header src in
-  let c = Container.read ~older ~magic ~version src in
+  let v, c = open_route_container src in
+  let h = read_header_from v c src in
+  let u32s_opt name =
+    Option.map (fun _ -> Container.u32s c name) (Container.find c name)
+  in
+  let shape_first, shape_xy, snap_seg =
+    if v < version then
+      ( widen_u32 (Container.u32s c "shape_first"),
+        quantise_f32s (Container.f32s c "shape_xy"),
+        widen_u32 (Container.u32s c "snap_seg") )
+    else
+      ( Container.u64s c "shape_first",
+        Container.i32s c "shape_xy",
+        Container.u64s c "snap_seg" )
+  in
   let t =
     {
       frame = h.h_frame;
       profiles = h.h_profiles;
       graph = Container.bytes c "graph";
       groups = h.h_groups;
+      time_metric = h.h_time_metric;
       cchs =
         Array.init (group_count h.h_groups) (fun g ->
             Container.bytes c (Printf.sprintf "cch:%d" g));
+      copies =
+        Array.init (group_count h.h_groups) (fun g ->
+            match
+              ( u32s_opt (Printf.sprintf "copy_of:%d" g),
+                u32s_opt (Printf.sprintf "copy_arcs:%d" g) )
+            with
+            | None, None -> None
+            | Some copy_of, Some arcs -> Some (copy_of, arcs)
+            | _ -> fail "copy_of:%d: without copy_arcs, or the reverse" g);
+      restrictions =
+        Option.value (u32s_opt "restrictions")
+          ~default:(Array1.create int32 c_layout 0);
       arc_edge = Container.u32s c "arc_edge";
-      shape_first = Container.u32s c "shape_first";
-      shape_xy = Container.f32s c "shape_xy";
-      snap_seg = Container.u32s c "snap_seg";
+      shape_first;
+      shape_xy;
+      snap_seg;
     }
   in
-  let get a i = Container.to_u32 a.{i} in
-  if get t.shape_first 0 <> 0 || get t.shape_first h.h_edges <> h.h_shape_points
+  let np = Int64.of_int h.h_shape_points in
+  if
+    (not (Int64.equal t.shape_first.{0} 0L))
+    || not (Int64.equal t.shape_first.{h.h_edges} np)
   then fail "shape_first: does not span shape_xy";
   for e = 0 to h.h_edges - 1 do
-    if get t.shape_first (e + 1) - get t.shape_first e < 2 then
-      fail "edge %d: fewer than 2 points" e
+    if Int64.compare (Int64.sub t.shape_first.{e + 1} t.shape_first.{e}) 2L < 0
+    then fail "edge %d: fewer than 2 points" e
   done;
+  let get32 a i = Container.to_u32 a.{i} in
   for a = 0 to h.h_arcs - 1 do
-    if get t.arc_edge a >= 2 * h.h_edges then
+    if get32 t.arc_edge a >= 2 * h.h_edges then
       fail "arc_edge.{%d}: no such edge" a
   done;
   t
@@ -169,7 +284,6 @@ let parse_groups spec profiles =
           groups.(k) <- g)
         (String.split_on_char ',' names))
     parts;
-  if groups.(n) < 0 then groups.(n) <- max 0 (List.length parts - 1);
   Array.iteri
     (fun k g ->
       if k < n && g < 0 then
@@ -181,19 +295,20 @@ let parse_groups spec profiles =
       if not (Array.exists (( = ) g) (Array.sub groups 0 n)) then
         failwith "--groups: a group without a profile")
     parts;
-  groups
+  if groups.(n) < 0 then Array.sub groups 0 n else groups
 
-(* ---- The pack in cells (format 7) ---- *)
+(* ---- The pack in cells (format 9) ---- *)
 
 let cells_magic = "OSMRCMAN"
 let page_magic = "OSMRCPAG"
-let cells_version = 7
+let cells_version = 9
 let named_version = 8
+let plain_version = 7
 let hash_bytes = 16
 
 let cells_older =
   "an older routing pack in cells (formats 2 to 6); rebuild it with osmq \
-   routing-pack --cells, or osmq routing-pack then cch cells (format 7)"
+   routing-pack --cells, or osmq routing-pack then cch cells (format 9)"
 
 type chunk_meta = {
   ck_kind : int;
@@ -243,6 +358,7 @@ type cells_manifest = {
   c_frame : Map_pack.frame;
   c_profiles : string array;
   c_metric_group : int array;
+  c_time_metric : int array;
   c_groups : int;
   c_group_first_piece : int array;
   c_group_pieces : int array;
@@ -258,7 +374,7 @@ type cells_manifest = {
   c_pieces : int;
   c_cells : int;
   c_edges : int;
-  c_points : int;
+  c_points : float;
   c_max_edge_points : int;
   c_chunks_bytes : float;
   c_chunk_parts : float array;
@@ -280,12 +396,12 @@ let get_u32_opt c name n =
   Array.init (Array1.dim a) (fun i ->
       if Int32.equal a.{i} (-1l) then -1 else Container.to_u32 a.{i})
 
+let u32_float (x : int32) =
+  let f = Int32.to_float x in
+  if f <. 0. then f +. 4294967296. else f
+
 let u64_of_lo_hi (lo : int32) (hi : int32) =
-  let u32_f (x : int32) =
-    let f = Int32.to_float x in
-    if f <. 0. then f +. 4294967296. else f
-  in
-  u32_f lo +. (u32_f hi *. 4294967296.)
+  u32_float lo +. (u32_float hi *. 4294967296.)
 
 let parse_chunk_table c ~total_chunks ~chunks_bytes ~chunk_parts =
   let ids = get_u32 c "chunk_id" (-1) in
@@ -372,29 +488,23 @@ let is_data_name s =
   && String.is_valid_utf_8 s
 
 let read_cells_manifest (src : Container.source) =
-  let named =
-    src.length >= 12
-    && Int32.equal
-         (String.get_int32_le (src.sub_string ~pos:8 ~len:4) 0)
-         (Int32.of_int named_version)
+  let version =
+    match version_of src with
+    | v when v = plain_version || v = named_version -> v
+    | _ -> cells_version
   in
-  let c =
-    Container.read ~older:cells_older ~magic:cells_magic
-      ~version:(if named then named_version else cells_version)
-      src
-  in
+  let c = Container.read ~older:cells_older ~magic:cells_magic ~version src in
   let data =
-    if named then begin
+    let present = Option.is_some (Container.find c "data_file") in
+    (* An older client would not see it, and read other files. *)
+    if present && version = plain_version then
+      fail "data_file: in a manifest of version %d" version;
+    if present || version = named_version then begin
       let s = Container.bytes c "data_file" in
       if not (is_data_name s) then fail "data_file: not a name: %S" s;
       Some s
     end
-    else begin
-      (* An older client would not see it, and read other files. *)
-      if Option.is_some (Container.find c "data_file") then
-        fail "data_file: in a manifest of version %d" cells_version;
-      None
-    end
+    else None
   in
   let frame = Map_pack.frame_of_floats (Container.f64s c "frame") in
   let profiles = profiles_of c in
@@ -402,8 +512,9 @@ let read_cells_manifest (src : Container.source) =
   if Array1.dim sizes_raw <> 16 then
     fail "section sizes: %d elements, expected 16" (Array1.dim sizes_raw);
   let sz i = Container.to_u32 sizes_raw.{i} in
-  let metrics = Array.length profiles + 1 in
-  if sz 3 <> metrics then fail "sizes: metric count";
+  let metrics = sz 3 in
+  if metrics <> Array.length profiles && metrics <> Array.length profiles + 1
+  then fail "sizes: metric count";
   let ng = sz 5
   and ns = sz 6
   and nm = sz 7
@@ -540,6 +651,7 @@ let read_cells_manifest (src : Container.source) =
     c_frame = frame;
     c_profiles = profiles;
     c_metric_group = metric_group;
+    c_time_metric = time_metric_of c metric_group;
     c_groups = ng;
     c_group_first_piece = g_first_piece;
     c_group_pieces = g_pieces;
@@ -555,7 +667,7 @@ let read_cells_manifest (src : Container.source) =
     c_pieces = ns;
     c_cells = nm;
     c_edges = sz 0;
-    c_points = sz 1;
+    c_points = u32_float sizes_raw.{1};
     c_max_edge_points = sz 4;
     c_chunks_bytes = chunks_bytes;
     c_chunk_parts = chunk_parts;
@@ -563,6 +675,9 @@ let read_cells_manifest (src : Container.source) =
     c_index_bytes = index_bytes;
     c_bytes = src.length;
   }
+
+let read_cells_container ~magic src =
+  read_container ~previous:plain_version ~magic ~version:cells_version src
 
 let cells_files m ~manifest =
   let index_ext = ".rcellsidx" in
@@ -583,7 +698,7 @@ let cells_files m ~manifest =
 let load_cells_page m pg (src : Container.source) =
   if pg < 0 || pg >= Array.length m.c_pages then fail "no such page %d" pg;
   let pd = m.c_pages.(pg) in
-  let c = Container.read ~magic:page_magic ~version:cells_version src in
+  let c = read_cells_container ~magic:page_magic src in
   let head = get_u32 c "head" 4 in
   if
     head.(0) <> pg

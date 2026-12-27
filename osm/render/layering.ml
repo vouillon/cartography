@@ -37,6 +37,9 @@ let layered_names =
     "track_paved";
     "ford";
     "steps";
+    "path_private";
+    "track_private";
+    "steps_private";
     "platform_line";
     "rail";
     "rail_service";

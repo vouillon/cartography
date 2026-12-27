@@ -250,6 +250,9 @@ module Writer = struct
         remove_tree tmp;
         raise e
     in
+    Table_file.set_budget file ~available:Engine_exec.Budget.available
+      ~reserve:(Engine_exec.Budget.force ~site:"table writer")
+      ~release:Engine_exec.Budget.release;
     { db; name; tmp; file; def; state = `Open }
 
   let create_columns = start ?def:None
@@ -381,9 +384,6 @@ let materialize ?row_group_size ?(unique = Exprs.[]) db name (q : Logical.t) =
     Writer.create_columns ?row_group_size ~trusted_unique ~sorted_by
       ~unique:checked db name columns
   in
-  Table_file.set_budget w.Writer.file ~available:Engine_exec.Budget.available
-    ~reserve:(Engine_exec.Budget.force ~site:"table writer")
-    ~release:Engine_exec.Budget.release;
   let push (b : Batch.t) =
     let b = Engine_exec.Keys.compact b in
     Writer.add_columns w b.columns

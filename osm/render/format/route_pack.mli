@@ -1,30 +1,51 @@
-(** The routing pack (M7; format 3, M8: one topology per profile group) and the
-    routing cell pack (format 7, M10 phase 3: path-wise precomputed separator
-    pieces, optional spatial index pages, SHA-256/128 content hashing). *)
+(** The routing pack (M7; format 5: one topology per profile group, M8, turn
+    restrictions, u64 shape/segment indices, and 0.1 m i32 grid coordinates;
+    formats 3 and 4 are still read) and the routing cell pack (format 9, M10
+    phase 3: path-wise precomputed separator pieces, optional spatial index
+    pages, SHA-256/128 content hashing). *)
 
 type float32s = Container.float32s
 type int32s = Container.int32s
+type int64s = Container.int64s
 
 type t = {
   frame : Map_pack.frame;
   profiles : string array;
   graph : string;  (** The OSMGRAPH file. *)
-  groups : int array;  (** Group of each metric (profiles, then length). *)
+  groups : int array;
+      (** Group of each metric: the profiles, then the length of the edges if
+          the pack has that metric (it finds the shortest routes, and is not
+          needed to tell the length of a route). *)
+  time_metric : int array;
+      (** For each metric, the one, of the same group, whose weights are the
+          travel times: itself unless its costs count more than the time.
+          Section [time_metric], optional: without it, every metric is its own.
+      *)
   cchs : string array;  (** The OSMCCH file of each group. *)
+  copies : (int32s * int32s) option array;
+      (** Per group, the copies of vertices with which its topology obeys turn
+          restrictions, if any: the vertex of each, and the arcs next to them
+          ([copy_of:<g>], [copy_arcs:<g>]: [routing-rs/cch/src/copies.rs]). *)
+  restrictions : int32s;
+      (** The turn restrictions they are made from
+          ([routing-rs/cch-build/src/turns.rs]); empty without any. *)
   arc_edge : int32s;
-  shape_first : int32s;
-  shape_xy : float32s;
-  snap_seg : int32s;
+  shape_first : int64s;
+  shape_xy : int32s;  (** Exact 0.1 m integer grid coordinates (x, y) pairs. *)
+  snap_seg : int64s;
 }
 
 val magic : string
 val version : int
+val version_v4 : int
+val version_v3 : int
 val to_bytes : t -> bytes
 
 type header = {
   h_frame : Map_pack.frame;
   h_profiles : string array;
   h_groups : int array;  (** Group of each metric. *)
+  h_time_metric : int array;
   h_bytes : int;  (** File length. *)
   h_arcs : int;
   h_edges : int;
@@ -42,10 +63,10 @@ val read : Container.source -> t
 
 val parse_groups : string -> string array -> int array
 (** [parse_groups spec profiles]: the group of each metric from a spec such as
-    ["car;bicycle,foot,length"].
+    ["car;bicycle,foot"]; with the length metric if the spec names [length].
     @raise Failure otherwise. *)
 
-(** {1 The routing pack in cells (format 7, M10 phase 3)}
+(** {1 The routing pack in cells (format 9, M10 phase 3)}
 
     Per profile group, its CCH is cut into self-contained cell chunks
     ([OSMRCELL]) and path-wise precomputed separator pieces ([OSMRSEPP] +
@@ -60,18 +81,29 @@ val parse_groups : string -> string array -> int array
     others being [DATA.001.rchunks]... ({!Parts}) and [DATA.rcellsidx]. So a new
     version is published under names of its own, as a map ([data_file] of
     {!Map_manifest}), and its manifest alone is replaced. Only the manifest
-    differs ([cch cell-split --name]), and its version is then 8 instead of 7: a
-    client from before refuses it, and does not look for the chunks where they
-    are not. The section without this version, or the version without it, is an
-    error. *)
+    differs ([cch cell-split --name]). Without turn restrictions, its version is
+    then 8 instead of 7: a client from before refuses it, and does not look for
+    the chunks where they are not. The section in version 7, or version 8
+    without it, is an error. With turn restrictions the version is 9, with the
+    section or without. *)
 
 val cells_magic : string
 val page_magic : string
+
 val cells_version : int
+(** 9: of the manifest of a pack with turn restrictions, named or not, and of
+    its chunks that list some. *)
 
 val named_version : int
-(** That of a manifest with [data_file]; its chunks and pages are still of
-    {!cells_version}. *)
+(** 8: of a manifest without turn restrictions, with [data_file]. No page or
+    chunk has it. *)
+
+val plain_version : int
+(** 7: of a manifest without turn restrictions nor [data_file], of all the
+    pages, and of the chunks without turn restrictions in all the packs. *)
+
+val read_cells_container : magic:string -> Container.source -> Container.t
+(** A page or a chunk of the pack in cells, of format 9 or 7. *)
 
 val hash_bytes : int
 
@@ -124,6 +156,7 @@ type cells_manifest = {
   c_frame : Map_pack.frame;
   c_profiles : string array;
   c_metric_group : int array;
+  c_time_metric : int array;  (** As in {!t}, from the same optional section. *)
   c_groups : int;
   c_group_first_piece : int array;
   c_group_pieces : int array;
@@ -139,7 +172,7 @@ type cells_manifest = {
   c_pieces : int;
   c_cells : int;
   c_edges : int;
-  c_points : int;
+  c_points : float;
   c_max_edge_points : int;
   c_chunks_bytes : float;
   c_chunk_parts : float array;
@@ -153,8 +186,7 @@ type cells_manifest = {
 }
 
 val read_cells_manifest : Container.source -> cells_manifest
-(** Reads a format-7 root manifest ([OSMRCMAN], version 7, or 8 with
-    [data_file]).
+(** Reads a root manifest ([OSMRCMAN], version 7, 8 or 9).
     @raise Container.Format_error *)
 
 val cells_files : cells_manifest -> manifest:string -> string * string

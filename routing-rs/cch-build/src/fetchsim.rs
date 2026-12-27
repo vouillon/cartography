@@ -1,4 +1,4 @@
-//! A native model of the browser's fetching of a format-7 cell pack
+//! A native model of the browser's fetching of a cell pack
 //! (`web/routing.ml` and `web/route_ui.ml`): byte ranges merged when at most
 //! `gap` bytes apart, fetching manifest index pages from `NAME.rcellsidx` and
 //! chunks (geometry, separator pieces, precomputed piece metrics, cells) from
@@ -222,6 +222,33 @@ impl<'a> Sim<'a> {
                     }
                 }
                 Err(e) => panic!("route: {e:?}"),
+            }
+        }
+    }
+
+    /// Looks for the alternatives of the last route, fetching what they ask for, and
+    /// measures them; returns how many there are, and how many times
+    /// something was fetched.
+    pub fn alternatives(&mut self, k: usize) -> (usize, u32) {
+        let mut rounds = 0;
+        loop {
+            let t = std::time::Instant::now();
+            let res = self.r.alternatives(k, cch::alt::MAX);
+            self.route_s += t.elapsed().as_secs_f64();
+            self.peak_bytes = self.peak_bytes.max(self.r.bytes());
+            match res {
+                Ok(n) => {
+                    for i in 0..n {
+                        self.r.alternative(i).expect("alternative");
+                    }
+                    return (n, rounds);
+                }
+                Err(CellError::Need) => {
+                    let items = self.r.needed();
+                    self.fetch_needed(&items, Cause::Route);
+                    rounds += 1;
+                }
+                Err(e) => panic!("alternatives: {e:?}"),
             }
         }
     }

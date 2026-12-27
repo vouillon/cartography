@@ -6,7 +6,7 @@ with `js_of_ocaml` (`main.bc.js`, loaded with `?target=js`). It draws either one
 pack built by `osmq render-pack` (M6a, the whole extract in one file), or a chunked map
 built by `osmq render-chunks` (M6b: a manifest, then only the chunks the view needs,
 fetched by HTTP range; see "Chunked maps" below), with pan and zoom. With a routing pack built
-by `osmq routing-pack`, it routes between clicked points (car, bicycle, foot) with the
+by `osmq routing-pack`, it routes between clicked points (car, foot, three profiles by bicycle) with the
 Rust routing runtime (`routing-rs/cch`, compiled to `wasm32`), all from static files.
 
 ## Build a pack and open the map
@@ -502,7 +502,9 @@ to 1 km) is merged with its neighbour of the closest slope, and the colour of a 
 of its slope from end to end: a short wall in a gentle climb does not show, pointing at the
 chart gives the slope there. The colours are a row of texels stretched along the line drawn,
 by the distances that place the chevrons (`Line_program`, `~ramp`), so that they follow it
-where it is smoothed or moved onto the roads. GPX traces are not coloured.
+where it is smoothed or moved onto the roads. The chart of a GPX trace is coloured too, on
+the scale on foot when its times give less than 7 km/h, stops included, else on that by
+bike; its line on the map keeps the colour of the trace.
 
 ## Search
 
@@ -2031,10 +2033,16 @@ line shader in arrow mode draws arrows along each segment, sized from the road's
 width `w` (CSS pixels): 10 + (w − 4) / 4 long, from 10 to 15 (about the standard style's
 10 to 12 on most streets), a head 0.42 of the length long and 0.64 of it wide but at most
 1 pixel narrower than the road (half a pixel of road on each side), a shaft of 0.16 of
-the length (1.6 to 2.2 pixels); at least 100 pixels and 8 lengths apart (none on
-segments shorter than 0.4 of that or than the arrow and 4 pixels: a segment knows
-nothing of its neighbours, so a curve of short segments, a roundabout in particular, gets
-few or none). No arrows on roads drawn narrower than 5 pixels
+the length (1.6 to 2.2 pixels). They keep their place on the ground at every zoom: the
+first is at the middle of the line, the next ones at its quarters, its eighths and so on.
+Each time the arrows get 1.2 spacings apart, new ones fade in halfway between them, over
+0.2 of a zoom level; the spacing is 100 pixels, or 8 lengths if that is more, so arrows
+are 0.6 to 1.2 spacings apart. Before, their number was the most that fitted the line, so
+that each new one moved all the others. None on lines shorter than 0.4 spacing or than
+the arrow and 4 pixels; the arrow of a short line fades in too. In the smoothed
+full-detail tier the line is the whole polyline; elsewhere (`smooth=0`, the OCaml
+decoder) it is each segment, so a curve of short segments, a roundabout in particular,
+gets few or none. No arrows on roads drawn narrower than 5 pixels
 (`Chunk_renderer.arrow_min_px`: minor roads at zoom 16, service and pedestrian roads at
 16 to 16.5), where the head, under 4 pixels, reads as a dash at dpr 1; at device pixel
 ratios of 2 or more, none under 4 pixels (a head of 3 CSS pixels is 8 device pixels at
@@ -2295,7 +2303,7 @@ the pattern layers out (to measure their cost).
 
 **The style** (`osm/render/style.ml`): military areas red diagonal hatching (45°, 8 px,
 1 px, 45% opacity, from zoom 12; drawn over the woods, grass and fields inside the area,
-under water), wetland (and mud, shoals) rows of blue bars (6 × 1 px
+under water), wetland rows of blue bars (6 × 1 px
 every 12 px, rows 6 px apart, staggered, 70%, from 12), glaciers light blue horizontal
 lines (7 px apart, 1 px, 50%, from 12), sand and beaches a stipple of fine dots (1.2 px,
 6 × 5 px staggered, 60%, from 14). Three classes split out of others to get a pattern
@@ -2305,8 +2313,35 @@ and `vineyard` (from `farmland`; #aedfa3; orchards dots of 3.5 px in a quincunx 
 10 px, vineyards dots of 2 px in rows 8 px apart, 5 px along them, from 14). The new
 classes are at the end of the style table, so the class ids before them do not change,
 and at an equal z they are drawn over the classes they came from (a cemetery in a park).
-Their labels are those of before (`Label_style.area_class`). Each pattern fades in over
+Their labels are those of before (`Label_style.area_class`). Bare mud (`mud`:
+`natural=mud`, and `wetland=tidalflat`, split from `wetland`; #e0d3c3) has sparse brown
+dots (1.6 px, 10 × 7 px staggered, 60%, from 12) instead of the bars; `shoal`
+(`natural=shoal`) looks as sand, but over the water. Maps built before them need a rebuild with `osmq render-chunks`. Each pattern fades in over
 half a level from its least zoom, below which the areas are small and their marks noise.
+
+**Areas told apart** (December 26, 2026; for maps built since): salt ponds (`salt_pond`,
+paler than the water, tagged `natural=water` too or not), aquaculture (vertical lines, over
+the mud), sports centres and stadiums (`sports_centre`, paler than their pitches, which keep
+the class `sport`), `apron` (and helipads), `farmyard`, `golf_fairway`, `golf_green` (and
+tees; bunkers are `sand`), `camp_site` (and caravan sites) and `dam_area`. Narrow-gauge
+railways and funiculars are drawn as `rail`, from zoom 8, no longer as metro lines.
+`swamp` and `wet_meadow` (values of `wetland`) are green as woods and grass, under the bars
+of the marshes. `landfill` is brown with dots; wastewater plants are `industrial`,
+`natural=rock` is `rock`, `blockfield` is `scree` and `fell` is `heath`.
+
+**Tracks in a road**: a way mapped as both a road and a track (`highway=tertiary` and
+`railway=tram`; about 200 in France, mostly trams) has the class of the road, and its
+track is stored as a second line, of the class it would have without the road
+(`Style.track_class`, id `Line_merge.track_id`): it is drawn over the road and joined to
+the track beyond it. Not in the packs of `render-pack`.
+
+**Private ways** (for maps built since December 26, 2026): paths, footways and cycleways
+(`path_private`), tracks (`track_private`) and steps (`steps_private`) are grey with longer
+gaps, a zoom level later, when the routing refuses them both on foot and by bicycle: the two
+share the rule of the access tags (`osm/base/access.mli`). So `access=no` with `foot=yes` is
+drawn as usual (more than half of the paths with `access=no`). Roads are drawn as
+`minor_private` or `service_private` when `access` closes them and nothing opens them to
+cars; not with `motor_vehicle=no` alone.
 
 ### Strokes beside their line (December 17, 2026)
 
@@ -3104,8 +3139,9 @@ exactly; without it the frame is computed from the geometry tables as `render-pa
 does (same result). The client refuses a routing pack whose origin differs from the map's.
 The pack is streamed to the file as it is built (the graph and the topologies pass
 through `FILE.routing.tmp.*` next to it), so that a country's pack (gigabytes) does not
-sit in memory; `--reuse` takes `routing/vertices` and `routing/edges` as `osmq
-routing-graph` left them instead of extracting the graph again.
+sit in memory; `--reuse` takes `routing/vertices`, `routing/edges` and
+`routing/restrictions` as `osmq routing-graph` left them instead of extracting the graph
+again.
 
 **Updating a pack.** Each build cuts the graph afresh, and a few new roads are enough to
 move cells and separators elsewhere. To keep two successive packs alike where the roads
@@ -3130,17 +3166,103 @@ the pack is the same as before, to the byte. Pass the same `--map` frame (origin
 old build, or all shapes move. Measurements: `bench/m10-france.md`, "Routing: reusing
 the partition".
 
+**Slopes.** Given a terrain pack (or several, the first one that has a tile gives it; the
+packs of "Relief and contours", split or not), the times by bicycle and on foot take the
+slopes into account:
+
+```sh
+cargo build --offline --release --manifest-path dem-rs/Cargo.toml   # dem-rs/target/release/dem
+$OSMQ routing-pack DB --map NAME.map --out NAME.routing --cells --dem NAME.dempack
+```
+
+`osmq routing-graph` has the same option. The tiles are decoded by `dem --decode-stream`
+(option `--dem-tool BINARY`, default `$OSM_NG_DEM`, else `dem-rs/target/release/dem`, else
+`dem` from the `PATH`). Without `--dem`, or where the packs have no tile, the ground is
+flat. Give it to each build: the packs with and without slopes have little in common.
+
+**Travel times.** The weight of an edge, in tenths of a second, is its length at the speed
+driven there plus the delays of the nodes passed. The speed (`osm/routing/profile.mli`,
+whole km/h by car and by bicycle, 4.5 on foot) comes from the class of the road, a part of
+its speed limit for cars, its surface, smoothness and track type, and the difficulty of the
+path on foot. The delays (`osm/routing/delay.mli`): 12 s at traffic lights, less by bicycle
+where `red_turn:*:bicycle` allows some turns, 5 s at stop signs and level crossings, 2 s at
+give-way signs; and up to 25 s, on foot and by bicycle, to cross or join a busier road (56 s
+if it is also wide and fast) which passes through the junction (not one which ends there),
+less with a marked crossing, an island or lights. The arc arriving at the crossing bears it.
+
+With `--dem`, each edge is followed in steps of 20 m and each part takes the time of its
+slope, in each direction (`osm/routing/slope.mli`). On foot, the curve of the signposts of
+the Swiss hiking network, for 4.5 km/h on the flat: 1.4 times as long at 10% up, 2.3 at 20%,
+7% less at 5% down. By bicycle, the speed that an ordinary rider keeps up (85 kg with the
+bicycle, 75 W at the wheel on the flat, 160 from 4% up): on a good road 11.2 km/h at 5%
+up, 6.3 at 10%, never less than pushing it, and at most 27 down, less on poor ground and beyond 10%.
+The heights are those of zoom 12 (`osm/routing/dem.mli`), averaged over some 50 m
+around, then along each edge between its ends: the noise of the terrain would add climbs
+everywhere, and a road is smoother than the hillside that it follows. Bridges and tunnels go
+straight from one end to the other, ferries are flat.
+
+**Three profiles by bicycle.** `bicycle_fast` takes the shortest time; `bicycle` (balanced,
+the default) and `bicycle_safe` also avoid the traffic. For these two the weight of an edge
+is not a time but a cost (`Profile.cost_ds`):
+
+    cost = time + aversion × (stress × (time without the delays) + 2 × delay of the crossings)
+
+with an aversion of 0 (fast), 25% (balanced) and 100% (safe). The stress is that of the
+traffic along the way, in percent, for each direction: 300 on a trunk road, 200 on a primary
+one, 140, 70 and 40 on secondary, tertiary and unclassified ones, 20 on residential streets,
+10 or less away from cars; more from 70 km/h or with several lanes each way, less up to
+30 km/h; 15% of that on a cycle track of its own, 40% on a lane, 50% on a bus lane, 90% where
+the lane is only painted for show (`shared_lane`), each on the side of its direction (traffic on the
+right); two thirds along a signed cycle route (`route=bicycle`). A bad surface adds 20. A
+road costs at most some four times its time, and never less than it: the best cycle path
+is only what it is, and a detour has to be paid for in minutes. The three profiles are open
+to the same roads, and share a topology.
+
+**Turn restrictions.** The car obeys the relations `type=restriction`
+(`osm/routing/restriction.mli`): `no_*` and `only_*`, via a node or via ways, from the tags
+`restriction:motorcar`, `restriction:motor_vehicle`, `restriction:vehicle` or
+`restriction`, but not those with `except=motorcar` (or `motor_vehicle`, `vehicle`). Several
+`only_*` from the same road at the same junction leave the choice between their exits. Those
+with hours or conditions (`restriction:conditional`) are ignored, as are the relations that
+lack a member. Bicycles and pedestrians obey none: many signs do not concern them, and the
+data seldom says which.
+
+Forbidding the turn alone would send the car past the junction, to turn round in the road and come
+back. So the U-turns by which a car could evade a restriction in less than 5 minutes are
+forbidden too (`EVASION_LIMIT`, `routing-rs/cch-build/src/turns.rs`), except at dead ends,
+where a car has no other way. Elsewhere a route may still make a U-turn at a junction, where it
+gains nothing by it but near the ends of the route.
+
+The road graph does not change: a vertex where what is allowed depends on the road taken to it
+gets copies in the topology of the car (`routing-rs/cch/src/copies.rs`), each with the arcs
+that may follow. A copy has the place of its vertex in the order, which is that of the graph
+without restrictions: a relation added or removed changes the cells around it only. The
+restrictions are in the table `routing/restrictions` and in the section `restrictions` of the
+pack. Roads that they close off entirely, almost always by a mistake in the data, are left
+out of snapping; `cch build` prints how many (`closed off`): a jump of that number between two
+builds is to be looked into. They apply only if the car is alone in its group (the default). Sizes,
+times and the routes that change: `bench/m10-france.md`, "Turn restrictions".
+
+The pack says which metric gives the time of each profile (section `time_metric`): that of
+`bicycle_fast` for all three. The runtime adds its weights along the route found, so that the page
+shows a real travel time and not the cost. A pack without this section (made before it) has
+the time equal to the cost.
+
+`python3 bench/routes.py luxembourg PACK.routing` prints the distances and times of some
+real routes; with `--roads`, also their share on busy roads.
+
 URL parameters: `routing=` (the routing pack; by default the file next to the map pack
 with the extension `.routing`, when it exists; `routing=0` gives the plain viewer),
-`wasm=` (default `data/routing.wasm`, or its published name), `profile=car|bicycle|foot`,
+`wasm=` (default `data/routing.wasm`, or its published name),
+`profile=car|foot|bicycle|bicycle_fast|bicycle_safe`,
 `route=lon,lat;lon,lat` (the points at load, the stops between the first and the last).
 
 **Names.** The chunks and the index of `NAME.rcells` are `NAME.rchunks` and `NAME.rcellsidx`,
 unless the manifest names them: with `cch cell-split PACK DIR --name france-20261222` (even if
 there is only one part), it has a section `data_file`, `france-20261222.rchunks`, and its version
-is 8 instead of 7; the chunks and the index are the same. So the manifest can be published under
-another name, as a map's. A viewer from before that refuses it, and shows the map without
-routing: it never looks for the chunks in the wrong files.
+is 8 instead of 7 (with turn restrictions, 9 in both cases); the chunks and the index are the
+same. So the manifest can be published under another name, as a map's. A viewer from before that
+refuses it, and shows the map without routing: it never looks for the chunks in the wrong files.
 
 **Stops.** A route can have up to 8 stops between its ends: "Add stop" in the panel (then a
 tap on the map) or in a place's card puts one where it costs the shortest detour, and
@@ -3148,7 +3270,28 @@ dragging the route with the mouse adds one there. The panel's rows move a stop e
 remove it; markers can be dragged. The route is computed leg by leg with the runtime's two
 points, and the legs between stops that did not change are kept (`route_ui.ml`).
 
-**Cell packs** (`routing=data/NAME.rcells`; M8, format 6 since December 15; `cch
+**Alternative routes.** For a route without intermediate stop, at most two other ones
+are in grey under it; a tap on one makes it the route, for the panel, the climbs and the GPX file
+too, and the former one becomes grey. Any change of the stops or of the profile starts again with
+the best route; but while the origin follows the user, one that they chose stays within 50 m of
+it or of its start (its time is then still that from the start), and the search waits until they
+have been in place for 10 s. They are looked for once the route is shown and has not changed for 300 ms
+(`route_ui.ml`, `search`), so never while a marker moves; if the cells they need cannot be
+fetched, there are none and nothing is said. The search is on the main thread, and held it for
+at most 50 ms by car, whatever the length (France, a laptop, December 26, 2026), but 70 ms at
+50 km by bicycle or on foot around Paris and 200 ms at 130 km: for these, it is not done beyond
+50 km. It can fetch as many bytes as the route did: 9.6 MB after 7.9 from Paris to Lyon by car.
+
+In the runtime (`routing-rs/cch/src/alt.rs`), each costs at most
+25% more than it, shares at most 70% of its cost with it and with the other one, and makes no
+detour: every stretch of a quarter of the cost of the route is itself a shortest path. They
+obey all that a route does. `rt_alternatives` looks for them, after the route and
+apart from it, and `rt_alternative` puts one in the record and the polyline; on cells, the
+first may ask for more chunks. `cch route` and `cch cell-route` print them with
+`--alternatives 2`. How often there are some, and the bytes they take: `bench/m10-france.md`,
+"Alternative routes".
+
+**Cell packs** (`routing=data/NAME.rcells`; M8, format 9, or 7 and 8 without turn restrictions; `cch
 cells PACK.routing NAME`, documented in `routing-rs/cch/src/cells.rs` and
 `osm/render/format/route_pack.mli`). The topology of each profile group is cut into
 cells, with the skeleton T above them. The page fetches by range what a route needs:
@@ -3209,19 +3352,30 @@ the weights compressed. The units are unchanged (0.1 s, 0.1 m), so routes still 
 `cch route`'s on the same monolithic pack. A cell pack cut before phase 2 is refused
 with a message saying to cut it again (`cch cells`); the monolithic pack is unchanged.
 
+Format 9 adds the turn restrictions: a cell or a separator piece lists the arcs of its edges
+that go to or from copies of vertices (`cch::cells::Moved`). Only the manifest and the chunks
+with such a list have the new version number: pages, geometry, and the chunks without
+one are written as in format 7. The page still reads formats 7 and 8, for the regions already
+downloaded, whose cars turn as before until their update. A page from before format 9 refuses the new
+manifest and has no routing until it is reloaded.
+
 Controls: a click sets the origin, the next the destination, later ones move the
 destination; drag a marker to move it, the route follows at every pointer move; the
 selector (top right) changes the profile (the points are snapped again for it), `clear`
 removes the route. Drag elsewhere pans, as before; double-click still zooms (its first
 click also places a point). The HUD shows the distance and the travel time, and the
 times of the last snap, the last route (CCH queries, unpacking, polyline) and of each
-customisation (each profile is customised when first selected).
+customisation (each profile is customised when first selected). In the panel, a row under the
+buttons chooses between Fast, Balanced and Safe by bicycle, when the pack has them; the choice
+is kept (`localStorage`, `osm-ng:bicycle`).
 
 The routing pack (`osm/render/format/route_pack.mli`, one file): the routing graph
-(`OSMGRAPH`, with `edge:length_dm` and one travel-time metric per profile) and one CCH
-topology (`OSMCCH`) per profile group (`osmq routing-pack --groups`, default
-`car;bicycle,foot,length`: the car network alone, the bicycle and foot networks
-together with the length metric) as nested files, the arc -> edge map, the edge shapes in the map's
+(`OSMGRAPH`, with `edge:length_dm` and one metric per profile) and one CCH
+topology (`OSMCCH`; that of the car with copies of vertices, sections `copy_of:0` and
+`copy_arcs:0`) per profile group (`osmq routing-pack --groups`, default
+`car;bicycle,foot,bicycle_fast,bicycle_safe`: the car network alone, the bicycle and foot
+networks together; with `length` in a group, also the metric of the shortest routes, which the
+page does not use) as nested files, the arc -> edge map, the edge shapes in the map's
 frame (`float32`, as `line_xy`, rounded to 0.1), and the snappable segments in Hilbert
 order. The runtime
 (`routing-rs/cch/src/ffi.rs`, which documents the export table and the memory protocol)
@@ -3229,11 +3383,13 @@ loads it in place, builds a packed R-tree over the segments (fanout 16, a profil
 node), customises on demand, snaps to the nearest segment of a road open to the profile
 and in the largest strongly connected component of its open arcs (so any two snapped
 points have a route), and routes between mid-edge positions: up to four CCH queries
-(two exits of the origin's edge, two entries of the destination's) plus the direct route
+(two exits of the origin's edge, two entries of the destination's; more next to a turn
+restriction, where an end of an edge has copies) plus the direct route
 along a shared edge, then unpacks the best one and writes the polyline.
 
-Memory: only `rt_alloc` and `rt_open` allocate in the Rust module for a monolithic pack,
-so only they can grow its memory (which detaches typed-array views); everything later
+Memory: only `rt_alloc`, `rt_open` and `rt_alternatives` (its buffers, when they are too
+small) allocate in the Rust module for a monolithic pack, so only they can grow its
+memory (which detaches typed-array views); everything later
 calls need (metrics, query and unpacking stacks, snapping stack, path and polyline
 buffers) is allocated by `rt_open`, sized from the pack. On a cell pack (ABI 3) loads and
 customisations allocate, a snap allocates the snapping tree of a geometry chunk it
@@ -3266,13 +3422,21 @@ on Monaco this sets aside 145 of 2136 car edges, 524 of 5625 bicycle edges and 8
 usable in one direction only from the rest (such a road is never snapped to, even as
 an origin).
 
-Known limits: no turn restrictions; barriers are folded onto edges at graph extraction,
+Known limits: turn restrictions with conditions (hours, vehicles) are ignored; the slopes are those of the terrain around, not of the
+road: too steep or too flat where it is cut into the hillside or stands on an embankment,
+some 3 to 5 m too low at the ends of a bridge over a deep valley (up to 15), and the top of
+a short steep bump is cut (a tenth of the height of a hill 800 m long, a quarter if it is a
+sharp edge between slopes of 20%); steps and paths with a `sac_scale` take the slower of
+their speed and of that of the slope; the lights of a junction delay all turns alike;
+barriers are folded onto edges at graph extraction,
 so a barrier at a junction closes all its edges for the profile; a route may make a
-U-turn at a vertex next to an endpoint, never in the middle of an edge; the travel time
-of a partial edge is proportional to its length; a click anywhere snaps (no distance
+U-turn at a vertex next to an endpoint (unless it evades a turn restriction), never in the
+middle of an edge; the travel time
+of a partial edge is proportional to its length, the delays at its end and its slopes
+included; a click anywhere snaps (no distance
 limit: a click in the sea snaps to the nearest open road or pier); the first click of a
 double-click places a point; a route runs up to five CCH queries (two exits by two
-entries, then the best one again to unpack it); no alternative routes or guidance.
+entries, then the best one again to unpack it); no guidance.
 
 ## Offline (M8)
 
@@ -3318,7 +3482,7 @@ network (`cache: no-cache`: a few bytes when unchanged). If it has not answered 
 250 ms, the page starts from the stored copies; the answer, when it is another version,
 is kept aside for the next visit with a network (`d/ID.next`) and a message says so. The page never
 changes version while open. Their identity is the hash of their bytes
-(SHA-256/128 for a map manifest of version 8 and a `.rcells` of version 7 or 8, read from their
+(SHA-256/128 for a map manifest of version 8 and a `.rcells` of version 7 or later, read from their
 headers; BLAKE2b-128 for older ones, so that a file unchanged since an older store keeps
 its identity). A new
 identity replaces the stored copy (one atomic write) and the previous version's files
@@ -3636,7 +3800,7 @@ it). Île-de-France needs about 6 GB: build it beforehand, under that cap, with
 - `regen/v{1,2,4}/regen.*`: Monaco rendered three times, `--chunk-kb 16`, `8` and `9`, each manifest
   cut into pages of 16 chunks (`osmq map-index --page-chunks 16`) so that the store's
   handling of pages is exercised, and `cch cells monaco.routing OUT --max-bytes 65536
-  --cells 0`, `32768` and `36864`;
+  --cells 0`, `32768` and `40960` (the three must differ: `offline_data.sh` checks it);
 - `PACKS/NAME.{rcells,rchunks,routing}` (`PACKS` by default `OFFLINE_DATA/packs`; NAME
   `luxembourg`, `idf`, `monaco`): `osmq routing-pack` framed as the map (`--map`; on a
   copy of the database, into which it writes the routing graph, and which needs its
@@ -3743,7 +3907,7 @@ statuses, all equal; then the route's colour must be under at least 90% of point
 sampled along the native polyline; then drags a marker (the destination, or the
 origin) through N positions (mouse events) and checks that each move rerouted, that the
 map did not move, and that every route equals the native one. Changing the profile
-reroutes the previous case's route, which must equal the native one too. Then 10,000 random queries (4 metrics) through `__map.routeMany` (OCaml
+reroutes the previous case's route, which must equal the native one too. Then 10,000 random queries (all profiles) through `__map.routeMany` (OCaml
 -> wasm, with the views): every result field and the checksums (count, sum of costs, sum
 of lengths) equal the native run, the views were made once and the wasm memory did not
 grow. Fails on any console or WebGL error. Also prints timings measured in the page.

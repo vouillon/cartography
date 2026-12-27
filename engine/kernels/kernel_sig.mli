@@ -1224,4 +1224,9 @@ module type S = sig
   (** Sorts each entity's tag slice [(keys, vals)] in place by lexicographic
       order of the packed PBF string table [(sdata, soffs)], preserving relative
       order on equal keys. *)
+
+  val zlib_deflate_raw : fallback:(string -> string) -> string -> string
+  (** Raw DEFLATE (RFC 1951, zlib level 6) bit-for-bit identical to
+      [Map_format.Zlib_deflate.raw]; delegates to [fallback] under the OCaml
+      reference implementation. *)
 end

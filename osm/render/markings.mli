@@ -22,6 +22,9 @@ val max_lon : int E.t
 val max_lat : int E.t
 val hilbert : int E.t
 
+val empty : unit -> Q.t
+(** No feature. *)
+
 val set_feature :
   Record.t ->
   cls:int ->

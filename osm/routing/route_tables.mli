@@ -1,6 +1,7 @@
 (** The tables of the routing graph, stored under [routing/] (all sorted, see
-    each). Per-profile columns are named after the profile: [car_fwd_kmh],
-    [car_blocked], [car_fwd_ds], ... *)
+    each). Per-profile columns are named after the profile: [car_fwd_speed],
+    [car_blocked], ..., those of the costs after the metric: [car_fwd_ds],
+    [bicycle_safe_fwd_ds], ... *)
 
 open Engine
 
@@ -12,7 +13,19 @@ module Ways : sig
   val way : int E.t
 
   val speed : Profile.t -> Profile.direction -> int E.t
-  (** km/h, null when closed. *)
+  (** Tenths of km/h, null when closed. *)
+
+  val traffic : int E.t
+
+  val flow : int E.t
+  (** See {!Profile.way}. *)
+
+  val slope : int E.t
+  (** {!Slope.kind_code}. *)
+
+  val stress : Profile.direction -> int E.t
+  (** See {!Profile.way}; {!Profile.signed_stress} on the signed cycle routes.
+  *)
 
   val table : Db.t -> Table.t
 end
@@ -39,6 +52,11 @@ module Points : sig
   val next_lon : int E.t
   val next_lat : int E.t
 
+  val flags : int E.t
+  (** {!Profile.node_flags_of_slots}. *)
+
+  val next_flags : int E.t
+
   val hop_out : bool E.t
   (** A hop starts here: the next node of the way is located and is another
       node. *)
@@ -59,6 +77,14 @@ module Vertices : sig
   val lon : int E.t
   val lat : int E.t
   val blocked : Profile.t -> bool E.t
+
+  val crossing : int E.t
+  (** What is to be crossed here ({!Delay.crossing}). *)
+
+  val approaches : int E.t
+  (** The number of ends of edges here with a light just before
+      ({!Delay.total}). *)
+
   val table : Db.t -> Table.t
 end
 
@@ -75,13 +101,41 @@ module Edges : sig
   val target_node : int E.t
   val length_dm : int E.t
 
-  val time : Profile.t -> Profile.direction -> int E.t
-  (** Deciseconds, [Forward] from source to target; null when closed. *)
+  val cost : Profile.metric -> Profile.direction -> int E.t
+  (** {!Profile.cost_ds}: deciseconds, delays included, [Forward] from source to
+      target; null when closed. *)
 
   val lons : int list E.t
 
   val lats : int list E.t
   (** The shape, source first, target last. *)
+
+  val table : Db.t -> Table.t
+end
+
+module Restrictions : sig
+  (** The turn restrictions of the car: sequences of edges, each open, from the
+      edge before the turn to the one after it ({!Restriction.sequences}).
+      Sorted by [relation], [number]. *)
+
+  val path : string
+  val def : Table.def
+  val relation : int E.t
+
+  val number : int E.t
+  (** Of the sequence among those of the relation, from 0. *)
+
+  val only : bool E.t
+  (** The last edge is the only one allowed after the others, instead of the one
+      forbidden. *)
+
+  val ways : int list E.t
+
+  val pieces : int list E.t
+  (** With [ways], the edges: {!Edges.way}, {!Edges.piece}. *)
+
+  val reversed : int list E.t
+  (** For each edge, 1 if it is followed from target to source, else 0. *)
 
   val table : Db.t -> Table.t
 end

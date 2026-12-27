@@ -1,4 +1,4 @@
-//! The routing pack in cells (format 7, M8/M10 phase 3): per profile group,
+//! The routing pack in cells (format 9, M8/M10 phase 3): per profile group,
 //! its CCH cut along its separator tree into self-contained cell chunks
 //! (`OSMRCELL`) and path-wise precomputed separator pieces (`OSMRSEPP` +
 //! per-metric `OSMRSEPM`), with edge geometry in shared chunks (`OSMRGEOM`),
@@ -25,6 +25,15 @@
 //!   0-1-2-4 StreamVByte heads ~0.3 B/arc and requiring zero global-rank
 //!   lookups during queries or unpacking.
 //!
+//! # Turn restrictions (format 9)
+//!
+//! The topology of a group that obeys turn restrictions has copies of vertices
+//! ([`crate::copies`]). A copy comes just before its vertex in the order and
+//! in the same node of the separator tree, so all the arcs of an edge stay in
+//! the part that owns the edge. Those of a direction that are not simply its
+//! arc from vertex to vertex are listed there ([`Moved`]): three sections,
+//! absent from the parts without any.
+//!
 //! # Paging & Content Hashing
 //!
 //! - When `pages > 0`, per-cell metadata (`cell_rank`, `cell_bbox`,
@@ -40,8 +49,10 @@
 //!
 //! The chunks and the pages are in the files of the manifest's own name, unless
 //! it has a section `data_file` (`u8`), the name of the file of chunks, next to
-//! it (`DATA.rchunks`; the pages: `DATA.rcellsidx`; see [`is_data_name`]). Its
-//! version is then [`NAMED_VERSION`]; nothing else changes.
+//! it (`DATA.rchunks`; the pages: `DATA.rcellsidx`; see [`is_data_name`]).
+//! Without turn restrictions, its version is then [`NAMED_VERSION`] instead of
+//! [`VERSION_7`]; with them it is [`VERSION`] in both cases. Nothing else
+//! changes.
 
 use crate::bp32;
 use crate::customize::{EDGE, How, NO_HOW, Pair};
@@ -66,12 +77,17 @@ pub const PIECE_METRIC_MAGIC: &[u8; 8] = b"OSMRSEPM";
 pub const CELL_MAGIC: &[u8; 8] = b"OSMRCELL";
 /// Geometry chunk magic.
 pub const GEOM_MAGIC: &[u8; 8] = b"OSMRGEOM";
-/// Format version of all six containers.
-pub const VERSION: u32 = 7;
-/// Version of a manifest that names its data (`data_file`), the other
-/// containers being of [`VERSION`]: a reader from before refuses it, rather
-/// than look for the chunks where they are not.
+/// Format version of a pack with turn restrictions: of its manifest, named or
+/// not, and of the chunks with moved arcs ([`Moved`]).
+pub const VERSION: u32 = 9;
+/// Version of a manifest without turn restrictions that names its data
+/// (`data_file`): a reader from before refuses it, rather than look for the
+/// chunks where they are not. No page or chunk has it.
 pub const NAMED_VERSION: u32 = 8;
+/// The version without turn restrictions: still read. Pages and the chunks
+/// without moved arcs keep it: those that restrictions do not touch stay the
+/// same, bytes and hash, from one version to the next.
+pub const VERSION_7: u32 = 7;
 /// Length of a `SHA-256/128` content hash in bytes.
 pub const HASH_BYTES: usize = 16;
 /// The grid of geometry chunk coordinates, in thousandths of a frame unit (0.1).
@@ -154,6 +170,14 @@ pub const CHUNK_PIECE: u8 = 1;
 pub const CHUNK_PIECE_METRIC: u8 = 2;
 /// Chunk kind tag: cell (`OSMRCELL`).
 pub const CHUNK_CELL: u8 = 3;
+
+/// A page or a chunk, of format 7 or 9 (manifests: [`parse_manifest`]).
+fn parse_container<'a>(bytes: &'a [u8], magic: &[u8; 8]) -> Result<Container<'a>, Error> {
+    match Container::parse(bytes, magic, VERSION) {
+        Err(Error::BadVersion(VERSION_7)) => Container::parse(bytes, magic, VERSION_7),
+        c => c,
+    }
+}
 
 /// What a chunk in `NAME.rchunks` holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,7 +294,7 @@ pub struct PageDir {
 
 /// 64-bit fast non-cryptographic hash, kept for deterministic polyline digests
 /// in CLI tools and tests (`cch route`, `cch cell-route`). Chunk and page
-/// integrity in format 7 uses [`crate::sha256::sha256_128`].
+/// integrity uses [`crate::sha256::sha256_128`].
 pub fn hash64(bytes: &[u8]) -> u64 {
     const K: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut h = bytes.len() as u64;
@@ -292,7 +316,7 @@ pub fn hash64(bytes: &[u8]) -> u64 {
     h ^ (h >> 31)
 }
 
-/// The routing cell-pack manifest (format 7), supporting on-demand loading of
+/// The routing cell-pack manifest (format 7 to 9), supporting on-demand loading of
 /// `OSMRCPAG` pages into `cells` and `chunks`.
 #[derive(Clone, Debug)]
 pub struct Manifest {
@@ -302,8 +326,11 @@ pub struct Manifest {
     pub profiles: Vec<String>,
     /// See `SIZE_*` constants.
     pub sizes: [u32; SIZES],
-    /// Group of each metric (profiles, then length).
+    /// Group of each metric (profiles, then length if the pack has it).
     pub metric_group: Vec<u32>,
+    /// The metric whose weights are the travel times of each metric (optional
+    /// section `time_metric`; without it, itself).
+    pub time_metric: Vec<usize>,
     /// Slot of each metric within its group (`0..GROUP_METRICS`).
     pub metric_slot: Vec<u32>,
     /// Per group, `GROUP_FIELDS` values (`GROUP_*`).
@@ -363,21 +390,22 @@ pub fn is_data_name(s: &str) -> bool {
 
 /// The manifest's container, and the name of its data if it gives one.
 pub fn parse_manifest(bytes: &[u8]) -> Result<(Container<'_>, Option<&str>), Error> {
-    if bytes.get(8..12) == Some(&NAMED_VERSION.to_le_bytes()) {
-        let c = Container::parse(bytes, MANIFEST_MAGIC, NAMED_VERSION)?;
-        let name = core::str::from_utf8(c.u8s("data_file", None)?)
-            .ok()
-            .filter(|s| is_data_name(s))
-            .ok_or(Error::BadSection("data_file"))?;
-        Ok((c, Some(name)))
-    } else {
-        let c = Container::parse(bytes, MANIFEST_MAGIC, VERSION)?;
+    let parse = |version| Container::parse(bytes, MANIFEST_MAGIC, version);
+    let (c, version) = match parse(VERSION) {
+        Err(Error::BadVersion(v @ (VERSION_7 | NAMED_VERSION))) => (parse(v)?, v),
+        c => (c?, VERSION),
+    };
+    match (version, c.get("data_file").is_some()) {
         // A reader from before would not see it, and read other files.
-        if c.get("data_file").is_some() {
-            return Err(Error::Invalid("data_file in an older version"));
-        }
-        Ok((c, None))
+        (VERSION_7, true) => return Err(Error::Invalid("data_file in an older version")),
+        (VERSION_7 | VERSION, false) => return Ok((c, None)),
+        _ => {}
     }
+    let name = core::str::from_utf8(c.u8s("data_file", None)?)
+        .ok()
+        .filter(|s| is_data_name(s))
+        .ok_or(Error::BadSection("data_file"))?;
+    Ok((c, Some(name)))
 }
 
 /// Returns `(part_index, part_base_offset)` for virtual byte `offset`.
@@ -619,7 +647,7 @@ fn parse_cells_sections(
 }
 
 impl Manifest {
-    /// Reads and checks a format-7 root manifest (`NAME.rcells`).
+    /// Reads and checks a root manifest of format 7, 8 or 9 (`NAME.rcells`).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let (c, data_file) = parse_manifest(bytes)?;
         let data_file = data_file.map(String::from);
@@ -631,7 +659,7 @@ impl Manifest {
         let sizes_s = c.u32s("sizes", Some(SIZES))?;
         let mut sizes = [0u32; SIZES];
         sizes.copy_from_slice(&sizes_s);
-        let metrics = profiles.len() + 1;
+        let metrics = sizes[SIZE_METRICS] as usize;
         let ng = sizes[SIZE_GROUPS] as usize;
         let ns = sizes[SIZE_PIECES] as usize;
         let nm = sizes[SIZE_CELLS] as usize;
@@ -639,7 +667,7 @@ impl Manifest {
         let nc = sizes[SIZE_CHUNKS] as usize;
         let nrc = sizes[SIZE_ROOT_CHUNKS] as usize;
         let npg = sizes[SIZE_PAGES] as usize;
-        if sizes[SIZE_METRICS] as usize != metrics
+        if !(profiles.len()..=profiles.len() + 1).contains(&metrics)
             || ng > metrics
             || ns >= (1 << 22)
             || nm >= (1 << 24)
@@ -656,10 +684,12 @@ impl Manifest {
             (sizes[SIZE_CHUNKS_BYTES_LO] as u64) | ((sizes[SIZE_CHUNKS_BYTES_HI] as u64) << 32);
         let metric_group = c.u32s("metric_group", Some(metrics))?.into_owned();
         if metric_group.iter().any(|&g| g as usize >= ng)
-            || (0..ng as u32).any(|g| !metric_group[..metrics - 1].contains(&g))
+            || (0..ng as u32).any(|g| !metric_group[..profiles.len()].contains(&g))
         {
             return Err(Error::Invalid("metric groups"));
         }
+        let groups: Vec<usize> = metric_group.iter().map(|&g| g as usize).collect();
+        let time_metric = crate::pack::time_metrics(&c, &groups)?;
         let mut g_counts = vec![0u32; ng];
         let mut metric_slot = Vec::with_capacity(metrics);
         for &g in &metric_group {
@@ -999,6 +1029,7 @@ impl Manifest {
             profiles,
             sizes,
             metric_group,
+            time_metric,
             metric_slot,
             group,
             pieces,
@@ -1115,7 +1146,7 @@ impl Manifest {
         Ok(())
     }
 
-    /// Loads manifest index page `page` (`OSMRCPAG`, version 7). When
+    /// Loads manifest index page `page` (`OSMRCPAG`). When
     /// `verify_hash` is true, verifies `sha256_128(bytes) == pages[page].hash`.
     pub fn load_page(&mut self, page: usize, bytes: &[u8], verify_hash: bool) -> Result<(), Error> {
         let Some(&pd) = self.pages.get(page) else {
@@ -1130,7 +1161,7 @@ impl Manifest {
         if self.page_loaded[page] {
             return Ok(());
         }
-        let c = Container::parse(bytes, PAGE_MAGIC, VERSION)?;
+        let c = parse_container(bytes, PAGE_MAGIC)?;
         let head = c.u32s("head", Some(4))?;
         if head[0] as usize != page
             || head[1] != pd.group
@@ -1221,7 +1252,7 @@ impl Manifest {
 
     /// Number of metrics.
     pub fn metrics(&self) -> usize {
-        self.profiles.len() + 1
+        self.metric_group.len()
     }
 
     /// Number of groups.
@@ -1581,10 +1612,131 @@ impl<'a> Packed<'a> {
 
 // ---- Edges (shared by Piece and Cell) ----
 
+/// The arcs of a part's edges that turn restrictions moved to copies of vertices:
+/// per direction listed, all its arcs. Sections of the part, all absent when
+/// there are none:
+///
+/// ```text
+/// m_dir    u32 count, BP32: the directions, gaps of the ascending 2 i + r
+///          (edge i of the part; r = 1: against its shape)
+/// m_count  BP32: arcs of each, less one
+/// m_ends   u32 count of the arcs, BP32: per arc, its tail then its head, the
+///          zigzag differences from those of the direction in `Edges::end`
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct Moved {
+    /// The directions, ascending.
+    pub dir: Vec<u32>,
+    /// First arc of each, and the number of arcs.
+    pub first: Vec<u32>,
+    /// Tail and head of each arc, local handles.
+    pub ends: Vec<[u32; 2]>,
+    /// Local arc of each, or [`INVALID`] from a vertex to itself.
+    pub arc: Vec<u32>,
+}
+
+impl Moved {
+    fn parse(
+        c: &Container<'_>,
+        edges: &Edges<'_>,
+        handles: usize,
+        first_out: &[u32],
+        head: &[u32],
+    ) -> Result<Self, Error> {
+        const BAD: Error = Error::BadSection("moved arcs");
+        let names = ["m_dir", "m_count", "m_ends"];
+        let there = names.iter().filter(|n| c.get(n).is_some()).count();
+        if there == 0 {
+            return Ok(Self::default());
+        }
+        if there < names.len() {
+            return Err(BAD);
+        }
+        let counted = |name| -> Result<(&[u8], usize), Error> {
+            let b = c.u8s(name, None)?;
+            // The count, for the two streams whose length nothing else gives.
+            let (n, b) = b.split_first_chunk::<4>().ok_or(BAD)?;
+            Ok((b, u32::from_le_bytes(*n) as usize))
+        };
+        let (dirs, n) = counted("m_dir")?;
+        let (ends, m) = counted("m_ends")?;
+        if n == 0 || n > 2 * edges.count() || m < n || m > (INVALID / 2) as usize {
+            return Err(BAD);
+        }
+        let dir = from_gaps(dirs, n, 0, 2 * edges.count() as u32, "moved arcs")?;
+        let mut first = Vec::with_capacity(n + 1);
+        first.push(0u32);
+        let mut total = 0u64;
+        for x in bp32::decode(c.u8s("m_count", None)?, n).map_err(|_| BAD)? {
+            total += u64::from(x) + 1;
+            if total > m as u64 {
+                return Err(BAD);
+            }
+            first.push(total as u32);
+        }
+        if total != m as u64 {
+            return Err(BAD);
+        }
+        let codes = bp32::decode(ends, 2 * m).map_err(|_| BAD)?;
+        let mut ends = Vec::with_capacity(m);
+        let mut arc = Vec::with_capacity(m);
+        for (i, &d) in dir.iter().enumerate() {
+            let (e, r) = ((d / 2) as usize, (d % 2) as usize);
+            let base = [edges.end[2 * e + r], edges.end[2 * e + 1 - r]];
+            let is_loop = edges.arc[e] == INVALID;
+            let up = (edges.flags[e] & E_SOURCE_LOW != 0) == (r == 0);
+            for j in first[i] as usize..first[i + 1] as usize {
+                let end = |s: usize| {
+                    let z = codes[2 * j + s];
+                    base[s].wrapping_add((z >> 1) ^ (z & 1).wrapping_neg())
+                };
+                let (x, y) = (end(0), end(1));
+                if x.max(y) as usize >= handles {
+                    return Err(BAD);
+                }
+                ends.push([x, y]);
+                if x == y && is_loop {
+                    arc.push(INVALID);
+                    continue;
+                }
+                // An edge between two vertices keeps its way up or down.
+                if x == y || (!is_loop && (x < y) != up) {
+                    return Err(BAD);
+                }
+                let (lo, hi) = (x.min(y) as usize, x.max(y));
+                if lo + 1 >= first_out.len() {
+                    return Err(BAD);
+                }
+                let arcs = first_out[lo] as usize..first_out[lo + 1] as usize;
+                let a = head[arcs.clone()].binary_search(&hi).map_err(|_| BAD)?;
+                arc.push((arcs.start + a) as u32);
+            }
+        }
+        Ok(Moved {
+            dir,
+            first,
+            ends,
+            arc,
+        })
+    }
+
+    /// The arcs of direction `d` (`2 i + r`), if listed.
+    #[inline]
+    pub fn arcs(&self, d: u32) -> Option<core::ops::Range<usize>> {
+        let i = self.dir.binary_search(&d).ok()?;
+        Some(self.first[i] as usize..self.first[i + 1] as usize)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        4 * (self.dir.len() + self.first.len() + 2 * self.ends.len() + self.arc.len())
+    }
+}
+
 /// The routing data of a part's original edges.
 #[derive(Debug)]
 pub struct Edges<'a> {
-    /// Source and target, local handles.
+    /// Source and target, local handles (of an edge whose open directions are
+    /// all listed in `moved`, the ends of its first arc there).
     pub end: Cow<'a, [u32]>,
     /// Local arc (or [`INVALID`] for a loop).
     pub arc: Cow<'a, [u32]>,
@@ -1592,6 +1744,8 @@ pub struct Edges<'a> {
     pub flags: Vec<u8>,
     /// Per profile of the group: forward, backward times (`w + 1`, 0 for closed).
     pub w: Vec<Packed<'a>>,
+    /// The arcs that are not simply those of `arc`.
+    pub moved: Moved,
 }
 
 impl<'a> Edges<'a> {
@@ -1651,15 +1805,17 @@ impl<'a> Edges<'a> {
             }
             w.push(Packed::new(s.bytes, 2 * ne, "e_w:<profile>")?);
         }
-        let e = Edges {
+        let mut e = Edges {
             end: Cow::Owned(end),
             flags,
             w,
             arc: Cow::Owned(arc),
+            moved: Moved::default(),
         };
         if e.end.iter().any(|&h| h as usize >= handles) {
             return Err(Error::Invalid("edge end"));
         }
+        e.moved = Moved::parse(c, &e, handles, first_out, head)?;
         Ok(e)
     }
 
@@ -1675,7 +1831,39 @@ impl<'a> Edges<'a> {
             arc: Cow::Owned(self.arc.into_owned()),
             flags: self.flags,
             w: self.w.into_iter().map(Packed::into_owned).collect(),
+            moved: self.moved,
         }
+    }
+
+    /// The tail and head of each arc of an edge, along its shape or not.
+    #[inline]
+    pub fn arc_ends(&self, e: u32, along: bool) -> impl Iterator<Item = [u32; 2]> + '_ {
+        let d = 2 * e + u32::from(!along);
+        let (listed, plain) = match self.moved.arcs(d) {
+            Some(r) => (&self.moved.ends[r], None),
+            None => {
+                let (s, t) = (self.end[2 * e as usize], self.end[2 * e as usize + 1]);
+                (&[][..], Some(if along { [s, t] } else { [t, s] }))
+            }
+        };
+        listed.iter().copied().chain(plain)
+    }
+
+    /// Whether the arc of edge `e` from `lo` to the higher `hi` (`up`), or back,
+    /// goes along its shape; of a loop between two copies that does both, the way
+    /// with the least weight in slot `s` (length: `len`), then along.
+    #[inline]
+    pub fn goes_along(&self, e: u32, [lo, hi]: [u32; 2], up: bool, s: usize, len: u32) -> bool {
+        let i = e as usize;
+        if self.arc[i] != INVALID {
+            return (self.flags[i] & E_SOURCE_LOW != 0) == up;
+        }
+        let ends = if up { [lo, hi] } else { [hi, lo] };
+        let cost = |along| {
+            let there = self.arc_ends(e, along).any(|x| x == ends);
+            (!there, self.weight(s, i, along, len))
+        };
+        cost(true) <= cost(false)
     }
 
     /// Bytes held by owned arrays.
@@ -1688,6 +1876,7 @@ impl<'a> Edges<'a> {
             + own(&self.arc)
             + self.flags.len()
             + self.w.iter().map(Packed::heap_bytes).sum::<usize>()
+            + self.moved.heap_bytes()
     }
 
     /// Weight of edge `e` forward (`fwd`) or backward for metric slot `s`.
@@ -1705,9 +1894,9 @@ impl<'a> Edges<'a> {
     }
 }
 
-// ---- Geometry chunk (`OSMRGEOM` v7) ----
+// ---- Geometry chunk (`OSMRGEOM`) ----
 
-/// A geometry chunk (format 7): BP32 shapes on the 0.1 grid, edges in Hilbert
+/// A geometry chunk: BP32 shapes on the 0.1 grid, edges in Hilbert
 /// order.
 #[derive(Debug)]
 pub struct Geom<'a> {
@@ -1754,7 +1943,7 @@ pub fn mask_bytes(metrics: usize) -> usize {
 impl<'a> Geom<'a> {
     /// Reads and checks geometry chunk `id`.
     pub fn from_bytes(bytes: &'a [u8], id: usize, mf: &Manifest) -> Result<Self, Error> {
-        let c = Container::parse(bytes, GEOM_MAGIC, VERSION)?;
+        let c = parse_container(bytes, GEOM_MAGIC)?;
         let head = c.u32s("head", Some(GEOM_HEAD))?;
         if id >= mf.geom_count() {
             return Err(Error::Invalid("no such geom"));
@@ -2018,7 +2207,7 @@ fn from_gaps(
     Ok(v)
 }
 
-// ---- Separator piece (`OSMRSEPP` v7) ----
+// ---- Separator piece (`OSMRSEPP`) ----
 
 /// A separator piece: its owned ranks, upward CSR (heads in dense
 /// ancestor-local IDs), and its owned original edges.
@@ -2041,7 +2230,7 @@ pub struct Piece<'a> {
 impl<'a> Piece<'a> {
     /// Reads and checks separator piece `id`.
     pub fn from_bytes(bytes: &'a [u8], id: usize, mf: &Manifest) -> Result<Self, Error> {
-        let c = Container::parse(bytes, PIECE_MAGIC, VERSION)?;
+        let c = parse_container(bytes, PIECE_MAGIC)?;
         let head = c.u32s("head", Some(4))?;
         let pi = mf.pieces.get(id).ok_or(Error::Invalid("no such piece"))?;
         if head[0] != pi.group
@@ -2108,10 +2297,10 @@ impl<'a> Piece<'a> {
     }
 }
 
-// ---- Precomputed separator piece metric (`OSMRSEPM` v7) ----
+// ---- Precomputed separator piece metric (`OSMRSEPM`) ----
 
 /// Precomputed final weights and lazy BP32 unpack mids for one separator piece
-/// and one metric (`OSMRSEPM` v7).
+/// and one metric (`OSMRSEPM`).
 ///
 /// Encoding of `how` per arc direction:
 /// - `0` -> [`NO_HOW`] (direction is `INF`)
@@ -2148,7 +2337,7 @@ impl PieceMetric {
         metric: usize,
         mf: &Manifest,
     ) -> Result<Self, Error> {
-        let c = Container::parse(bytes, PIECE_METRIC_MAGIC, VERSION)?;
+        let c = parse_container(bytes, PIECE_METRIC_MAGIC)?;
         let head = c.u32s("head", Some(3))?;
         let pi = mf
             .pieces
@@ -2213,9 +2402,9 @@ impl PieceMetric {
     }
 }
 
-// ---- Cell (`OSMRCELL` v7) ----
+// ---- Cell (`OSMRCELL`) ----
 
-/// A self-contained cell chunk (`OSMRCELL` v7).
+/// A self-contained cell chunk (`OSMRCELL`).
 #[derive(Debug)]
 pub struct Cell<'a> {
     /// Global cell id.
@@ -2242,7 +2431,7 @@ impl<'a> Cell<'a> {
     /// Reads and checks cell chunk `id` against its manifest (cell's page must
     /// be loaded).
     pub fn from_bytes(bytes: &'a [u8], id: usize, mf: &Manifest) -> Result<Self, Error> {
-        let c = Container::parse(bytes, CELL_MAGIC, VERSION)?;
+        let c = parse_container(bytes, CELL_MAGIC)?;
         let head = c.u32s("head", Some(6))?;
         let ci = mf.cell(id).ok_or(Error::Invalid("cell page not loaded"))?;
         let g = mf.cell_group(id);
@@ -2274,6 +2463,10 @@ impl<'a> Cell<'a> {
             if edges.end[2 * i] as usize >= k && edges.end[2 * i + 1] as usize >= k {
                 return Err(Error::Invalid("cell edge outside the cell"));
             }
+        }
+        let own = |x: &[u32; 2]| (x[0].min(x[1]) as usize) < k;
+        if !edges.moved.ends.iter().all(own) {
+            return Err(Error::Invalid("cell edge outside the cell"));
         }
         Ok(Cell {
             id: id as u32,

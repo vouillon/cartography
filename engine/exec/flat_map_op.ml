@@ -1,39 +1,5 @@
 module Builder = Column.Builder
 
-type 'a slice_cache = {
-  mutable any : Column.any;
-  mutable col : 'a Column.t option;
-}
-
-type any_cache = Any_cache : 'a slice_cache -> any_cache
-
-let dummy_any =
-  Column.Any (Column.of_bools (Engine_buffer.create Engine_buffer.uint8 0))
-
-let make_cache () = { any = dummy_any; col = None }
-
-let clear_cache (Any_cache c) =
-  c.any <- dummy_any;
-  c.col <- None
-
-let[@inline always] add_from_cached (type a) (ty : a Type.t) (bld : a Builder.t)
-    (cache : a slice_cache) (slice_cols : Column.any array)
-    (slice_rows : int array) (k : int) =
-  let any = Array.unsafe_get slice_cols k in
-  let col =
-    match cache.col with
-    | Some c when any == cache.any -> c
-    | _ -> (
-        let (Column.Any c) = any in
-        match Type.equal (Column.ty c) ty with
-        | Some Equal ->
-            cache.any <- any;
-            cache.col <- Some c;
-            c
-        | None -> assert false)
-  in
-  Builder.add_from bld col (Array.unsafe_get slice_rows k)
-
 type active_builders = {
   mutable builders : Builder.any array;
   mutable w_int_b : int Builder.t array;
@@ -70,7 +36,10 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
   let slice_rows = r.slice_rows in
   let sources = if npass > 0 then Array.make batch_size 0 else [||] in
   let ordinals = if ordinal then Array.make batch_size 0 else [||] in
-  let caches = Array.init nkept (fun _ -> Any_cache (make_cache ())) in
+  let caches =
+    Array.init nkept (fun _ ->
+        Builder.Any_slice_cache (Builder.make_slice_cache ()))
+  in
   (* Partition kept output slots statically by column type so [commit] runs tight
      monomorphic loops with zero variant matching or branch mispredictions across
      mixed-type schemas. *)
@@ -107,40 +76,40 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
   let w_int_c =
     Array.map
       (fun (j, _) ->
-        let (Any_cache c) = caches.(j) in
-        (Obj.magic c : int slice_cache))
+        let (Builder.Any_slice_cache c) = caches.(j) in
+        (Obj.magic c : int Builder.slice_cache))
       int_slots
   in
   let w_bool_k = Array.map snd bool_slots in
   let w_bool_c =
     Array.map
       (fun (j, _) ->
-        let (Any_cache c) = caches.(j) in
-        (Obj.magic c : bool slice_cache))
+        let (Builder.Any_slice_cache c) = caches.(j) in
+        (Obj.magic c : bool Builder.slice_cache))
       bool_slots
   in
   let w_il_k = Array.map snd il_slots in
   let w_il_c =
     Array.map
       (fun (j, _) ->
-        let (Any_cache c) = caches.(j) in
-        (Obj.magic c : int list slice_cache))
+        let (Builder.Any_slice_cache c) = caches.(j) in
+        (Obj.magic c : int list Builder.slice_cache))
       il_slots
   in
   let w_flt_k = Array.map snd flt_slots in
   let w_flt_c =
     Array.map
       (fun (j, _) ->
-        let (Any_cache c) = caches.(j) in
-        (Obj.magic c : float slice_cache))
+        let (Builder.Any_slice_cache c) = caches.(j) in
+        (Obj.magic c : float Builder.slice_cache))
       flt_slots
   in
   let w_str_k = Array.map snd str_slots in
   let w_str_c =
     Array.map
       (fun (j, _) ->
-        let (Any_cache c) = caches.(j) in
-        (Obj.magic c : string slice_cache))
+        let (Builder.Any_slice_cache c) = caches.(j) in
+        (Obj.magic c : string Builder.slice_cache))
       str_slots
   in
   let est_cap = ref 64 in
@@ -290,54 +259,24 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
         end
       in
       let cur_row = ref 0 and cur_rank = ref 0 in
-      let on_cached_int j k =
-        add_from_cached Type.Int
-          (Array.unsafe_get ab.w_int_b j)
-          (Array.unsafe_get w_int_c j)
-          slice_cols slice_rows k
-      in
-      let on_cached_bool j k =
-        add_from_cached Type.Bool
-          (Array.unsafe_get ab.w_bool_b j)
-          (Array.unsafe_get w_bool_c j)
-          slice_cols slice_rows k
-      in
-      let on_cached_il j k =
-        add_from_cached (Type.List Type.Int)
-          (Array.unsafe_get ab.w_il_b j)
-          (Array.unsafe_get w_il_c j)
-          slice_cols slice_rows k
-      in
-      let on_cached_flt j k =
-        add_from_cached Type.Float
-          (Array.unsafe_get ab.w_flt_b j)
-          (Array.unsafe_get w_flt_c j)
-          slice_cols slice_rows k
-      in
-      let on_cached_str j k =
-        add_from_cached Type.String
-          (Array.unsafe_get ab.w_str_b j)
-          (Array.unsafe_get w_str_c j)
-          slice_cols slice_rows k
-      in
       let commit () =
         let c = !count in
         if c = 0 then init_builders ();
         if n_int > 0 then
-          Builder.commit_ints ab.w_int_b w_int_k tags int_vals n_int
-            on_cached_int;
+          Builder.commit_ints ab.w_int_b w_int_k tags int_vals n_int w_int_c
+            slice_cols slice_rows;
         if n_bool > 0 then
           Builder.commit_bools ab.w_bool_b w_bool_k tags int_vals n_bool
-            on_cached_bool;
+            w_bool_c slice_cols slice_rows;
         if n_il > 0 then
           Builder.commit_int_lists ab.w_il_b w_il_k tags arr_vals arr_pos
-            arr_len ab.w_il_fb n_il on_cached_il;
+            arr_len ab.w_il_fb n_il w_il_c slice_cols slice_rows;
         if n_flt > 0 then
-          Builder.commit_floats ab.w_flt_b w_flt_k tags float_vals n_flt
-            on_cached_flt;
+          Builder.commit_floats ab.w_flt_b w_flt_k tags float_vals n_flt w_flt_c
+            slice_cols slice_rows;
         if n_str > 0 then
-          Builder.commit_strings ab.w_str_b w_str_k tags str_vals n_str
-            on_cached_str;
+          Builder.commit_strings ab.w_str_b w_str_k tags str_vals n_str w_str_c
+            slice_cols slice_rows;
         if n_other > 0 then begin
           let fbs = ab.w_other in
           for j = 0 to n_other - 1 do
@@ -366,7 +305,7 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
         call i
       done;
       flush ();
-      Array.iter clear_cache caches;
+      Array.iter Builder.clear_slice_cache caches;
       Expr.clear_record_out_refs r
     end
   in

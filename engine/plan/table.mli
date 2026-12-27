@@ -63,7 +63,13 @@ val key_positions : what:string -> def -> Exprs.t -> int list
 val declared : def -> (string * Type.any) list
 (** The declared columns, in order. *)
 
-val build : ?sorted_by:Exprs.t -> ?unique:Exprs.t -> def -> values list -> t
+val build :
+  ?chunk_rows:int ->
+  ?sorted_by:Exprs.t ->
+  ?unique:Exprs.t ->
+  def ->
+  values list ->
+  t
 (** Builds a table with exactly the declared columns. [~sorted_by] declares that
     rows are sorted by these columns, in lexicographic order (nulls first);
     [~unique] that no two rows have the same values in these columns. Both are

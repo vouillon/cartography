@@ -26,6 +26,94 @@ let distance (px, py) (ax, ay) (bx, by) =
   Float.hypot (px -. ax -. (q *. dx)) (py -. ay -. (q *. dy))
 
 let check name ok = if not ok then failwith name
+let point (a : Map_pack.float32s) i = (a.{2 * i}, a.{(2 * i) + 1})
+
+let arc_lengths source ~points =
+  let arcs =
+    Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout (2 * points)
+  in
+  Dash.arc_lengths source ~first:0 ~count:points arcs ~pos:0;
+  arcs
+
+(* All that is written, and the run of points that shows the whole of one line. *)
+let written lod =
+  let make () =
+    Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout
+      (2 * Polyline_lod.size lod)
+  in
+  let xy = make () and distances = make () in
+  Polyline_lod.write lod ~xy ~distances ~first:0;
+  (xy, distances)
+
+let run lod ~tolerance =
+  match
+    Polyline_lod.runs lod ~min_x:neg_infinity ~min_y:neg_infinity
+      ~max_x:infinity ~max_y:infinity ~tolerance
+  with
+  | [ r ] -> r
+  | _ -> failwith "one run for one line"
+
+(* A route: what is drawn at a distance along it (chevrons, the colours of climbs) is near
+   its place in every version; few points when seen from far; another whole line. *)
+let test_route points =
+  let n = Array.length points in
+  let source = pack points in
+  let arcs = arc_lengths source ~points:n in
+  let lod = Polyline_lod.create ~finest:4. source ~points:n in
+  let check_places lod tolerance =
+    let xy, distances = written lod in
+    let first, count = run lod ~tolerance in
+    let at = ref first in
+    for i = 0 to n - 1 do
+      let s = arcs.{2 * i} in
+      while !at < first + count - 2 && distances.{2 * (!at + 1)} < s do
+        incr at
+      done;
+      let s0 = distances.{2 * !at} and s1 = distances.{2 * (!at + 1)} in
+      let u = Float.max 0. (Float.min 1. ((s -. s0) /. (s1 -. s0))) in
+      let (x0, y0), (x1, y1) = (point xy !at, point xy (!at + 1)) in
+      let x, y = point source i in
+      check
+        (Printf.sprintf "distances in place, tolerance %g" tolerance)
+        (Float.hypot
+           (x0 +. (u *. (x1 -. x0)) -. x)
+           (y0 +. (u *. (y1 -. y0)) -. y)
+        <= (3. *. tolerance) +. 0.1)
+    done
+  in
+  let tolerances = [ 0.; 3.9; 4.; 20.; 64.; 500. ] in
+  List.iter (check_places lod) tolerances;
+  let count tolerance = snd (run lod ~tolerance) in
+  check "the whole line below the finest tolerance" (count 3.9 = n);
+  check "simplified from it on" (count 4. < n);
+  check "few points from far" (count 64. < n / 10);
+  (* The line with a point more in each segment, 1 to the side. *)
+  let fine =
+    pack
+      (Array.init
+         ((2 * n) - 1)
+         (fun i ->
+           let x, y = point source (i / 2) in
+           if i land 1 = 0 then Some (x, y)
+           else
+             let x', y' = point source ((i / 2) + 1) in
+             Some (((x +. x') /. 2.) +. 1., (y +. y') /. 2.)))
+  in
+  let m = (2 * n) - 1 in
+  let fine_arcs = arc_lengths fine ~points:m in
+  let other = Polyline_lod.with_whole lod fine ~arcs:fine_arcs ~points:m in
+  let shown lod tolerance =
+    let xy, distances = written lod in
+    let first, count = run lod ~tolerance in
+    List.init count (fun i ->
+        (point xy (first + i), point distances (first + i)))
+  in
+  check "another whole line"
+    (shown other 0. = List.init m (fun i -> (point fine i, point fine_arcs i)));
+  check "the same simplified versions"
+    (List.for_all (fun t -> shown other t = shown lod t) [ 4.; 20.; 64.; 500. ]);
+  Printf.printf "a route: %d points; from far: %d, %d, %d\n" n (count 4.)
+    (count 20.) (count 64.)
 
 let test name points =
   let n = Array.length points in
@@ -38,11 +126,7 @@ let test name points =
   in
   let xy = make () and distances = make () in
   Polyline_lod.write lod ~xy ~distances ~first;
-  let arcs =
-    Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout (2 * n)
-  in
-  Dash.arc_lengths source ~first:0 ~count:n arcs ~pos:0;
-  let point a i = (a.{2 * i}, a.{(2 * i) + 1}) in
+  let arcs = arc_lengths source ~points:n in
   let is_break a i = Map_pack.is_break a.{2 * i} in
   (* Those drawn are points of the source, in order, with its distances. *)
   let drawn = ref [] in
@@ -130,6 +214,7 @@ let () =
   test "several"
     (join
        [ walk 600; [||]; [| Some (9., 9.) |]; walk 2; walk 256; walk 900; [||] ]);
+  test_route (walk 20_000);
   let t0 = Sys.time () in
   let big = pack (walk 1_000_000) in
   ignore (Polyline_lod.create big ~points:1_000_000 : Polyline_lod.t);

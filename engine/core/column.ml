@@ -364,8 +364,11 @@ let of_offsets_unchecked ?validity offsets values =
 
 (* ---- Builders ---- *)
 
+let dummy_any_column = Any (of_bools (B.create B.uint8 0))
+
 module Builder = struct
   type 'col column = 'col t
+  type any_column = any
 
   (* Growable buffers: inline capacity check on the hot path, cold in-place realloc helper. *)
   let[@inline never] grow_i32_slow (buf : B.int32s) needed : B.int32s =
@@ -1030,137 +1033,6 @@ module Builder = struct
         A.unsafe_set s.offsets (n + 1) (A.unsafe_get s.offsets n));
     b.length <- n + 1
 
-  let commit_ints (blds : int t array) (ks : int array) (tags : int array)
-      (vals : int array) (n_cols : int) (on_cached : int -> int -> unit) =
-    for j = 0 to n_cols - 1 do
-      let k = Array.unsafe_get ks j in
-      let t = Array.unsafe_get tags k in
-      let b = Array.unsafe_get blds j in
-      if t = 1 then begin
-        Array.unsafe_set tags k 0;
-        let n = b.length in
-        let (Ints s) = b.store in
-        let v = Array.unsafe_get vals k in
-        if not b.has_null then
-          if s.is32 then
-            if fits_i32 v && n < s.cap32 then begin
-              A.unsafe_set s.buf32 n (Int32.of_int v);
-              b.length <- n + 1
-            end
-            else add_int_slow b s n v
-          else if n < s.cap64 then begin
-            A.unsafe_set s.buf64 n (Int64.of_int v);
-            b.length <- n + 1
-          end
-          else add_int_slow b s n v
-        else add_int_slow b s n v
-      end
-      else if t = 0 then add_null b
-      else if t = 6 then begin
-        Array.unsafe_set tags k 0;
-        on_cached j k
-      end
-      else assert false
-    done
-
-  let commit_bools (blds : bool t array) (ks : int array) (tags : int array)
-      (vals : int array) (n_cols : int) (on_cached : int -> int -> unit) =
-    for j = 0 to n_cols - 1 do
-      let k = Array.unsafe_get ks j in
-      let t = Array.unsafe_get tags k in
-      let b = Array.unsafe_get blds j in
-      if t = 3 then begin
-        Array.unsafe_set tags k 0;
-        let n = b.length in
-        let (Bools s) = b.store in
-        let v = Array.unsafe_get vals k <> 0 in
-        if (not b.has_null) && n < s.bcap then begin
-          A.unsafe_set s.buf n (if v then 1 else 0);
-          b.length <- n + 1
-        end
-        else add_bool_slow b s n v
-      end
-      else if t = 0 then add_null b
-      else if t = 6 then begin
-        Array.unsafe_set tags k 0;
-        on_cached j k
-      end
-      else assert false
-    done
-
-  let commit_floats (blds : float t array) (ks : int array) (tags : int array)
-      (vals : float array) (n_cols : int) (on_cached : int -> int -> unit) =
-    for j = 0 to n_cols - 1 do
-      let k = Array.unsafe_get ks j in
-      let t = Array.unsafe_get tags k in
-      let b = Array.unsafe_get blds j in
-      if t = 2 then begin
-        Array.unsafe_set tags k 0;
-        let n = b.length in
-        let (Floats s) = b.store in
-        let v = Array.unsafe_get vals k in
-        if (not b.has_null) && n < s.fcap then begin
-          A.unsafe_set s.buf n v;
-          b.length <- n + 1
-        end
-        else add_float_slow b s n v
-      end
-      else if t = 0 then add_null b
-      else if t = 6 then begin
-        Array.unsafe_set tags k 0;
-        on_cached j k
-      end
-      else assert false
-    done
-
-  let commit_strings (blds : string t array) (ks : int array) (tags : int array)
-      (vals : string array) (n_cols : int) (on_cached : int -> int -> unit) =
-    for j = 0 to n_cols - 1 do
-      let k = Array.unsafe_get ks j in
-      let t = Array.unsafe_get tags k in
-      let b = Array.unsafe_get blds j in
-      if t = 4 then begin
-        Array.unsafe_set tags k 0;
-        let n = b.length in
-        let (Strings s) = b.store in
-        let v = Array.unsafe_get vals k in
-        if (not b.has_null) && n < s.scap then begin
-          A.unsafe_set s.codes n (Int32.of_int (Dict.add s.dict v));
-          b.length <- n + 1
-        end
-        else add_string_slow b s n v
-      end
-      else if t = 0 then add_null b
-      else if t = 6 then begin
-        Array.unsafe_set tags k 0;
-        on_cached j k
-      end
-      else assert false
-    done
-
-  let commit_int_lists (blds : int list t array) (ks : int array)
-      (tags : int array) (arr_vals : int array array) (arr_pos : int array)
-      (arr_len : int array) (fbs : (unit -> unit) array) (n_cols : int)
-      (on_cached : int -> int -> unit) =
-    for j = 0 to n_cols - 1 do
-      let k = Array.unsafe_get ks j in
-      let t = Array.unsafe_get tags k in
-      let b = Array.unsafe_get blds j in
-      if t = 5 then begin
-        Array.unsafe_set tags k 0;
-        add_int_subarray b
-          (Array.unsafe_get arr_vals k)
-          ~pos:(Array.unsafe_get arr_pos k)
-          ~len:(Array.unsafe_get arr_len k)
-      end
-      else if t = 6 then begin
-        Array.unsafe_set tags k 0;
-        on_cached j k
-      end
-      else if t = 0 then add_null b
-      else (Array.unsafe_get fbs j) ()
-    done
-
   (* [dst.{dpos + k} <- src.{spos + k}]: inline loop for tiny ranges (avoids C/memmove
      call and size-dispatch overhead on 2..16-element lists); zero-alloc C memmove above. *)
   let copy_i64 (src : B.int64s) spos (dst : B.int64s) dpos len =
@@ -1541,6 +1413,234 @@ module Builder = struct
         ensure_offsets s (n + 2);
         A.unsafe_set s.offsets (n + 1) (Int64.of_int s.values.length);
         b.length <- n + 1
+
+  type 'a slice_cache = {
+    mutable sc_any : any_column;
+    mutable sc_col : 'a column option;
+    mutable sc_fast_offs : B.int64s;
+    mutable sc_fast_i32 : B.int32s;
+    mutable sc_is_fast_il32 : bool;
+  }
+
+  type any_slice_cache = Any_slice_cache : 'a slice_cache -> any_slice_cache
+
+  let make_slice_cache () =
+    {
+      sc_any = dummy_any_column;
+      sc_col = None;
+      sc_fast_offs = empty_i64;
+      sc_fast_i32 = empty_i32;
+      sc_is_fast_il32 = false;
+    }
+
+  let clear_slice_cache (Any_slice_cache c) =
+    c.sc_any <- dummy_any_column;
+    c.sc_col <- None;
+    c.sc_fast_offs <- empty_i64;
+    c.sc_fast_i32 <- empty_i32;
+    c.sc_is_fast_il32 <- false
+
+  let[@inline never] update_slice_cache (type a) (ty : a Type.t)
+      (cache : a slice_cache) (any : any_column) : a column =
+    let (Any c : any_column) = any in
+    match Type.equal c.ty ty with
+    | Some Equal ->
+        cache.sc_any <- any;
+        cache.sc_col <- Some c;
+        (match (c.validity, c.data) with
+        | ( None,
+            Lists { offsets; values = { validity = None; data = Ints32 sv; _ } }
+          ) ->
+            cache.sc_fast_offs <- offsets;
+            cache.sc_fast_i32 <- sv;
+            cache.sc_is_fast_il32 <- true
+        | _ ->
+            cache.sc_fast_offs <- empty_i64;
+            cache.sc_fast_i32 <- empty_i32;
+            cache.sc_is_fast_il32 <- false);
+        c
+    | None -> assert false
+
+  let[@inline always] add_from_cached (type a) (ty : a Type.t) (b : a t)
+      (cache : a slice_cache) (slice_cols : any_column array)
+      (slice_rows : int array) (k : int) =
+    let any = Array.unsafe_get slice_cols k in
+    let col =
+      match cache.sc_col with
+      | Some c when any == cache.sc_any -> c
+      | _ -> update_slice_cache ty cache any
+    in
+    add_from b col (Array.unsafe_get slice_rows k)
+
+  let commit_ints (blds : int t array) (ks : int array) (tags : int array)
+      (vals : int array) (n_cols : int) (caches : int slice_cache array)
+      (slice_cols : any_column array) (slice_rows : int array) =
+    for j = 0 to n_cols - 1 do
+      let k = Array.unsafe_get ks j in
+      let t = Array.unsafe_get tags k in
+      let b = Array.unsafe_get blds j in
+      if t = 1 then begin
+        Array.unsafe_set tags k 0;
+        let n = b.length in
+        let (Ints s) = b.store in
+        let v = Array.unsafe_get vals k in
+        if not b.has_null then
+          if s.is32 then
+            if fits_i32 v && n < s.cap32 then begin
+              A.unsafe_set s.buf32 n (Int32.of_int v);
+              b.length <- n + 1
+            end
+            else add_int_slow b s n v
+          else if n < s.cap64 then begin
+            A.unsafe_set s.buf64 n (Int64.of_int v);
+            b.length <- n + 1
+          end
+          else add_int_slow b s n v
+        else add_int_slow b s n v
+      end
+      else if t = 0 then add_null b
+      else if t = 6 then begin
+        Array.unsafe_set tags k 0;
+        add_from_cached Type.Int b
+          (Array.unsafe_get caches j)
+          slice_cols slice_rows k
+      end
+      else assert false
+    done
+
+  let commit_bools (blds : bool t array) (ks : int array) (tags : int array)
+      (vals : int array) (n_cols : int) (caches : bool slice_cache array)
+      (slice_cols : any_column array) (slice_rows : int array) =
+    for j = 0 to n_cols - 1 do
+      let k = Array.unsafe_get ks j in
+      let t = Array.unsafe_get tags k in
+      let b = Array.unsafe_get blds j in
+      if t = 3 then begin
+        Array.unsafe_set tags k 0;
+        let n = b.length in
+        let (Bools s) = b.store in
+        let v = Array.unsafe_get vals k <> 0 in
+        if (not b.has_null) && n < s.bcap then begin
+          A.unsafe_set s.buf n (if v then 1 else 0);
+          b.length <- n + 1
+        end
+        else add_bool_slow b s n v
+      end
+      else if t = 0 then add_null b
+      else if t = 6 then begin
+        Array.unsafe_set tags k 0;
+        add_from_cached Type.Bool b
+          (Array.unsafe_get caches j)
+          slice_cols slice_rows k
+      end
+      else assert false
+    done
+
+  let commit_floats (blds : float t array) (ks : int array) (tags : int array)
+      (vals : float array) (n_cols : int) (caches : float slice_cache array)
+      (slice_cols : any_column array) (slice_rows : int array) =
+    for j = 0 to n_cols - 1 do
+      let k = Array.unsafe_get ks j in
+      let t = Array.unsafe_get tags k in
+      let b = Array.unsafe_get blds j in
+      if t = 2 then begin
+        Array.unsafe_set tags k 0;
+        let n = b.length in
+        let (Floats s) = b.store in
+        let v = Array.unsafe_get vals k in
+        if (not b.has_null) && n < s.fcap then begin
+          A.unsafe_set s.buf n v;
+          b.length <- n + 1
+        end
+        else add_float_slow b s n v
+      end
+      else if t = 0 then add_null b
+      else if t = 6 then begin
+        Array.unsafe_set tags k 0;
+        add_from_cached Type.Float b
+          (Array.unsafe_get caches j)
+          slice_cols slice_rows k
+      end
+      else assert false
+    done
+
+  let commit_strings (blds : string t array) (ks : int array) (tags : int array)
+      (vals : string array) (n_cols : int) (caches : string slice_cache array)
+      (slice_cols : any_column array) (slice_rows : int array) =
+    for j = 0 to n_cols - 1 do
+      let k = Array.unsafe_get ks j in
+      let t = Array.unsafe_get tags k in
+      let b = Array.unsafe_get blds j in
+      if t = 4 then begin
+        Array.unsafe_set tags k 0;
+        let n = b.length in
+        let (Strings s) = b.store in
+        let v = Array.unsafe_get vals k in
+        if (not b.has_null) && n < s.scap then begin
+          A.unsafe_set s.codes n (Int32.of_int (Dict.add s.dict v));
+          b.length <- n + 1
+        end
+        else add_string_slow b s n v
+      end
+      else if t = 0 then add_null b
+      else if t = 6 then begin
+        Array.unsafe_set tags k 0;
+        add_from_cached Type.String b
+          (Array.unsafe_get caches j)
+          slice_cols slice_rows k
+      end
+      else assert false
+    done
+
+  let commit_int_lists (blds : int list t array) (ks : int array)
+      (tags : int array) (arr_vals : int array array) (arr_pos : int array)
+      (arr_len : int array) (fbs : (unit -> unit) array) (n_cols : int)
+      (caches : int list slice_cache array) (slice_cols : any_column array)
+      (slice_rows : int array) =
+    for j = 0 to n_cols - 1 do
+      let k = Array.unsafe_get ks j in
+      let t = Array.unsafe_get tags k in
+      let b = Array.unsafe_get blds j in
+      if t = 5 then begin
+        Array.unsafe_set tags k 0;
+        add_int_subarray b
+          (Array.unsafe_get arr_vals k)
+          ~pos:(Array.unsafe_get arr_pos k)
+          ~len:(Array.unsafe_get arr_len k)
+      end
+      else if t = 6 then begin
+        Array.unsafe_set tags k 0;
+        let cache = Array.unsafe_get caches j in
+        let any = Array.unsafe_get slice_cols k in
+        let r = Array.unsafe_get slice_rows k in
+        if any == cache.sc_any && cache.sc_is_fast_il32 && not b.has_null then begin
+          let n = b.length in
+          let (Lists s) = b.store in
+          let (Ints vs) = s.values.store in
+          let src_offs = cache.sc_fast_offs in
+          let lo = Int64.to_int (A.unsafe_get src_offs r) in
+          let hi = Int64.to_int (A.unsafe_get src_offs (r + 1)) in
+          let m = hi - lo in
+          if vs.is32 then begin
+            let base = s.values.length in
+            if m > 0 then begin
+              if base + m > vs.cap32 then ensure_i32_slow vs (base + m);
+              copy_i32 cache.sc_fast_i32 lo vs.buf32 base m;
+              s.values.length <- base + m
+            end;
+            if n + 2 > s.ocap then ensure_offsets s (n + 2);
+            A.unsafe_set s.offsets (n + 1) (Int64.of_int (base + m));
+            b.length <- n + 1
+          end
+          else
+            add_from_cached (Type.List Type.Int) b cache slice_cols slice_rows k
+        end
+        else
+          add_from_cached (Type.List Type.Int) b cache slice_cols slice_rows k
+      end
+      else if t = 0 then add_null b
+      else (Array.unsafe_get fbs j) ()
+    done
 
   let rec finish : type a. a t -> a column =
    fun b ->

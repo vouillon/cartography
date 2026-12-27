@@ -29,8 +29,16 @@ function section(buf, want) {
     let name = "";
     for (let j = 0; j < 24 && buf[e + j] !== 0; j++) name += String.fromCharCode(buf[e + j]);
     if (name === want) {
+      const dtype = dv.getUint32(e + 24, true);
       const off = Number(dv.getBigUint64(e + 32, true)), n = Number(dv.getBigUint64(e + 40, true));
-      return new Float32Array(buf.buffer.slice(buf.byteOffset + off, buf.byteOffset + off + 4 * n));
+      const slice = buf.buffer.slice(buf.byteOffset + off, buf.byteOffset + off + 4 * n);
+      if (dtype === 5) {
+        const raw = new Int32Array(slice);
+        const out = new Float64Array(n);
+        for (let k = 0; k < n; k++) out[k] = raw[k] / 10;
+        return out;
+      }
+      return new Float32Array(slice);
     }
   }
   throw new Error(`no section ${want}`);
@@ -55,7 +63,7 @@ if (h === 0) throw new Error(`rt_open: error ${x.rt_error()}`);
 const memory = x.memory.buffer; // must stay the same object from now on
 const out = new Float64Array(memory, x.rt_out(h), 64);
 const poly = new Float32Array(memory, x.rt_polyline(h), 2 * out[OUT.POLY_CAPACITY]);
-const metrics = out[OUT.PROFILES] + 1;
+const metrics = out[OUT.PROFILES]; // not the length, which only older packs have
 const custom = [];
 for (let k = 0; k < metrics; k++) {
   const ts = [];

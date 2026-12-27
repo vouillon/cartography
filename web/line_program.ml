@@ -114,7 +114,7 @@ out vec2 v_pos;                // position in the segment frame: along, across (
 flat out float v_len;          // segment length (mode 0) or arrow period (mode 1)
 flat out vec2 v_butt;          // butt flags (mode 0) or (tip, shaft half-width) (mode 1)
 flat out vec4 v_arrow;         // join bisectors (mode 0) or (u0, hh, hl, 1 / hypot(hh, hl)) (mode 1)
-flat out vec2 v_dash;          // mode 2: (pattern phase at the segment's start, period), pixels; mode 9: (rank of the first chevron modulo 2, opacity of the odd ones)
+flat out vec2 v_dash;          // mode 2: (pattern phase at the segment's start, period), pixels; modes 1, 3, 7 to 9: (rank of the first arrow modulo 2, opacity of the odd ones)
 flat out float v_scale;        // mode 2: the segment's length on the line over its drawn length
 out vec2 v_ground;             // mode 6: metres, as the points
 const int corners[6] = int[6](0, 1, 2, 2, 1, 3);
@@ -230,15 +230,24 @@ void main() {
       origin = (first * u_arrow.x - start) * scale - 0.5 * period;
       v_dash = vec2(mod(first, 2.0), u_dash.x);
     } else {
-      if (u_mode >= 7) {
-        start *= u_ppu;
-        end *= u_ppu;
-        extent *= u_ppu;
-      }
-      period = extent / max(1.0, floor(extent / spacing));
-      first = ceil(start / max(period, 1e-6) - 0.5);
-      after = ceil(end / max(period, 1e-6) - 0.5);
-      origin = first * period - start;
+      // Pinned to the ground: one arrow in the middle of the line, then at its
+      // quarters, its eighths... Zooming never moves them, it only fades in those
+      // halfway between the others (of odd rank) once these are 1.2 spacings apart.
+      float scale = u_mode >= 7 ? u_ppu : 1.0;
+      float px = max(extent * scale, 1e-6);
+      float least = max(L + 4.0 * k, 0.4 * spacing);
+      float level = log2(px / (0.6 * spacing));
+      float halvings = max(1.0, floor(level));
+      float parts = round(exp2(halvings));  // exp2 may be inexact
+      // Ranks from the lengths on the ground: at any zoom, the same segment owns
+      // an arrow next to a vertex.
+      first = max(1.0, ceil(start / max(extent, 1e-6) * parts));
+      after = min(parts, ceil(end / max(extent, 1e-6) * parts));
+      period = px / parts;
+      origin = (first - 0.5) * period - start * scale;
+      v_dash = vec2(mod(first, 2.0),
+                    smoothstep(0.0, 0.2, halvings > 1.0 ? level - halvings : log2(px / least)));
+      extent = px;
     }
     bool hidden = chevron
       ? cw <= 0.5 * k
@@ -255,14 +264,9 @@ void main() {
     float hl = (dbl ? 0.29 : 0.42) * L;
     float sh = clamp(0.08 * baseL, 0.8 * k, 1.1 * k);
     float ry = (chevron ? cw + ct : hh) + 1.5;
-    float x = at_b ? len : 0.0;
-    vec2 p = at_b ? pb : pa;
-    if (u_mode >= 7) {
-      float margin = (chevron ? cl + ct : 0.5 * L) + 1.0;
-      x = at_b ? (after - first - 0.5) * period + margin : 0.5 * period - margin;
-      p = pa + t * (origin + x);
-    }
-    p += n * (side * ry);
+    float margin = (chevron ? cl + ct : 0.5 * L) + 1.0;
+    float x = at_b ? (after - first - 0.5) * period + margin : 0.5 * period - margin;
+    vec2 p = pa + t * (origin + x) + n * (side * ry);
     v_pos = vec2(x, side * ry);
     v_len = period;
     v_butt = vec2(0.5 * L, sh);
@@ -417,10 +421,11 @@ void main() {
    from 5 pixels, 4 at dpr 2 or more, [Chunk_renderer], the head is at least 4 wide, 3), a shaft of 1.6 to 2.2
    (0.16 of the length: thick enough for its core to be
    drawn in full colour at dpr 1, where a thinner one faded to a pale line and the arrow
-   read as a dot of 3 or 4 pixels). Spaced at least [u_arrow.x] apart and 8 lengths. The
-   quad is the arrow's height, not the road's. Short segments are culled and arrow
-   dimensions precomputed in the vertex shader. [u_arrow] is (spacing, device pixels per
-   CSS pixel). *)
+   read as a dot of 3 or 4 pixels). At the middle of the line, then its quarters, its
+   eighths...: from 0.6 to 1.2 times [u_arrow.x] (at least 8 lengths) apart, those of the
+   last halving fading in, so that zooming never moves an arrow. The quad is the arrow's
+   height, not the road's. Short segments are culled and arrow dimensions precomputed in
+   the vertex shader. [u_arrow] is (spacing, device pixels per CSS pixel). *)
 let fragment =
   {|#version 300 es
 precision highp float;
@@ -462,7 +467,8 @@ void main() {
   }
   if (u_mode == 1 || u_mode == 3 || u_mode == 7 || u_mode == 8) {
     float period = v_len;
-    float u = v_pos.x - (floor(v_pos.x / period) + 0.5) * period;
+    float i = floor(v_pos.x / period);
+    float u = v_pos.x - (i + 0.5) * period;
     float v = abs(v_pos.y);
     float tip = v_butt.x, sh = v_butt.y;
     float u0 = v_arrow.x, hh = v_arrow.y, hl = v_arrow.z, inv_hyp = v_arrow.w;
@@ -473,6 +479,7 @@ void main() {
       ? max(v - sh, ua - u0 - 0.5)
       : max(v - sh, max(-tip - u, u - u0 - 0.5));
     float alpha = clamp(0.5 - min(d_tri, d_shaft), 0.0, 1.0);
+    if (mod(v_dash.x + i, 2.0) > 0.5) alpha *= v_dash.y;
     if (alpha <= 0.0) discard;
     vec4 col = u_colour;
     if (dbl) {

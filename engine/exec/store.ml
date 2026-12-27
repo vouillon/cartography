@@ -19,20 +19,32 @@ let is_i32_col (Column.Any c) =
    managed by [Scratch.writer] (bounded open-FD pool while writing, single [mmap] VMA and
    zero open FDs while reading). Dictionaries stay in memory per chunk and column so
    strings are spilled as codes and read back with the same dictionary, never recoded. *)
+module Int_tbl = Hashtbl.Make (Int)
+
+type dict_ref =
+  | Dict_none
+  | Dict_mem of Dict.t
+  | Dict_spilled of {
+      data_off : int;
+      data_bytes : int;
+      ends_off : int;
+      n : int;
+    }
+
 type chunk_meta = {
   offsets : int array;
       (** Word offset of each column's page in the run file. *)
   word_lens : int array;  (** Word length of each column's page. *)
   is_i32 : bool array;
       (** Whether the column was stored as [Ints32] (for zero-copy decode). *)
-  dicts : Dict.t option array;
+  dicts : dict_ref array;
   rows : int;
 }
 
 type disk = {
   path : string;
   writer : Scratch.writer;
-  scratch_buf : Words.t;  (** Reused for single-piece serial writes. *)
+  spilled_dicts : (int * dict_ref) Int_tbl.t;
   mutable written : int;  (** Total 64-bit words written to [path]. *)
   mutable words : Engine_buffer.int64s option;
       (** Mapped run file once closed. *)
@@ -55,6 +67,7 @@ type t = {
       (** Per [mem] chunk, in reverse. *)
   mutable mem_firsts_arr : Column.any array array;
   mutable mem_bytes : int;
+  mem_dict_ids : unit Int_tbl.t;
   mutable disk : disk option;
   mutable rows : int;
   mutable closed : bool;
@@ -72,6 +85,7 @@ let create ?(first_keys = []) scratch types =
     mem_firsts = [];
     mem_firsts_arr = [||];
     mem_bytes = 0;
+    mem_dict_ids = Int_tbl.create 4;
     disk = None;
     rows = 0;
     closed = false;
@@ -88,6 +102,7 @@ let of_table scratch types table columns =
     mem_firsts = [];
     mem_firsts_arr = [||];
     mem_bytes = 0;
+    mem_dict_ids = Int_tbl.create 4;
     disk = None;
     rows = Table.length table;
     closed = true;
@@ -121,7 +136,7 @@ let disk t =
         {
           path;
           writer = Scratch.create_writer t.scratch path;
-          scratch_buf = Words.create ();
+          spilled_dicts = Int_tbl.create 8;
           written = 0;
           words = None;
           chunks = [];
@@ -153,11 +168,72 @@ let capture_first keys (cols : Column.any array) =
       List.iter (fun p -> a.(p) <- copy p) rest;
       a
 
+let spill_dict d oc (buf : Words.t) = function
+  | None -> Dict_none
+  | Some dict when Dict.persistent dict || Dict.size dict = 0 -> Dict_mem dict
+  | Some dict -> (
+      let did = Dict.id dict and sz = Dict.size dict in
+      match Int_tbl.find_opt d.spilled_dicts did with
+      | Some (prev_sz, r) when prev_sz = sz -> r
+      | _ ->
+          let data, data_bytes, ends, n = Dict.snapshot_buffers dict in
+          let ends_off = d.written in
+          if n > 0 then begin
+            Words.clear buf;
+            let dst = Words.reserve buf n in
+            Engine_buffer.unsafe_blit_i64 ends 0 (Words.buffer buf) dst n;
+            Words.output oc buf;
+            d.written <- d.written + n
+          end;
+          let data_off = d.written in
+          if data_bytes > 0 then begin
+            let data_words = (data_bytes + 7) lsr 3 in
+            let chunk = min data_bytes 65_536 in
+            let tmp = Bytes.create chunk in
+            let pos = ref 0 in
+            while !pos < data_bytes do
+              let len = min chunk (data_bytes - !pos) in
+              Engine_buffer.unsafe_blit_to_bytes data !pos tmp 0 len;
+              Out_channel.output oc tmp 0 len;
+              pos := !pos + len
+            done;
+            let pad = (data_words lsl 3) - data_bytes in
+            if pad > 0 then Out_channel.output oc (Bytes.make pad '\000') 0 pad;
+            Out_channel.flush oc;
+            d.written <- d.written + data_words
+          end;
+          let r = Dict_spilled { data_off; data_bytes; ends_off; n } in
+          Int_tbl.replace d.spilled_dicts did (sz, r);
+          r)
+
 let write_encoded_piece t d (cols : Column.any array) (bufs : Words.t array) =
   let ncols = Array.length cols in
   let offsets = Array.make ncols 0 in
   let word_lens = Array.make ncols 0 in
+  let dicts = Array.make ncols Dict_none in
   Scratch.with_writer d.writer (fun oc ->
+      let dict_buf = ref None in
+      for j = 0 to ncols - 1 do
+        let (Column.Any c) = Array.unsafe_get cols j in
+        let dr =
+          match Column.dict c with
+          | None -> Dict_none
+          | Some dict when Dict.persistent dict || Dict.size dict = 0 ->
+              Dict_mem dict
+          | Some _ as opt ->
+              let b =
+                match !dict_buf with
+                | Some b -> b
+                | None ->
+                    let b = Words.acquire () in
+                    dict_buf := Some b;
+                    b
+              in
+              spill_dict d oc b opt
+        in
+        Array.unsafe_set dicts j dr
+      done;
+      Option.iter Words.release !dict_buf;
       for j = 0 to ncols - 1 do
         let w = Array.unsafe_get bufs j in
         let n = Words.length w in
@@ -171,7 +247,7 @@ let write_encoded_piece t d (cols : Column.any array) (bufs : Words.t array) =
       offsets;
       word_lens;
       is_i32 = Array.map is_i32_col cols;
-      dicts = Array.map (fun (Column.Any c) -> Column.dict c) cols;
+      dicts;
       rows = columns_length cols;
     }
   in
@@ -180,12 +256,16 @@ let write_encoded_piece t d (cols : Column.any array) (bufs : Words.t array) =
     d.firsts <- capture_first t.first_keys cols :: d.firsts;
   d.count <- d.count + 1
 
-let write_piece t d (cols : Column.any array) =
+let write_piece t d buf (cols : Column.any array) =
   let ncols = Array.length cols in
   let offsets = Array.make ncols 0 in
   let word_lens = Array.make ncols 0 in
-  let buf = d.scratch_buf in
+  let dicts = Array.make ncols Dict_none in
   Scratch.with_writer d.writer (fun oc ->
+      for j = 0 to ncols - 1 do
+        let (Column.Any c) = Array.unsafe_get cols j in
+        Array.unsafe_set dicts j (spill_dict d oc buf (Column.dict c))
+      done;
       for j = 0 to ncols - 1 do
         let (Column.Any c) = Array.unsafe_get cols j in
         Words.clear buf;
@@ -203,7 +283,7 @@ let write_piece t d (cols : Column.any array) =
       offsets;
       word_lens;
       is_i32 = Array.map is_i32_col cols;
-      dicts = Array.map (fun (Column.Any c) -> Column.dict c) cols;
+      dicts;
       rows = columns_length cols;
     }
   in
@@ -234,7 +314,10 @@ let split_pieces (cols : Column.any array) =
 
 let write_chunk t (cols : Column.any array) =
   let d = disk t in
-  List.iter (write_piece t d) (split_pieces cols)
+  let buf = Words.acquire () in
+  Fun.protect
+    ~finally:(fun () -> Words.release buf)
+    (fun () -> List.iter (write_piece t d buf) (split_pieces cols))
 
 external malloc_trim : unit -> bool = "osmng_malloc_trim"
 
@@ -298,12 +381,18 @@ let spill_impl ~destroy t =
                 Array.unsafe_set pieces k [||];
                 release bufs))
       end
-      else if np = 1 then write_piece t d (Array.unsafe_get pieces 0)
+      else if np = 1 then begin
+        let buf = Words.acquire () in
+        Fun.protect
+          ~finally:(fun () -> Words.release buf)
+          (fun () -> write_piece t d buf (Array.unsafe_get pieces 0))
+      end
     end
     else List.iter (write_chunk t) chunks;
     if destroy then List.iter destroy_cols chunks;
     Scratch.release t.scratch t.mem_bytes;
     t.mem_bytes <- 0;
+    Int_tbl.reset t.mem_dict_ids;
     (* Re-tune GC custom-memory pacing if OCaml heap grew mid-query so dead
        Bigarrays do not overshoot the budget. *)
     (Atomic.get on_spill_hook) ();
@@ -318,8 +407,27 @@ let spill_impl ~destroy t =
 let spill t = spill_impl ~destroy:false t
 let spill_destroy t = spill_impl ~destroy:true t
 
-let push_mem t cols bytes n =
+let transient_dict_bytes t (cols : Column.any array) =
+  let seen = ref [] and total = ref 0 in
+  for j = 0 to Array.length cols - 1 do
+    let (Column.Any c) = Array.unsafe_get cols j in
+    match Column.dict c with
+    | Some dict when not (Dict.persistent dict) ->
+        let did = Dict.id dict in
+        if
+          (not (Int_tbl.mem t.mem_dict_ids did))
+          && not (List.exists (Int.equal did) !seen)
+        then begin
+          seen := did :: !seen;
+          total := !total + Dict.payload_bytes dict
+        end
+    | _ -> ()
+  done;
+  (!total, !seen)
+
+let push_mem t cols bytes dict_ids n =
   t.mem <- cols :: t.mem;
+  List.iter (fun did -> Int_tbl.replace t.mem_dict_ids did ()) dict_ids;
   if not (List.is_empty t.first_keys) then
     t.mem_firsts <- capture_first t.first_keys cols :: t.mem_firsts;
   t.mem_bytes <- t.mem_bytes + bytes;
@@ -329,11 +437,16 @@ let add_columns t (cols : Column.any array) =
   if t.closed then invalid_arg "Store.add: closed";
   let n = columns_length cols in
   if n > 0 then begin
-    let bytes = columns_bytes cols in
-    if Scratch.try_reserve t.scratch bytes then push_mem t cols bytes n
+    let base_bytes = columns_bytes cols in
+    let dict_bytes, dict_ids = transient_dict_bytes t cols in
+    let bytes = base_bytes + dict_bytes in
+    if Scratch.try_reserve t.scratch bytes then push_mem t cols bytes dict_ids n
     else begin
       spill t;
-      if Scratch.try_reserve t.scratch bytes then push_mem t cols bytes n
+      let dict_bytes', dict_ids' = transient_dict_bytes t cols in
+      let bytes' = base_bytes + dict_bytes' in
+      if Scratch.try_reserve t.scratch bytes' then
+        push_mem t cols bytes' dict_ids' n
       else begin
         write_chunk t cols;
         t.rows <- t.rows + n
@@ -391,7 +504,7 @@ let close t =
     | None -> ()
     | Some d ->
         Scratch.close_writer d.writer;
-        Words.clear d.scratch_buf;
+        Int_tbl.reset d.spilled_dicts;
         d.bytes <- d.written * 8;
         Scratch.account t.scratch d.bytes;
         if d.count > 0 then d.words <- Some (map_run d.path d.written);
@@ -432,13 +545,41 @@ let chunk_count t =
 
 let no_dict = Dict.create ()
 
+let load_dict d = function
+  | Dict_none -> no_dict
+  | Dict_mem dict -> dict
+  | Dict_spilled { data_off; data_bytes; ends_off; n } ->
+      let words = Option.get d.words in
+      let ends = Engine_buffer.create Engine_buffer.int64 n in
+      if n > 0 then Engine_buffer.unsafe_blit_i64 words ends_off ends 0 n;
+      let data =
+        Bigarray.Array1.create Bigarray.char Bigarray.c_layout data_bytes
+      in
+      if data_bytes > 0 then begin
+        let chunk = min data_bytes 65_536 in
+        let tmp = Bytes.create chunk in
+        let pos = ref 0 in
+        let base_byte = data_off lsl 3 in
+        while !pos < data_bytes do
+          let len = min chunk (data_bytes - !pos) in
+          Engine_buffer.unsafe_blit_to_bytes words (base_byte + !pos) tmp 0 len;
+          if len = chunk then
+            Engine_kernels.Active.blit_string_to_chars
+              (Bytes.unsafe_to_string tmp)
+              data ~dpos:!pos
+          else
+            for k = 0 to len - 1 do
+              Bigarray.Array1.unsafe_set data (!pos + k)
+                (Bytes.unsafe_get tmp k)
+            done;
+          pos := !pos + len
+        done
+      end;
+      Dict.of_buffers ~data ~ends
+
 let decode_col t d (meta : chunk_meta) j =
   let (Type.Any ty) = Array.unsafe_get t.types j in
-  let dict =
-    match Array.unsafe_get meta.dicts j with
-    | Some dict -> dict
-    | None -> no_dict
-  in
+  let dict = load_dict d (Array.unsafe_get meta.dicts j) in
   let zone = if Array.unsafe_get meta.is_i32 j then i32_zone else None in
   let words = Option.get d.words in
   Column.Any
@@ -628,6 +769,7 @@ let memory_bytes t = t.mem_bytes
 let free t =
   Scratch.release t.scratch t.mem_bytes;
   t.mem_bytes <- 0;
+  Int_tbl.reset t.mem_dict_ids;
   t.mem <- [];
   t.mem_arr <- [||];
   t.mem_firsts <- [];

@@ -541,6 +541,84 @@ let test_queries () =
     (rows_of utable_fresh = urows_reused && ustats_fresh = ustats_reused)
     ""
 
+(* A road and a track mapped as one way: two lines, that of the track with an id of its
+   own; joined to the track beyond the road. *)
+let test_tracks () =
+  let cases =
+    [
+      ([ ("highway", "tertiary"); ("railway", "tram") ], "tertiary", "tram");
+      ( [ ("highway", "tertiary"); ("oneway", "-1"); ("railway", "tram") ],
+        "tertiary",
+        "tram" );
+      ([ ("highway", "busway"); ("railway", "light_rail") ], "tram", "-");
+      ( [ ("highway", "service"); ("railway", "rail"); ("service", "spur") ],
+        "service",
+        "rail_service" );
+      ( [ ("highway", "residential"); ("railway", "tram"); ("tunnel", "yes") ],
+        "tunnel_minor",
+        "tunnel_rail" );
+      ([ ("highway", "path"); ("railway", "abandoned") ], "footway", "-");
+      ([ ("highway", "proposed"); ("railway", "tram") ], "tram", "-");
+      ( [ ("highway", "path"); ("railway", "abandoned"); ("waterway", "stream") ],
+        "footway",
+        "-" );
+      ([ ("railway", "tram") ], "tram", "-");
+      ([ ("highway", "tertiary") ], "tertiary", "-");
+    ]
+  in
+  let name c = if c < 0 then "-" else Style.name c in
+  let found =
+    List.map
+      (fun (tags, _, _) ->
+        let c = Style.classify Line tags in
+        (tags, name c, name (Style.track_class tags c)))
+      cases
+  in
+  check "track_class" (found = cases)
+    (String.concat ", " (List.map (fun (_, c, t) -> c ^ "/" ^ t) found));
+  let ways =
+    List.mapi
+      (fun i (tags, _, _) ->
+        road ~tags (i + 1) [ n (1000 + i) 0 i; n (2000 + i) 100 i ])
+      cases
+    @ [ road ~tags:[ ("railway", "tram") ] 100 [ n 2000 100 0; n 3000 200 0 ] ]
+  in
+  let lines = lines_table F.Lines.def (module F.Lines) ways
+  and coastlines = lines_table F.Coastlines.def (module F.Coastlines) [] in
+  let tables =
+    {
+      Osm_render.Build.polygons = lines;
+      lines;
+      coastlines;
+      sea = lines;
+      points = lines;
+    }
+  in
+  let rows = ref [] in
+  LM.classified tables
+  |> Q.iter_rows (fun r ->
+      rows := (Row.get r LM.Line.osm_id, name (Row.get r LM.Line.cls)) :: !rows);
+  let want =
+    (100, "tram")
+    :: List.concat
+         (List.mapi
+            (fun i (_, c, t) ->
+              (i + 1, c)
+              ::
+              (if String.equal t "-" then [] else [ (LM.track_id (i + 1), t) ]))
+            cases)
+  in
+  check "a road and its track: two lines"
+    (List.sort compare !rows = List.sort compare want)
+    (String.concat ", "
+       (List.map (fun (i, c) -> Printf.sprintf "%d %s" i c) !rows));
+  let joined = ref false in
+  LM.classified tables |> LM.places
+  |> Q.iter_rows (fun r ->
+      if Row.get r LM.Place.way = LM.track_id 1 then
+        joined := Row.get r LM.Place.chain = 100);
+  check "the track of a road joined to the next one" !joined ""
+
 (* The compiled line classifier (Style.compile_classifier, which reads only the keys
    the line classes test) agrees with Style.classify, pavements (footway=sidewalk,
    crossing) included. *)
@@ -569,6 +647,36 @@ let test_classifier () =
       [ ("railway", "rail") ];
       [ ("railway", "rail"); ("service", "siding") ];
       [ ("railway", "rail"); ("service", "yard"); ("tunnel", "yes") ];
+      [ ("railway", "narrow_gauge") ];
+      [ ("railway", "narrow_gauge"); ("service", "siding") ];
+      [ ("railway", "narrow_gauge"); ("tunnel", "yes") ];
+      [ ("railway", "funicular") ];
+      [ ("highway", "path"); ("access", "no") ];
+      [ ("highway", "path"); ("access", "no"); ("foot", "yes") ];
+      [ ("highway", "footway"); ("access", "private") ];
+      [ ("highway", "path"); ("access", "no"); ("bicycle", "designated") ];
+      [ ("highway", "cycleway"); ("access", "private") ];
+      [ ("highway", "path"); ("access", "no"); ("sac_scale", "alpine_hiking") ];
+      [ ("highway", "track"); ("access", "private") ];
+      [ ("highway", "track"); ("access", "no"); ("foot", "destination") ];
+      [ ("highway", "track"); ("access", "private"); ("tracktype", "grade1") ];
+      [ ("highway", "steps"); ("access", "private") ];
+      [ ("highway", "pedestrian"); ("access", "no") ];
+      [ ("highway", "pedestrian"); ("access", "no"); ("foot", "yes") ];
+      [
+        ("highway", "residential"); ("access", "private"); ("surface", "gravel");
+      ];
+      [ ("highway", "residential"); ("access", "no"); ("motor_vehicle", "yes") ];
+      [ ("highway", "tertiary"); ("access", "no") ];
+      [ ("highway", "service"); ("access", "private"); ("foot", "yes") ];
+      [ ("highway", "path"); ("access", "permissive") ];
+      [ ("highway", "track"); ("access", "private"); ("tunnel", "yes") ];
+      [ ("highway", "track"); ("access", "agricultural") ];
+      [ ("highway", "path"); ("foot", "private"); ("bicycle", "no") ];
+      [ ("highway", "path"); ("foot", "no") ];
+      [ ("highway", "path"); ("access", "no"); ("vehicle", "yes") ];
+      [ ("highway", "residential"); ("motor_vehicle", "no") ];
+      [ ("highway", "residential"); ("access", "yes"); ("motorcar", "no") ];
       [ ("railway", "tram") ];
       [ ("railway", "light_rail") ];
       [ ("railway", "subway") ];
@@ -618,9 +726,7 @@ let test_classifier () =
       [ ("natural", "tree_row"); ("leaf_type", "needleleaved") ];
       [ ("natural", "tree_row"); ("genus", "Pinus") ];
       [
-        ("natural", "tree_row");
-        ("leaf_type", "broadleaved");
-        ("genus", "Pinus");
+        ("natural", "tree_row"); ("leaf_type", "broadleaved"); ("genus", "Pinus");
       ];
       [ ("man_made", "embankment") ];
       [ ("power", "line") ];
@@ -723,6 +829,47 @@ let test_classifier () =
       [ ("building", "yes"); ("public_transport", "platform"); ("layer", "-1") ];
       [ ("building", "yes"); ("landuse", "grass"); ("layer", "-1") ];
       [ ("building", "no"); ("building:part", "yes") ];
+      [ ("natural", "wetland"); ("wetland", "saltmarsh") ];
+      [ ("natural", "wetland") ];
+      [ ("natural", "shoal") ];
+      [ ("natural", "mud"); ("tidal", "yes") ];
+      [ ("natural", "wetland"); ("wetland", "tidalflat") ];
+      [
+        ("landuse", "meadow"); ("natural", "wetland"); ("wetland", "tidalflat");
+      ];
+      [ ("natural", "water"); ("wetland", "tidalflat") ];
+      [ ("wetland", "tidalflat") ];
+      [ ("landuse", "salt_pond"); ("natural", "water") ];
+      [ ("landuse", "salt_pond") ];
+      [ ("landuse", "reservoir") ];
+      [ ("landuse", "aquaculture") ];
+      [ ("leisure", "pitch") ];
+      [ ("leisure", "sports_centre") ];
+      [ ("leisure", "stadium") ];
+      [ ("aeroway", "aerodrome") ];
+      [ ("aeroway", "apron") ];
+      [ ("landuse", "farmyard") ];
+      [ ("landuse", "farmland") ];
+      [ ("golf", "bunker") ];
+      [ ("golf", "bunker"); ("natural", "sand") ];
+      [ ("golf", "fairway") ];
+      [ ("golf", "green") ];
+      [ ("tourism", "camp_site") ];
+      [ ("waterway", "dam") ];
+      [ ("natural", "wetland"); ("wetland", "swamp") ];
+      [ ("landuse", "forest"); ("natural", "wetland"); ("wetland", "swamp") ];
+      [
+        ("landuse", "meadow"); ("natural", "wetland"); ("wetland", "wet_meadow");
+      ];
+      [ ("natural", "wetland"); ("wetland", "wet_meadow") ];
+      [ ("layer", "-1"); ("natural", "wetland"); ("wetland", "wet_meadow") ];
+      [ ("landuse", "meadow"); ("wetland", "wet_meadow") ];
+      [ ("natural", "wetland"); ("wetland", "reedbed") ];
+      [ ("natural", "rock") ];
+      [ ("natural", "blockfield") ];
+      [ ("natural", "fell") ];
+      [ ("man_made", "wastewater_plant") ];
+      [ ("landuse", "landfill") ];
     ]
   in
   let area_ways =
@@ -797,8 +944,169 @@ let test_classifier () =
       "-";
       "grass";
       "building_part";
+      "wetland";
+      "wetland";
+      "shoal";
+      "mud";
+      "mud";
+      "mud";
+      "water";
+      "-";
+      "salt_pond";
+      "salt_pond";
+      "water";
+      "aquaculture";
+      "sport";
+      "sports_centre";
+      "sports_centre";
+      "aerodrome";
+      "apron";
+      "farmyard";
+      "farmland";
+      "sand";
+      "sand";
+      "golf_fairway";
+      "golf_green";
+      "camp_site";
+      "dam_area";
+      "swamp";
+      "swamp";
+      "wet_meadow";
+      "wet_meadow";
+      "wet_meadow";
+      "grass";
+      "wetland";
+      "rock";
+      "scree";
+      "heath";
+      "industrial";
+      "landfill";
     ]
   in
+  check "private ways"
+    (List.for_all
+       (fun (want, tags) ->
+         let got = name (Style.classify Line tags) in
+         String.equal got want
+         ||
+         (Printf.printf "%s, not %s\n" got want;
+          false))
+       [
+         ("track_private", [ ("highway", "track"); ("access", "agricultural") ]);
+         ( "path_private",
+           [ ("highway", "path"); ("foot", "private"); ("bicycle", "no") ] );
+         ("footway", [ ("highway", "path"); ("foot", "no") ]);
+         ( "footway",
+           [ ("highway", "path"); ("access", "no"); ("vehicle", "yes") ] );
+         ("minor", [ ("highway", "residential"); ("motor_vehicle", "no") ]);
+         ( "minor",
+           [ ("highway", "residential"); ("access", "yes"); ("motorcar", "no") ]
+         );
+         ("path_private", [ ("highway", "path"); ("access", "no") ]);
+         ("footway", [ ("highway", "path"); ("access", "no"); ("foot", "yes") ]);
+         ("path_private", [ ("highway", "footway"); ("access", "private") ]);
+         ( "cycle_path",
+           [ ("highway", "path"); ("access", "no"); ("bicycle", "designated") ]
+         );
+         ("path_private", [ ("highway", "cycleway"); ("access", "private") ]);
+         ( "path_private",
+           [
+             ("highway", "path");
+             ("access", "no");
+             ("sac_scale", "alpine_hiking");
+           ] );
+         ("track_private", [ ("highway", "track"); ("access", "private") ]);
+         ( "track",
+           [ ("highway", "track"); ("access", "no"); ("foot", "destination") ]
+         );
+         ( "track_private",
+           [
+             ("highway", "track"); ("access", "private"); ("tracktype", "grade1");
+           ] );
+         ("steps_private", [ ("highway", "steps"); ("access", "private") ]);
+         ("service_private", [ ("highway", "pedestrian"); ("access", "no") ]);
+         ( "pedestrian",
+           [ ("highway", "pedestrian"); ("access", "no"); ("foot", "yes") ] );
+         ( "minor_private",
+           [
+             ("highway", "residential");
+             ("access", "private");
+             ("surface", "gravel");
+           ] );
+         ( "minor",
+           [
+             ("highway", "residential");
+             ("access", "no");
+             ("motor_vehicle", "yes");
+           ] );
+         ("minor_private", [ ("highway", "tertiary"); ("access", "no") ]);
+         ( "service_private",
+           [ ("highway", "service"); ("access", "private"); ("foot", "yes") ] );
+         ("footway", [ ("highway", "path"); ("access", "permissive") ]);
+         ( "tunnel_track",
+           [ ("highway", "track"); ("access", "private"); ("tunnel", "yes") ] );
+       ])
+    "";
+  (* Drawn as private: just the ways that the routing refuses to all. *)
+  let module R = Osm_routing.Profile in
+  let values = [ ""; "no"; "private"; "forestry"; "yes"; "customers"; "x" ] in
+  let combinations keys =
+    List.fold_left
+      (fun l k ->
+        List.concat_map
+          (fun tags ->
+            List.map
+              (fun v -> if String.equal v "" then tags else (k, v) :: tags)
+              values)
+          l)
+      [ [] ] keys
+  in
+  let is_closed (p : R.t) tags =
+    match p.way tags with
+    | { forward = None; backward = None } -> true
+    | _ -> false
+  in
+  let agree highways keys closed =
+    let tags = combinations keys in
+    List.for_all
+      (fun h ->
+        List.for_all
+          (fun tags ->
+            let tags = ("highway", h) :: tags in
+            let cls = name (Style.classify Line tags) in
+            let ok =
+              Bool.equal (String.ends_with ~suffix:"_private" cls) (closed tags)
+            in
+            if not ok then
+              Printf.printf "%s: %s\n" cls
+                (String.concat " " (List.map (fun (k, v) -> k ^ "=" ^ v) tags));
+            ok)
+          tags)
+      highways
+  in
+  check "private paths: those the routing refuses on foot and by bicycle"
+    (agree [ "path"; "footway"; "cycleway"; "track"; "steps"; "pedestrian" ]
+       [ "access"; "vehicle"; "foot"; "bicycle" ] (fun tags ->
+         is_closed R.foot tags && is_closed R.bicycle tags))
+    "";
+  check "private roads: those the routing refuses by car, by their key access"
+    (agree [ "residential"; "living_street"; "tertiary"; "service" ]
+       [ "access"; "vehicle"; "motor_vehicle"; "motorcar" ] (fun tags ->
+         is_closed R.car tags
+         && Option.fold ~none:false ~some:Osm_base.Access.is_denied
+              (List.assoc_opt "access" tags)))
+    "";
+  check "narrow gauge drawn as rail"
+    (List.map
+       (fun tags -> name (Style.classify Line tags))
+       [
+         [ ("railway", "narrow_gauge") ];
+         [ ("railway", "narrow_gauge"); ("service", "siding") ];
+         [ ("railway", "funicular") ];
+         [ ("railway", "subway") ];
+       ]
+    = [ "rail"; "rail_service"; "rail"; "subway" ])
+    "";
   check "area classes match expected"
     (List.map name area_want = expected_areas)
     (String.concat ", " (List.map name area_want));
@@ -982,8 +1290,8 @@ let test_classifier () =
        }
      in
      let test_layers =
-       Array.init 16 (fun b -> mk bp_cls b)
-       |> fun a -> Array.append a (Array.init 16 (fun b -> mk bwp_cls b))
+       Array.init 16 (fun b -> mk bp_cls b) |> fun a ->
+       Array.append a (Array.init 16 (fun b -> mk bwp_cls b))
      in
      let tl = T.apply_layers T.General classes test_layers in
      let c0 = tl.(0).paint.colour in
@@ -1037,6 +1345,7 @@ let test_classifier () =
     ""
 
 let () =
+  test_tracks ();
   test_classifier ();
   test_pair ();
   test_chains ();

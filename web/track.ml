@@ -267,29 +267,17 @@ let in_view tr (v : Overlay.view) ~margin =
 let chevron_spacing = 90.
 
 let line_batches t (v : Overlay.view) =
-  let m = 6. /. v.px_per_unit in
   List.concat_map
     (fun { tr; points = first; _ } ->
       if tr.line.points <= 1 || not (in_view tr v ~margin:6.) then []
       else
         let lod = Lazy.force tr.line.lod in
-        let runs =
-          Polyline_lod.runs lod ~min_x:(v.min_x -. m) ~min_y:(v.min_y -. m)
-            ~max_x:(v.max_x +. m) ~max_y:(v.max_y +. m)
-            ~tolerance:(0.3 /. v.px_per_unit)
-        in
-        let batches colour width_px style =
-          List.map
-            (fun (i, count) : Overlay.batch ->
-              { first = first + i; count; colour; width_px; style })
-            runs
-        in
         let r, g, b = rgb tr in
-        batches white 7.5 Stroke
-        @ batches (colour r g b) 4.5 Stroke
-        @
-        if Polyline_lod.length lod *. v.px_per_unit <. chevron_spacing then []
-        else batches { white with a = 0.95 } 5. (Chevrons chevron_spacing))
+        Overlay.line_batches lod ~first v
+          ([ (white, 7.5, Overlay.Stroke); (colour r g b, 4.5, Stroke) ]
+          @
+          if Polyline_lod.length lod *. v.px_per_unit <. chevron_spacing then []
+          else [ ({ white with a = 0.95 }, 5., Chevrons chevron_spacing) ]))
     t.placed
 
 let disc_batches t (v : Overlay.view) =
@@ -373,14 +361,20 @@ let summary l =
 let set_text (e : #Dom_html.element Js.t) s =
   e##.textContent := Js.some (Js.string s)
 
+(* A file does not tell the activity: on foot if the times say so (under 7 km/h, stops
+   included), else the scale by bike, whose colours start from gentler slopes. *)
+let climb_scale l =
+  let walked = l.seconds >. 0. && l.length_m /. l.seconds <. 7. /. 3.6 in
+  Elevation_profile.climb_scale ~profile:(if walked then "foot" else "bicycle")
+
 let refresh t =
   Option.iter
     (fun { line = l; _ } ->
       let climb =
         if l.points = 0 then []
         else begin
-          Elevation_profile.set_route t.profile ~key:(t.serial, 0, 0.)
-            ~length_m:l.length_m (fun () ->
+          Elevation_profile.set_route t.profile ~scale:(climb_scale l)
+            ~key:(t.serial, 0, 0.) ~length_m:l.length_m (fun () ->
               Elevation_profile.resample l.points (fun i ->
                   let x, y = coord l i in
                   (x, y, l.ele.(i))));

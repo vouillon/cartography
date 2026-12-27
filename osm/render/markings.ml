@@ -19,6 +19,25 @@ let max_lon = Table.int def "max_lon"
 let max_lat = Table.int def "max_lat"
 let hilbert = Table.int def "hilbert"
 
+let empty () =
+  Table.build def
+    [
+      Table.values cls [];
+      Table.values bucket [];
+      Table.values osm_type [];
+      Table.values osm_id [];
+      Table.values lons [];
+      Table.values lats [];
+      Table.values parts [];
+      Table.values polygons [];
+      Table.values min_lon [];
+      Table.values min_lat [];
+      Table.values max_lon [];
+      Table.values max_lat [];
+      Table.values hilbert [];
+    ]
+  |> Q.scan
+
 (* Metres per 1e-7 degree of latitude, and of longitude at a latitude. *)
 let lat_m = 0.0111132
 
@@ -375,10 +394,11 @@ let pitches (t : Build.tables) =
                    and ys = Slice.get_int_array lats_c row in
                    match pitch ~sport xs ys with
                    | Some (xs, ys, ps) ->
-                       Rows.add out (fun o ->
-                           set_feature o ~cls:marking ~bucket:0
-                             ~osm_type:(Slice.get type_c row)
-                             ~osm_id:(Slice.Int.get id_c row) xs ys ps)
+                       let o = Rows.record out in
+                       set_feature o ~cls:marking ~bucket:0
+                         ~osm_type:(Slice.get type_c row)
+                         ~osm_id:(Slice.Int.get id_c row) xs ys ps;
+                       Rows.commit out
                    | None -> ())
                | None -> ())
 
@@ -619,7 +639,7 @@ let crossings ~lines (t : Build.tables) =
   Int_tbl.reset nodes;
   Array.sort (fun (a, _, _, _, _, _) (b, _, _, _, _, _) -> Int.compare a b) rows;
   let n = Array.length rows in
-  if n = 0 then Table.build def [] |> Q.scan
+  if n = 0 then empty ()
   else
     let crossing = Style.index "crossing" in
     let chunk_size = 4096 in
@@ -641,7 +661,8 @@ let crossings ~lines (t : Build.tables) =
              let hi = min n (lo + chunk_size) in
              for idx = lo to hi - 1 do
                let id, width, x0, x1, y0, y1 = rows.(idx) in
-               Rows.add out (fun o ->
-                   set_feature o ~cls:crossing ~bucket:width ~osm_type:"node"
-                     ~osm_id:id [| x0; x1 |] [| y0; y1 |] parts_arr)
+               let o = Rows.record out in
+               set_feature o ~cls:crossing ~bucket:width ~osm_type:"node"
+                 ~osm_id:id [| x0; x1 |] [| y0; y1 |] parts_arr;
+               Rows.commit out
              done)

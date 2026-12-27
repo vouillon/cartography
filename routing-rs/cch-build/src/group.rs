@@ -1,10 +1,12 @@
 //! Topologies of profile groups (PLAN.md M8): the CCH of the subgraph made
 //! of the arcs open to some profile of a group, with its ranks given only to
 //! the vertices of those arcs, and vertex and arc ids kept those of the
-//! whole graph ([`cch::topology`]).
+//! whole graph ([`cch::topology`]); with turn restrictions, those of the graph
+//! where vertices have copies ([`crate::turns`]).
 
 use crate::partition::GroupPartition;
 use crate::reuse::{Limits, Stats, reuse, separator_sizes};
+use crate::turns::{Restriction, Turned};
 use crate::{BuildTimes, NestedDissection, OrderConfig, SymGraph, nested_dissection};
 use cch::topology::DIR_NONE;
 use cch::{Cch, Graph, INF, INVALID};
@@ -118,7 +120,16 @@ pub fn build_group(
     let fresh = |sym: &SymGraph, lon: &[i32], lat: &[i32], _: Option<&[u32]>| {
         Ok((nested_dissection(sym, lon, lat, cfg), ()))
     };
-    build_group_with(g, names, cfg, fresh).map(|(cch, times, ())| (cch, times))
+    build_group_with(g, names, cfg, None, fresh).map(|(cch, times, ())| (cch, times))
+}
+
+/// Turn restrictions, for the arcs `2 e + r` of `arc_edge`.
+#[derive(Clone, Copy)]
+pub struct Turns<'t> {
+    /// See [`cch::pack::Pack::arc_edge`].
+    pub arc_edge: &'t [u32],
+    /// The restrictions, for the only profile of the group.
+    pub restrictions: &'t [Restriction],
 }
 
 /// [`build_group`] and the partition it leaves for the next build: `nodes`
@@ -132,55 +143,79 @@ pub fn build_group_reusing(
     nodes: &[u64],
     previous: Option<&GroupPartition>,
 ) -> Result<(Cch<'static>, BuildTimes, GroupPartition, Option<Stats>), String> {
-    let order = |sym: &SymGraph, lon: &[i32], lat: &[i32], vertex: Option<&[u32]>| {
-        let ids: std::borrow::Cow<'_, [u64]> = match vertex {
-            None => std::borrow::Cow::Borrowed(nodes),
-            Some(v) => std::borrow::Cow::Owned(v.iter().map(|&u| nodes[u as usize]).collect()),
-        };
-        let (nd, base, cells, cut_options, stats) = match previous {
-            Some(prev) => {
-                let r = reuse(sym, &ids, lon, lat, prev, cfg, &Limits::default())?;
-                let cut = prev.cut_options.clone();
-                (r.nd, r.base, r.cells, cut, Some(r.stats))
-            }
-            None => {
-                let nd = nested_dissection(sym, lon, lat, cfg);
-                let base = separator_sizes(sym, &nd);
-                (nd, base, Vec::new(), String::new(), None)
-            }
-        };
-        let partition = GroupPartition {
-            profiles: names.join(","),
-            order_options: cfg.key(),
-            nodes: nd.order.iter().map(|&u| ids[u as usize]).collect(),
-            tree: nd.tree.clone(),
-            base,
-            cut_options,
-            cells,
-        };
-        Ok((nd, (partition, stats)))
-    };
-    build_group_with(g, names, cfg, order).map(|(cch, times, (p, s))| (cch, times, p, s))
+    let nodes = Some((nodes.to_vec(), previous.cloned()));
+    let b = build_group_restricted(g, names, cfg, nodes, None, |p, s| (p, s))?;
+    let (partition, reused) = b.partition.expect("nodes given");
+    Ok((b.cch, b.times, partition, reused))
 }
 
-/// Like [`build_group_reusing`], taking ownership of `nodes` and `previous`
-/// and delivering the resulting partition to `on_partition` before
-/// contraction begins so all partition memory is freed ahead of contraction.
-pub fn build_group_reusing_with<T>(
+/// What [`build_group_restricted`] makes.
+pub struct Built<T = ()> {
+    /// The topology: of the graph with copies if there are some.
+    pub cch: Cch<'static>,
+    /// How long it took.
+    pub times: BuildTimes,
+    /// What `on_partition` made of the partition, given the nodes.
+    pub partition: Option<T>,
+    /// The copies of vertices, given restrictions.
+    pub turned: Option<Turned>,
+}
+
+/// Builds the topology of a group that obeys turn restrictions (of its only
+/// profile). `nodes`: the ids of the vertices, to make a partition,
+/// and the previous one (see [`build_group_reusing`]). Both are freed, and the
+/// partition given to `on_partition` with what was reused, before the
+/// contraction begins. The partition has no copies: it does not depend on the
+/// restrictions.
+///
+/// The vertices are ordered without the restrictions, then the copies of each
+/// take its place, just before it: so they only change the topology near them,
+/// and the ancestors of a vertex and of its copies are the same.
+pub fn build_group_restricted<T>(
     g: &Graph,
     names: &[&str],
     cfg: &OrderConfig,
-    nodes: Vec<u64>,
-    previous: Option<GroupPartition>,
+    nodes: Option<(Vec<u64>, Option<GroupPartition>)>,
+    turns: Option<Turns>,
     on_partition: impl FnOnce(GroupPartition, Option<Stats>) -> T,
-) -> Result<(Cch<'static>, BuildTimes, T), String> {
+) -> Result<Built<T>, String> {
+    // Compute the compact `Turned` spec upfront (validating restrictions fast),
+    // but build the expanded `Copies::graph` lazily AFTER ordering + trim so
+    // ordering and `Copies` never overlap in RAM.
+    let turned = match turns {
+        None => None,
+        Some(t) => {
+            let &[profile] = names else {
+                return Err("turn restrictions for a group of several profiles".into());
+            };
+            let w = g.attr(profile);
+            let w = w.ok_or_else(|| format!("no edge attribute {profile}"))?;
+            let limit = crate::turns::EVASION_LIMIT;
+            let of = crate::turns::copies(g, t.arc_edge, w, t.restrictions, limit, cfg.threads)?;
+            crate::memtrace("copies");
+            Some((of, t.arc_edge, w))
+        }
+    };
+    let lazy_net = turned.as_ref().map(|(of, arc_edge, w)| (of, *arc_edge, *w));
+    let Some((nodes, previous)) = nodes else {
+        let fresh = |sym: &SymGraph, lon: &[i32], lat: &[i32], _: Option<&[u32]>| {
+            Ok((nested_dissection(sym, lon, lat, cfg), ()))
+        };
+        let (cch, times, ()) = build_group_with(g, names, cfg, lazy_net, fresh)?;
+        return Ok(Built {
+            cch,
+            times,
+            partition: None,
+            turned: turned.map(|t| t.0),
+        });
+    };
     let order = |sym: &SymGraph, lon: &[i32], lat: &[i32], vertex: Option<&[u32]>| {
         let ids: Vec<u64> = match vertex {
             None => nodes,
             Some(v) => {
-                let filtered: Vec<u64> = v.iter().map(|&u| nodes[u as usize]).collect();
+                let ids = v.iter().map(|&u| nodes[u as usize]).collect();
                 drop(nodes);
-                filtered
+                ids
             }
         };
         let (nd, base, cells, cut_options, stats) = match previous {
@@ -206,18 +241,75 @@ pub fn build_group_reusing_with<T>(
             cells,
         };
         drop(ids);
-        let ret = on_partition(partition, stats);
-        Ok((nd, ret))
+        Ok((nd, on_partition(partition, stats)))
     };
-    build_group_with(g, names, cfg, order)
+    let (cch, times, partition) = build_group_with(g, names, cfg, lazy_net, order)?;
+    Ok(Built {
+        cch,
+        times,
+        partition: Some(partition),
+        turned: turned.map(|t| t.0),
+    })
+}
+
+/// The order of a graph where the copies of a vertex come just before it, from
+/// that of the graph without them. `vertex`: the ids of the vertices of the
+/// order; `copies`: the vertex of each copy, the first being number `n`;
+/// `local`: from a vertex or copy to its number in the result.
+fn with_copies(
+    nd: NestedDissection,
+    vertex: Option<&[u32]>,
+    copies: &[u32],
+    n: usize,
+    local: &[u32],
+) -> NestedDissection {
+    let mut has_copy = vec![0u64; n.div_ceil(64)];
+    let mut by_vertex: Vec<(u32, u32)> = copies
+        .iter()
+        .zip(n as u32..)
+        .map(|(&v, x)| {
+            has_copy[(v as usize) >> 6] |= 1u64 << (v & 63);
+            (v, x)
+        })
+        .collect();
+    by_vertex.sort_unstable();
+    let mut order = Vec::with_capacity(nd.order.len() + copies.len());
+    // Rank of a vertex → that of its first copy.
+    let mut start = Vec::with_capacity(nd.order.len() + 1);
+    for &u in &nd.order {
+        start.push(order.len() as u32);
+        let v = vertex.map_or(u, |vertex| vertex[u as usize]);
+        if (has_copy[(v as usize) >> 6] >> (v & 63)) & 1 != 0 {
+            let first = by_vertex.partition_point(|x| x.0 < v);
+            let copies = by_vertex[first..].iter().take_while(|x| x.0 == v);
+            order.extend(copies.map(|x| local[x.1 as usize]));
+        }
+        order.push(local[v as usize]);
+    }
+    start.push(order.len() as u32);
+    let move_ = |ranks: &[u32]| {
+        ranks
+            .iter()
+            .map(|&r| start[r as usize])
+            .collect::<Vec<u32>>()
+    };
+    let tree = cch::SeparatorTree {
+        begin: Cow::Owned(move_(&nd.tree.begin)),
+        own_begin: Cow::Owned(move_(&nd.tree.own_begin)),
+        end: Cow::Owned(move_(&nd.tree.end)),
+        parent: nd.tree.parent,
+    };
+    NestedDissection { order, tree }
 }
 
 /// Builds a topology with the order `order` gives for its undirected graph,
-/// the coordinates and the ids (`None`: all) of its vertices.
+/// the coordinates and the ids (`None`: all) of its vertices; that of `turned`,
+/// the group's `Turned` spec, if given.
 fn build_group_with<T>(
     g: &Graph,
     names: &[&str],
     cfg: &OrderConfig,
+    turned: Option<(&crate::turns::Turned, &[u32], &[u32])>,
     order: impl FnOnce(
         &SymGraph,
         &[i32],
@@ -230,7 +322,10 @@ fn build_group_with<T>(
     } else {
         Some(open_arcs(g, names)?)
     };
-    if keep.as_ref().is_some_and(|k| k.iter().all(|&k| k)) {
+    // Only collapse `keep` to `None` when `turned.is_none()` (or there are no
+    // isolated vertices): `SymGraph::of_arcs(net, |_| true)` omits degree-0
+    // vertices whereas `SymGraph::from_graph(g)` keeps them.
+    if turned.is_none() && keep.as_ref().is_some_and(|k| k.iter().all(|&k| k)) {
         keep = None;
     }
     let t0 = Instant::now();
@@ -255,15 +350,30 @@ fn build_group_with<T>(
     crate::trim();
     crate::memtrace("order trimmed");
     let t2 = Instant::now();
-    let cch = crate::contract::contract_owned_with_threads(
-        g,
-        keep.as_deref(),
-        vertex.as_deref(),
-        sym,
-        nd.order,
-        nd.tree,
-        cfg.threads,
-    );
+    let contract = crate::contract::contract_owned_with_threads;
+    let cch = match turned {
+        None => {
+            let (order, tree) = (nd.order, nd.tree);
+            let vertex = vertex.as_deref();
+            contract(g, keep.as_deref(), vertex, sym, order, tree, cfg.threads)
+        }
+        Some((of, arc_edge, w)) => {
+            drop((sym, keep));
+            let net = of.graph(g, arc_edge, w).map_err(|e| e.to_string())?.graph;
+            let copies = &*of.copy_of;
+            let (sym, used) = SymGraph::of_arcs(&net, |_| true);
+            if used.len() != nd.order.len() + copies.len() {
+                return Err("a vertex without a road left".into());
+            }
+            let mut local = vec![INVALID; net.node_count()];
+            for (i, &v) in used.iter().enumerate() {
+                local[v as usize] = i as u32;
+            }
+            let nd = with_copies(nd, vertex.as_deref(), copies, g.node_count(), &local);
+            drop((local, vertex));
+            contract(&net, None, Some(&used), sym, nd.order, nd.tree, cfg.threads)
+        }
+    };
     crate::memtrace("contract");
     let times = BuildTimes {
         symmetrize: t1 - t0,

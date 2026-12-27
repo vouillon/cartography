@@ -126,6 +126,7 @@ module Slice = struct
 
   module Int = D.Slice.Int
   module Bool = D.Slice.Bool
+  module Float = D.Slice.Float
   module String_codes = D.Slice.String_codes
   module Int_list = D.Slice.Int_list
   module String_list_codes = D.Slice.String_list_codes

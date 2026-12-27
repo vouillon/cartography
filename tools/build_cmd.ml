@@ -155,7 +155,7 @@ let run_parallel jobs =
 
 let build_all pbf dir out name domains memory overlap render_domains
     routing_domains bbox sea_cell part_size cch cells groups skip_load
-    skip_assemble no_routing keep_work =
+    skip_assemble no_routing keep_work dem =
   try
     let exe = Sys.executable_name in
     let domains = max 1 domains in
@@ -257,6 +257,11 @@ let build_all pbf dir out name domains memory overlap render_domains
       let grp_flags =
         match groups with Some g -> [ "--groups"; g ] | None -> []
       in
+      let dem_flags =
+        let packs, tool = dem in
+        List.concat_map (fun p -> [ "--dem"; p ]) packs
+        @ match tool with Some t -> [ "--dem-tool"; t ] | None -> []
+      in
       let routing_out = Filename.concat out (name ^ ".routing") in
       Array.of_list
         ([
@@ -268,7 +273,8 @@ let build_all pbf dir out name domains memory overlap render_domains
            "--domains";
            string_of_int d;
          ]
-        @ m_flags @ w_flags @ map_flags @ cch_flags @ cell_flags @ grp_flags)
+        @ m_flags @ w_flags @ map_flags @ cch_flags @ cell_flags @ grp_flags
+        @ dem_flags)
     in
     let timings =
       if no_routing then
@@ -498,6 +504,7 @@ let build_all_cmd =
     Term.(
       const build_all $ pbf $ dir $ out $ name $ domains $ memory $ overlap
       $ render_domains $ routing_domains $ bbox $ sea_cell $ part_size $ cch
-      $ cells $ groups $ skip_load $ skip_assemble $ no_routing $ keep_work)
+      $ cells $ groups $ skip_load $ skip_assemble $ no_routing $ keep_work
+      $ Dem_args.term)
 
 let cmds = [ build_all_cmd ]

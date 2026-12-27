@@ -703,8 +703,64 @@ let random_lands =
           (CL.area2 land_r.sea) (rect_area2 r);
       true)
 
+let antimeridian_case =
+  QCheck.Test.make ~name:"coastline: antimeridian split and fill conflict"
+    ~count:1 QCheck.unit (fun () ->
+      let world =
+        {
+          Clip.xmin = -1_800_000_000;
+          ymin = -900_000_000;
+          xmax = 1_800_000_000;
+          ymax = 900_000_000;
+        }
+      in
+      (* CCW island straddling ±180° (179°E -> 179°W -> 179°E, lat 0..10°N):
+         2° wide × 10° tall = 200e14 sq units (doubled: 4e16). *)
+      let island =
+        {
+          CL.id = 1;
+          first_node = 10;
+          last_node = 10;
+          coords =
+            C.of_list
+              [
+                (1_790_000_000, 0);
+                (-1_790_000_000, 0);
+                (-1_790_000_000, 100_000_000);
+                (1_790_000_000, 100_000_000);
+                (1_790_000_000, 0);
+              ];
+        }
+      in
+      let parts = CL.split_antimeridian island in
+      if List.length parts <> 3 then
+        failwith
+          (Printf.sprintf "expected 3 antimeridian split parts, got %d"
+             (List.length parts));
+      let g = CL.sea_grid world ~cell:100_000_000 [| island |] in
+      (* Must have zero dangling ends and only 2 crossed cells (east & west of ±180°),
+         not a phantom horizontal band across all 36 longitude columns! *)
+      if g.gstats.gdangling <> 0 then
+        failwith
+          (Printf.sprintf "antimeridian island had %d dangling ends"
+             g.gstats.gdangling);
+      if g.gstats.cells > 8 then
+        failwith
+          (Printf.sprintf
+             "antimeridian island touched %d cells (phantom cross-world edge!)"
+             g.gstats.cells);
+      let l = CL.sea_grid world ~cell:100_000_000 [| reverse island |] in
+      let expected_island2 = 2 * 20_000_000 * 100_000_000 in
+      if grid_area l <> expected_island2 then
+        failwith
+          (Printf.sprintf "antimeridian island land area2 = %d, expected %d"
+             (grid_area l) expected_island2);
+      true)
+
 let () =
-  let tests = [ cases; errors; split_fixed; random_land; random_lands ] in
+  let tests =
+    [ cases; errors; split_fixed; antimeridian_case; random_land; random_lands ]
+  in
   let rand =
     match Sys.getenv_opt "GEOM_SEED" with
     | Some s -> Random.State.make [| int_of_string s |]

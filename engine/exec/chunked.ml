@@ -50,8 +50,11 @@ let same_dicts columns (first : Batch.t) (b : Batch.t) =
          harmful only to a stored dictionary (a private one is recoded by value when
          written). *)
         match (Column.dict a, Column.dict c) with
-        | Some x, Some y when x != y && Dict.persistent x -> ok := false
+        | Some x, Some y when x != y && (Dict.persistent x || Dict.persistent y)
+          ->
+            ok := false
         | Some x, None when Dict.persistent x -> ok := false
+        | None, Some y when Dict.persistent y -> ok := false
         | _ -> ())
     columns;
   !ok
@@ -65,7 +68,12 @@ let sink_with_release ~scratch ~keys ~columns ~make (sink : Sink.t) =
   if List.is_empty keys then invalid_arg "Chunked.sink: no key";
   let chunk_rows = Settings.chunk_rows () in
   let first = ref None in
-  let pending = ref [] and pending_rows = ref 0 in
+  let pending = ref [] and pending_rows = ref 0 and pending_bytes = ref 0 in
+  let pending_cap =
+    match Settings.memory () with
+    | Some m -> max (4 lsl 20) (min (m / 8) (64 lsl 20))
+    | None -> 64 lsl 20
+  in
   (* The first batches of [pending] known to be one run (see [cut]). *)
   let one_run = ref 0 in
   let in_flight = Queue.create () in
@@ -165,19 +173,32 @@ let sink_with_release ~scratch ~keys ~columns ~make (sink : Sink.t) =
           if Option.is_none !first then first := Some b;
           pending := b :: !pending;
           pending_rows := !pending_rows + length b;
+          pending_bytes := !pending_bytes + Store.columns_bytes b.columns;
           if not (same_dicts columns (Option.get !first) b) then begin
             let batches = List.rev !pending in
             pending := [];
+            pending_rows := 0;
+            pending_bytes := 0;
             go_sequential batches
           end
-          else if !pending_rows >= chunk_rows then
+          else if !pending_rows >= chunk_rows || !pending_bytes >= pending_cap
+          then
             let batches = Array.of_list (List.rev !pending) in
             match cut ~one_run:!one_run keys batches with
-            | None -> one_run := Array.length batches
+            | None ->
+                if !pending_bytes >= pending_cap then begin
+                  let batches = List.rev !pending in
+                  pending := [];
+                  pending_rows := 0;
+                  pending_bytes := 0;
+                  go_sequential batches
+                end
+                else one_run := Array.length batches
             | Some (chunk, tail) ->
                 (* The tail starts the last run and is all of it. *)
                 pending := List.rev tail;
                 pending_rows := List.fold_left (fun n b -> n + length b) 0 tail;
+                pending_bytes := bytes tail;
                 one_run := List.length tail;
                 submit chunk)
   in

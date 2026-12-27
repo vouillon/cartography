@@ -1,5 +1,5 @@
 (** The routing runtime (Rust, [routing-rs/cch], compiled to wasm32) seen from
-    OCaml. Supports monolithic routing packs (format 3) and format-7 cell packs
+    OCaml. Supports monolithic routing packs (format 4, or 3) and cell packs
     (path-wise precomputed separator pieces, optional spatial index pages
     [NAME.rcellsidx], and unified [SHA-256/128] content hashing). *)
 
@@ -15,7 +15,7 @@ val open_ : exports -> Typed_array.arrayBuffer Js.t -> t
 (** Opens a monolithic routing pack.
     @raise Failure if the runtime rejects it. *)
 
-(** {1 Cell packs (format 7, M10 phase 3)} *)
+(** {1 Cell packs (format 7 to 9, M10 phase 3)} *)
 
 module Int_tbl : Hashtbl.S with type key = int
 
@@ -52,13 +52,12 @@ val open_any :
   Typed_array.arrayBuffer Js.t ->
   url:string ->
   t Promise.t
-(** Opens a monolithic pack ({!open_}), or a format-7 cell pack manifest
-    ([NAME.rcells]; index and chunks: {!Route_pack.cells_files}). *)
+(** Opens a monolithic pack ({!open_}), or a cell pack manifest ([NAME.rcells];
+    index and chunks: {!Route_pack.cells_files}). *)
 
 val open_cells :
   ?store:Store.t -> exports -> Typed_array.arrayBuffer Js.t -> url:string -> t
-(** Opens a format-7 cell pack's root manifest, found at [url]; nothing is
-    loaded yet. *)
+(** Opens a cell pack's root manifest, found at [url]; nothing is loaded yet. *)
 
 val cells : t -> cells option
 
@@ -122,9 +121,24 @@ val snap :
 
 val route : ?cost_only:bool -> t -> metric:int -> int
 
+val alternatives : t -> metric:int -> max:int -> int * int
+(** Looks for at most [max] (2 are enough) other ways between the snapped
+    points: the status, as {!route}, and their number. The record and the
+    polyline of the last route stay. *)
+
+val alternative : t -> int -> int
+(** Puts an alternative in the record and the polyline, as {!route} does; until
+    the next snap or customisation. *)
+
 (** {1 The result record} *)
 
 val cost : t -> float
+
+val time : t -> float
+(** The travel time of the last route, in the same unit as {!cost}: what it
+    costs in the metric which the pack gives for that
+    ({!Map_format.Route_pack.t}). *)
+
 val length_dm : t -> float
 val points : t -> int
 val path_arcs : t -> int

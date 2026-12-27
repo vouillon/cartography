@@ -243,6 +243,39 @@ let flush_staged w =
       flush_columns ~reserved:sb w rg_cols
     end
     else begin
+      (* Intern any foreign-dictionary strings synchronously in strict column-major,
+         row-group order (column 0 across all slices, then column 1, ...) so on-disk
+         [w.dict] code assignment is identical regardless of upstream batch boundaries.
+         When a foreign dictionary can be pre-interned, only populate its code map here
+         so code rewriting runs lock-free in parallel inside the worker tasks. *)
+      let nslices = Array.length slices in
+      let ncols = Array.length w.columns in
+      let prep_cols =
+        Array.init ncols (fun i ->
+            let col_slices = Array.make nslices (Array.unsafe_get slices 0) in
+            for k = 0 to nslices - 1 do
+              let cols, p, len = Array.unsafe_get slices k in
+              let (Column.Any c) = Array.unsafe_get cols i in
+              let entry =
+                match Column.dict c with
+                | Some d when d != w.dict ->
+                    if Column.can_defer_intern w.dict c then begin
+                      Column.intern_dict w.dict c ~pos:p ~len;
+                      (cols, p, len)
+                    end
+                    else
+                      let full = p = 0 && len = Column.length c in
+                      let s = if full then c else Column.sub c ~pos:p ~len in
+                      let c' = Column.with_dict w.dict s in
+                      let arr = Array.copy cols in
+                      Array.unsafe_set arr i (Column.Any c');
+                      (arr, 0, len)
+                | _ -> (cols, p, len)
+              in
+              Array.unsafe_set col_slices k entry
+            done;
+            col_slices)
+      in
       let bufs =
         if Queue.is_empty w.free_bufs then
           Array.map (fun _ -> Words.acquire ()) w.columns
@@ -252,10 +285,11 @@ let flush_staged w =
         dispatch_list_first w.columns (fun i ->
             let _, Type.Any ty = w.columns.(i) in
             let buf = bufs.(i) in
+            let col_slices = prep_cols.(i) in
             Engine_pool.Pool.async_urgent (fun () ->
                 let b = Column.Builder.create ~capacity:nrows ~dict:w.dict ty in
-                for k = 0 to Array.length slices - 1 do
-                  let cols, p, len = Array.unsafe_get slices k in
+                for k = 0 to nslices - 1 do
+                  let cols, p, len = Array.unsafe_get col_slices k in
                   Column.Builder.append b
                     (Column.cast ty (Array.unsafe_get cols i))
                     ~pos:p ~len
@@ -283,45 +317,7 @@ let stage_slice w (cols : Column.any array) ~pos ~len =
     w.on_reserve slice_bytes;
     w.staged_bytes <- w.staged_bytes + slice_bytes
   end;
-  (* Intern any foreign-dictionary strings synchronously in strict row/column order before
-     staging for parallel per-column concatenation and encoding. When every foreign
-     dictionary can be pre-interned, only populate its code map here so all code rewriting
-     runs lock-free in parallel inside [flush_staged] / [flush_columns], avoiding
-     double-copying on the coordinator. *)
-  let has_foreign = ref false and all_defer = ref true in
-  for i = 0 to Array.length cols - 1 do
-    match Array.unsafe_get cols i with
-    | Column.Any c -> (
-        match Column.dict c with
-        | Some d when d != w.dict ->
-            has_foreign := true;
-            if not (Column.can_defer_intern w.dict c) then all_defer := false
-        | _ -> ())
-  done;
-  if !has_foreign then
-    begin if !all_defer then begin
-      for i = 0 to Array.length cols - 1 do
-        match Array.unsafe_get cols i with
-        | Column.Any c -> Column.intern_dict w.dict c ~pos ~len
-      done;
-      w.staged <- (cols, pos, len) :: w.staged
-    end
-    else begin
-      let interned =
-        Array.map
-          (fun (Column.Any c as col) ->
-            let full = pos = 0 && len = Column.length c in
-            match Column.dict c with
-            | Some d when d != w.dict ->
-                let s = if full then c else Column.sub c ~pos ~len in
-                Column.Any (Column.with_dict w.dict s)
-            | _ -> if full then col else Column.Any (Column.sub c ~pos ~len))
-          cols
-      in
-      w.staged <- (interned, 0, len) :: w.staged
-    end
-    end
-  else w.staged <- (cols, pos, len) :: w.staged;
+  w.staged <- (cols, pos, len) :: w.staged;
   w.staged_rows <- w.staged_rows + len;
   if w.staged_rows = w.row_group_size then flush_staged w
 

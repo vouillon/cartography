@@ -85,7 +85,13 @@ let lon_lat_test =
                   ((lon + 1_800_000_000) / 2)
                   (lat + 900_000_000))
             lats)
-        lons)
+        lons
+      && H.of_lon_lat (-1_800_000_001) (-900_000_001)
+         = H.of_lon_lat (-1_800_000_000) (-900_000_000)
+      && H.of_lon_lat 1_800_000_001 900_000_001
+         = H.of_lon_lat 1_800_000_000 900_000_000
+      && H.of_lon_lat min_int max_int
+         = H.of_lon_lat (-1_800_000_000) 900_000_000)
 
 (* Hilbert.of_mercator: the square world [-pi R, pi R]^2 onto [0, 2^31)^2, clamped. *)
 let mercator_test =

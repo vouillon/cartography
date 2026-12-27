@@ -4,7 +4,7 @@
 //! of the `cch route` reference tool, so the browser and the native runs
 //! execute the same code.
 //!
-//! # Calls (ABI 4, cell pack format 7)
+//! # Calls (ABI 6, cell pack formats 7 to 9)
 //!
 //! | function | grows memory | returns |
 //! | :-- | :-- | :-- |
@@ -19,7 +19,9 @@
 //! | `rt_customize_weights(handle, metric, ptr, count) -> status` | no | monolithic only: customises with caller weights |
 //! | `rt_snap(handle, slot, metric, x, y, max_dist) -> status` | cells: yes | snaps `(x, y)` into slot 0 or 1; on cells returns `NEEDS_DATA` with needed pages/chunks at `rt_cells_needed` |
 //! | `rt_route(handle, metric, flags) -> status` | cells: yes | routes slot 0 to slot 1; on cells lazily customises cells and returns `NEEDS_DATA` with needed pages/chunks at `rt_cells_needed` |
-//! | `rt_cells_open(ptr, len) -> handle` | yes | opens a format-7 root manifest (`NAME.rcells`) |
+//! | `rt_alternatives(handle, metric, max) -> status` | yes | looks for at most `max` (2 are enough) alternatives to the route from slot 0 to slot 1 ([`crate::alt`]); their number in `out[OUT_ALTERNATIVES]`, `NOT_FOUND` if none; on cells returns `NEEDS_DATA` as `rt_route`. The record and the polyline of the last route stay |
+//! | `rt_alternative(handle, i) -> status` | yes | puts alternative `i` in the record and the polyline, as `rt_route` does; until the next snap, customisation, unloading or `rt_alternatives` |
+//! | `rt_cells_open(ptr, len) -> handle` | yes | opens a root manifest (format 7, 8 or 9) (`NAME.rcells`) |
 //! | `rt_cells_load_page(handle, page, ptr, len, verified) -> status` | yes | loads `OSMRCPAG` page `page` from `NAME.rcellsidx` (`verified != 0` skips Rust SHA-256) |
 //! | `rt_cells_load(handle, chunk, ptr, len, verified) -> status` | yes | loads chunk `chunk` from `NAME.rchunks` (`verified != 0` skips Rust SHA-256) |
 //! | `rt_cells_unload(handle, chunk) -> status` | no | unloads chunk `chunk` |
@@ -33,10 +35,11 @@ use crate::route::{Kind, Route, RouteError, Router};
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicI32, Ordering};
 
-/// Version of this interface, in `out[OUT_VERSION]`. 4 (cell pack format 7:
-/// path-wise precomputed separator pieces, paged manifest index, SHA-256/128,
-/// unified `NEED_PAGE`/`NEED_CHUNK` list).
-pub const ABI_VERSION: u32 = 4;
+/// Version of this interface, in `out[OUT_VERSION]`. 6: [`rt_alternatives`],
+/// [`rt_alternative`] and [`OUT_ALTERNATIVES`]; 5: [`OUT_TIME`]; 4: cell
+/// pack formats 7 to 9 (path-wise precomputed separator pieces, paged manifest index,
+/// SHA-256/128, unified `NEED_PAGE`/`NEED_CHUNK` list).
+pub const ABI_VERSION: u32 = 6;
 
 /// Status: success.
 pub const OK: i32 = 0;
@@ -73,7 +76,7 @@ pub const FFI_NEED_CHUNK: u32 = NEED_CHUNK;
 pub const OUT_LEN: usize = 64;
 /// [`ABI_VERSION`].
 pub const OUT_VERSION: usize = 0;
-/// Number of profiles (metrics are these, then the length metric).
+/// Number of profiles (metrics are these, then the length metric if the pack has it).
 pub const OUT_PROFILES: usize = 1;
 /// Polyline capacity, in points.
 pub const OUT_POLY_CAPACITY: usize = 2;
@@ -153,6 +156,11 @@ pub const OUT_PAGES: usize = 55;
 pub const OUT_LOADED_PAGES: usize = 56;
 /// Cell packs: number of `(kind, id)` pairs at `rt_cells_needed` after `NEEDS_DATA`, else 0.
 pub const OUT_NEED_COUNT: usize = 57;
+/// Travel time of the route, deciseconds: the cost, unless the metric has
+/// another one for the time ([`Pack::time_metric`]).
+pub const OUT_TIME: usize = 58;
+/// Alternatives found by the last `rt_alternatives`.
+pub const OUT_ALTERNATIVES: usize = 59;
 
 enum Engine {
     Mono(Owned<Router<'static>>),
@@ -299,7 +307,7 @@ fn open_handle(engine: Engine) -> *mut Handle {
     Box::into_raw(h)
 }
 
-/// Opens a format-7 cell pack's root manifest held in an [`rt_alloc`] buffer,
+/// Opens a cell pack's root manifest held in an [`rt_alloc`] buffer,
 /// taking ownership of it.
 ///
 /// # Safety
@@ -623,7 +631,7 @@ pub unsafe extern "C" fn rt_snap(
             Ok(true) => {
                 let e = r.endpoints[slot as usize].unwrap_or_default();
                 let [u, v] = r.pack.edge_ends[e.snap.edge as usize];
-                let seg = e.snap.seg - r.pack.shape_first[e.snap.edge as usize];
+                let seg = e.snap.seg - r.pack.shape_first.get(e.snap.edge as usize);
                 Ok(Some([
                     1.0,
                     e.qx,
@@ -727,10 +735,69 @@ pub unsafe extern "C" fn rt_route(h: *mut Handle, metric: u32, flags: u32) -> i3
     if let Engine::Cells(r) = &h.engine {
         h.out[OUT_CUSTOM_CELLS] = r.last_customized_cells as f64;
     }
+    put_route(h, res)
+}
+
+/// Looks for at most `max` alternatives to the route from slot 0 to slot 1 with `metric`.
+///
+/// # Safety
+/// `h` is null or an open handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_alternatives(h: *mut Handle, metric: u32, max: u32) -> i32 {
+    // SAFETY: by contract.
+    let Some(h) = (unsafe { handle(h) }) else {
+        return ERR_ARG;
+    };
+    h.out[OUT_NEED_ID] = -1.0;
+    h.out[OUT_NEED_COUNT] = 0.0;
+    let (k, max) = (metric as usize, max as usize);
+    let found = match &mut h.engine {
+        Engine::Mono(r) => r.alternatives(k, max).map_err(route_error),
+        Engine::Cells(r) => r.alternatives(k, max).map_err(cell_error),
+    };
+    if let Engine::Cells(r) = &h.engine {
+        h.out[OUT_CUSTOM_CELLS] = r.last_customized_cells as f64;
+    }
+    h.out[OUT_ALTERNATIVES] = found.unwrap_or(0) as f64;
+    let s = match found {
+        Ok(0) => NOT_FOUND,
+        Ok(_) => OK,
+        Err(e) => e,
+    };
+    if s == NEEDS_DATA {
+        put_needed(h);
+    }
+    put_sizes(h);
+    status(h, s)
+}
+
+/// Puts alternative `i` of the last [`rt_alternatives`] in the record and the polyline.
+/// `NOT_FOUND` if there is no such one.
+///
+/// # Safety
+/// `h` is null or an open handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rt_alternative(h: *mut Handle, i: u32) -> i32 {
+    // SAFETY: by contract.
+    let Some(h) = (unsafe { handle(h) }) else {
+        return ERR_ARG;
+    };
+    h.out[OUT_NEED_ID] = -1.0;
+    h.out[OUT_NEED_COUNT] = 0.0;
+    let res = match &mut h.engine {
+        Engine::Mono(r) => r.alternative(i as usize).map_err(route_error),
+        Engine::Cells(r) => r.alternative(i as usize).map_err(cell_error),
+    };
+    put_route(h, res)
+}
+
+/// The result of a route in the record.
+fn put_route(h: &mut Handle, res: Result<Route, i32>) -> i32 {
     let s = match res {
         Ok(r) => {
             h.out[OUT_COST] = r.cost as f64;
             h.out[OUT_LENGTH_DM] = r.length_dm as f64;
+            h.out[OUT_TIME] = r.time as f64;
             h.out[OUT_POINTS] = r.points as f64;
             h.out[OUT_PATH_ARCS] = r.arcs as f64;
             h.out[OUT_KIND] = match r.kind {
@@ -745,6 +812,7 @@ pub unsafe extern "C" fn rt_route(h: *mut Handle, metric: u32, flags: u32) -> i3
         Err(e) => {
             h.out[OUT_COST] = 0.0;
             h.out[OUT_LENGTH_DM] = 0.0;
+            h.out[OUT_TIME] = 0.0;
             h.out[OUT_POINTS] = 0.0;
             h.out[OUT_PATH_ARCS] = 0.0;
             h.out[OUT_KIND] = 0.0;

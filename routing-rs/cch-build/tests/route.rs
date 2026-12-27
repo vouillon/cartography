@@ -2,7 +2,8 @@
 //! oracles: snapping equals the exhaustive nearest segment, routes between
 //! mid-edge positions equal Dijkstra on the graph with virtual endpoints,
 //! polylines start and end at the snapped points, follow the shapes and
-//! measure the route's length; no call after `rt_open` allocates. On
+//! measure the route's length; no call after `rt_open` allocates, but
+//! `rt_alternatives` to grow its buffers. On
 //! synthetic packs and on the packs of `web/data/` built by
 //! `osmq routing-pack` (skipped, visibly, when absent).
 
@@ -97,6 +98,7 @@ struct Tally {
     direct: usize,
     same_edge: usize,
     no_route: usize,
+    other_times: usize,
     max_len_err: f64,
     allocs: u64,
 }
@@ -111,12 +113,14 @@ fn query_point(rng: &mut Rng, pack: &Pack, extent: [f64; 4]) -> (f64, f64) {
             extent[1] + y * (extent[3] - extent[1]),
         )
     } else {
-        let s = pack.snap_seg[rng.below_u32(pack.snap_seg.len() as u32) as usize];
+        let s = pack
+            .snap_seg
+            .get(rng.below_u32(pack.snap_seg.len() as u32) as usize);
         on_segment(rng, pack, s)
     }
 }
 
-fn on_segment(rng: &mut Rng, pack: &Pack, s: u32) -> (f64, f64) {
+fn on_segment(rng: &mut Rng, pack: &Pack, s: u64) -> (f64, f64) {
     let t = rng.below_u32(1001) as f64 / 1000.0;
     let (ax, ay) = pack.point(s);
     let (bx, by) = pack.point(s + 1);
@@ -151,7 +155,7 @@ fn check_snap(
             assert_eq!(rec[SNAP_FOUND], 1.0);
             assert_eq!(
                 rec[SNAP_SEG],
-                (s.seg - pack.shape_first[s.edge as usize]) as f64,
+                (s.seg - pack.shape_first.get(s.edge as usize)) as f64,
                 "snap ({x}, {y}) metric {k}: segment in its edge"
             );
             assert_eq!(rec[SNAP_EDGE], s.edge as f64);
@@ -210,16 +214,15 @@ fn check_pack(
     let mut ro = RouteOracle::new(&pack);
     let mut rng = Rng::new(seed);
     let mut t = Tally::default();
-    let shape_points: HashSet<(u32, u32)> = pack
-        .shape_xy
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|p| (p[0].to_bits(), p[1].to_bits()))
+    let shape_points: HashSet<(u32, u32)> = (0..pack.point_count() as u64)
+        .map(|i| {
+            let (x, y) = pack.point(i);
+            ((x as f32).to_bits(), (y as f32).to_bits())
+        })
         .collect();
     let (out_ptr, poly_ptr) = (rt.out().as_ptr(), rt.polyline_ptr());
     let metrics = pack.metric_count() as u32;
-    assert_eq!(rt.out()[OUT_PROFILES], (metrics - 1) as f64);
+    assert_eq!(rt.out()[OUT_PROFILES], pack.profiles.len() as f64);
     // rt_alloc buffers are 8-aligned: every section is used in place.
     assert_eq!(
         rt.out()[OUT_ZERO_COPY],
@@ -239,7 +242,7 @@ fn check_pack(
             }
         }
     }
-    let length_metric = metrics - 1;
+    let length_metric = pack.profiles.len() as u32; // if the pack has it
     for q in 0..queries * metrics as usize {
         let k = (q % metrics as usize) as u32;
         t.queries += 1;
@@ -256,7 +259,7 @@ fn check_pack(
         let p1 = if rng.below_u32(4) == 0 {
             let r = pack.points(s.0);
             t.same_edge += 1;
-            let seg = r.start + rng.below_u32(r.end - r.start - 1);
+            let seg = r.start + rng.below_u32((r.end - r.start - 1) as u32) as u64;
             on_segment(&mut rng, &pack, seg)
         } else {
             query_point(&mut rng, &pack, extent)
@@ -265,7 +268,10 @@ fn check_pack(
             continue;
         };
         let st = counted(&mut t.allocs, || rt.route(k));
-        let expected = ro.cost(&pack, pack.weights(k as usize), s, e);
+        let expected = {
+            let k = k as usize;
+            ro.cost(&pack, pack.metric_group[k], pack.weights(k), s, e)
+        };
         let o = rt.out().to_vec();
         match expected {
             None => {
@@ -299,6 +305,12 @@ fn check_pack(
                 o[OUT_COST], o[OUT_LENGTH_DM],
                 "length metric: cost is the length"
             );
+        }
+        if pack.time_metric[k as usize] == k as usize {
+            assert_eq!(o[OUT_TIME], o[OUT_COST], "{name}: time of metric {k}");
+        } else {
+            t.other_times += 1;
+            assert!(o[OUT_TIME] <= o[OUT_COST], "{name}: more than the cost");
         }
         // Polyline: from the snapped origin to the snapped destination, through
         // shape points, as long as the route.
@@ -359,7 +371,8 @@ fn synthetic_packs() {
     for seed in 0..24u64 {
         let mut rng = Rng::new(seed);
         let n = [2, 3, 10, 40, 200, 800][seed as usize % 6];
-        let s = synth::pack(&mut rng, n, 1000.0, seed % 2 == 1);
+        let groups = synth::groups_of_seed(seed);
+        let s = synth::pack_grouped(&mut rng, n, 1000.0, seed % 2 == 1, groups);
         // One pack in three opened in place: the same answers as copied.
         let open = if seed % 3 == 0 {
             Open::InPlace
@@ -380,11 +393,12 @@ fn synthetic_packs() {
         total.direct += t.direct;
         total.same_edge += t.same_edge;
         total.no_route += t.no_route;
+        total.other_times += t.other_times;
         total.max_len_err = total.max_len_err.max(t.max_len_err);
     }
     let _ = writeln!(std::io::stderr(), "synthetic packs: {total:?}");
     assert!(
-        total.direct > 50 && total.routes > 2000,
+        total.direct > 50 && total.routes > 2000 && total.other_times > 1000,
         "coverage: {total:?}"
     );
     // Snapping keeps to the largest strongly connected component of each metric.
@@ -419,8 +433,8 @@ fn real(name: &str, queries: usize) {
         f64::NEG_INFINITY,
         f64::NEG_INFINITY,
     ];
-    for p in pack.shape_xy.as_chunks::<2>().0 {
-        let (x, y) = (p[0] as f64, p[1] as f64);
+    for i in 0..pack.point_count() as u64 {
+        let (x, y) = pack.point(i);
         extent = [
             extent[0].min(x),
             extent[1].min(y),
@@ -476,6 +490,120 @@ fn idf() {
     real("idf", 1000);
 }
 
+/// The travel time of a route is the sum of the weights of the time metric over
+/// the arcs of its path and the parts of its first and last edges.
+#[test]
+fn times_are_sums_over_the_path() {
+    use cch_build::cch::route::{Kind, Router, part};
+    let (mut graph, mut direct) = (0, 0);
+    for seed in 0..12u64 {
+        let mut rng = Rng::new(seed + 300);
+        let n = [10, 60, 400][seed as usize % 3];
+        let groups = synth::groups_of_seed(seed);
+        let s = synth::pack_grouped(&mut rng, n, 1000.0, false, groups);
+        let pack = Pack::from_bytes(&s.bytes).unwrap();
+        let k = 3; // its times are those of the bicycle
+        let (cost, time) = (pack.weights(k), pack.weights(1));
+        let mut r = Router::new(Pack::from_bytes(&s.bytes).unwrap());
+        r.customize(k).unwrap();
+        for q in 0..300 {
+            let a = query_point(&mut rng, &pack, s.extent);
+            let snapped = r.snap(0, k, a.0, a.1, f64::INFINITY).unwrap();
+            let b = if snapped && q % 4 == 0 {
+                let e = pack.points(r.endpoints[0].unwrap().snap.edge);
+                on_segment(&mut rng, &pack, e.start)
+            } else {
+                query_point(&mut rng, &pack, s.extent)
+            };
+            if !snapped || !r.snap(1, k, b.0, b.1, f64::INFINITY).unwrap() {
+                continue;
+            }
+            let got = r.route(k, true).unwrap();
+            let [s, t] = r.endpoints.map(Option::unwrap);
+            let (es, et) = (s.snap.edge as usize, t.snap.edge as usize);
+            let weight = |w: &[u32], a: u32, x: f64| match a {
+                cch_build::cch::INVALID => u64::from(cch_build::cch::INF),
+                a => u64::from(part(w[a as usize], x)),
+            };
+            // Every way to leave and to arrive along the path, as (cost, time).
+            let mut ways = Vec::new();
+            if got.kind == Kind::Direct {
+                direct += 1;
+                let x = t.frac - s.frac;
+                for (a, ok) in [(0, x >= 0.0), (1, x <= 0.0)] {
+                    if ok {
+                        let a = pack.edge_arcs[es][a];
+                        ways.push((weight(cost, a, x.abs()), weight(time, a, x.abs())));
+                    }
+                }
+            } else {
+                graph += 1;
+                let path = r.path(got.arcs);
+                let tails = pack.graph.tails();
+                let sum = |w: &[u32]| path.iter().map(|&a| u64::from(w[a as usize])).sum::<u64>();
+                for (out, x) in [(0, 1.0 - s.frac), (1, s.frac)] {
+                    for (enter, y) in [(0, t.frac), (1, 1.0 - t.frac)] {
+                        let from = pack.edge_ends[es][1 - out];
+                        let to = pack.edge_ends[et][enter];
+                        let joined = match (path.first(), path.last()) {
+                            (Some(&f), Some(&l)) => {
+                                tails[f as usize] == from && pack.graph.head[l as usize] == to
+                            }
+                            _ => from == to,
+                        };
+                        if joined {
+                            let (a, b) = (pack.edge_arcs[es][out], pack.edge_arcs[et][enter]);
+                            let of = |w: &[u32]| weight(w, a, x) + sum(w) + weight(w, b, y);
+                            ways.push((of(cost), of(time)));
+                        }
+                    }
+                }
+            }
+            ways.retain(|w| w.0 == u64::from(got.cost));
+            assert!(
+                ways.iter().any(|w| w.1 == u64::from(got.time)),
+                "seed {seed}: {got:?}, expected one of {ways:?}"
+            );
+            assert!(ways.len() == 1 || got.arcs < 2);
+        }
+    }
+    assert!(graph > 1000 && direct > 100, "{graph} {direct}");
+}
+
+/// A pack of before the section `time_metric`: the time is the cost.
+#[test]
+fn time_without_its_section() {
+    let mut rng = Rng::new(77);
+    let s = synth::pack(&mut rng, 100, 1000.0, false);
+    let at = s.bytes.windows(12).position(|w| w == b"time_metric\0");
+    let mut old = s.bytes.clone();
+    old[at.unwrap()] = b'x';
+    let pack = Pack::from_bytes(&old).unwrap();
+    assert_eq!(pack.time_metric, [0, 1, 2, 3, 4]);
+    let cells = cch_build::cells::split(&pack, 50);
+    let mf = cch_build::cch::cells::Manifest::from_bytes(&cells.manifest).unwrap();
+    assert_eq!(mf.time_metric, [0, 1, 2, 3, 4]);
+    let mut rt = Runtime::open(&old).unwrap();
+    assert_eq!(rt.customize(3), OK);
+    assert_eq!(rt.snap(0, 3, 0.0, 0.0, f64::INFINITY), OK);
+    assert_eq!(rt.snap(1, 3, 900.0, 900.0, f64::INFINITY), OK);
+    assert_eq!(rt.route(3), OK);
+    assert!(rt.out()[OUT_COST] > 0.0);
+    assert_eq!(rt.out()[OUT_TIME], rt.out()[OUT_COST]);
+    // A time metric of another group is refused.
+    let c = |g: &[u8]| Pack::from_bytes(g).is_ok();
+    let mut bad = s.bytes.clone();
+    let packed = cch_build::cch::flat::Container::parse(
+        &s.bytes,
+        cch_build::cch::pack::MAGIC,
+        cch_build::cch::pack::VERSION,
+    )
+    .unwrap();
+    let sec = packed.get("time_metric").unwrap().bytes.as_ptr() as usize;
+    bad[sec - s.bytes.as_ptr() as usize] = 1;
+    assert!(c(&s.bytes) && !c(&bad));
+}
+
 #[test]
 fn errors_are_codes() {
     let mut rng = Rng::new(5);
@@ -502,12 +630,11 @@ fn errors_are_codes() {
         b[off..off + 4].copy_from_slice(&value.to_le_bytes());
         b
     };
-    let points = (pack.shape_xy.len() / 2) as u32;
+    let points = pack.point_count() as u32;
     for (sec, v) in [
         ("arc_edge", 2 * pack.edge_count() as u32),
         ("snap_seg", points - 1),
         ("shape_first", 5),
-        ("shape_xy", f32::NAN.to_bits()),
     ] {
         assert_eq!(
             Runtime::open(&corrupt(sec, v)).err(),
@@ -580,7 +707,7 @@ fn custom_weights_and_reuse() {
             o[OUT_SNAP + SNAP_LEN + SNAP_FRAC],
         );
         let st = rt.route(1);
-        match ro.cost(&pack, &w, sa, sb) {
+        match ro.cost(&pack, pack.metric_group[1], &w, sa, sb) {
             Some(c) => {
                 assert_eq!((st, rt.out()[OUT_COST]), (OK, c as f64));
                 agree += 1;
@@ -589,7 +716,7 @@ fn custom_weights_and_reuse() {
         }
         assert_eq!(rt.customize(1), OK);
         let st = rt.route(1);
-        match ro.cost(&pack, pack.weights(1), sa, sb) {
+        match ro.cost(&pack, pack.metric_group[1], pack.weights(1), sa, sb) {
             Some(c) => assert_eq!((st, rt.out()[OUT_COST]), (OK, c as f64)),
             None => assert_eq!(st, NOT_FOUND),
         }
@@ -650,10 +777,47 @@ fn largest_scc_is_a_largest_component() {
 }
 
 #[test]
+fn alternatives_allocate_only_to_grow() {
+    let mut rng = Rng::new(50);
+    let s = synth::pack(&mut rng, 600, 1000.0, true);
+    let pack = Pack::from_bytes(&s.bytes).unwrap();
+    let mut rt = Runtime::open(&s.bytes).unwrap();
+    let metrics = pack.metric_count() as u32;
+    for k in 0..metrics {
+        assert_eq!(rt.customize(k), OK);
+    }
+    let queries: Vec<_> = (0..400)
+        .map(|q| {
+            (
+                q % metrics,
+                query_point(&mut rng, &pack, s.extent),
+                query_point(&mut rng, &pack, s.extent),
+            )
+        })
+        .collect();
+    let mut allocs = [0u64; 2];
+    for allocs in &mut allocs {
+        let mut found = 0;
+        for &(k, a, b) in &queries {
+            if rt.snap(0, k, a.0, a.1, f64::INFINITY) == OK
+                && rt.snap(1, k, b.0, b.1, f64::INFINITY) == OK
+                && counted(allocs, || rt.alternatives(k, 2)) == OK
+            {
+                found += 1;
+                assert_eq!(counted(allocs, || rt.alternative(0)), OK);
+            }
+        }
+        assert!(found > 10, "{found}");
+    }
+    assert!(allocs[0] > 0, "the buffers grow the first time");
+    assert_eq!(allocs[1], 0, "alternatives allocated the second time");
+}
+
+#[test]
 fn cell_pack_snap_and_route_allocate_only_to_grow() {
     // Loads and the first customisation allocate; a snap allocates only to
     // build the snapping tree of a geometry chunk it reaches for the first
-    // time, a route only to grow its buffers: the same queries again
+    // time, a route or its alternatives only to grow their buffers: the same queries again
     // allocate nothing.
     for seed in 0..4u64 {
         let mut rng = Rng::new(seed + 40);
@@ -704,7 +868,7 @@ fn cell_pack_snap_and_route_allocate_only_to_grow() {
         let mut first = 0u64;
         for pass in 0..2 {
             let mut allocs = 0u64;
-            let mut routes = 0;
+            let (mut routes, mut found) = (0, 0);
             for &(k, a, b) in &queries {
                 let (s0, s1) = counted(&mut allocs, || {
                     (
@@ -715,9 +879,13 @@ fn cell_pack_snap_and_route_allocate_only_to_grow() {
                 if s0 == OK && s1 == OK && counted(&mut allocs, || rt.route(k)) == OK {
                     routes += 1;
                     counted(&mut allocs, || rt.route_cost(k));
+                    if counted(&mut allocs, || rt.alternatives(k, 2)) == OK {
+                        found += 1;
+                        assert_eq!(counted(&mut allocs, || rt.alternative(0)), OK);
+                    }
                 }
             }
-            assert!(routes > 100);
+            assert!(routes > 100 && found > 10, "{found} of {routes}");
             if pass == 0 {
                 first = allocs;
             } else {
@@ -789,7 +957,11 @@ fn cell_pack_snap_and_route_allocate_only_to_grow() {
                 }
                 if ok {
                     match counted(&mut allocs, || rt.route(k)) {
-                        OK => routes += 1,
+                        OK => {
+                            routes += 1;
+                            // Without the cells it asks for, half of the time.
+                            counted(&mut allocs, || rt.alternatives(k, 2));
+                        }
                         NEEDS_DATA => {
                             needs += 1;
                             assert!(rt.out()[OUT_NEED_COUNT] >= 1.0);
@@ -816,4 +988,124 @@ fn cell_pack_snap_and_route_allocate_only_to_grow() {
             }
         }
     }
+}
+
+/// Format v5 (`u64` `shape_first`/`snap_seg`, `i32` 0.1 m `shape_xy`),
+/// backwards-compatible zero-copy reading of legacy v3/v4 (`u32`/`f32`/`u32`),
+/// and exact 0.1 m grid coordinate transfer at 18,000 km from origin (far beyond
+/// `f32`'s 2.0 m ULP).
+#[test]
+fn osmroute_v5_and_legacy_compat() {
+    use cch_build::cch::cells::grid_f32;
+    use cch_build::cch::flat::{Container, Writer};
+    use cch_build::cch::pack::{MAGIC, ShapeCoords, ShapeIndex, VERSION, VERSION_3, VERSION_4};
+
+    let mut rng = Rng::new(42);
+    let s = synth::pack(&mut rng, 40, 1000.0, false);
+    let pack = Pack::from_bytes(&s.bytes).expect("v5 pack");
+    assert!(pack.zero_copy());
+    assert!(matches!(pack.shape_first, ShapeIndex::U64(_)));
+    assert!(matches!(pack.shape_xy, ShapeCoords::I32(_)));
+    assert!(matches!(pack.snap_seg, ShapeIndex::U64(_)));
+
+    // Repack as legacy v3 and v4 (`u32`/`f32`/`u32`) and verify zero-copy read
+    // + identical points/snaps + NaN rejection on v4.
+    let c = Container::parse(&s.bytes, MAGIC, VERSION).unwrap();
+    let make_legacy = |ver: u32, inject_nan: bool| {
+        let mut w = Writer::new(MAGIC, ver);
+        for sec in c.sections() {
+            match sec.name {
+                "shape_first" => {
+                    let v: Vec<u32> = c
+                        .u64s("shape_first", None)
+                        .unwrap()
+                        .iter()
+                        .map(|&x| x as u32)
+                        .collect();
+                    w.u32s("shape_first", &v);
+                }
+                "shape_xy" => {
+                    let mut v: Vec<f32> = c
+                        .i32s("shape_xy", None)
+                        .unwrap()
+                        .iter()
+                        .map(|&x| grid_f32(x as i64))
+                        .collect();
+                    if inject_nan {
+                        v[0] = f32::NAN;
+                    }
+                    w.f32s("shape_xy", &v);
+                }
+                "snap_seg" => {
+                    let v: Vec<u32> = c
+                        .u64s("snap_seg", None)
+                        .unwrap()
+                        .iter()
+                        .map(|&x| x as u32)
+                        .collect();
+                    w.u32s("snap_seg", &v);
+                }
+                "time_metric" | "restrictions" if ver == VERSION_3 => {}
+                name if ver == VERSION_3
+                    && (name.starts_with("copy_of:") || name.starts_with("copy_arcs:")) => {}
+                _ => {
+                    w.raw(sec.name, sec.dtype, sec.count, sec.bytes);
+                }
+            }
+        }
+        w.finish()
+    };
+
+    for ver in [VERSION_3, VERSION_4] {
+        let raw = make_legacy(ver, false);
+        let aligned = leak_aligned(&raw);
+        let leg = Pack::from_bytes(aligned).unwrap_or_else(|e| panic!("v{ver}: {e}"));
+        assert!(leg.zero_copy(), "v{ver} should be zero-copy");
+        assert!(matches!(leg.shape_first, ShapeIndex::U32(_)));
+        assert!(matches!(leg.shape_xy, ShapeCoords::F32(_)));
+        assert_eq!(leg.point_count(), pack.point_count());
+        assert_eq!(leg.snap_seg.len(), pack.snap_seg.len());
+        for i in 0..pack.point_count() as u64 {
+            assert_eq!(leg.point(i), pack.point(i), "v{ver} point {i}");
+        }
+        let leg_cells = Pack::from_bytes_for_cells(aligned).expect("from_bytes_for_cells");
+        assert_eq!(leg_cells.point_count(), pack.point_count());
+    }
+    assert_eq!(
+        Runtime::open(&make_legacy(VERSION_4, true)).err(),
+        Some(ERR_FORMAT),
+        "legacy v4 NaN shape_xy must be refused"
+    );
+
+    // Far-origin 0.1 m exactness in v5: shift all shape_xy coordinates by +18,000 km
+    // (180_000_000 grid units, where f32 ULP is 2.0 m) and verify point_grid is exact!
+    let shift: i32 = 180_000_000;
+    let mut w = Writer::new(MAGIC, VERSION);
+    for sec in c.sections() {
+        if sec.name == "shape_xy" {
+            let shifted: Vec<i32> = c
+                .i32s("shape_xy", None)
+                .unwrap()
+                .iter()
+                .map(|&v| v + shift)
+                .collect();
+            w.i32s("shape_xy", &shifted);
+        } else {
+            w.raw(sec.name, sec.dtype, sec.count, sec.bytes);
+        }
+    }
+    let far_bytes = w.finish();
+    let far = Pack::from_bytes(&far_bytes).expect("far-origin v5 pack");
+    for i in 0..pack.point_count() as u64 {
+        let (x0, y0) = pack.point_grid(i).unwrap();
+        let (x1, y1) = far.point_grid(i).unwrap();
+        assert_eq!(
+            (x1, y1),
+            (x0 + shift, y0 + shift),
+            "far-origin grid point {i}"
+        );
+    }
+    // Cell cutting (`cch cells`) succeeds on the 18,000 km v5 pack without `grid_of` failure!
+    let cp = cch_build::cells::split(&far, 20);
+    assert!(!cp.manifest.is_empty());
 }

@@ -4,6 +4,7 @@
 //! cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K]
 //!           [--reduce 0|1] [--balance B] [--init F] [--threads T] [--fraction F]
 //!           [--nodes IDS --partition-out P [--previous F]]
+//!           [--arc-edge F --restrictions F --copies-out C]
 //!     order (FlowCutter on the reduced graph by default; --legacy 1: the M7
 //!     inertial flow) + contract, write the topology, print stats; with
 //!     --open, the topology of the arcs open to one of those profiles (a
@@ -13,16 +14,20 @@
 //!     little-endian integers); with --previous, ordered as the partition file
 //!     F of the previous build did where the graph still allows it
 //!     (`cch_build::reuse`), afresh if F has no such group or was made with
-//!     other options (it says so)
+//!     other options (it says so); with --restrictions, the turn restrictions
+//!     of the only profile of --open (`cch_build::turns`: directed edges
+//!     `2 e + r`, --arc-edge giving that of each arc of GRAPH), the topology
+//!     obeys them, and the copies of vertices it needs are written to
+//!     C.copy_of and C.copy_arcs: the sections of the pack, `u32`s
 //! cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]
 //!     customisation timings (T > 1: parallel over separator subtrees)
 //! cch filter GRAPH P1,P2 OUT.graph
 //!     the subgraph of the arcs open to some of these profiles, on their vertices
 //! cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T] ...
-//!     a routing pack (format 1 or 3) rewritten in format 3 with one topology
+//!     a routing pack (format 1, 3 or 4) rewritten in format 4 with one topology
 //!     per profile group: SPEC is `;`-separated groups of `,`-separated
-//!     profiles, `length` naming the group of the length metric (default
-//!     `car;bicycle,foot,length`)
+//!     profiles, `length` naming the group of the length metric, left out
+//!     without it (default: the car, then the other profiles together)
 //! cch cells PACK.routing OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1]
 //!         [--share-min B] [--estimate format5|phase1] [--est-* X]
 //!         [--partition P]... [--partition-out F]
@@ -45,13 +50,14 @@
 //!     customise for each metric (default: every edge attribute), run N
 //!     random queries with unpacking, compare with Dijkstra, print timings
 //! cch stats CCH
-//! cch route PACK QUERIES [--polyline 0|1|2] [--fields all]
+//! cch route PACK QUERIES [--polyline 0|1|2] [--fields all] [--alternatives N]
 //!     the reference of the browser tests: for each line `metric x0 y0 x1 y1
 //!     max_dist` of QUERIES (frame coordinates, f64 as printed by
 //!     JavaScript), snaps both points and routes through the runtime's
 //!     export table (the code of the wasm module, natively); prints one line
-//!     per query (see `cmd_route`), and the polyline after it if asked
-//! cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--hybrid 0|1] [--budget MB]
+//!     per query (see `cmd_route`), and the polyline after it if asked; then at
+//!     most N alternatives (see `alternative_lines`)
+//! cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--alternatives N] [--hybrid 0|1] [--budget MB]
 //!     the same through the cell runtime on a cell pack, loading what it
 //!     asks for (the oracle check of a cell pack against its monolithic pack)
 //! cch queries PACK [--per-metric N] [--metrics K1,K2] [--seed S]
@@ -78,7 +84,7 @@ fn die(msg: &str) -> ! {
 
 fn usage() -> ! {
     die(
-        "usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T] [--region-size N] [--nodes IDS --partition-out P [--previous F]]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1] [--share-min B] [--estimate format5|phase1] [--est-* X] [--partition P]... [--partition-out F]\n       cch cell-split PREFIX OUT|DIR [--name NAME] [--max-mb 480] [--max-bytes B]\n       cch cell-curve PACK --max-bytes B1,B2 [--max N] [--boxes N]\n       cch cell-fetch PREFIX [--gap B] [--short LON0,LAT0,LON1,LAT1] [--long ...] [--modes M1,M2] [--profiles P1,P2]\n       cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 0|1|2] [--fields all]\n       cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--hybrid 0|1] [--budget MB]\n       cch queries PACK [--per-metric N] [--metrics K1,K2] [--seed S]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]",
+        "usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T] [--region-size N] [--nodes IDS --partition-out P [--previous F]] [--arc-edge F --restrictions F --copies-out C]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1] [--share-min B] [--estimate format5|phase1] [--est-* X] [--partition P]... [--partition-out F]\n       cch cell-split PREFIX OUT|DIR [--name NAME] [--max-mb 480] [--max-bytes B]\n       cch cell-curve PACK --max-bytes B1,B2 [--max N] [--boxes N]\n       cch cell-fetch PREFIX [--gap B] [--short LON0,LAT0,LON1,LAT1] [--long ...] [--modes M1,M2] [--profiles P1,P2]\n       cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 0|1|2] [--fields all] [--alternatives N]\n       cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--alternatives N] [--hybrid 0|1] [--budget MB]\n       cch queries PACK [--per-metric N] [--metrics K1,K2] [--seed S]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]",
     )
 }
 
@@ -218,8 +224,9 @@ fn build_with_partition(
     open: &[&str],
     cfg: &OrderConfig,
     o: &[(String, String)],
+    turns: Option<cch_build::group::Turns>,
     out: &str,
-) -> (Cch<'static>, cch_build::BuildTimes) {
+) -> cch_build::group::Built {
     let nodes_path = text(o, "nodes").unwrap_or_else(|| die("--partition-out needs --nodes"));
     let nodes = read_nodes(nodes_path, g.node_count());
     let prev_path = text(o, "previous").map(str::to_string);
@@ -252,12 +259,12 @@ fn build_with_partition(
         }
         Some(group)
     });
-    let (cch, t, ()) = cch_build::group::build_group_reusing_with(
+    cch_build::group::build_group_restricted(
         g,
         open,
         cfg,
-        nodes,
-        group,
+        Some((nodes, group)),
+        turns,
         |partition, stats| {
             if let Some(s) = stats {
                 let most = s.redone.iter().max().unwrap_or(&0);
@@ -285,8 +292,24 @@ fn build_with_partition(
             Some(f) => format!("{f}: {e}"),
             None => e,
         })
+    })
+}
+
+/// Writes `u32`s, little-endian, streamed without allocating a full byte copy.
+fn write_u32s(path: &str, values: &[u32]) {
+    use std::io::Write;
+    let res = std::fs::File::create(path).and_then(|f| {
+        let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
+        for chunk in values.chunks(16 * 1024) {
+            let mut buf = [0u8; 64 * 1024];
+            for (i, &x) in chunk.iter().enumerate() {
+                buf[4 * i..4 * i + 4].copy_from_slice(&x.to_le_bytes());
+            }
+            w.write_all(&buf[..4 * chunk.len()])?;
+        }
+        w.flush()
     });
-    (cch, t)
+    res.unwrap_or_else(|e| die(&format!("{path}: {e}")));
 }
 
 fn cmd_build(graph_path: &str, out: &str, o: &[(String, String)]) {
@@ -305,11 +328,35 @@ fn cmd_build(graph_path: &str, out: &str, o: &[(String, String)]) {
         .rev()
         .find(|(k, _)| k == "open")
         .map_or_else(Vec::new, |(_, v)| v.split(',').collect());
-    let (cch, t) = match text(o, "partition-out") {
-        Some(p) => build_with_partition(&g, &open, &cfg, o, p),
+    let restrictions = text(o, "restrictions").map(|f| {
+        let need =
+            |k: &str| text(o, k).unwrap_or_else(|| die(&format!("--restrictions needs --{k}")));
+        let r_bytes = map(f);
+        if r_bytes.len() % 4 != 0 {
+            die(&format!("{f}: truncated restrictions file"));
+        }
+        let r = cch_build::turns::read_restrictions(&cch_build::cch::flat::u32_view(&r_bytes));
+        let arc_edge = map(need("arc-edge"));
+        if arc_edge.len() != 4 * g.edge_count() {
+            die(&format!("{}: not one edge per arc", need("arc-edge")));
+        }
+        let r = r.unwrap_or_else(|e| die(&format!("{f}: {e}")));
+        (r, arc_edge, need("copies-out"))
+    });
+    let arc_edge = restrictions.as_ref().map_or(Cow::Borrowed(&[][..]), |r| {
+        cch_build::cch::flat::u32_view(&r.1)
+    });
+    let turns = restrictions.as_ref().map(|r| cch_build::group::Turns {
+        arc_edge: &arc_edge,
+        restrictions: &r.0,
+    });
+    let built = match text(o, "partition-out") {
+        Some(p) => build_with_partition(&g, &open, &cfg, o, turns, p),
         None if text(o, "previous").is_some() => die("--previous needs --partition-out"),
-        None => cch_build::group::build_group(&g, &open, &cfg).unwrap_or_else(|e| die(&e)),
+        None => cch_build::group::build_group_restricted(&g, &open, &cfg, None, turns, |_, _| ())
+            .unwrap_or_else(|e| die(&e)),
     };
+    let (cch, t) = (built.cch, built.times);
     cch_build::memtrace("grouped");
     if !open.is_empty() {
         let arcs = cch
@@ -340,6 +387,23 @@ fn cmd_build(graph_path: &str, out: &str, o: &[(String, String)]) {
         .unwrap_or_else(|e| die(&format!("{out}: {e}")));
     cch_build::memtrace("written");
     println!("wrote {out}: {len} bytes");
+    if let (Some(turned), Some((r, _, copies))) = (built.turned, &restrictions) {
+        drop(cch);
+        let (w, s) = (g.attr(open[0]).expect("built"), turned.stats);
+        write_u32s(&format!("{copies}.copy_of"), &turned.copy_of);
+        write_u32s(&format!("{copies}.copy_arcs"), &turned.moved);
+        let net = turned.graph(&g, &arc_edge, w).expect("built");
+        println!(
+            "turn restrictions: {} sequences of edges, {} turns forbidden, and {} U-turns that evade them; {} copies of vertices, {} arcs for {}; {} roads closed off by them, where no route starts or ends",
+            r.len(),
+            s.forbidden,
+            s.u_turns,
+            s.copies,
+            s.arcs,
+            s.replaced,
+            cch_build::turns::closed_off(&g, &arc_edge, w, &net)
+        );
+    }
 }
 
 /// Customisation timings only: `--metric NAME` (default: every attribute),
@@ -450,6 +514,66 @@ fn read_index(prefix: &str, mf: &cch_build::cch::cells::Manifest) -> Vec<u8> {
     }
 }
 
+/// The ranks of a topology with copies of vertices ([`cch::copies`]) against those
+/// without, which partitions have: a copy comes just before its vertex.
+enum Lift {
+    /// Group has no copies: identity mapping (0 bytes).
+    Identity { n: u32 },
+    /// Group has copies: `before[r]` = vertices before rank `r`; `at[k]` = rank of
+    /// vertex `k` (and total count at the end).
+    Mapped { before: Vec<u32>, at: Vec<u32> },
+}
+
+impl Lift {
+    fn new(pack: &cch_build::cch::pack::Pack, g: usize) -> Lift {
+        let copies = pack.copies[g].as_ref().map_or(0, |c| c.copy_of.len());
+        if copies == 0 {
+            return Lift::Identity {
+                n: pack.cchs[g].node_count() as u32,
+            };
+        }
+        let base = pack.group_graph(g).node_count() - copies;
+        let (mut before, mut at) = (vec![0], Vec::new());
+        for (r, &x) in pack.cchs[g].order.iter().enumerate() {
+            if (x as usize) < base {
+                at.push(r as u32);
+            }
+            before.push(at.len() as u32);
+        }
+        at.push(before.len() as u32 - 1);
+        Lift::Mapped { before, at }
+    }
+
+    fn base_len(&self) -> usize {
+        match self {
+            Lift::Identity { n } => *n as usize,
+            Lift::Mapped { at, .. } => at.len() - 1,
+        }
+    }
+
+    fn before(&self, r: u32) -> u32 {
+        match self {
+            Lift::Identity { .. } => r,
+            Lift::Mapped { before, .. } => before[r as usize],
+        }
+    }
+
+    /// The range with copies of a range without.
+    fn up(&self, (b, e): (u32, u32)) -> (u32, u32) {
+        match self {
+            Lift::Identity { .. } => (b, e),
+            Lift::Mapped { at, .. } => {
+                let start = |r: u32| r.checked_sub(1).map_or(0, |r| at[r as usize] + 1);
+                (start(b), start(e))
+            }
+        }
+    }
+
+    fn down(&self, (b, e): (u32, u32)) -> (u32, u32) {
+        (self.before(b), self.before(e))
+    }
+}
+
 fn index_slice<'a>(index: &'a [u8], pg: usize, offset: u64, length: u32) -> &'a [u8] {
     let b = offset as usize;
     let e = (offset + length as u64) as usize;
@@ -479,7 +603,18 @@ fn group_partitions(pack: &cch_build::cch::pack::Pack, o: &[(String, String)]) -
         let p = given
             .group(&name)
             .unwrap_or_else(|| die(&format!("no --partition for the group {name}")));
-        if p.nodes.len() != cch.node_count() || p.tree != cch.tree {
+        let lift = Lift::new(pack, g);
+        let same = |of: &[u32], with: &[u32]| {
+            let with = with.iter().map(|&r| lift.before(r));
+            of.iter().copied().eq(with)
+        };
+        let (t, c) = (&p.tree, &cch.tree);
+        if p.nodes.len() != lift.base_len()
+            || t.parent != c.parent
+            || !same(&t.begin, &c.begin)
+            || !same(&t.own_begin, &c.own_begin)
+            || !same(&t.end, &c.end)
+        {
             die(&format!(
                 "the --partition of the group {name} is not the one of the pack's topology"
             ));
@@ -491,7 +626,7 @@ fn group_partitions(pack: &cch_build::cch::pack::Pack, o: &[(String, String)]) -
     }
 }
 
-/// Cuts a routing pack into cells (format 7): writes OUT.rcells (manifest),
+/// Cuts a routing pack into cells (format 9): writes OUT.rcells (manifest),
 /// optional OUT.rcellsidx (when paged), and OUT.rchunks; see [`cut_options`].
 fn cmd_cells(pack_path: &str, out: &str, o: &[(String, String)]) {
     let bytes = map(pack_path);
@@ -505,7 +640,12 @@ fn cmd_cells(pack_path: &str, out: &str, o: &[(String, String)]) {
         die("--partition needs --partition-out");
     }
     let mut partition = partition_out.map(|_| group_partitions(&pack, o));
-    let kept: Vec<Vec<(u32, u32)>> = partition.iter().flat_map(|p| &p.groups).map(|g| {
+    // Only for the partitions: two numbers for each vertex.
+    let lifts: Vec<Lift> = (0..partition.as_ref().map_or(0, |p| p.groups.len()))
+        .map(|g| Lift::new(&pack, g))
+        .collect();
+    let groups = partition.iter().flat_map(|p| &p.groups);
+    let kept: Vec<Vec<(u32, u32)>> = groups.zip(&lifts).map(|(g, lift)| {
         if !g.cells.is_empty() && g.cut_options != opt.key() {
             println!(
                 "partition: cells of {} cut afresh: the previous ones were cut with other options ({}; now {})",
@@ -515,7 +655,7 @@ fn cmd_cells(pack_path: &str, out: &str, o: &[(String, String)]) {
             );
             return Vec::new();
         }
-        g.cells.clone()
+        g.cells.iter().map(|&c| lift.up(c)).collect()
     }).collect();
     let (m, idx, c) = (
         format!("{out}.rcells"),
@@ -555,7 +695,8 @@ fn cmd_cells(pack_path: &str, out: &str, o: &[(String, String)]) {
     }
     print_cell_stats(&stats);
     if let (Some(f), Some(p)) = (partition_out, &mut partition) {
-        for ((g, s), kept) in p.groups.iter_mut().zip(&stats.groups).zip(&kept) {
+        let groups = p.groups.iter_mut().zip(&stats.groups);
+        for (((g, s), kept), lift) in groups.zip(&kept).zip(&lifts) {
             let same = s
                 .cell_ranks
                 .iter()
@@ -570,7 +711,7 @@ fn cmd_cells(pack_path: &str, out: &str, o: &[(String, String)]) {
                 );
             }
             g.cut_options = opt.key();
-            g.cells = s.cell_ranks.clone();
+            g.cells = s.cell_ranks.iter().map(|&c| lift.down(c)).collect();
         }
         let bytes = p.to_bytes();
         std::fs::write(f, &bytes).unwrap_or_else(|e| die(&format!("{f}: {e}")));
@@ -579,8 +720,9 @@ fn cmd_cells(pack_path: &str, out: &str, o: &[(String, String)]) {
 }
 
 /// Parses a profile group spec: groups separated by `;`, profiles by `,`;
-/// `length` names the group of the length metric (default: the last one).
-/// Returns the group of each metric (profiles in pack order, then length).
+/// `length` names the group of the length metric (which the pack does not have
+/// without it). Returns the group of each metric (profiles in pack order, then
+/// length).
 fn parse_groups(spec: &str, profiles: &[&str]) -> Vec<u32> {
     let mut groups = vec![u32::MAX; profiles.len() + 1];
     let parts: Vec<&str> = spec.split(';').filter(|g| !g.is_empty()).collect();
@@ -601,7 +743,7 @@ fn parse_groups(spec: &str, profiles: &[&str]) -> Vec<u32> {
         }
     }
     if groups[profiles.len()] == u32::MAX {
-        groups[profiles.len()] = parts.len().saturating_sub(1) as u32;
+        groups.pop();
     }
     if let Some(k) = groups[..profiles.len()].iter().position(|&g| g == u32::MAX) {
         die(&format!("--groups: profile {} in no group", profiles[k]));
@@ -612,16 +754,20 @@ fn parse_groups(spec: &str, profiles: &[&str]) -> Vec<u32> {
     groups
 }
 
-/// Rewrites a routing pack of format 1 or 3 into format 3 with the profile
-/// groups `--groups SPEC` (default `car;bicycle,foot,length`), one topology
-/// built per group (`--threads T` and the other build options).
+/// Rewrites a routing pack of format 1, 3, 4 or 5 into format 5 with the profile
+/// groups `--groups SPEC` (default: car, then the other profiles, without the
+/// length metric), one topology built per group (`--threads T` and the other build options).
 fn cmd_regroup(old: &str, out: &str, o: &[(String, String)]) {
     use cch_build::cch::flat::Container;
-    use cch_build::cch::pack::{MAGIC, Parts};
+    use cch_build::cch::pack::{MAGIC, Parts, VERSION};
     let bytes = read(old);
-    let c = Container::parse(&bytes, MAGIC, 1)
-        .or_else(|_| Container::parse(&bytes, MAGIC, 3))
-        .unwrap_or_else(|e| die(&format!("{old}: {e}")));
+    let (old_version, c) = [VERSION, 4, 3, 1]
+        .into_iter()
+        .find_map(|v| Container::parse(&bytes, MAGIC, v).ok().map(|c| (v, c)))
+        .unwrap_or_else(|| {
+            let e = Container::parse(&bytes, MAGIC, VERSION).unwrap_err();
+            die(&format!("{old}: {e}"))
+        });
     let frame = c
         .f64s("frame", Some(8))
         .unwrap_or_else(|e| die(&format!("{old}: {e}")));
@@ -635,26 +781,59 @@ fn cmd_regroup(old: &str, out: &str, o: &[(String, String)]) {
         .u8s("graph", None)
         .unwrap_or_else(|e| die(&format!("{old}: {e}")));
     let g = load_graph(graph_bytes, old);
-    let spec = o
-        .iter()
-        .rev()
-        .find(|(k, _)| k == "groups")
-        .map_or("car;bicycle,foot,length", |(_, v)| v.as_str());
-    let groups = parse_groups(spec, &profiles);
+    let spec = match o.iter().rev().find(|(k, _)| k == "groups") {
+        Some((_, v)) => v.clone(),
+        None => profiles.join(",").replacen("car,", "car;", 1),
+    };
+    let groups = parse_groups(&spec, &profiles);
+    let old_time = match c.u32s("time_metric", None) {
+        Ok(t) => t.to_vec(),
+        Err(_) => Vec::new(),
+    };
+    let time_metric: Vec<u32> = (0..groups.len())
+        .map(|k| match old_time.get(k) {
+            Some(&t)
+                if k < profiles.len()
+                    && (t as usize) < groups.len()
+                    && groups[t as usize] == groups[k] =>
+            {
+                t
+            }
+            _ => k as u32,
+        })
+        .collect();
     let cfg = order_config(o);
     let ng = groups[..profiles.len()]
         .iter()
         .max()
         .map_or(0, |&g| g as usize + 1);
-    let mut cchs = Vec::new();
+    let arc_edge = c.u32s("arc_edge", None).unwrap();
+    let words = c.u32s("restrictions", None).unwrap_or_default();
+    let restrictions =
+        cch_build::turns::read_restrictions(&words).unwrap_or_else(|e| die(&format!("{old}: {e}")));
+    let (mut cchs, mut copies) = (Vec::new(), Vec::new());
     for gi in 0..ng {
         let names: Vec<&str> = (0..profiles.len())
             .filter(|&k| groups[k] == gi as u32)
             .map(|k| profiles[k])
             .collect();
         let t = Instant::now();
-        let (cch, _) = cch_build::group::build_group(&g, if ng == 1 { &[] } else { &names }, &cfg)
-            .unwrap_or_else(|e| die(&e));
+        // As osmq routing-pack: only a group of the car alone obeys them.
+        let turns =
+            (names == ["car"] && !restrictions.is_empty()).then_some(cch_build::group::Turns {
+                arc_edge: &arc_edge,
+                restrictions: &restrictions,
+            });
+        let open: &[&str] = if ng == 1 && turns.is_none() {
+            &[]
+        } else {
+            &names
+        };
+        let built =
+            cch_build::group::build_group_restricted(&g, open, &cfg, None, turns, |_, _| ())
+                .unwrap_or_else(|e| die(&e));
+        let cch = built.cch;
+        copies.push(built.turned);
         let b = cch.to_bytes();
         println!(
             "group {gi} ({}): {} vertices, {} arcs, topology {} bytes, built in {}",
@@ -669,16 +848,46 @@ fn cmd_regroup(old: &str, out: &str, o: &[(String, String)]) {
     let cch_refs: Vec<&[u8]> = cchs.iter().map(|b| b.as_slice()).collect();
     let mut fr = [0.0; 8];
     fr.copy_from_slice(&frame);
-    let arc_edge = c.u32s("arc_edge", None).unwrap();
-    let shape_first = c.u32s("shape_first", None).unwrap();
-    let shape_xy = c.f32s("shape_xy", None).unwrap();
-    let snap_seg = c.u32s("snap_seg", None).unwrap();
+    let copies: Vec<Option<(&[u32], &[u32])>> = copies
+        .iter()
+        .map(|t| t.as_ref().map(|t| (&t.copy_of[..], &t.moved[..])))
+        .collect();
+    let (shape_first, shape_xy, snap_seg): (Vec<u64>, Vec<i32>, Vec<u64>) = if old_version < VERSION
+    {
+        let sf = c.u32s("shape_first", None).unwrap();
+        let xy = c.f32s("shape_xy", None).unwrap();
+        let ss = c.u32s("snap_seg", None).unwrap();
+        (
+            sf.iter().map(|&x| x as u64).collect(),
+            xy.iter()
+                .map(|&v| {
+                    cch_build::cch::cells::grid_of(v)
+                        .unwrap_or_else(|| (v as f64 * 10.0).round() as i32)
+                })
+                .collect(),
+            ss.iter().map(|&x| x as u64).collect(),
+        )
+    } else {
+        (
+            c.u64s("shape_first", None).unwrap().into_owned(),
+            c.i32s("shape_xy", None).unwrap().into_owned(),
+            c.u64s("snap_seg", None).unwrap().into_owned(),
+        )
+    };
+    let kept_restrictions: &[u32] = if copies.iter().any(Option::is_some) {
+        &words
+    } else {
+        &[]
+    };
     let parts = Parts {
         frame: fr,
         profiles: &profiles,
         graph: graph_bytes,
         groups: &groups,
+        time_metric: &time_metric,
         cchs: &cch_refs,
+        copies: &copies,
+        restrictions: kept_restrictions,
         arc_edge: &arc_edge,
         shape_first: &shape_first,
         shape_xy: &shape_xy,
@@ -847,7 +1056,7 @@ fn vm_hwm_kb() -> u64 {
         .unwrap_or(0)
 }
 
-/// Timings and memory of the format-7 cell runtime (direct API, single thread).
+/// Timings and memory of the cell runtime (direct API, single thread).
 fn cmd_bench_cells(prefix: &str, o: &[(String, String)]) {
     use cch_build::cch::cellrt::{CellRouter, SnapResult};
     use cch_build::cch::cells::{GROUP_CELLS, GROUP_FIRST_CELL, GROUP_FIRST_PIECE, GROUP_PIECES};
@@ -1820,9 +2029,48 @@ fn route_line(
                 sn(slot, SNAP_FRAC)
             );
         }
+        let _ = write!(out, " {:?}", g(OUT_TIME));
     }
     out.push('\n');
-    let poly = if r == OK { poly } else { &[] };
+    polyline_line(out, if r == OK { poly } else { &[] }, polyline);
+}
+
+/// The alternatives to the route of a query whose [`rt_alternatives`] gave
+/// `status`: a line `A status count`, then for each a line
+/// `a cost length_dm points arcs time`, with its polyline as that of the route.
+///
+/// [`rt_alternatives`]: cch_build::cch::ffi::rt_alternatives
+fn alternative_lines(
+    out: &mut String,
+    rt: &mut cch_build::runtime::Runtime,
+    status: i32,
+    polyline: u32,
+) {
+    use cch_build::cch::ffi::*;
+    use std::fmt::Write;
+    let count = if status == OK {
+        rt.out()[OUT_ALTERNATIVES] as u32
+    } else {
+        0
+    };
+    let _ = writeln!(out, "A {status} {count}");
+    for i in 0..count {
+        if rt.alternative(i) != OK {
+            die(&format!("alternative {i}: status {}", rt.out()[OUT_STATUS]));
+        }
+        let o = rt.out();
+        let _ = writeln!(
+            out,
+            "a {:?} {:?} {:?} {:?} {:?}",
+            o[OUT_COST], o[OUT_LENGTH_DM], o[OUT_POINTS], o[OUT_PATH_ARCS], o[OUT_TIME]
+        );
+        polyline_line(out, rt.polyline(), polyline);
+    }
+}
+
+/// The polyline of a route, as `--polyline` asks.
+fn polyline_line(out: &mut String, poly: &[f32], polyline: u32) {
+    use std::fmt::Write;
     match polyline {
         1 => {
             out.push('P');
@@ -1876,7 +2124,7 @@ fn parse_queries(path: &str) -> Vec<(u32, [f64; 5])> {
 /// (statuses as in `cch::ffi`; route fields 0 unless both snaps were found;
 /// the snapped points last, shortest round-trip `f64`); with `--fields all`,
 /// then per slot `found t dist frac` (every snap field the cell runtime
-/// must give back). Then with `--polyline 1` a line `P x y x y ...` (the
+/// must give back) and the travel time. Then with `--polyline 1` a line `P x y x y ...` (the
 /// polyline's `f32` values), with `--polyline 2` a line `H hash points` (the
 /// [`hash64`](cch_build::cch::cells::hash64) of the polyline's `f32` bytes:
 /// long routes of a country).
@@ -1900,6 +2148,7 @@ fn cmd_route(pack_path: &str, queries: &str, o: &[(String, String)]) {
     use cch_build::cch::ffi::*;
     let polyline = num(o, "polyline", 0u32);
     let all_fields = o.iter().any(|(k, v)| k == "fields" && v == "all");
+    let alternatives = num(o, "alternatives", 0u32);
     // The pack is read where it is mapped (kept until the end): the runtime's
     // copy of France's pack (5 GB) did not fit with its router under 8 GB.
     let mapped: &'static cch_build::Mapped = Box::leak(Box::new(map(pack_path)));
@@ -1933,6 +2182,14 @@ fn cmd_route(pack_path: &str, queries: &str, o: &[(String, String)]) {
             all_fields,
             polyline,
         );
+        if alternatives > 0 {
+            let status = if r == OK {
+                rt.alternatives(k, alternatives)
+            } else {
+                r
+            };
+            alternative_lines(&mut out, &mut rt, status, polyline);
+        }
     }
     print!("{out}");
 }
@@ -2115,6 +2372,7 @@ fn cmd_cell_route(prefix: &str, queries: &str, o: &[(String, String)]) {
     use cch_build::runtime::Runtime;
     let polyline = num(o, "polyline", 0u32);
     let all_fields = o.iter().any(|(k, v)| k == "fields" && v == "all");
+    let alternatives = num(o, "alternatives", 0u32);
     let budget = num(o, "budget", 2000.0f64) * 1e6;
     let manifest = read(&format!("{prefix}.rcells"));
     let mut mf = Manifest::from_bytes(&manifest).unwrap_or_else(|e| {
@@ -2144,6 +2402,7 @@ fn cmd_cell_route(prefix: &str, queries: &str, o: &[(String, String)]) {
     };
     let (mut rt, mut loaded_pages, mut loaded_chunks) = open();
     opens += 1;
+    let mut more = 0;
     let mut out = String::new();
     for (k, f) in qs {
         if rt.out()[OUT_BYTES] > budget {
@@ -2240,11 +2499,38 @@ fn cmd_cell_route(prefix: &str, queries: &str, o: &[(String, String)]) {
             all_fields,
             polyline,
         );
+        if alternatives > 0 {
+            let before = loads;
+            let status = loop {
+                let status = if r == OK {
+                    rt.alternatives(k, alternatives)
+                } else {
+                    r
+                };
+                if status != NEEDS_DATA {
+                    break status;
+                }
+                fetch(
+                    &mut rt,
+                    &mut loaded_pages,
+                    &mut loaded_chunks,
+                    &mut page_loads,
+                    &mut loads,
+                );
+            };
+            more += loads - before;
+            alternative_lines(&mut out, &mut rt, status, polyline);
+        }
     }
     print!("{out}");
+    if alternatives > 0 {
+        eprintln!("{more} of the chunks for the alternatives");
+    }
     eprintln!(
         "cell-route {prefix}: {} queries, {snapped} snaps found, {routes} routes; {page_loads} pages + {loads} chunks loaded, runtime opened {opens} times (budget {:.0} MB); {:.1} s",
-        out.lines().filter(|l| !l.starts_with(['P', 'H'])).count(),
+        out.lines()
+            .filter(|l| !l.starts_with(['P', 'H', 'A', 'a']))
+            .count(),
         budget / 1e6,
         t0.elapsed().as_secs_f64()
     );
@@ -2279,19 +2565,17 @@ fn cmd_queries(pack_path: &str, o: &[(String, String)]) {
         f64::NEG_INFINITY,
         f64::NEG_INFINITY,
     ];
-    for p in pack.shape_xy.as_chunks::<2>().0 {
-        ext = [
-            ext[0].min(p[0] as f64),
-            ext[1].min(p[1] as f64),
-            ext[2].max(p[0] as f64),
-            ext[3].max(p[1] as f64),
-        ];
+    for i in 0..pack.point_count() as u64 {
+        let (x, y) = pack.point(i);
+        ext = [ext[0].min(x), ext[1].min(y), ext[2].max(x), ext[3].max(y)];
     }
     let mut rng = Rng::new(seed);
     let pt = |rng: &mut Rng| {
         let u = |r: &mut Rng| r.below_u32(1 << 20) as f64 / (1 << 20) as f64;
         if rng.below_u32(2) == 0 {
-            let s = pack.snap_seg[rng.below_u32(pack.snap_seg.len() as u32) as usize];
+            let s = pack
+                .snap_seg
+                .get(rng.below_u32(pack.snap_seg.len() as u32) as usize);
             let ((ax, ay), (bx, by)) = (pack.point(s), pack.point(s + 1));
             let t = u(rng);
             return (
@@ -2375,13 +2659,9 @@ fn cmd_bench_pack(pack_path: &str, o: &[(String, String)]) {
         f64::NEG_INFINITY,
         f64::NEG_INFINITY,
     ];
-    for p in pack.shape_xy.as_chunks::<2>().0 {
-        ext = [
-            ext[0].min(p[0] as f64),
-            ext[1].min(p[1] as f64),
-            ext[2].max(p[0] as f64),
-            ext[3].max(p[1] as f64),
-        ];
+    for i in 0..pack.point_count() as u64 {
+        let (x, y) = pack.point(i);
+        ext = [ext[0].min(x), ext[1].min(y), ext[2].max(x), ext[3].max(y)];
     }
     let metrics = pack.metric_count() as u32;
     let names: Vec<&str> = pack
@@ -2399,9 +2679,12 @@ fn cmd_bench_pack(pack_path: &str, o: &[(String, String)]) {
         let w = pack.weights(k as usize);
         let open = (0..pack.edge_count())
             .filter(|&e| {
-                pack.edge_arcs[e]
-                    .iter()
-                    .any(|&a| a != cch_build::cch::INVALID && w[a as usize] != INF)
+                let g = pack.metric_group[k as usize];
+                [0, 1].iter().any(|&r| {
+                    pack.arcs(g, e as u32, r)
+                        .iter()
+                        .any(|&a| w[a as usize] != INF)
+                })
             })
             .count();
         let snappable = pack
@@ -2493,7 +2776,7 @@ fn cmd_bench_pack(pack_path: &str, o: &[(String, String)]) {
 /// requests, the bytes, the cells fetched by cause against the cells the
 /// path lies in, the customisation time (native) and the runtime's bytes.
 /// One line `R ...` per case gives the route (cost, length, points, arcs)
-/// to compare with `cch route`.
+/// to compare with `cch route`, one line `A ...` what its alternatives add.
 fn cmd_cell_fetch(prefix: &str, o: &[(String, String)]) {
     use cch_build::cch::cellrt::SnapResult;
     use cch_build::cch::cells::{GROUP_CELLS, GROUP_FIRST_CELL, Manifest};
@@ -2587,6 +2870,16 @@ fn cmd_cell_fetch(prefix: &str, o: &[(String, String)]) {
                     println!("R {name} {what}: cost {c} length_dm {l} points {p} arcs {n}")
                 }
                 _ => println!("R {name} {what}: no route"),
+            }
+            if path.is_some() {
+                let before = (s.bytes, s.requests, s.route_s);
+                let (n, rounds) = s.alternatives(k);
+                println!(
+                    "A {name} {what}: {n} alternatives, {} more in {} req, {rounds} rounds; {:.1} ms",
+                    kb(s.bytes - before.0),
+                    s.requests - before.1,
+                    1e3 * (s.route_s - before.2)
+                );
             }
             if path.is_some() {
                 let built = s.r.trees_built;

@@ -476,13 +476,17 @@ let rev_in_place a =
     Array.unsafe_set a j tmp
   done
 
+(* The routes' lines have the ids of their ways plus 2^48 and 2^49. *)
+let track_id way = way + (3 lsl 48)
+
 let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
   let route_flags =
     if only_directed_classes then fun _ -> 0 else Build.route_networks t
   in
   let source ~with_routes (module M : F.LINES) table =
     Q.scan table
-    |> Q.flat_map_batch ~at_most_one:(not with_routes) "classify_line" Line.def
+    |> Q.flat_map_batch ~at_most_one:only_directed_classes "classify_line"
+         Line.def
          [
            M.osm_id;
            M.tag_keys;
@@ -506,6 +510,7 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
            let last_v = Slice.Int.of_slice (Batch.column b M.last_node) in
            let complete_v = Slice.Bool.of_slice (Batch.column b M.complete) in
            let classify = Style.compile_classifier Line ~keys:kc ~values:vc in
+           let track_class = Style.compile_track_class ~keys:kc ~values:vc in
            let lay = Layering.compile ~keys:kc ~values:vc in
            let line_meta = lay.line_meta_row in
            fun row ->
@@ -554,6 +559,22 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
                  Record.set_bool o Line.complete comp;
                  Rows.commit out
                end;
+               (if not only_directed_classes then
+                  let tc = track_class row c in
+                  if tc >= 0 then begin
+                    let packed = line_meta ~directed tc row in
+                    let o = Rows.record out in
+                    Record.set_int o Line.osm_id (track_id oid);
+                    Record.set_int o Line.cls tc;
+                    Record.set_int o Line.bucket ((packed lsr 2) land 15);
+                    Record.set_int o Line.state (packed lsr 6);
+                    Record.copy_from o Line.lons lons_c row;
+                    Record.copy_from o Line.lats lats_c row;
+                    Record.set_int o Line.first_node f;
+                    Record.set_int o Line.last_node l;
+                    Record.set_bool o Line.complete comp;
+                    Rows.commit out
+                  end);
                if with_routes then
                  let rf = route_flags oid in
                  if rf <> 0 then begin
@@ -782,24 +803,27 @@ let links lines =
           Record.set_int o Link.cell 0
         end
         else if ng = 2 then begin
-          let cells = Group.column g End.cell in
-          let cell0 = Slice.get cells 0 in
-          let codes = Group.column g End.code
-          and bridges = Group.column g End.bridge in
+          let cells = Slice.Int.of_slice (Group.column g End.cell) in
+          let cell0 = Slice.Int.get cells 0 in
+          let codes = Slice.Int.of_slice (Group.column g End.code)
+          and bridges = Slice.Int.of_slice (Group.column g End.bridge) in
           let directed =
             directed_bucket
-              ~cls:(Slice.get (Group.column g Line.cls) 0)
-              (Slice.get (Group.column g Line.bucket) 0)
+              ~cls:
+                (Slice.Int.get (Slice.Int.of_slice (Group.column g Line.cls)) 0)
+              (Slice.Int.get
+                 (Slice.Int.of_slice (Group.column g Line.bucket))
+                 0)
           in
-          let e0 = Slice.get codes 0 and e1 = Slice.get codes 1 in
+          let e0 = Slice.Int.get codes 0 and e1 = Slice.Int.get codes 1 in
           let w0 = way_of e0 and w1 = way_of e1 in
           if w0 <> w1 && ((not directed) || e0 land 1 <> e1 land 1) then begin
-            let b0 = Slice.get bridges 0 and b1 = Slice.get bridges 1 in
+            let b0 = Slice.Int.get bridges 0 and b1 = Slice.Int.get bridges 1 in
             let ce, cf, be, bf =
               if e0 <= e1 then (e0, e1, b0, b1) else (e1, e0, b1, b0)
             in
             let flags =
-              let c1 = Slice.get cells 1 in
+              let c1 = Slice.Int.get cells 1 in
               if cell0 <> c1 then
                 if super_of cell0 <> super_of c1 then 15 else 3
               else
@@ -825,32 +849,35 @@ let links lines =
           end
         end
         else begin
-          let cells = Group.column g End.cell in
-          let cell0 = Slice.get cells 0 in
-          let codes = Group.column g End.code
-          and dx = Group.column g End.dx
-          and dy = Group.column g End.dy
-          and bridges = Group.column g End.bridge in
+          let cells = Slice.Int.of_slice (Group.column g End.cell) in
+          let cell0 = Slice.Int.get cells 0 in
+          let codes = Slice.Int.of_slice (Group.column g End.code)
+          and dx = Slice.Float.of_slice (Group.column g End.dx)
+          and dy = Slice.Float.of_slice (Group.column g End.dy)
+          and bridges = Slice.Int.of_slice (Group.column g End.bridge) in
           let directed =
             directed_bucket
-              ~cls:(Slice.get (Group.column g Line.cls) 0)
-              (Slice.get (Group.column g Line.bucket) 0)
+              ~cls:
+                (Slice.Int.get (Slice.Int.of_slice (Group.column g Line.cls)) 0)
+              (Slice.Int.get
+                 (Slice.Int.of_slice (Group.column g Line.bucket))
+                 0)
           in
           let cell_mismatch = ref 0 in
           let super0 = super_of cell0 in
           let ends =
             Array.init ng (fun i ->
-                let ci = Slice.get cells i in
+                let ci = Slice.Int.get cells i in
                 if ci <> cell0 then
                   begin if super_of ci <> super0 then cell_mismatch := 2
                   else if !cell_mismatch = 0 then cell_mismatch := 1
                   end;
-                let e = Slice.get codes i in
+                let e = Slice.Int.get codes i in
                 {
                   way = way_of e;
                   last = is_last e;
-                  dx = Slice.get dx i;
-                  dy = Slice.get dy i;
+                  dx = Slice.Float.get dx i;
+                  dy = Slice.Float.get dy i;
                 })
           in
           let pairs = pair ~directed ends in
@@ -861,7 +888,7 @@ let links lines =
           let end_bridge c =
             let rec go i =
               if i = ng then 0
-              else if Slice.get codes i = c then Slice.get bridges i
+              else if Slice.Int.get codes i = c then Slice.Int.get bridges i
               else go (i + 1)
             in
             go 0
@@ -907,20 +934,25 @@ let places lines =
         let directed =
           ng > 0
           && directed_bucket
-               ~cls:(Slice.get (Group.column g Line.cls) 0)
-               (Slice.get (Group.column g Line.bucket) 0)
+               ~cls:
+                 (Slice.Int.get
+                    (Slice.Int.of_slice (Group.column g Line.cls))
+                    0)
+               (Slice.Int.get
+                  (Slice.Int.of_slice (Group.column g Line.bucket))
+                  0)
         in
-        let a_c = Group.column g a
-        and b_c = Group.column g b
-        and br_c = Group.column g br in
+        let a_c = Slice.Int.of_slice (Group.column g a)
+        and b_c = Slice.Int.of_slice (Group.column g b)
+        and br_c = Slice.Int.of_slice (Group.column g br) in
         let bridge_ways = Int_tbl.create 16 in
         let raw_a = Array.make ng 0
         and raw_b = Array.make ng 0
         and raw_br = Array.make ng 0 in
         for i = 0 to ng - 1 do
-          let e = Slice.get a_c i
-          and f = Slice.get b_c i
-          and fl = Slice.get br_c i in
+          let e = Slice.Int.get a_c i
+          and f = Slice.Int.get b_c i
+          and fl = Slice.Int.get br_c i in
           Array.unsafe_set raw_a i e;
           Array.unsafe_set raw_b i f;
           Array.unsafe_set raw_br i (fl lsr 2);
@@ -1237,7 +1269,7 @@ let places lines =
          Pass1.d_b;
          Pass1.d_br;
        ] (fun b out ->
-         let cell_c = Batch.column b Link.cell in
+         let cell_v = Slice.Int.of_slice (Batch.column b Link.cell) in
          let fm_c = Batch.column b Pass1.f_member
          and fc_c = Batch.column b Pass1.f_chain
          and fs_c = Batch.column b Pass1.f_seq
@@ -1247,28 +1279,33 @@ let places lines =
          and db_c = Batch.column b Pass1.d_b
          and dbr_c = Batch.column b Pass1.d_br in
          fun row ->
-           if Slice.list_length fm_c row > 0 then
-             Rows.add out (fun o ->
-                 Record.set o Pass2_in.key (Slice.get cell_c row);
-                 Record.copy_from o Pass2_in.f_member fm_c row;
-                 Record.copy_from o Pass2_in.f_chain fc_c row;
-                 Record.copy_from o Pass2_in.f_seq fs_c row;
-                 Record.copy_from o Pass2_in.f_reversed fr_c row;
-                 Record.copy_from o Pass2_in.f_cycle fy_c row;
-                 Record.set_int_array o Pass2_in.d_a [||];
-                 Record.set_int_array o Pass2_in.d_b [||];
-                 Record.set_int_array o Pass2_in.d_br [||]);
-           if Slice.list_length da_c row > 0 then
-             Rows.add out (fun o ->
-                 Record.set o Pass2_in.key (-super_of (Slice.get cell_c row) - 2);
-                 Record.set_int_array o Pass2_in.f_member [||];
-                 Record.set_int_array o Pass2_in.f_chain [||];
-                 Record.set_int_array o Pass2_in.f_seq [||];
-                 Record.set_int_array o Pass2_in.f_reversed [||];
-                 Record.set_int_array o Pass2_in.f_cycle [||];
-                 Record.copy_from o Pass2_in.d_a da_c row;
-                 Record.copy_from o Pass2_in.d_b db_c row;
-                 Record.copy_from o Pass2_in.d_br dbr_c row))
+           if Slice.list_length fm_c row > 0 then begin
+             let o = Rows.record out in
+             Record.set_int o Pass2_in.key (Slice.Int.get cell_v row);
+             Record.copy_from o Pass2_in.f_member fm_c row;
+             Record.copy_from o Pass2_in.f_chain fc_c row;
+             Record.copy_from o Pass2_in.f_seq fs_c row;
+             Record.copy_from o Pass2_in.f_reversed fr_c row;
+             Record.copy_from o Pass2_in.f_cycle fy_c row;
+             Record.set_int_array o Pass2_in.d_a [||];
+             Record.set_int_array o Pass2_in.d_b [||];
+             Record.set_int_array o Pass2_in.d_br [||];
+             Rows.commit out
+           end;
+           if Slice.list_length da_c row > 0 then begin
+             let o = Rows.record out in
+             Record.set_int o Pass2_in.key
+               (-super_of (Slice.Int.get cell_v row) - 2);
+             Record.set_int_array o Pass2_in.f_member [||];
+             Record.set_int_array o Pass2_in.f_chain [||];
+             Record.set_int_array o Pass2_in.f_seq [||];
+             Record.set_int_array o Pass2_in.f_reversed [||];
+             Record.set_int_array o Pass2_in.f_cycle [||];
+             Record.copy_from o Pass2_in.d_a da_c row;
+             Record.copy_from o Pass2_in.d_b db_c row;
+             Record.copy_from o Pass2_in.d_br dbr_c row;
+             Rows.commit out
+           end)
   |> Q.group_by
        [ Line.cls; Line.bucket; Line.state; Pass2_in.key ]
        [ super_chains_udf ]
@@ -1283,7 +1320,7 @@ let places lines =
          Pass2.d_a;
          Pass2.d_b;
        ] (fun b out ->
-         let key_c = Batch.column b Pass2_in.key in
+         let key_v = Slice.Int.of_slice (Batch.column b Pass2_in.key) in
          let fm_c = Batch.column b Pass2.f_member
          and fc_c = Batch.column b Pass2.f_chain
          and fs_c = Batch.column b Pass2.f_seq
@@ -1292,26 +1329,30 @@ let places lines =
          and da_c = Batch.column b Pass2.d_a
          and db_c = Batch.column b Pass2.d_b in
          fun row ->
-           if Slice.list_length fm_c row > 0 then
-             Rows.add out (fun o ->
-                 Record.set o Pass3_in.key (Slice.get key_c row);
-                 Record.copy_from o Pass3_in.f_member fm_c row;
-                 Record.copy_from o Pass3_in.f_chain fc_c row;
-                 Record.copy_from o Pass3_in.f_seq fs_c row;
-                 Record.copy_from o Pass3_in.f_reversed fr_c row;
-                 Record.copy_from o Pass3_in.f_cycle fy_c row;
-                 Record.set_int_array o Pass3_in.d_a [||];
-                 Record.set_int_array o Pass3_in.d_b [||]);
-           if Slice.list_length da_c row > 0 then
-             Rows.add out (fun o ->
-                 Record.set o Pass3_in.key (-1);
-                 Record.set_int_array o Pass3_in.f_member [||];
-                 Record.set_int_array o Pass3_in.f_chain [||];
-                 Record.set_int_array o Pass3_in.f_seq [||];
-                 Record.set_int_array o Pass3_in.f_reversed [||];
-                 Record.set_int_array o Pass3_in.f_cycle [||];
-                 Record.copy_from o Pass3_in.d_a da_c row;
-                 Record.copy_from o Pass3_in.d_b db_c row))
+           if Slice.list_length fm_c row > 0 then begin
+             let o = Rows.record out in
+             Record.set_int o Pass3_in.key (Slice.Int.get key_v row);
+             Record.copy_from o Pass3_in.f_member fm_c row;
+             Record.copy_from o Pass3_in.f_chain fc_c row;
+             Record.copy_from o Pass3_in.f_seq fs_c row;
+             Record.copy_from o Pass3_in.f_reversed fr_c row;
+             Record.copy_from o Pass3_in.f_cycle fy_c row;
+             Record.set_int_array o Pass3_in.d_a [||];
+             Record.set_int_array o Pass3_in.d_b [||];
+             Rows.commit out
+           end;
+           if Slice.list_length da_c row > 0 then begin
+             let o = Rows.record out in
+             Record.set_int o Pass3_in.key (-1);
+             Record.set_int_array o Pass3_in.f_member [||];
+             Record.set_int_array o Pass3_in.f_chain [||];
+             Record.set_int_array o Pass3_in.f_seq [||];
+             Record.set_int_array o Pass3_in.f_reversed [||];
+             Record.set_int_array o Pass3_in.f_cycle [||];
+             Record.copy_from o Pass3_in.d_a da_c row;
+             Record.copy_from o Pass3_in.d_b db_c row;
+             Rows.commit out
+           end)
   |> Q.group_by
        [ Line.cls; Line.bucket; Line.state; Pass3_in.key ]
        [ finish_udf ]
@@ -1375,14 +1416,14 @@ let joined_unsorted lines places =
       [ Place.seq; Place.reversed; Line.osm_id; Line.lons; Line.lats ]
       (fun g o ->
         let ng = Group.length g in
-        let revs = Group.column g Place.reversed
-        and ids = Group.column g Line.osm_id in
+        let revs = Slice.Bool.of_slice (Group.column g Place.reversed)
+        and ids = Slice.Int.of_slice (Group.column g Line.osm_id) in
         let lons = Group.column g Line.lons
         and lats = Group.column g Line.lats in
-        if ng = 1 && not (Slice.get revs 0) then begin
+        if ng = 1 && not (Slice.Bool.get revs 0) then begin
           Record.copy_from o Concat.lons lons 0;
           Record.copy_from o Concat.lats lats 0;
-          Record.set_int_array o Concat.ways [| Slice.get ids 0 |];
+          Record.set_int_array o Concat.ways [| Slice.Int.get ids 0 |];
           Record.set_int_array o Concat.starts single_start;
           match
             ( Slice.int_list_min_max_opt lons 0,
@@ -1404,19 +1445,19 @@ let joined_unsorted lines places =
               and ys = Slice.get_int_array lats 0 in
               rev_in_place xs;
               rev_in_place ys;
-              (xs, ys, [| Slice.get ids 0 |], single_start)
+              (xs, ys, [| Slice.Int.get ids 0 |], single_start)
             end
             else begin
-              let seqs = Group.column g Place.seq in
+              let seqs = Slice.Int.of_slice (Group.column g Place.seq) in
               let order = Array.init ng Fun.id in
               if ng = 2 then
-                begin if Slice.get seqs 0 > Slice.get seqs 1 then begin
+                begin if Slice.Int.get seqs 0 > Slice.Int.get seqs 1 then begin
                   Array.unsafe_set order 0 1;
                   Array.unsafe_set order 1 0
                 end
                 end
               else begin
-                let keys = Array.init ng (fun i -> Slice.get seqs i) in
+                let keys = Array.init ng (fun i -> Slice.Int.get seqs i) in
                 Int_sort.sort_by_key order keys ng
               end;
               let lons_v = Slice.Int_list.of_slice lons
@@ -1425,7 +1466,7 @@ let joined_unsorted lines places =
               let total = ref 0 in
               for k = 0 to ng - 1 do
                 let idx = Array.unsafe_get order k in
-                Array.unsafe_set ways k (Slice.get ids idx);
+                Array.unsafe_set ways k (Slice.Int.get ids idx);
                 let lo = Slice.Int_list.row_start lons_v idx
                 and hi = Slice.Int_list.row_end lons_v idx in
                 let len = hi - lo in
@@ -1447,7 +1488,7 @@ let joined_unsorted lines places =
                 and hi_x = Slice.Int_list.row_end lons_v idx
                 and lo_y = Slice.Int_list.row_start lats_v idx in
                 let len = hi_x - lo_x in
-                let reversed = Slice.get revs idx in
+                let reversed = Slice.Bool.get revs idx in
                 let fx =
                   Slice.Int_list.elem lons_v
                     (if reversed then hi_x - 1 else lo_x)
@@ -1520,31 +1561,29 @@ let joined_unsorted lines places =
     |> Q.anti_join ~on:[ (Line.osm_id, Place.way) ] (Q.scan places)
     |> Q.flat_map_batch ~at_most_one:true "line_singleton" Singleton_meta.def
          [ Line.osm_id; Line.lons; Line.lats ] (fun b out ->
-           let id_c = Batch.column b Line.osm_id
+           let id_v = Slice.Int.of_slice (Batch.column b Line.osm_id)
            and lons_c = Batch.column b Line.lons
            and lats_c = Batch.column b Line.lats in
+           let single_way = [| 0 |] in
            fun row ->
-             let id = Slice.get id_c row in
-             match
-               ( Slice.int_list_min_max_opt lons_c row,
-                 Slice.int_list_min_max_opt lats_c row )
-             with
+             let id = Slice.Int.get id_v row in
+             Array.unsafe_set single_way 0 id;
+             let o = Rows.record out in
+             Record.set_int_array o Singleton_meta.ways single_way;
+             Record.set_int_array o Singleton_meta.starts single_start;
+             (match
+                ( Slice.int_list_min_max_opt lons_c row,
+                  Slice.int_list_min_max_opt lats_c row )
+              with
              | Some (x0, x1), Some (y0, y1) ->
-                 Rows.add out (fun o ->
-                     Record.set_int_array o Singleton_meta.ways [| id |];
-                     Record.set_int_array o Singleton_meta.starts single_start;
-                     Record.set o Singleton_meta.min_lon x0;
-                     Record.set o Singleton_meta.min_lat y0;
-                     Record.set o Singleton_meta.max_lon x1;
-                     Record.set o Singleton_meta.max_lat y1;
-                     Record.set o Singleton_meta.hilbert
-                       (Spatial.Hilbert.of_lon_lat
-                          ((x0 + x1) / 2)
-                          ((y0 + y1) / 2)))
-             | _ ->
-                 Rows.add out (fun o ->
-                     Record.set_int_array o Singleton_meta.ways [| id |];
-                     Record.set_int_array o Singleton_meta.starts single_start))
+                 Record.set_int o Singleton_meta.min_lon x0;
+                 Record.set_int o Singleton_meta.min_lat y0;
+                 Record.set_int o Singleton_meta.max_lon x1;
+                 Record.set_int o Singleton_meta.max_lat y1;
+                 Record.set_int o Singleton_meta.hilbert
+                   (Spatial.Hilbert.of_lon_lat ((x0 + x1) / 2) ((y0 + y1) / 2))
+             | _ -> ());
+             Rows.commit out)
     |> Q.select
          [
            Line.osm_id;

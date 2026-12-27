@@ -1,4 +1,4 @@
-//! Writer of the cell pack ([`cch::cells`], format 7) from a monolithic
+//! Writer of the cell pack ([`cch::cells`], format 9) from a monolithic
 //! routing pack: per profile group, the cut of its separator tree into
 //! self-contained cells (`OSMRCELL`) and path-wise precomputed separator
 //! pieces (`OSMRSEPP` + per-metric `OSMRSEPM`), shared geometry chunks
@@ -14,8 +14,8 @@ use cch::cells::{
     PIECE_MAGIC, PIECE_METRIC_MAGIC, QUANTUM_MM, SIZE_CELLS, SIZE_CHUNKS, SIZE_CHUNKS_BYTES_HI,
     SIZE_CHUNKS_BYTES_LO, SIZE_EDGES, SIZE_GEOMS, SIZE_GROUPS, SIZE_INDEX_BYTES_HI,
     SIZE_INDEX_BYTES_LO, SIZE_MAX_EDGE_POINTS, SIZE_METRICS, SIZE_PAGES, SIZE_PIECES, SIZE_POINTS,
-    SIZE_ROOT_CHUNKS, SIZE_SEGMENTS, SIZES, VERSION, encode_piece_how, gaps, gaps_from, grid_of,
-    up_deltas,
+    SIZE_ROOT_CHUNKS, SIZE_SEGMENTS, SIZES, VERSION, VERSION_7, encode_piece_how, gaps, gaps_from,
+    grid_of, up_deltas,
 };
 use cch::customize::{EDGE, NO_HOW};
 use cch::flat::Writer;
@@ -242,6 +242,11 @@ struct EdgeData {
     arc: Vec<u32>,
     flags: Vec<u8>,
     w: Vec<Vec<u32>>,
+    /// The directions listed in [`cch::cells::Moved`], the arcs of each, and
+    /// their ends.
+    m_dir: Vec<u32>,
+    m_count: Vec<u32>,
+    m_ends: Vec<[u32; 2]>,
 }
 
 /// The BP32 stream of `v`.
@@ -282,6 +287,37 @@ impl EdgeData {
         for (p, name) in profiles.iter().enumerate() {
             let ws: Vec<u32> = self.w[p].iter().map(|&x| x.wrapping_add(1)).collect();
             w.u8s(&format!("e_w:{name}"), &bp(&ws));
+        }
+        if self.m_dir.is_empty() {
+            return;
+        }
+        let mut ends = Vec::with_capacity(2 * self.m_ends.len());
+        let mut arcs = self.m_ends.iter();
+        for (&d, &n) in self.m_dir.iter().zip(&self.m_count) {
+            let (e, r) = (d as usize / 2, d as usize % 2);
+            let base = [self.end[2 * e + r], self.end[2 * e + 1 - r]];
+            for x in arcs.by_ref().take(n as usize) {
+                let z = |s: usize| zigzag32((x[s] as i32).wrapping_sub(base[s] as i32));
+                ends.extend_from_slice(&[z(0), z(1)]);
+            }
+        }
+        let counted = |n: usize, v: &[u32]| {
+            let mut out = (n as u32).to_le_bytes().to_vec();
+            bp32::encode(v, &mut out);
+            out
+        };
+        let less_one: Vec<u32> = self.m_count.iter().map(|n| n - 1).collect();
+        w.u8s("m_dir", &counted(self.m_dir.len(), &gaps(&self.m_dir)))
+            .u8s("m_count", &bp(&less_one))
+            .u8s("m_ends", &counted(self.m_ends.len(), &ends));
+    }
+
+    /// The version of a chunk with these edges.
+    fn version(&self) -> u32 {
+        if self.m_dir.is_empty() {
+            VERSION_7
+        } else {
+            VERSION
         }
     }
 }
@@ -1124,13 +1160,20 @@ pub fn split_into_keeping<W: Write>(
     let group_mask: Vec<u32> = (0..ng)
         .map(|g| group_metrics[g].iter().fold(0, |m, &k| m | 1 << k))
         .collect();
+    // An arc of each direction of an edge in the graph of a group: all have the
+    // same weights.
+    let arcs_in = |g: usize, e: usize| {
+        [0, 1].map(|r| pack.arcs(g, e as u32, r).first().map_or(INVALID, |&a| a))
+    };
     let open_in = |g: usize, a: u32| {
         a != INVALID
             && group_profiles[g]
                 .iter()
                 .any(|&k| pack.weights(k)[a as usize] != INF)
     };
-    if let Some(v) = pack.shape_xy.iter().find(|&&v| grid_of(v).is_none()) {
+    if let cch::pack::ShapeCoords::F32(xy) = &pack.shape_xy
+        && let Some(&v) = xy.iter().find(|&&v| grid_of(v).is_none())
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
@@ -1140,7 +1183,7 @@ pub fn split_into_keeping<W: Write>(
         ));
     }
     {
-        let np_pts = pack.shape_xy.len() / 2;
+        let np_pts = pack.point_count();
         let expected_segs = np_pts.saturating_sub(ne);
         assert_eq!(
             pack.snap_seg.len(),
@@ -1148,13 +1191,13 @@ pub fn split_into_keeping<W: Write>(
             "snap_seg leaves out segments: the cell pack snaps to every segment"
         );
         let mut is_end = vec![0u64; np_pts.div_ceil(64)];
-        for &end in &pack.shape_first[1..] {
-            let last = (end - 1) as usize;
+        for e in 1..=ne {
+            let last = (pack.shape_first.get(e) - 1) as usize;
             is_end[last / 64] |= 1u64 << (last % 64);
         }
         let mut seen = vec![0u64; np_pts.div_ceil(64)];
-        for &p in pack.snap_seg.iter() {
-            let pu = p as usize;
+        for i in 0..pack.snap_seg.len() {
+            let pu = pack.snap_seg.get(i) as usize;
             assert!(
                 pu + 1 < np_pts && (is_end[pu / 64] & (1u64 << (pu % 64))) == 0,
                 "snap_seg names an invalid segment"
@@ -1179,7 +1222,7 @@ pub fn split_into_keeping<W: Write>(
                 .map(|r| est.vertex + est.arc * cch.up_arcs(r).len() as f64)
                 .collect();
             for e in 0..ne {
-                let [fa, ba] = pack.edge_arcs[e];
+                let [fa, ba] = arcs_in(g, e);
                 if !(open_in(g, fa) || open_in(g, ba)) {
                     continue;
                 }
@@ -1239,10 +1282,10 @@ pub fn split_into_keeping<W: Write>(
     let mut keys_flat: Vec<u32> = vec![INVALID; ne * ng];
     for e in 0..ne {
         let [u, v] = pack.edge_ends[e];
-        let [fa, ba] = pack.edge_arcs[e];
         let key = &mut keys_flat[e * ng..(e + 1) * ng];
         let mut in_any = false;
         for g in 0..ng {
+            let [fa, ba] = arcs_in(g, e);
             if open_in(g, fa) || open_in(g, ba) {
                 let cch = &pack.cchs[g];
                 let (ru, rv) = (cch.rank[u as usize], cch.rank[v as usize]);
@@ -1321,20 +1364,21 @@ pub fn split_into_keeping<W: Write>(
     crate::memtrace("geom_edges");
 
     let max_points = (0..ne as u32)
-        .map(|e| pack.points(e).len() as u32)
+        .map(|e| {
+            let r = pack.points(e);
+            (r.end - r.start) as u32
+        })
         .max()
         .unwrap_or(0);
 
     let mask_bytes = cch::cells::mask_bytes(nk);
     let geom_bytes = |q: usize| -> Vec<u8> {
         let es = &geom_edges[q];
-        let grid = |v: f64| grid_of(v as f32).expect("checked");
         let mut b = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
         let mut npts = 0usize;
         for &e in es {
             for p in pack.points(e) {
-                let (x, y) = pack.point(p);
-                let (x, y) = (grid(x), grid(y));
+                let (x, y) = pack.point_grid(p).expect("checked");
                 b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
                 npts += 1;
             }
@@ -1351,11 +1395,10 @@ pub fn split_into_keeping<W: Write>(
             mask.extend_from_slice(&pack.edge_mask[e as usize].to_le_bytes()[..mask_bytes]);
             id.push(e);
             let r = pack.points(e);
-            counts.push(r.len() as u32 - 2);
+            counts.push((r.end - r.start) as u32 - 2);
             let mut first = true;
             for p in r {
-                let (x, y) = pack.point(p);
-                let (x, y) = (grid(x), grid(y));
+                let (x, y) = pack.point_grid(p).expect("checked");
                 let d = [zigzag32(x - px), zigzag32(y - py)];
                 if first {
                     anchors.extend_from_slice(&d);
@@ -1365,12 +1408,11 @@ pub fn split_into_keeping<W: Write>(
                 }
                 (px, py) = (x, y);
             }
-            let (x, y) = pack.point(pack.points(e).start);
-            (px, py) = (grid(x), grid(y));
+            (px, py) = pack.point_grid(pack.points(e).start).expect("checked");
         }
         let mut ids = Vec::new();
         bp32::encode_deltas(&id, &mut ids);
-        let mut w = Writer::new(GEOM_MAGIC, VERSION);
+        let mut w = Writer::new(GEOM_MAGIC, VERSION_7);
         w.u32s(
             "head",
             &[
@@ -1407,7 +1449,7 @@ pub fn split_into_keeping<W: Write>(
     let depth = 31 - opt.boxes.max(1).leading_zeros();
     let mut box_first = vec![0u32];
     let mut boxes: Vec<[f32; 4]> = Vec::new();
-    let seg_box_pt = |s: u32| {
+    let seg_box_pt = |s: u64| {
         let (x0, y0) = pack.point(s);
         let (x1, y1) = pack.point(s + 1);
         [
@@ -1541,12 +1583,58 @@ pub fn split_into_keeping<W: Write>(
         };
         let cutg = &cuts[g];
         let cch = &pack.cchs[g];
+        let copies = pack.copies[g].as_ref();
         let lp = part as u32 - first_part[g];
         for &q in &part_geom[part] {
             for &e in &geom_edges[q as usize] {
-                let [u, v] = pack.edge_ends[e as usize];
+                let [fa, ba] = arcs_in(g, e as usize);
+                let fwd_open = open_in(g, fa);
+                let bwd_open = open_in(g, ba);
+                let ends = pack.edge_ends[e as usize];
+                // Fast path: groups without copies have no moved arcs (no binary searches
+                // or per-edge heap allocations). Groups with copies read [tail, head]
+                // directly from `copies.moved_ends` in O(1).
+                let (u, v, m0, m1) = match copies {
+                    None => (ends[0], ends[1], None, None),
+                    Some(c) => {
+                        let moved_for = |open: bool, r: usize| -> Option<&[[u32; 3]]> {
+                            if !open {
+                                return None;
+                            }
+                            let sl = c.moved_ends(e, r)?;
+                            let plain = [ends[r], ends[1 - r]];
+                            if !sl.is_empty() && !(sl.len() == 1 && [sl[0][1], sl[0][2]] == plain) {
+                                Some(sl)
+                            } else {
+                                None
+                            }
+                        };
+                        let m0 = moved_for(fwd_open, 0);
+                        let m1 = moved_for(bwd_open, 1);
+                        let [u, v] = match (m0, m1) {
+                            (Some(a), _) if ends[0] != ends[1] && (!bwd_open || m1.is_some()) => {
+                                [a[0][1], a[0][2]]
+                            }
+                            (None, Some(b)) if ends[0] != ends[1] && !fwd_open => {
+                                [b[0][2], b[0][1]]
+                            }
+                            _ => ends,
+                        };
+                        (u, v, m0, m1)
+                    }
+                };
                 let (ru, rv) = (cch.rank[u as usize], cch.rank[v as usize]);
                 let (lu, lv) = (cutg.local(lp, ru), cutg.local(lp, rv));
+                let i = ed.arc.len() as u32;
+                for (r, m) in [(0u32, m0), (1u32, m1)] {
+                    if let Some(sl) = m {
+                        ed.m_dir.push(2 * i + r);
+                        ed.m_count.push(sl.len() as u32);
+                        let local = |x: u32| cutg.local(lp, cch.rank[x as usize]);
+                        ed.m_ends
+                            .extend(sl.iter().map(|&[_, a, b]| [local(a), local(b)]));
+                    }
+                }
                 let arc = if ru == rv {
                     INVALID
                 } else if ru < rv {
@@ -1554,15 +1642,14 @@ pub fn split_into_keeping<W: Write>(
                 } else {
                     cutg.arc(lp, lv, lu)
                 };
-                let [fa, ba] = pack.edge_arcs[e as usize];
                 let mut flags = 0u8;
                 if ru < rv {
                     flags |= E_SOURCE_LOW;
                 }
-                if open_in(g, fa) {
+                if fwd_open {
                     flags |= E_FWD;
                 }
-                if open_in(g, ba) {
+                if bwd_open {
                     flags |= E_BWD;
                 }
                 ed.end.extend_from_slice(&[lu, lv]);
@@ -1662,7 +1749,7 @@ pub fn split_into_keeping<W: Write>(
                 pb.begin
             };
             let (deg, hd) = up_deltas(&pb.first, &pb.head);
-            let mut w = Writer::new(PIECE_MAGIC, VERSION);
+            let mut w = Writer::new(PIECE_MAGIC, ed.version());
             w.u32s(
                 "head",
                 &[g as u32, p_global as u32, pb.ranks.len() as u32, ne_p],
@@ -1716,7 +1803,7 @@ pub fn split_into_keeping<W: Write>(
                                     NO_HOW
                                 } else if h & EDGE != 0 {
                                     let g_arc = (h & !EDGE) as usize;
-                                    let orig_e = (pack.arc_edge[g_arc] >> 1) as usize;
+                                    let orig_e = (pack.edge_of_arc(g, g_arc as u32) >> 1) as usize;
                                     let local_e = edge_local[orig_e];
                                     assert!(
                                         local_e != INVALID,
@@ -1732,7 +1819,7 @@ pub fn split_into_keeping<W: Write>(
                             how_down.push(encode_piece_how(map_how(hd), tail_rank));
                         }
                     }
-                    let mut mw = Writer::new(PIECE_METRIC_MAGIC, VERSION);
+                    let mut mw = Writer::new(PIECE_METRIC_MAGIC, VERSION_7);
                     mw.u32s("head", &[p_global as u32, k as u32, a_p as u32])
                         .u8s("w_up", &bp(&w_up))
                         .u8s("w_down", &bp(&w_down))
@@ -1786,7 +1873,7 @@ pub fn split_into_keeping<W: Write>(
             let k = e - b;
             let (first, head) = (&cutg.c_first[lc], &cutg.c_head[lc]);
             let (deg, hd) = up_deltas(first, head);
-            let mut w = Writer::new(CELL_MAGIC, VERSION);
+            let mut w = Writer::new(CELL_MAGIC, ed.version());
             w.u32s(
                 "head",
                 &[
@@ -1905,7 +1992,7 @@ pub fn split_into_keeping<W: Write>(
                 pg_box_first.push(pg_boxes.len() as u32);
                 ch_ids.sort_unstable();
                 ch_ids.dedup();
-                let mut pw = Writer::new(PAGE_MAGIC, VERSION);
+                let mut pw = Writer::new(PAGE_MAGIC, VERSION_7);
                 pw.u32s("head", &[pg_id, g as u32, c as u32, cc as u32]);
                 write_chunk_table(&mut pw, &ch_ids, &records);
                 write_cells_sections(&mut pw, &cm, c..c + cc);
@@ -1954,11 +2041,11 @@ pub fn split_into_keeping<W: Write>(
         ids
     };
 
-    // Build root manifest (`OSMRCMAN`, version 7).
+    // Build root manifest (`OSMRCMAN`).
     let mut sizes = vec![0u32; SIZES];
     sizes[SIZE_EDGES] = ne as u32;
-    sizes[SIZE_POINTS] = (pack.shape_xy.len() / 2) as u32;
-    sizes[SIZE_SEGMENTS] = pack.snap_seg.len() as u32;
+    sizes[SIZE_POINTS] = pack.point_count().min(u32::MAX as usize) as u32;
+    sizes[SIZE_SEGMENTS] = pack.snap_seg.len().min(u32::MAX as usize) as u32;
     sizes[SIZE_METRICS] = nk as u32;
     sizes[SIZE_MAX_EDGE_POINTS] = max_points;
     sizes[SIZE_GROUPS] = ng as u32;
@@ -1979,6 +2066,7 @@ pub fn split_into_keeping<W: Write>(
         names.push(b'\n');
     }
     let metric_group: Vec<u32> = pack.metric_group.iter().map(|&g| g as u32).collect();
+    let time_metric: Vec<u32> = pack.time_metric.iter().map(|&k| k as u32).collect();
     let group: Vec<u32> = (0..ng)
         .flat_map(|g| {
             [
@@ -2034,6 +2122,7 @@ pub fn split_into_keeping<W: Write>(
         .u8s("profiles", &names)
         .u32s("sizes", &sizes)
         .u32s("metric_group", &metric_group)
+        .u32s("time_metric", &time_metric)
         .u32s("group", &group)
         .u32s("piece_parent", &p_parent)
         .u32s("piece_range", &p_range)
@@ -2138,19 +2227,22 @@ pub fn plan_chunk_cuts(mf: &cch::cells::Manifest, max_bytes: u64) -> Result<Vec<
     Ok(cuts)
 }
 
-/// Rewrites a format-7 `OSMRCMAN` manifest copying all sections verbatim but
+/// Rewrites an `OSMRCMAN` manifest copying all sections verbatim but
 /// the optional ones: `chunk_parts` when `cuts` is non-empty, and `data_file`,
 /// the name of the file of chunks (without which it is that of the manifest).
+/// The version is still 9 if it was, else 8 with a name and 7 without.
 pub fn rewrite_manifest_with_parts(
     manifest: &[u8],
     cuts: &[u64],
     data: Option<&str>,
 ) -> Result<Vec<u8>, cch::Error> {
     let (c, _) = cch::cells::parse_manifest(manifest)?;
-    let version = if data.is_some() {
+    let version = if manifest[8..12] == VERSION.to_le_bytes() {
+        VERSION
+    } else if data.is_some() {
         NAMED_VERSION
     } else {
-        VERSION
+        VERSION_7
     };
     let mut w = Writer::new(MANIFEST_MAGIC, version);
     for s in c.sections() {

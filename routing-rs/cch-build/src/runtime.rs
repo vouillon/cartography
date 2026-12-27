@@ -161,6 +161,18 @@ impl Runtime {
         unsafe { ffi::rt_route(self.h, metric, ffi::ROUTE_COST_ONLY) }
     }
 
+    /// `rt_alternatives`.
+    pub fn alternatives(&mut self, metric: u32, max: u32) -> i32 {
+        // SAFETY: open handle.
+        unsafe { ffi::rt_alternatives(self.h, metric, max) }
+    }
+
+    /// `rt_alternative`.
+    pub fn alternative(&mut self, i: u32) -> i32 {
+        // SAFETY: open handle.
+        unsafe { ffi::rt_alternative(self.h, i) }
+    }
+
     /// The raw handle (tests of argument checking).
     pub fn raw(&self) -> *mut Handle {
         self.h

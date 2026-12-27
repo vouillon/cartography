@@ -46,14 +46,28 @@ let cch_binary given =
 let group_partition cch_file = cch_file ^ ".partition"
 
 (* [cch build GRAPH OUT --open P,.. --threads T]: one topology. [nodes]: the file of the
-   vertices' OSM node ids, when a partition is written. *)
-let run_cch binary ~nodes ~previous ~threads ~graph ~open_ out =
+   vertices' OSM node ids, when a partition is written; [turns]: those of the turn
+   restrictions of the group. *)
+let run_cch binary ~nodes ~previous ~threads ~graph ~open_ ~turns out =
   let partition =
     match nodes with
     | None -> []
     | Some nodes -> (
         [ "--nodes"; nodes; "--partition-out"; group_partition out ]
         @ match previous with None -> [] | Some f -> [ "--previous"; f ])
+  in
+  let turns =
+    match turns with
+    | None -> []
+    | Some (t : Osm_routing.Routing_pack.turns) ->
+        [
+          "--arc-edge";
+          t.arc_edge;
+          "--restrictions";
+          t.restrictions;
+          "--copies-out";
+          t.copies;
+        ]
   in
   let cmd =
     Filename.quote_command binary
@@ -66,7 +80,7 @@ let run_cch binary ~nodes ~previous ~threads ~graph ~open_ out =
          "--threads";
          string_of_int threads;
        ]
-      @ partition)
+      @ partition @ turns)
   in
   Printf.printf "running %s\n%!" cmd;
   match Unix.system cmd with
@@ -183,7 +197,7 @@ let run_cells binary pack ~kib ~partition =
   | _ -> failwith (Printf.sprintf "%s failed" cmd)
 
 let routing_pack memory domains dir out map cch cells groups reuse partition_out
-    previous work =
+    previous work dem =
   Option.iter Config.set_domains domains;
   Option.iter
     (fun m ->
@@ -208,26 +222,36 @@ let routing_pack memory domains dir out map cch cells groups reuse partition_out
       let db = Db.open_ dir in
       let work_db = match work with Some w -> Db.create w | None -> db in
       let c0 = Sys.time () and t0 = Unix.gettimeofday () in
-      let vertices, edges =
-        if reuse then
-          (Route_tables.Vertices.table work_db, Route_tables.Edges.table work_db)
+      let vertices, edges, restrictions =
+        if reuse then begin
+          if not (Db.mem work_db Route_tables.Restrictions.path) then
+            failwith
+              (Option.value work ~default:dir
+              ^ " has no turn restrictions: run osmq routing-graph again, or \
+                 routing-pack without --reuse");
+          ( Route_tables.Vertices.table work_db,
+            Route_tables.Edges.table work_db,
+            Route_tables.Restrictions.table work_db )
+        end
         else
           let r =
-            Extract.run_compact
+            Dem_args.with_heights dem @@ fun heights ->
+            Extract.run_compact ?heights
               ~drop:(fun p -> if Db.mem work_db p then Db.drop work_db p)
               (Extract.in_db work_db) (Extract.base_of_db db)
           in
-          (r.vertices, r.edges)
+          (r.vertices, r.edges, r.restrictions)
       in
       let frame = frame_of db map in
       let tmp = out ^ ".tmp" in
       let nodes = Option.map (fun _ -> tmp ^ ".nodes") partition_out in
       let partitions = ref [] and lock = Mutex.create () in
-      let build_cch ~threads ~graph ~open_ file =
+      let build_cch ~threads ~graph ~open_ ~turns file =
         if nodes <> None then
           Mutex.protect lock (fun () ->
               partitions := group_partition file :: !partitions);
-        run_cch (cch_binary cch) ~nodes ~previous ~threads ~graph ~open_ file
+        run_cch (cch_binary cch) ~nodes ~previous ~threads ~graph ~open_ ~turns
+          file
       in
       Fun.protect ~finally:(fun () ->
           List.iter
@@ -236,8 +260,8 @@ let routing_pack memory domains dir out map cch cells groups reuse partition_out
       @@ fun () ->
       Option.iter (fun f -> Graph_file.write_node_ids f ~vertices) nodes;
       let s, sizes =
-        Routing_pack.write ~frame ~groups ~cch:build_cch ~vertices ~edges ~tmp
-          out
+        Routing_pack.write ~restrictions ~frame ~groups ~cch:build_cch ~vertices
+          ~edges ~tmp out
       in
       Printf.printf "wrote %s: %d bytes, %.2f s CPU (osmq), %.2f s wall\n" out
         sizes.file_bytes
@@ -245,12 +269,16 @@ let routing_pack memory domains dir out map cch cells groups reuse partition_out
         (Unix.gettimeofday () -. t0);
       Printf.printf "  graph: %d nodes, %d arcs (%d bytes)\n" s.graph.nodes
         s.graph.arcs sizes.graph_bytes;
-      let profiles = List.map (fun (p : Profile.t) -> p.name) Profile.all in
+      let profiles =
+        List.map (fun (m : Profile.metric) -> m.metric) Profile.metrics
+      in
       let groups = Route_pack.parse_groups groups (Array.of_list profiles) in
       List.iteri
         (fun g c ->
           let names =
-            List.filteri (fun k _ -> groups.(k) = g) (profiles @ [ "length" ])
+            List.filteri
+              (fun k _ -> k < Array.length groups && groups.(k) = g)
+              (profiles @ [ "length" ])
           in
           Printf.printf "  group %d (%s): topology %d bytes\n" g
             (String.concat "," names) c)
@@ -308,7 +336,7 @@ let routing_pack_cmd =
       & opt ~vopt:(Some 0) (some int) None
       & info [ "cells" ] ~docv:"KIB"
           ~doc:
-            "Also write the pack in cells (format 7, M10): FILE.rcells \
+            "Also write the pack in cells (format 9, M10): FILE.rcells \
              (manifest), optional FILE.rcellsidx (spatial index pages) and \
              FILE.rchunks, next to FILE.routing. Cells of at most about \
              $(docv) KiB each (routing data and geometry); without a value, \
@@ -317,13 +345,14 @@ let routing_pack_cmd =
   let groups =
     Arg.(
       value
-      & opt string "car;bicycle,foot,length"
+      & opt string Osm_routing.Routing_pack.default_groups
       & info [ "groups" ] ~docv:"SPEC"
           ~doc:
             "Profile groups, one CCH topology each: groups separated by ';', \
-             profiles by ','; $(b,length) names the group of the length metric \
-             (default: the last group). $(b,car;bicycle;foot,length) gives one \
-             topology per profile, $(b,car,bicycle,foot,length) a single one.")
+             profiles by ','. $(b,length) is the metric of the shortest \
+             routes, left out unless named; the length of a route is known \
+             without it. The profiles of a group share a topology: those by \
+             bicycle must be together.")
   in
   let memory =
     Arg.(
@@ -347,9 +376,9 @@ let routing_pack_cmd =
       value & flag
       & info [ "reuse" ]
           ~doc:
-            "Take routing/vertices and routing/edges as they are in the \
-             database (from $(b,routing-graph)) instead of extracting the \
-             graph again.")
+            "Take routing/vertices, routing/edges and routing/restrictions as \
+             they are in the database (from $(b,routing-graph)) instead of \
+             extracting the graph again; $(b,--dem) is then of no use.")
   in
   let partition_out =
     Arg.(
@@ -386,7 +415,7 @@ let routing_pack_cmd =
   Cmd.v
     (Cmd.info "routing-pack"
        ~doc:
-         "Build the routing pack of the browser client (format 3, M7/M8): \
+         "Build the routing pack of the browser client (format 4, M7/M8): \
           graph, one CCH topology per profile group, edge shapes in the map's \
           frame, snapping segments, in one file. Extracts the routing graph \
           first (unless $(b,--reuse)). The graph and each topology pass \
@@ -394,6 +423,6 @@ let routing_pack_cmd =
           pack is written as it is built (streamed).")
     Term.(
       const routing_pack $ memory $ domains $ db_arg $ out $ map_pack $ cch
-      $ cells $ groups $ reuse $ partition_out $ previous $ work)
+      $ cells $ groups $ reuse $ partition_out $ previous $ work $ Dem_args.term)
 
 let cmds = [ routing_pack_cmd ]

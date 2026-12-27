@@ -12,7 +12,7 @@
 # Data (not in web/data): OFFLINE_DATA (default _build-offline/data at the root, ignored
 # by git) holds maps/NAME.{map,mapidx,chunks} (luxembourg, idf/paris) and
 # regen/{v1,v2,v4}/regen.{map,mapidx,chunks,rcells,rchunks} (three versions of Monaco: map
-# chunks of 16, 8 and 9 kB with manifests in pages of 16 chunks, cells of 64, 32 and 36 kB);
+# chunks of 16, 8 and 9 kB with manifests in pages of 16 chunks, cells of 64, 32 and 40 kB);
 # PACKS (default OFFLINE_DATA/packs) the cell packs NAME.{rcells,rchunks} and the
 # monolithic packs NAME.routing of the native reference. web/test/offline_data.sh builds
 # them with this tree's osmq and cch: with OFFLINE_DBS=DIR (a directory of NAME.db:
@@ -41,8 +41,9 @@
 #                                        next;
 #                                        OFFLINE_PAIR_PATCHES=DIR: their patches, made before
 #                                        OFFLINE_PAIR_ROUTING="OLD.rcells ... NEW.rcells": with
-#                                        as many cell packs (not split; the native reference is
-#                                        NEW.routing, if there))
+#                                        as many cell packs (with files of their own names
+#                                        (cch cell-split --name), or else not split; the
+#                                        native reference is NEW.routing, if there))
 set -e
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}
 cd "$(dirname "$0")/../.."
@@ -143,7 +144,7 @@ if [ -n "$REGEN" ] && has "$CHECKS" e; then
   mkdir -p "$WORK/named" "$WORK/paged"
   CCH=${CARGO_TARGET_DIR:-$ROOT/routing-rs/target}/release/cch
   "$CCH" cells "$PACKS/monaco.routing" "$WORK/paged/v2" --max-bytes 32768 --cells 0 --page-cells 4 > /dev/null
-  "$CCH" cells "$PACKS/monaco.routing" "$WORK/paged/v4" --max-bytes 36864 --cells 0 --page-cells 4 > /dev/null
+  "$CCH" cells "$PACKS/monaco.routing" "$WORK/paged/v4" --max-bytes 40960 --cells 0 --page-cells 4 > /dev/null
   "$CCH" cell-split "$WORK/paged/v2" "$WORK/named" --name regen-v2 > /dev/null
   "$CCH" cell-split "$WORK/paged/v4" "$WORK/named" --name regen-v4 --max-bytes 80000 > /dev/null
   map_patch "$REGEN/v1/regen.rcells" "$WORK/named/regen-v2.rcells" "$WORK/named"
@@ -163,12 +164,16 @@ if [ -n "${OFFLINE_PAIR:-}" ] && has "$CHECKS" h; then
   for f in "${OFFLINE_PAIR_PATCHES:-/nonexistent}"/*.patch*; do
     [ ! -f "$f" ] || ln -s "$(realpath "$f")" "$WORK/pair/"
   done
-  # As published: the files of all the versions have the same names.
+  # As published: the manifests of all the versions have the same name, and the other files too
+  # unless the manifest names them.
   before= n=0
   for f in ${OFFLINE_PAIR_ROUTING:-}; do
     mkdir -p "$WORK/pair-routing/$n"
-    for x in rcells rcellsidx rchunks; do
-      [ ! -f "${f%.rcells}.$x" ] || ln -s "$(realpath "${f%.rcells}.$x")" "$WORK/pair-routing/$n/pair.$x"
+    for x in "${f%.rcells}".rcells "${f%.rcells}".rcellsidx "${f%.rcells}".rchunks "${f%.rcells}".[0-9][0-9][0-9].rchunks; do
+      [ -f "$x" ] || continue
+      to=pair.${x##*.}
+      case $x in *.rcells) ;; *) ! grep -qa data_file "$f" || to=$(basename "$x") ;; esac
+      ln -s "$(realpath "$x")" "$WORK/pair-routing/$n/$to"
     done
     [ -z "$before" ] || map_patch "$before" "$WORK/pair-routing/$n/pair.rcells" "$WORK/pair"
     before=$WORK/pair-routing/$n/pair.rcells n=$((n + 1))

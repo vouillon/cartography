@@ -281,8 +281,9 @@ let resume_opt =
 
 (* ---- routing-graph ---- *)
 
-let routing_graph dir out explain drop =
+let routing_graph dir out explain drop dem =
   guard (fun () ->
+      Dem_args.with_heights dem @@ fun heights ->
       let open Osm_routing in
       let db = Db.open_ dir in
       let base = Extract.base_of_db db in
@@ -307,23 +308,24 @@ let routing_graph dir out explain drop =
             else None
           in
           let r =
-            Extract.run_compact ~stage ?explain
+            Extract.run_compact ~stage ?explain ?heights
               ~drop:(fun p -> if Db.mem db p then Db.drop db p)
               (Extract.in_db db) base
           in
           (r.vertices, r.edges)
         else begin
-          let r = Extract.run ~stage (Extract.in_db db) base in
+          let r = Extract.run ~stage ?heights (Extract.in_db db) base in
           if explain then
             List.iter
               (fun (name, q) -> Printf.printf "\n%s:\n%s" name (Q.explain q))
               [
                 ("ways", Extract.ways base);
                 ("points", Extract.points base ~ways:r.ways);
-                ("vertices", Extract.vertices ~points:r.points);
+                ("vertices", Extract.vertices ~ways:r.ways ~points:r.points);
                 ( "edges",
-                  Extract.edges ~ways:r.ways ~points:r.points
-                    ~vertices:r.vertices );
+                  Extract.edges ?heights ~ways:r.ways ~points:r.points
+                    ~vertices:r.vertices () );
+                ("restrictions", Extract.restrictions base ~edges:r.edges);
               ];
           (* routing/points (the way nodes with their cuts) only feeds the edges. *)
           if drop then drop_tables db [ Route_tables.Points.path ];
@@ -362,11 +364,12 @@ let routing_graph_cmd =
     (Cmd.info "routing-graph"
        ~doc:
          "Extract the routing graph from the base tables into routing/ways, \
-          routing/points, routing/vertices and routing/edges; optionally \
-          export it.")
+          routing/points, routing/vertices, routing/edges and \
+          routing/restrictions; optionally export it.")
     Term.(
       const (fun () -> routing_graph)
-      $ engine_options $ db_arg ~pos:0 $ out $ explain $ drop_opt)
+      $ engine_options $ db_arg ~pos:0 $ out $ explain $ drop_opt
+      $ Dem_args.term)
 
 (* ---- assemble ---- *)
 
@@ -467,7 +470,10 @@ let assemble dir explain row_group_size pbf bbox sea_cell drop resume =
             done);
         (n, !incomplete, !diag, !no_poly)
       in
+      let count q = List.length (Q.to_rows q) in
+      let count_true t c = count (Q.scan t |> Q.filter c) in
       let saved_areas_stats = ref None in
+      let saved_relations_stats = ref None in
       let eager_drop =
         if drop && (not explain) && not resume then
           Some
@@ -478,6 +484,16 @@ let assemble dir explain row_group_size pbf bbox sea_cell drop resume =
                   Some
                     (areas_stats
                        (Db.table db path ~def:Feature_tables.Areas.def));
+              if
+                String.equal path Feature_tables.Relations.path
+                && Db.mem db path
+              then begin
+                let rels = Db.table db path ~def:Feature_tables.Relations.def in
+                saved_relations_stats :=
+                  Some
+                    ( Table.length rels,
+                      count_true rels Feature_tables.Relations.old_style )
+              end;
               if Db.mem db path then drop_tables db [ path ])
         else None
       in
@@ -487,15 +503,19 @@ let assemble dir explain row_group_size pbf bbox sea_cell drop resume =
           store base
       in
       Printf.printf "  total       %6.2f s CPU\n" !total;
-      let count q = List.length (Q.to_rows q) in
-      let count_true t c = count (Q.scan t |> Q.filter c) in
+      let rel_total, rel_old =
+        match !saved_relations_stats with
+        | Some s -> s
+        | None ->
+            ( Table.length r.relations,
+              count_true r.relations Feature_tables.Relations.old_style )
+      in
       Printf.printf
         "relations: %d multipolygon/boundary with way members, %d old-style \
          (tags lifted)\n"
-        (Table.length r.relations)
-        (count_true r.relations Feature_tables.Relations.old_style);
+        rel_total rel_old;
       Printf.printf "  %d members of type relation ignored (super-relations)\n"
-        (count (Assemble.relation_members_ignored base));
+        (count (Assemble.relation_members_ignored (Assemble.base_of_db db)));
       let a_total, a_incomplete, a_diag, a_no_poly =
         match !saved_areas_stats with
         | Some s -> s
