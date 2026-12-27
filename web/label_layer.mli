@@ -119,7 +119,22 @@ val contour_gaps : t -> Camera.t -> (Relief.contour * float) list
 (** Prepare the layout before drawing the terrain. Only labels with a text image
     in this frame get a gap. *)
 
-val draw : ?tilt:Perspective.t -> ?defer_layout:bool -> t -> Camera.t -> int
+val set_bridge_height :
+  t ->
+  version:int ->
+  (x:float -> y:float -> tx:float -> ty:float -> float option) ->
+  unit
+(** Supplies the current 3D bridge deck elevation lookup (absolute metres above
+    sea level) so road names and shields sit on top of lifted 3D bridges.
+    Changing [version] triggers a layout refresh. *)
+
+val draw :
+  ?tilt:Perspective.t ->
+  ?h0:float ->
+  ?defer_layout:bool ->
+  t ->
+  Camera.t ->
+  int
 (** Draws the labels (blending as the map: premultiplied); the draw calls (0 or
     1). When [defer_layout] is true, defers tilt layout/declutter to the next
     frame so it does not collide with a terrain picture redraw. *)

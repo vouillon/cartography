@@ -508,9 +508,27 @@ let draw_tilted app tilt r l ~h0 =
         segments = a.segments + b.segments;
       }
   in
+  let ground_stamp =
+    if not app.relief_enabled then 0
+    else
+      let s = ref (Option.fold ~none:0 ~some:Relief.stamp app.relief) in
+      if Lazy.is_val tilt.middle then
+        s := !s + Relief.stamp (Lazy.force tilt.middle);
+      !s + 1
+  in
+  let ground_fn x y =
+    cam.ground x y
+    /. (Tree_layer.ground app.frame cam.cy *. Camera.rise cam)
+  in
+  Chunk_renderer.prepare_bridges r v.pictures.(1) ~h0 ~ground:ground_fn
+    ~ground_stamp (Chunk_loader.passes l);
+  let bridge_ground_v =
+    Bridge_layer.ground_version (Chunk_renderer.bridges r)
+  in
   let redrew = ref false in
   let pending =
-    Terrain_view.update tilt.view cam v ~version:app.version
+    Terrain_view.update tilt.view cam v
+      ~version:(app.version + (bridge_ground_v * 100_003))
       ~chunk_stamp:(fun i -> Chunk_loader.touched (loader i))
       ~tree_stamp:!tree_stamp
       ~contents:(fun i c ->
@@ -634,26 +652,13 @@ let draw_tilted app tilt r l ~h0 =
     ~dark:(app.theme == Map_theme.Dark) ~haze;
   if
     has_tall || Tree_layer.opacity ~zoom:cam.zoom >. 0.
+    || cam.zoom >=. Bridge_layer.from_zoom
     || Overlay.has_content (Chunk_renderer.overlays r)
   then begin
-    let ground_stamp =
-      if not app.relief_enabled then 0
-      else
-        let s = ref (Option.fold ~none:0 ~some:Relief.stamp app.relief) in
-        if Lazy.is_val tilt.middle then
-          s := !s + Relief.stamp (Lazy.force tilt.middle);
-        Array.iter
-          (fun d ->
-            if Lazy.is_val d then s := !s + Relief.stamp (snd (Lazy.force d)))
-          tilt.distant;
-        !s + 1
-    in
     let st =
       Chunk_renderer.draw
         ~stage:(Raised (place v.middle_box))
-        ~ground:(fun x y ->
-          cam.ground x y
-          /. (Tree_layer.ground app.frame cam.cy *. Camera.rise cam))
+        ~ground:ground_fn
         ~ground_stamp ~h0
         ~fast:(in_motion || Terrain_view.moving tilt.view)
         r
@@ -670,8 +675,11 @@ let draw_tilted app tilt r l ~h0 =
     match app.labels with
     | None -> 0
     | Some ll ->
+        let br = Chunk_renderer.bridges r in
+        Label_layer.set_bridge_height ll ~version:(Bridge_layer.version br)
+          (Bridge_layer.deck_height_at br);
         app.gl##disable app.gl##._DEPTH_TEST_;
-        Label_layer.draw ~defer_layout:(in_motion && !redrew)
+        Label_layer.draw ~defer_layout:(in_motion && !redrew) ~h0
           ~tilt:(place (cam.width /. 2., cam.height /. 2., 0.))
           ll cam
   in
@@ -693,6 +701,8 @@ let draw_scene app =
     let labels =
       Option.map
         (fun ll ->
+          Label_layer.set_bridge_height ll ~version:0
+            (fun ~x:_ ~y:_ ~tx:_ ~ty:_ -> None);
           let chunks = Chunk_loader.labels l in
           Label_layer.update ll app.cam chunks;
           (let version, trees = Label_layer.trees ll in
@@ -5375,13 +5385,13 @@ let start_map hud url buf ~fetch_ms ~routing =
                 middle =
                   lazy
                     (Relief.create gl ~labels:false ~store:!Offline.store
-                       ~urls ~capacity:96 ~on_change);
+                       ~urls ~capacity:160 ~on_change);
                 distant =
                   Array.init 3 (fun _ ->
                       lazy
                         ( afar_loader (),
                           Relief.create gl ~labels:false ~store:!Offline.store
-                            ~urls ~capacity:64 ~on_change ));
+                            ~urls ~capacity:128 ~on_change ));
                 dense_buildings = false;
                 in_motion = false;
               })
