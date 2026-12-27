@@ -86,6 +86,14 @@ let corners ~get ~ground groups =
           end
           else -1
         in
+        (* Those about as low as the foot are at the foot, and so at the top: the next
+           piece of the slope starts there. *)
+        let close = Float.min rounding (0.25 *. run) in
+        let level h =
+          if h -. from <=. close then 0.
+          else if upto -. h <=. close then 1.
+          else (h -. from) /. run
+        in
         if both >= 0 then Bytes.fill completed lo (hi - lo) '\001';
         for o = lo to hi - 1 do
           let x = xs.(o) and y = ys.(o) in
@@ -93,7 +101,7 @@ let corners ~get ~ground groups =
           let c = if o = hi - 1 && o > lo + 2 then lo else o in
           rise.(o) <-
             (if c = both || (both >= 0 && c = lo + 2) then 1.
-             else if upper < 0 then (height o -. from) /. run
+             else if upper < 0 then level (height o)
              else if c < upper then 0.
              else 1.);
           nx.(o) <- fx;

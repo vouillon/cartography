@@ -218,6 +218,9 @@ function writeTallTextures(plan, pointsView, originY, dst, oTallRows, tallRowsPa
       const d = far(lo + 1) - far(lo);
       both = d > 0.5 * l ? lo + 1 : d < -0.5 * l ? lo : -1;
     }
+    // Those about as low as the foot are at the foot, and so at the top.
+    const close = Math.min(0.3, 0.25 * run);
+    const level = (h) => (h - from <= close ? 0 : upto - h <= close ? 1 : (h - from) / run);
     if (both >= 0) completed.fill(1, lo, hi);
     for (let o = lo; o < hi; o++) {
       const x = xs[o], y = ys[o];
@@ -226,7 +229,7 @@ function writeTallTextures(plan, pointsView, originY, dst, oTallRows, tallRowsPa
         p === both || (both >= 0 && p === lo + 2)
           ? 1
           : upper < 0
-            ? (height(o) - from) / run
+            ? level(height(o))
             : p < upper
               ? 0
               : 1;

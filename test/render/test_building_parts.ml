@@ -108,6 +108,12 @@ let test_levels () =
               (List.init (H.filling + 1) Fun.id))
        (List.init last (fun i -> i + 1)))
     "";
+  check "slopes without walls: of the height of the others"
+    (List.for_all
+       (fun level ->
+         extent (H.open_slope ~level) = extent (H.slope ~piece:0 ~level))
+       (List.init last (fun i -> i + 1)))
+    "";
   check "classes: in the style, of the colours of the buildings"
     (List.for_all
        (fun c -> Style.index c >= 0 && H.flat_class c = "building")
@@ -330,6 +336,18 @@ let features =
         (36700, 100);
         (36000, 100);
       ] );
+    (* A side of the Eiffel tower: only its slope, from a base of 9 m up to 60 m. *)
+    ( 21,
+      p
+        [
+          ("height", "60");
+          ("min_height", "4");
+          ("roof:height", "51");
+          ("roof:shape", "skillion");
+          ("roof:direction", "180");
+          ("wall", "no");
+        ],
+      box 39000 0 1000 1000 );
   ]
 
 let tables : Osm_render.Build.tables =
@@ -427,14 +445,15 @@ let test_matching () =
   is 16 (`Part (0., 30.));
   is 17 (`Part (0., 30.));
   is 18 `Building;
-  is 20 `Hidden
+  is 20 `Hidden;
+  is 21 `Hidden
 
 let test_steps () =
   let all = steps (B.find tables) in
   let of_ id = List.filter (fun (i, _, _, _) -> i = id) all in
   check "steps: only of the roofs that are not flat"
     (List.sort_uniq compare (List.map (fun (i, _, _, _) -> i) all)
-    = [ 9; 10; 12; 13; 16; 17; 20 ])
+    = [ 9; 10; 12; 13; 16; 17; 20; 21 ])
     (String.concat ","
        (List.map string_of_int
           (List.sort_uniq compare (List.map (fun (i, _, _, _) -> i) all))));
@@ -493,14 +512,14 @@ let test_steps () =
     (List.length placed = List.length all
     && List.length
          (List.sort_uniq compare (List.map (fun (i, h, _) -> (i, h)) placed))
-       = 7
+       = 8
     && List.for_all
          (fun id ->
            List.filter_map
              (fun (i, _, c) -> if i = id then Some c else None)
              placed
            = List.map (fun (_, c, _, _) -> c) (of_ id))
-         [ 9; 10; 12; 13; 16; 17; 20 ])
+         [ 9; 10; 12; 13; 16; 17; 20; 21 ])
     "";
   check "steps: E/W skillion arch leaves its gap empty"
     (of_ 20 <> []
@@ -512,6 +531,16 @@ let test_steps () =
            || List.for_all (fun y -> y > 899.5) y)
          (of_ 20))
     "";
+  check "steps: no walls, nothing under the slope"
+    (List.length (of_ 21) = 10
+    && List.for_all
+         (fun (_, cls, _, _) ->
+           H.is_open cls
+           && H.slope_piece cls = Some 0
+           && List.mem cls H.part_classes)
+         (of_ 21)
+    && not (List.exists (fun (_, cls, _, _) -> H.is_open cls) (of_ 9)))
+    (string_of_int (List.length (of_ 21)));
   check "steps: a pyramid of gold"
     (of_ 10 <> []
     && List.for_all (fun (_, cls, _, _) -> H.metal cls = Some H.Gold) (of_ 10))

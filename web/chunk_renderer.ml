@@ -469,6 +469,7 @@ type group = {
 (* Buildings drawn together with their height ({!Extrude}): groups one after the other. *)
 type tall_run = {
   sloping : bool;
+  walls : bool;  (** Not {!Building_height.is_open}. *)
   first : int;  (** Points. *)
   mutable count : int;
   index : int;
@@ -673,6 +674,7 @@ type t = {
   extents : (float * float) option array;
       (* By class and bucket: {!Extrude.extent}. *)
   slopes : int option array; (* By class: {!Building_height.slope_piece}. *)
+  open_slopes : bool array; (* By class: {!Building_height.is_open}. *)
   slope_extents : (float * float) option array;
       (** By class and bucket: {!Building_height.part_extent} of the sloping
           parts, too slow to find again for each chunk. *)
@@ -1163,6 +1165,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
            extents);
       styled = None;
       slopes = Array.map Building_height.slope_piece m.classes;
+      open_slopes = Array.map Building_height.is_open m.classes;
       slope_extents =
         Array.init
           (Array.length m.classes * m.buckets)
@@ -1779,9 +1782,11 @@ let tall_runs ?pre_rows ?pre_corners ?pre_bases t ~origin_y read
           end;
           let piece = t.slopes.(key / m.buckets) in
           let sloping = Option.is_some piece in
+          let walls = not t.open_slopes.(key / m.buckets) in
           (match !runs with
           | run :: _
             when Bool.equal run.sloping sloping
+                 && Bool.equal run.walls walls
                  && run.first + run.count = g.point_first
                  && run.index + run.indices = g.index_first ->
               run.count <- run.count + g.point_count;
@@ -1791,6 +1796,7 @@ let tall_runs ?pre_rows ?pre_corners ?pre_bases t ~origin_y read
               runs :=
                 {
                   sloping;
+                  walls;
                   first = g.point_first;
                   count = g.point_count;
                   index = g.index_first;
@@ -3025,7 +3031,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
           match part with
           | Extrude.Contact | Shadow | Shadow_ends -> true
           | Roofs | Bevel | Walls | Edges -> not run.sloping
-          | Slopes | Slope_walls -> run.sloping
+          | Slopes -> run.sloping
+          | Slope_walls -> run.sloping && run.walls
         in
         List.iter
           (fun (c, r, spans, cx, cy, range) ->

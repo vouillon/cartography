@@ -88,6 +88,12 @@ val slope : piece:int -> level:int -> string * int
     slope's level: the height of the others follows from their distance to it,
     the furthest being at the top. *)
 
+val open_slope : level:int -> string * int
+(** The same for the whole level of a slope that has no walls under it
+    ([wall=no]). *)
+
+val is_open : string -> bool
+
 val piece : n:int -> int -> int
 (** [piece ~n i]: the [i]-th part of a level cut in [n]: 1, 2 or 4. *)
 

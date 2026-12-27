@@ -146,6 +146,18 @@ let slope ~piece ~level =
 
 let slope_prefix = "building_slope_"
 
+(* A slope with nothing under it, always of a whole level. *)
+let open_class ~upper =
+  slope_class ~piece:0 ~upper:false ^ "_open" ^ if upper then "_high" else ""
+
+let open_slope ~level =
+  let cls, bucket = slope ~piece:0 ~level in
+  (open_class ~upper:(String.ends_with ~suffix:"_high" cls), bucket)
+
+let is_open c =
+  String.equal c (open_class ~upper:false)
+  || String.equal c (open_class ~upper:true)
+
 let slope_piece cls =
   let plen = String.length slope_prefix in
   let clen = String.length cls in
@@ -214,6 +226,7 @@ let part_classes =
         List.init (Array.length pieces) (fun piece ->
             of_metal m (slope_class ~piece ~upper:false)))
       [ Gold; Copper ]
+  @ [ open_class ~upper:false; open_class ~upper:true ]
 
 (* The nearest, in proportion, from 1. *)
 let nearest h =

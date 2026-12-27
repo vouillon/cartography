@@ -206,6 +206,7 @@ type part = {
   glass : bool;
   glass_roof : bool;
   metal_roof : H.metal option;
+  no_walls : bool; (* Only its roof, if that is a slope. *)
   whole : bool; (* A building without parts, drawn as if it were one. *)
   mutable around : float option; (* The height of its building. *)
   mutable carried : bool; (* By its building, drawn too. *)
@@ -406,6 +407,10 @@ let metal_roof find =
   | Some "copper" when Option.is_none (find "roof:colour") -> Some H.Copper
   | None | Some ("copper" | "metal" | "metal_sheet") -> coloured ()
   | Some _ -> None
+
+(* Of the parts only: most of the buildings with this tag, from the French cadastre, are
+   sheds and other light ones, that are drawn with walls. *)
+let no_walls find = match find "wall" with Some "no" -> true | _ -> false
 
 (* As the classes of the style: not drawn. *)
 let underground find =
@@ -758,6 +763,20 @@ let shape_up p ~top =
         | Dome ->
             let n = if t - e >= 6 then 1 else if t - e >= 3 then 2 else 4 in
             around ~n (fun f -> Float.sqrt (Float.max 0. (1. -. (f *. f))))
+        | Slope azimuth when p.no_walls ->
+            let band, _ = between p.shape (up_slope p.shape azimuth) in
+            List.concat_map
+              (fun level ->
+                let cls, bucket = H.open_slope ~level in
+                List.map
+                  (fun ring ->
+                    {
+                      (made ~piece:0 ~level ring) with
+                      cls = Style.index cls;
+                      bucket;
+                    })
+                  (band (f H.heights.(level - 1)) (f H.heights.(level))))
+              levels
         | Slope azimuth ->
             let band, above = between p.shape (up_slope p.shape azimuth) in
             List.concat_map
@@ -770,7 +789,12 @@ let shape_up p ~top =
               levels
       in
       if List.is_empty steps then flat
-      else ((if e > b then Some (b, e) else None), steps)
+      else
+        let bare =
+          p.no_walls
+          && match kind with Slope _ -> true | Point | Dome -> false
+        in
+        ((if e > b && not bare then Some (b, e) else None), steps)
   | _ -> flat
 
 (* Points across a building, a side; the part of those in it that its parts must cover. *)
@@ -995,6 +1019,7 @@ let find_with ?(band_limit = 250_000) ?(step_spill = 65_536) (t : Build.tables)
                         glass = of_glass find;
                         glass_roof = glass_roof find;
                         metal_roof = metal_roof find;
+                        no_walls = no_walls find;
                         whole = false;
                         roof = roof find ~size:(dome_size shape);
                         around = None;
@@ -1201,6 +1226,7 @@ let find_with ?(band_limit = 250_000) ?(step_spill = 65_536) (t : Build.tables)
                               glass;
                               glass_roof = glass_roof find;
                               metal_roof = metal_roof find;
+                              no_walls = false;
                               whole = true;
                               around = None;
                               carried = false;
