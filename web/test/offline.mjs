@@ -305,9 +305,13 @@ async function canvas(p) {
 function pixelDiff(a, b) {
   if (!a || !b || a.width !== b.width || a.height !== b.height) return { differ: Infinity };
   const x = Buffer.from(a.rgba, 'base64'), y = Buffer.from(b.rgba, 'base64');
-  let differ = 0;
-  for (let i = 0; i < x.length; i += 4) if (x[i] !== y[i] || x[i + 1] !== y[i + 1] || x[i + 2] !== y[i + 2]) differ++;
-  return { differ, share: differ / (x.length / 4) };
+  let differ = 0, most = 0;
+  for (let i = 0; i < x.length; i += 4) {
+    const d = Math.max(Math.abs(x[i] - y[i]), Math.abs(x[i + 1] - y[i + 1]), Math.abs(x[i + 2] - y[i + 2]));
+    if (d) differ++;
+    if (d > most) most = d;
+  }
+  return { differ, most, share: differ / (x.length / 4) };
 }
 
 // ---- The native reference ----
@@ -748,9 +752,9 @@ async function look(b, what, name, { offline = false, extra = '', id, n = 3, wai
   return out;
 }
 function sameLook(what, name, a, b) {
-  const px = a.map((x, i) => pixelDiff(x.pixels, b[i].pixels).differ);
+  const diffs = a.map((x, i) => pixelDiff(x.pixels, b[i].pixels)), px = diffs.map((d) => d.differ);
   const routes = a.map((x, i) => !!sameRoute(x.route, b[i].route));
-  if (px.some((d) => d)) fail(`${what} ${name}: pixels differ: ${px}`);
+  if (px.some((d) => d)) fail(`${what} ${name}: pixels differ: ${px} (by at most ${diffs.map((d) => d.most ?? '?')} of 255)`);
   if (!routes.every((x) => x)) fail(`${what} ${name}: routes differ: ${a.map((x) => routeText(x.route))} / ${b.map((x) => routeText(x.route))}`);
   note(`${name}: ${px.filter((d) => d === 0).length} of ${px.length} views with the same pixels, ${routes.filter((x) => x).length} with the same route`);
 }
