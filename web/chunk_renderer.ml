@@ -571,6 +571,8 @@ type chunk = {
       (** Whole bridge polylines (level > 0) for 3D viaduct/bridge rendering. *)
   cables : Cable_layer.polyline list;
       (** Whole aerialway and power=line polylines for 3D cable rendering. *)
+  tunnels : Tunnel_layer.polyline list;
+      (** Whole major/minor/rail tunnel polylines for 3D X-ray rendering. *)
   bytes : int;
 }
 
@@ -705,6 +707,8 @@ type t = {
   trees : Tree_layer.t;
   bridges : Bridge_layer.t;
   cables : Cable_layer.t;
+  tunnels : Tunnel_layer.t;
+  tunnel_kind : Tunnel_layer.kind option array;
   row_codes : int array;
       (** By class: that of the trees along it ({!Trees.code}), or -1. *)
   hedge_class : bool array;
@@ -1229,6 +1233,15 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       trees = Tree_layer.create gl m.frame;
       bridges = Bridge_layer.create gl m.frame;
       cables = Cable_layer.create gl m.frame;
+      tunnels = Tunnel_layer.create gl m.frame;
+      tunnel_kind =
+        Array.map
+          (function
+            | "tunnel_major" -> Some Tunnel_layer.Major
+            | "tunnel_minor" -> Some Tunnel_layer.Minor
+            | "tunnel_rail" -> Some Tunnel_layer.Rail
+            | _ -> None)
+          m.classes;
       row_codes =
         Array.map
           (fun c ->
@@ -1308,6 +1321,7 @@ let line t = t.line
 let overlays t = t.overlays
 let trees t = t.trees
 let bridges t = t.bridges
+let tunnels t = t.tunnels
 let set_kinds t k =
   t.kinds <- k;
   t.free_gen <- t.free_gen + 1
@@ -2216,6 +2230,19 @@ let make ?read_idx t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements
             else []
           else [])
         (Array.to_list groups);
+    tunnels =
+      (let box = t.manifest.chunks.(index).box in
+       List.concat_map
+         (fun (g : Map_chunk.group) ->
+           if g.index_count = 0 && g.cls >= 0 then
+             match t.tunnel_kind.(g.cls) with
+             | Some kind ->
+                 Tunnel_layer.extract ~kind ~box ~origin_x ~origin_y
+                   ~read:(Bigarray.Array1.get xy) ~first:g.point_first
+                   ~count:g.point_count
+             | None -> []
+           else [])
+         (Array.to_list groups));
     layered_mask;
     flat_mask;
     distances;
@@ -2346,7 +2373,8 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
     int_of_float (Js.float_of_number (Typed_array.unsafe_get a i))
   in
   let get_f32 a i = Js.float_of_number (Typed_array.unsafe_get a i) in
-  let roads = ref [] and road_bytes = ref 0 and rows = ref [] and hedges = ref [] and bridges = ref [] and cables = ref [] in
+  let roads = ref [] and road_bytes = ref 0 and rows = ref [] and hedges = ref [] and bridges = ref [] and cables = ref [] and tunnels = ref [] in
+  let chunk_box = m.chunks.(index).box in
   let xy = Bigarray.array1_of_genarray (Typed_array.to_genarray d.points) in
   let read_idx =
     if d.index_count > 0 then Some (idx_reader d.indices ~wide:d.wide)
@@ -2409,6 +2437,15 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
             ~origin_y:d.origin_y ~read:(Bigarray.Array1.get xy)
             ~first:point_first ~count:point_count
           @ !cables
+      else
+        match t.tunnel_kind.(cls) with
+        | Some kind ->
+            tunnels :=
+              Tunnel_layer.extract ~kind ~box:chunk_box ~origin_x:d.origin_x
+                ~origin_y:d.origin_y ~read:(Bigarray.Array1.get xy)
+                ~first:point_first ~count:point_count
+              @ !tunnels
+        | None -> ()
     end;
     let key = (cls * nbuckets) + bucket in
     if has_dist then begin
@@ -2560,6 +2597,7 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
       freed = false;
       bridges = !bridges;
       cables = !cables;
+      tunnels = !tunnels;
       bytes =
         (!road_bytes + hedge_size !hedges
         + (match tall_runs with Some r -> r.size | None -> 0)
@@ -3586,8 +3624,11 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     stage == Ground && (not distant) && l.cls >= 0
     && (t.aerialway_class.(l.cls) || t.power_line_class.(l.cls))
   in
+  let skip_3d_tunnel (l : Map_manifest.layer) =
+    stage == Ground && l.cls >= 0 && t.tunnel_class.(l.cls)
+  in
   let kept_seg_ranges (c : chunk) (lj : Map_manifest.layer) (gr : group) =
-    if skip_3d_cable lj then []
+    if skip_3d_cable lj || skip_3d_tunnel lj then []
     else
       let is_deck = lj.cls >= 0 && t.bridge_deck_class.(lj.cls) in
     if is_deck && skip_viaduct_deck c true gr then
@@ -5430,6 +5471,23 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
               ~theme:t.theme ~h0 ~ground ~ground_stamp ~chunks
       | _ -> (0, 0)
     in
+    let tc_t, tt_t =
+      let vz = Option.value ~default:cam.zoom view_zoom in
+      match (stage, ground) with
+      | Raised p, Some ground when vz >=. Tunnel_layer.from_zoom ->
+          let chunks =
+            List.concat_map
+              (List.filter_map (fun (c : chunk) ->
+                   if List.is_empty c.tunnels then None
+                   else Some (c.index, c.tunnels)))
+              passes
+          in
+          if List.is_empty chunks then (0, 0)
+          else
+            Tunnel_layer.draw_3d t.tunnels cam ~view_zoom:vz ~tilt:p
+              ~theme:t.theme ~h0 ~ground ~ground_stamp ~chunks
+      | _ -> (0, 0)
+    in
     let lc = match labels with Some f -> f () | None -> 0 in
     let oc, os =
       if stage == All then begin
@@ -5453,8 +5511,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     (* No getError here: it waits for the GPU process, 1 to 5 ms on a computer and up to 90
        on a phone. The errors are kept by WebGL until they are read (__map.errors). *)
     {
-      Renderer.draw_calls = !calls + tc + tc3 + bc + cc + lc + oc;
-      triangles = !triangles + bt + ct;
+      Renderer.draw_calls = !calls + tc + tc3 + bc + cc + tc_t + lc + oc;
+      triangles = !triangles + bt + ct + tt_t;
       segments = !segments + os;
     }
   in
