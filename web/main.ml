@@ -528,8 +528,8 @@ let draw_tilted app tilt r l ~h0 =
     cam.ground x y
     /. (Tree_layer.ground app.frame cam.cy *. Camera.rise cam)
   in
-  Chunk_renderer.prepare_bridges r v.pictures.(1) ~h0 ~ground:ground_fn
-    ~ground_stamp (Chunk_loader.passes l);
+  Chunk_renderer.prepare_bridges ~fast:in_motion r v.pictures.(1) ~h0
+    ~ground:ground_fn ~ground_stamp (Chunk_loader.passes l);
   let bridge_ground_v =
     Bridge_layer.ground_version (Chunk_renderer.bridges r)
   in

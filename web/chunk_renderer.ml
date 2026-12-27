@@ -2876,13 +2876,16 @@ let bridge_chunks passes =
          if List.is_empty c.bridges then None else Some (c.index, c.bridges)))
     passes
 
-let prepare_bridges t (cam : Camera.t) ~h0 ~ground ~ground_stamp passes =
+let prepare_bridges ?(fast = false) t (cam : Camera.t) ~h0 ~ground ~ground_stamp
+    passes =
   if t.layering && cam.zoom >=. Bridge_layer.from_zoom then
-    Bridge_layer.prepare t.bridges cam ~theme:t.theme ~h0 ~ground ~ground_stamp
+    Bridge_layer.prepare ~fast t.bridges cam ~theme:t.theme ~h0 ~ground
+      ~ground_stamp
       ~style:(bridge_style_table t cam)
       ~chunks:(bridge_chunks passes)
   else
-    Bridge_layer.prepare t.bridges cam ~theme:t.theme ~h0 ~ground ~ground_stamp
+    Bridge_layer.prepare ~fast t.bridges cam ~theme:t.theme ~h0 ~ground
+      ~ground_stamp
       ~style:(fun ~cls:_ ~bucket:_ -> None)
       ~chunks:[]
 
@@ -5504,7 +5507,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
           let chunks = bridge_chunks passes in
           if List.is_empty chunks then (0, 0)
           else
-            Bridge_layer.draw_3d t.bridges cam ~tilt:p ~theme:t.theme ~h0
+            Bridge_layer.draw_3d ~fast t.bridges cam ~tilt:p ~theme:t.theme ~h0
               ~ground ~ground_stamp
               ~style:(bridge_style_table t cam)
               ~chunks
@@ -5592,7 +5595,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
               | Some f -> f
               | None -> fun x y -> h0 +. ground x y
             in
-            Tunnel_layer.draw_3d t.tunnels cam ~view_zoom:vz ~tilt:p
+            Tunnel_layer.draw_3d ~fast t.tunnels cam ~view_zoom:vz ~tilt:p
               ~theme:t.theme ~h0 ~ground_nan ~ground_stamp
               ~distant_ground_stamp ~context_stamp ~visible ~context
       | _ -> (0, 0)

@@ -60,6 +60,7 @@ val extract :
     group's point range into frame coordinates. *)
 
 val draw_3d :
+  ?fast:bool ->
   t ->
   Camera.t ->
   view_zoom:float ->

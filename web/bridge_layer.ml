@@ -125,6 +125,7 @@ type t = {
   skip_ranges : (int * int) list Pair_tbl.t;
   mutable skip_sig : (int * int * int * int) list;
   mutable ground_version : int;
+  mutable last_build_ms : float;
 }
 
 let create (gl : Gl.ctx) frame =
@@ -167,6 +168,7 @@ let create (gl : Gl.ctx) frame =
     skip_ranges = Pair_tbl.create 16;
     skip_sig = [];
     ground_version = 0;
+    last_build_ms = Float.neg_infinity;
   }
 
 let is_break x = (not (Float.is_finite x)) || Float.abs x >. 1e29
@@ -235,20 +237,30 @@ let smoothstep e0 e1 x =
     let t = Float.max 0. (Float.min 1. ((x -. e0) /. (e1 -. e0))) in
     t *. t *. (3. -. (2. *. t))
 
-(* Growable float buffer for building the 3D bridge mesh. *)
-type buf = { mutable data : float array; mutable len : int }
+(* Growable Float32 Bigarray buffer for zero-copy WebGL uploads. *)
+type f32_ba =
+  (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t
 
-let make_buf cap = { data = Array.make cap 0.; len = 0 }
+type buf = { mutable data : f32_ba; mutable len : int }
+
+let make_buf cap =
+  { data = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout cap; len = 0 }
 
 let ensure b extra =
   let need = b.len + extra in
-  if need > Array.length b.data then begin
-    let cap = ref (max 1024 (Array.length b.data)) in
+  let dim = Bigarray.Array1.dim b.data in
+  if need > dim then begin
+    let cap = ref (max 1024 dim) in
     while !cap < need do
       cap := !cap * 2
     done;
-    let next = Array.make !cap 0. in
-    Array.blit b.data 0 next 0 b.len;
+    let next =
+      Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout !cap
+    in
+    if b.len > 0 then
+      Bigarray.Array1.blit
+        (Bigarray.Array1.sub b.data 0 b.len)
+        (Bigarray.Array1.sub next 0 b.len);
     b.data <- next
   end
 
@@ -256,15 +268,15 @@ let push_v b x y z nx ny nz r g bl =
   ensure b 9;
   let o = b.len in
   let a = b.data in
-  a.(o) <- x;
-  a.(o + 1) <- y;
-  a.(o + 2) <- z;
-  a.(o + 3) <- nx;
-  a.(o + 4) <- ny;
-  a.(o + 5) <- nz;
-  a.(o + 6) <- r;
-  a.(o + 7) <- g;
-  a.(o + 8) <- bl;
+  Bigarray.Array1.unsafe_set a o x;
+  Bigarray.Array1.unsafe_set a (o + 1) y;
+  Bigarray.Array1.unsafe_set a (o + 2) z;
+  Bigarray.Array1.unsafe_set a (o + 3) nx;
+  Bigarray.Array1.unsafe_set a (o + 4) ny;
+  Bigarray.Array1.unsafe_set a (o + 5) nz;
+  Bigarray.Array1.unsafe_set a (o + 6) r;
+  Bigarray.Array1.unsafe_set a (o + 7) g;
+  Bigarray.Array1.unsafe_set a (o + 8) bl;
   b.len <- o + 9
 
 (* Emits a CCW outward-facing quad (p0, p1, p2, p3) where (p1-p0) x (p2-p0)
@@ -421,6 +433,13 @@ let update_skip_ranges t entries =
     t.ground_version <- t.ground_version + 1
   end
 
+module Cell_tbl = Hashtbl.Make (struct
+  type t = int * int
+
+  let equal (a1, b1) (a2, b2) = a1 = a2 && b1 = b2
+  let hash (a, b) = ((a * 73856093) lxor (b * 19349663)) land max_int
+end)
+
 let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~chunks =
   let dark = theme == Map_theme.Dark in
   let g_scale = Tree_layer.ground t.frame cam.cy in
@@ -450,32 +469,51 @@ let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~chunks =
     t.ref_y <- cam.cy;
     t.built_g_scale <- g_scale;
     let built_acc = ref [] in
-    (* Stitch coincident bridge endpoints (within 3.2 Mercator units) into a
-       shared node graph so multi-segment viaducts span smoothly without
-       mid-air abutment dips. *)
+    (* Stitch coincident bridge endpoints (within 3.2 Mercator units) using an
+       O(1) spatial hash grid so dense urban maps (thousands of bridges) stay fast. *)
     let snap_r = 3.2 *. g_scale in
     let snap_r2 = snap_r *. snap_r in
+    let cell_sz = 4.0 *. g_scale in
+    let inv_cell = 1. /. cell_sz in
+    let grid : (int * node) list Cell_tbl.t = Cell_tbl.create (max 16 (2 * m)) in
     let nodes = ref [] in
     let node_count = ref 0 in
     let find_or_add x y =
-      let rec search = function
-        | [] ->
-            let id = !node_count in
-            incr node_count;
-            let nd =
-              { nx = x; ny = y; deg = 1; h = 0.; abut_h = 0.; pinned = false }
-            in
-            nodes := (id, nd) :: !nodes;
-            id
-        | (id, nd) :: rest ->
-            let dx = x -. nd.nx and dy = y -. nd.ny in
-            if (dx *. dx) +. (dy *. dy) <=. snap_r2 then begin
-              nd.deg <- nd.deg + 1;
-              id
-            end
-            else search rest
-      in
-      search !nodes
+      let gx = int_of_float (Float.floor (x *. inv_cell))
+      and gy = int_of_float (Float.floor (y *. inv_cell)) in
+      let found = ref (-1) in
+      for dy = -1 to 1 do
+        if !found < 0 then
+          for dx = -1 to 1 do
+            if !found < 0 then
+              match Cell_tbl.find_opt grid (gx + dx, gy + dy) with
+              | None -> ()
+              | Some bucket ->
+                  let rec scan = function
+                    | [] -> ()
+                    | (id, nd) :: rest ->
+                        let ddx = x -. nd.nx and ddy = y -. nd.ny in
+                        if (ddx *. ddx) +. (ddy *. ddy) <=. snap_r2 then begin
+                          nd.deg <- nd.deg + 1;
+                          found := id
+                        end
+                        else scan rest
+                  in
+                  scan bucket
+          done
+      done;
+      if !found >= 0 then !found
+      else begin
+        let id = !node_count in
+        incr node_count;
+        let nd =
+          { nx = x; ny = y; deg = 1; h = 0.; abut_h = 0.; pinned = false }
+        in
+        nodes := (id, nd) :: !nodes;
+        let prev = Option.value ~default:[] (Cell_tbl.find_opt grid (gx, gy)) in
+        Cell_tbl.replace grid (gx, gy) ((id, nd) :: prev);
+        id
+      end
     in
     let edges =
       Array.init m (fun i ->
@@ -486,66 +524,13 @@ let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~chunks =
           let u = find_or_add x0 y0 and v = find_or_add x1 y1 in
           (u, v))
     in
+    let num_nodes = !node_count in
     let node_arr =
-      Array.make !node_count
+      Array.make num_nodes
         { nx = 0.; ny = 0.; deg = 0; h = 0.; abut_h = 0.; pinned = false }
     in
     List.iter (fun (id, nd) -> node_arr.(id) <- nd) !nodes;
-    (* Compute exact ground abutment elevations for degree-1 endpoints (and
-       base ground elevation for interior joints). *)
-    for i = 0 to m - 1 do
-      let _, sp, _ = items.(i) in
-      let u, v = edges.(i) in
-      let np = Array.length sp.pts / 2 in
-      let x0 = sp.pts.(0) and y0 = sp.pts.(1) in
-      let xn = sp.pts.(2 * (np - 1)) and yn = sp.pts.((2 * (np - 1)) + 1) in
-      if node_arr.(u).deg = 1 then begin
-        let ha = abutment_height ~h0 ~ground x0 y0 in
-        node_arr.(u).abut_h <- ha;
-        node_arr.(u).h <- ha;
-        node_arr.(u).pinned <- true
-      end
-      else if not node_arr.(u).pinned then begin
-        let g = h0 +. ground x0 y0 in
-        node_arr.(u).h <- g;
-        node_arr.(u).abut_h <- g
-      end;
-      if node_arr.(v).deg = 1 then begin
-        let ha = abutment_height ~h0 ~ground xn yn in
-        node_arr.(v).abut_h <- ha;
-        node_arr.(v).h <- ha;
-        node_arr.(v).pinned <- true
-      end
-      else if not node_arr.(v).pinned then begin
-        let g = h0 +. ground xn yn in
-        node_arr.(v).h <- g;
-        node_arr.(v).abut_h <- g
-      end
-    done;
-    (* Harmonic relaxation across interior bridge joints so multi-segment
-       viaducts interpolate smoothly between their plateau abutments. *)
-    let num_nodes = Array.length node_arr in
-    let w_sum = Array.make num_nodes 0. and wh_sum = Array.make num_nodes 0. in
-    for _ = 1 to 24 do
-      Array.fill w_sum 0 num_nodes 0.;
-      Array.fill wh_sum 0 num_nodes 0.;
-      for i = 0 to m - 1 do
-        let _, sp, _ = items.(i) in
-        let u, v = edges.(i) in
-        let w = 1. /. Float.max 1. sp.length in
-        w_sum.(u) <- w_sum.(u) +. w;
-        wh_sum.(u) <- wh_sum.(u) +. (w *. node_arr.(v).h);
-        w_sum.(v) <- w_sum.(v) +. w;
-        wh_sum.(v) <- wh_sum.(v) +. (w *. node_arr.(u).h)
-      done;
-      for k = 0 to num_nodes - 1 do
-        if (not node_arr.(k).pinned) && w_sum.(k) >. 0. then
-          node_arr.(k).h <- Float.max node_arr.(k).abut_h (wh_sum.(k) /. w_sum.(k))
-      done
-    done;
-    (* Connected components of stitched bridge spans so multi-segment viaducts
-       lift as one continuous structure without dragging unrelated flat bridges
-       in the same chunk into 3D. *)
+    (* Connected components of stitched bridge spans. *)
     let parent = Array.init num_nodes (fun i -> i) in
     let rec find x =
       let p = parent.(x) in
@@ -561,15 +546,121 @@ let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~chunks =
       let ru = find u and rv = find v in
       if ru <> rv then parent.(ru) <- rv
     done;
-    (* Pass 1: subdivide every span and identify genuine valley/gorge viaducts
-       (sag >= 12 m across a real terrain drop, length >= 22 m). Flat urban and
-       river bridges (including high river quays of ~7-10 m like the Seine in
-       Paris) stay on the ground layer where bridge_deck polygons, pedestrian
-       sidewalks, crossings, and shadows align cleanly. *)
+    let roots = Array.init num_nodes (fun k -> find k) in
+    (* Fast terrain pre-filter: sample 1 DEM point per node + span midpoints to
+       skip flat urban bridge components (relief < 6 m) before running the
+       5-sample abutment search, harmonic relaxation, and dense subdivision. *)
+    let comp_max_g = Array.make num_nodes Float.neg_infinity
+    and comp_min_g = Array.make num_nodes Float.infinity
+    and comp_len = Array.make num_nodes 0. in
+    for k = 0 to num_nodes - 1 do
+      let nd = node_arr.(k) in
+      let g = h0 +. ground nd.nx nd.ny in
+      nd.h <- g;
+      nd.abut_h <- g;
+      let r = roots.(k) in
+      if g >. comp_max_g.(r) then comp_max_g.(r) <- g;
+      if g <. comp_min_g.(r) then comp_min_g.(r) <- g
+    done;
+    for i = 0 to m - 1 do
+      let _, sp, _ = items.(i) in
+      let u, _ = edges.(i) in
+      let r = roots.(u) in
+      comp_len.(r) <- comp_len.(r) +. sp.length;
+      let np = Array.length sp.pts / 2 in
+      let check_pt x y =
+        let g = h0 +. ground x y in
+        if g >. comp_max_g.(r) then comp_max_g.(r) <- g;
+        if g <. comp_min_g.(r) then comp_min_g.(r) <- g
+      in
+      if np >= 3 then begin
+        let mid = np / 2 in
+        check_pt sp.pts.(2 * mid) sp.pts.((2 * mid) + 1)
+      end
+      else begin
+        let xm = 0.5 *. (sp.pts.(0) +. sp.pts.(2))
+        and ym = 0.5 *. (sp.pts.(1) +. sp.pts.(3)) in
+        check_pt xm ym
+      end;
+      if sp.length >. 90. *. g_scale then begin
+        let x0 = sp.pts.(0) and y0 = sp.pts.(1) in
+        let xn = sp.pts.(2 * (np - 1)) and yn = sp.pts.((2 * (np - 1)) + 1) in
+        check_pt ((0.75 *. x0) +. (0.25 *. xn)) ((0.75 *. y0) +. (0.25 *. yn));
+        check_pt ((0.25 *. x0) +. (0.75 *. xn)) ((0.25 *. y0) +. (0.75 *. yn))
+      end
+    done;
+    let min_cand_len = 20. *. g_scale in
+    let comp_cand =
+      Array.init num_nodes (fun r ->
+          comp_len.(r) >=. min_cand_len
+          && comp_max_g.(r) -. comp_min_g.(r) >=. 6.0)
+    in
+    let any_cand = ref false in
+    for i = 0 to m - 1 do
+      let u, _ = edges.(i) in
+      if comp_cand.(roots.(u)) then any_cand := true
+    done;
+    if not !any_cand then begin
+      t.vert_count <- 0;
+      t.built_spans <- [||];
+      t.version <- t.version + 1;
+      update_skip_ranges t []
+    end
+    else begin
+    (* Compute exact ground abutment elevations only for candidate components. *)
+    for k = 0 to num_nodes - 1 do
+      if comp_cand.(roots.(k)) && node_arr.(k).deg = 1 then begin
+        let nd = node_arr.(k) in
+        let ha = abutment_height ~h0 ~ground nd.nx nd.ny in
+        nd.abut_h <- ha;
+        nd.h <- ha;
+        nd.pinned <- true
+      end
+    done;
+    (* Harmonic relaxation across interior bridge joints of candidate components. *)
+    let w_sum = Array.make num_nodes 0. and wh_sum = Array.make num_nodes 0. in
+    let cand_edges = ref [] in
+    for i = 0 to m - 1 do
+      let u, _ = edges.(i) in
+      if comp_cand.(roots.(u)) then cand_edges := i :: !cand_edges
+    done;
+    let cand_edges = Array.of_list !cand_edges in
+    let n_ce = Array.length cand_edges in
+    for _ = 1 to 24 do
+      for ci = 0 to n_ce - 1 do
+        let u, v = edges.(cand_edges.(ci)) in
+        w_sum.(u) <- 0.;
+        wh_sum.(u) <- 0.;
+        w_sum.(v) <- 0.;
+        wh_sum.(v) <- 0.
+      done;
+      for ci = 0 to n_ce - 1 do
+        let i = cand_edges.(ci) in
+        let _, sp, _ = items.(i) in
+        let u, v = edges.(i) in
+        let w = 1. /. Float.max 1. sp.length in
+        w_sum.(u) <- w_sum.(u) +. w;
+        wh_sum.(u) <- wh_sum.(u) +. (w *. node_arr.(v).h);
+        w_sum.(v) <- w_sum.(v) +. w;
+        wh_sum.(v) <- wh_sum.(v) +. (w *. node_arr.(u).h)
+      done;
+      for ci = 0 to n_ce - 1 do
+        let u, v = edges.(cand_edges.(ci)) in
+        if (not node_arr.(u).pinned) && w_sum.(u) >. 0. then
+          node_arr.(u).h <-
+            Float.max node_arr.(u).abut_h (wh_sum.(u) /. w_sum.(u));
+        if (not node_arr.(v).pinned) && w_sum.(v) >. 0. then
+          node_arr.(v).h <-
+            Float.max node_arr.(v).abut_h (wh_sum.(v) /. w_sum.(v))
+      done
+    done;
+    (* Pass 1: subdivide candidate spans and identify genuine valley/gorge
+       viaducts (sag >= 12 m across a real terrain drop, length >= 22 m). *)
     let max_step = 45. *. g_scale in
     let sub_info = Array.make m None in
     let comp_viaduct = Array.make num_nodes false in
-    for i = 0 to m - 1 do
+    for ci = 0 to n_ce - 1 do
+      let i = cand_edges.(ci) in
       let _, sp, _ = items.(i) in
       let u, v = edges.(i) in
       let h_start = node_arr.(u).h and h_end = node_arr.(v).h in
@@ -587,19 +678,26 @@ let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~chunks =
         let real_len = total_len /. g_scale in
         let is_viaduct = !max_sag >=. 12.0 && real_len >=. 22.0 in
         sub_info.(i) <- Some (xs, ys, ds, total_len, gs, is_viaduct);
-        if is_viaduct then comp_viaduct.(find u) <- true
+        if is_viaduct then comp_viaduct.(roots.(u)) <- true
       end
     done;
     let skip_entries = ref [] in
-    for i = 0 to m - 1 do
+    for ci = 0 to n_ce - 1 do
+      let i = cand_edges.(ci) in
       let chunk_idx, sp, _ = items.(i) in
       let u, _ = edges.(i) in
-      if comp_viaduct.(find u) && Option.is_some sub_info.(i) then
+      if comp_viaduct.(roots.(u)) && Option.is_some sub_info.(i) then
         let key = (sp.cls lsl 16) lor sp.bucket in
         skip_entries :=
           (chunk_idx, key, sp.pt_first, sp.pt_count) :: !skip_entries
     done;
     update_skip_ranges t !skip_entries;
+    if List.is_empty !skip_entries then begin
+      t.vert_count <- 0;
+      t.built_spans <- [||];
+      t.version <- t.version + 1
+    end
+    else begin
     (* Pass 2: build 3D geometry only for lifted viaduct components. *)
     let b = make_buf (max 256 (List.length !skip_entries * 512)) in
     let rx = t.ref_x and ry = t.ref_y in
@@ -619,10 +717,11 @@ let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~chunks =
       else if st.is_rail then (0.56, 0.56, 0.58)
       else (0.72, 0.71, 0.69)
     in
-    for i = 0 to m - 1 do
+    for ci = 0 to n_ce - 1 do
+      let i = cand_edges.(ci) in
       let _, sp, st = items.(i) in
       let u, v = edges.(i) in
-      if comp_viaduct.(find u) then
+      if comp_viaduct.(roots.(u)) then
         match sub_info.(i) with
         | None -> ()
         | Some (xs, ys, ds, total_len, gs, is_viaduct) ->
@@ -860,16 +959,17 @@ let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~chunks =
     let gl = t.gl in
     let floats = b.len in
     if floats > 0 then begin
-      let arr = new%js Typed_array.float32Array floats in
-      for i = 0 to floats - 1 do
-        Typed_array.set arr i (Js.float b.data.(i))
-      done;
+      let arr =
+        Gl.typed_array Typed_array.Float32 (Bigarray.Array1.sub b.data 0 floats)
+      in
       gl##bindBuffer gl##._ARRAY_BUFFER_ t.vbo;
       gl##bufferData gl##._ARRAY_BUFFER_ arr gl##._DYNAMIC_DRAW_
     end;
     t.vert_count <- floats / 9;
     t.built_spans <- Array.of_list !built_acc;
     t.version <- t.version + 1
+    end
+    end
   end
 
 let version t = t.version
@@ -977,8 +1077,8 @@ let deck_height_at t ~x ~y ~tx ~ty =
     if Float.is_finite !best then Some (!best +. 0.9) else None
   end
 
-let prepare t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~ground_stamp
-    ~style ~chunks =
+let prepare ?(fast = false) t (cam : Camera.t) ~(theme : Map_theme.t) ~h0
+    ~ground ~ground_stamp ~style ~chunks =
   if cam.zoom <. from_zoom then begin
     if t.vert_count > 0 || not (List.is_empty t.skip_sig) then begin
       t.vert_count <- 0;
@@ -989,34 +1089,40 @@ let prepare t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~ground_stamp
     end
   end
   else begin
-    let key =
-      {
-        chunk_ids = List.map fst chunks;
-        ground_stamp;
-        zoom_q = int_of_float (Float.round (cam.zoom *. 5.));
-        theme;
-      }
+    let now_ms = Js.to_float Performance.performance##now in
+    let throttled =
+      fast && Option.is_some t.cached && now_ms -. t.last_build_ms <. 220.
     in
-    let same =
-      match t.cached with
-      | Some c ->
-          c.ground_stamp = key.ground_stamp
-          && c.zoom_q = key.zoom_q
-          && c.theme == key.theme
-          && List.equal Int.equal c.chunk_ids key.chunk_ids
-      | None -> false
-    in
-    if not same then begin
-      build t cam ~theme ~h0 ~ground ~style ~chunks;
-      t.cached <- Some key
+    if not throttled then begin
+      let key =
+        {
+          chunk_ids = List.map fst chunks;
+          ground_stamp;
+          zoom_q = int_of_float (Float.round (cam.zoom *. 5.));
+          theme;
+        }
+      in
+      let same =
+        match t.cached with
+        | Some c ->
+            c.ground_stamp = key.ground_stamp
+            && (t.vert_count = 0 || (c.zoom_q = key.zoom_q && c.theme == key.theme))
+            && List.equal Int.equal c.chunk_ids key.chunk_ids
+        | None -> false
+      in
+      if not same then begin
+        build t cam ~theme ~h0 ~ground ~style ~chunks;
+        t.cached <- Some key;
+        t.last_build_ms <- now_ms
+      end
     end
   end
 
-let draw_3d t (cam : Camera.t) ~tilt ~(theme : Map_theme.t) ~h0 ~ground
-    ~ground_stamp ~style ~chunks =
+let draw_3d ?(fast = false) t (cam : Camera.t) ~tilt ~(theme : Map_theme.t) ~h0
+    ~ground ~ground_stamp ~style ~chunks =
   if cam.zoom <. from_zoom then (0, 0)
   else begin
-    prepare t cam ~theme ~h0 ~ground ~ground_stamp ~style ~chunks;
+    prepare ~fast t cam ~theme ~h0 ~ground ~ground_stamp ~style ~chunks;
     if t.vert_count = 0 then (0, 0)
     else begin
       let gl = t.gl in

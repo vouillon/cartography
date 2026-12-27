@@ -231,19 +231,29 @@ let extract ~kind ~origin_x ~origin_y ~read ~first ~count =
     done;
     List.rev !acc
 
-type buf = { mutable data : float array; mutable len : int }
+type f32_ba =
+  (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t
 
-let make_buf cap = { data = Array.make cap 0.; len = 0 }
+type buf = { mutable data : f32_ba; mutable len : int }
+
+let make_buf cap =
+  { data = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout cap; len = 0 }
 
 let ensure b extra =
   let need = b.len + extra in
-  if need > Array.length b.data then begin
-    let cap = ref (max 1024 (Array.length b.data)) in
+  let dim = Bigarray.Array1.dim b.data in
+  if need > dim then begin
+    let cap = ref (max 1024 dim) in
     while !cap < need do
       cap := !cap * 2
     done;
-    let next = Array.make !cap 0. in
-    Array.blit b.data 0 next 0 b.len;
+    let next =
+      Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout !cap
+    in
+    if b.len > 0 then
+      Bigarray.Array1.blit
+        (Bigarray.Array1.sub b.data 0 b.len)
+        (Bigarray.Array1.sub next 0 b.len);
     b.data <- next
   end
 
@@ -251,16 +261,16 @@ let push_v b x y z ox oy oz side hw along slen =
   ensure b 10;
   let o = b.len in
   let a = b.data in
-  a.(o) <- x;
-  a.(o + 1) <- y;
-  a.(o + 2) <- z;
-  a.(o + 3) <- ox;
-  a.(o + 4) <- oy;
-  a.(o + 5) <- oz;
-  a.(o + 6) <- side;
-  a.(o + 7) <- hw;
-  a.(o + 8) <- along;
-  a.(o + 9) <- slen;
+  Bigarray.Array1.unsafe_set a o x;
+  Bigarray.Array1.unsafe_set a (o + 1) y;
+  Bigarray.Array1.unsafe_set a (o + 2) z;
+  Bigarray.Array1.unsafe_set a (o + 3) ox;
+  Bigarray.Array1.unsafe_set a (o + 4) oy;
+  Bigarray.Array1.unsafe_set a (o + 5) oz;
+  Bigarray.Array1.unsafe_set a (o + 6) side;
+  Bigarray.Array1.unsafe_set a (o + 7) hw;
+  Bigarray.Array1.unsafe_set a (o + 8) along;
+  Bigarray.Array1.unsafe_set a (o + 9) slen;
   b.len <- o + 10
 
 (* Emits a screen-space quad for 3D segment (x0,y0,z0) -> (x1,y1,z1). *)
@@ -635,10 +645,9 @@ let build t (cam : Camera.t) ~h0 ~ground ~chunks =
     let power_verts = total_verts - aerial_verts in
     let floats = b.len in
     if floats > 0 then begin
-      let arr = new%js Typed_array.float32Array floats in
-      for i = 0 to floats - 1 do
-        Typed_array.set arr i (Js.float b.data.(i))
-      done;
+      let arr =
+        Gl.typed_array Typed_array.Float32 (Bigarray.Array1.sub b.data 0 floats)
+      in
       let gl = t.gl in
       gl##bindBuffer gl##._ARRAY_BUFFER_ t.vbo;
       gl##bufferData gl##._ARRAY_BUFFER_ arr gl##._DYNAMIC_DRAW_

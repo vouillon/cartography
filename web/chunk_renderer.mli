@@ -126,6 +126,7 @@ type chunk
 (** A chunk on the GPU. *)
 
 val prepare_bridges :
+  ?fast:bool ->
   t ->
   Camera.t ->
   h0:float ->

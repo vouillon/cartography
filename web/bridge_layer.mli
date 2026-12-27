@@ -48,6 +48,7 @@ val extract :
     group's point range into frame coordinates. *)
 
 val prepare :
+  ?fast:bool ->
   t ->
   Camera.t ->
   theme:Map_theme.t ->
@@ -63,6 +64,7 @@ val prepare :
     flat urban and river bridges stay on the ground layer. *)
 
 val draw_3d :
+  ?fast:bool ->
   t ->
   Camera.t ->
   tilt:Perspective.t ->
