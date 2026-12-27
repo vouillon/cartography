@@ -56,6 +56,26 @@ const vec4 nowhere = vec4(2.0, 2.0, 2.0, 1.0);
 |}
     mask shift mask shift (styles_width - 1) styles_width
 
+(* In the view tilted, a building stands on the ground at one place ({!Bases}): its roof is
+   level on a slope. The foot of its walls follows the ground. *)
+let based ~mask ~shift =
+  Printf.sprintf
+    {|
+uniform highp isampler2D u_bases;
+vec2 base_of(int i) {
+  if (u_tilted == 0) return vec2(0.0);
+  i += u_row_shift;
+  return u_scale * (%g * vec2(texelFetch(u_bases, ivec2(i & %d, i >> %d), 0).xy) - u_centre);
+}
+vec4 placed_on(vec2 base, vec2 p, float lift) {
+  if (u_tilted == 0) return placed(p, lift);
+  float metres = 1000.0 * lift;
+  float high = metres > 60.0 ? 60.0 + (metres - 60.0) / 0.4 : metres;
+  return u_tilt * vec4(p, ground(base) + u_raise.x * mix(metres, high, u_raise.y), 1.0);
+}
+|}
+    Bases.unit_ mask shift
+
 (* The grain of a roof stays on it as it leans, that of the zoom it is seen at: as
    [Chunk_renderer]'s for the map, but from the lift. *)
 let roof_grain has =
@@ -77,7 +97,7 @@ void grain(float lift) {
   else "\nvoid grain(float lift) {}\n"
 
 let roof_vertex ~has_grain ~mask ~shift =
-  common ~mask ~shift ^ roof_grain has_grain
+  common ~mask ~shift ^ based ~mask ~shift ^ roof_grain has_grain
   ^ {|
 uniform vec4 u_over;  // instead of its colour, but for a negative alpha
 uniform vec2 u_bevel; // clip-space shift for the sunlit roof edge
@@ -87,7 +107,7 @@ void main() {
   float lift = lift_of(style.y);
   v_colour = u_over.a < 0.0 ? colour_of(style) : u_over;
   grain(lift);
-  gl_Position = placed(u_scale * (point(gl_VertexID) - u_centre), lift);
+  gl_Position = placed_on(base_of(gl_VertexID), u_scale * (point(gl_VertexID) - u_centre), lift);
   gl_Position.xy += u_bevel * gl_Position.w;
   gl_Position.z += behind(style) * gl_Position.w;
 }
@@ -135,7 +155,8 @@ vec3 normal_of(vec4 c) {
     mask shift
 
 let slope_vertex ~has_grain ~mask ~shift =
-  common ~mask ~shift ^ corners ~mask ~shift ^ roof_grain has_grain
+  common ~mask ~shift ^ based ~mask ~shift ^ corners ~mask ~shift
+  ^ roof_grain has_grain
   ^ {|
 uniform vec3 u_light;  // east, north, up
 uniform float u_diffuse;
@@ -149,7 +170,7 @@ void main() {
   grain(0.5 * (foot + lift));
   vec3 n = normal_of(c);
   v_shade = max(0.66, 1.0 + u_diffuse * (dot(n, u_light) - u_light.z));
-  gl_Position = placed(u_scale * (point(gl_VertexID) - u_centre), mix(foot, lift, c.x));
+  gl_Position = placed_on(base_of(gl_VertexID), u_scale * (point(gl_VertexID) - u_centre), mix(foot, lift, c.x));
   gl_Position.z += behind(style) * gl_Position.w;
 }
 |}
@@ -230,7 +251,7 @@ void main() { o_colour = paper_fill(vec4(min(vec3(1.0), v_colour.rgb * v_shade),
 (* Only the walls facing the centre are seen: the others are under their roof. So a
    wall is lit as if it faced the centre, whatever the direction of its ring. *)
 let wall_vertex ~slopes ~mask ~shift =
-  common ~mask ~shift ^ segment
+  common ~mask ~shift ^ based ~mask ~shift ^ segment
   ^ (if slopes then
        corners ~mask ~shift
        ^ {|
@@ -296,7 +317,8 @@ void main() {
     v_shades = vec3(0.0, 1.0, 0.0);
     v_light.x = shade_at((corner & 1) == 1 ? seg + 1 : seg);
   }
-  gl_Position = placed((corner & 1) == 1 ? b : a, up ? top((corner & 1) == 1 ? seg + 1 : seg, foot, roof) : foot);
+  vec2 p = (corner & 1) == 1 ? b : a;
+  gl_Position = placed_on(up || style.x > 0.0 ? base_of(seg) : p, p, up ? top((corner & 1) == 1 ? seg + 1 : seg, foot, roof) : foot);
   // Behind the roofs they carry; of two walls at the same place, a tower on the front of
   // its building, the higher one is seen.
   gl_Position.z += u_bias * (1.5 - style.y / 330.0) * gl_Position.w + behind(style) * gl_Position.w;
@@ -348,7 +370,7 @@ void main() { o_colour = vec4(v_strength); }
 
 (* Around the roofs: also their antialiasing. *)
 let edge_vertex ~mask ~shift =
-  common ~mask ~shift ^ segment
+  common ~mask ~shift ^ based ~mask ~shift ^ segment
   ^ {|
 uniform mediump float u_half_width;
 uniform float u_bias;
@@ -380,7 +402,7 @@ void main() {
   v_across = (corner & 2) == 2 ? r : -r;
   vec2 p = ((corner & 1) == 1 ? pb + t * u_half_width : pa - t * u_half_width)
          + vec2(-t.y, t.x) * v_across;
-  gl_Position = placed(p / (u_half_viewport * k), lift);
+  gl_Position = placed_on(base_of(seg), p / (u_half_viewport * k), lift);
   gl_Position.z += (behind(style) - u_bias) * gl_Position.w;
 }
 |}
@@ -523,6 +545,13 @@ let corners_unit = 5
 let rows_unit = 6
 let styles_unit = 7
 
+(* After that of the heights and [Chunk_renderer.sides_unit], of the grain. *)
+let bases_unit = Perspective.unit_ + 2
+
+let has_bases = function
+  | Contact | Shadow | Shadow_ends -> false
+  | Roofs | Bevel | Walls | Edges | Slopes | Slope_walls -> true
+
 (* When the shade is drawn, none of them. *)
 let contact_unit = rows_unit
 
@@ -544,6 +573,7 @@ let create gl ~quads ~width ~grain =
       | Slope_walls -> (true, true)
     in
     if slopes then unit "u_corners" corners_unit;
+    if has_bases part then unit "u_bases" bases_unit;
     let given b name = if b then Some (Gl.uniform gl p name) else None in
     ( part,
       {
@@ -849,13 +879,39 @@ let rows_texture_of_view (gl : Gl.ctx) ~width view padded =
     ~format:(Js.Unsafe.get gl (Js.string "RG"))
     padded view
 
-let set_chunk t part ~points ~rows ~corners x y =
+let bases_texture_of_view (gl : Gl.ctx) ~width view padded =
+  let height = max 1 ((padded + width - 1) / width) in
+  let const name = Js.Unsafe.get gl (Js.string name) in
+  let tex = gl##createTexture in
+  gl##activeTexture gl##._TEXTURE0;
+  gl##bindTexture gl##._TEXTURE_2D_ tex;
+  nearest gl;
+  gl##texStorage2D gl##._TEXTURE_2D_ 1 (const "RG16I") width height;
+  gl##texSubImage2D_fromView gl##._TEXTURE_2D_ 0 0 0 width height
+    (const "RG_INTEGER") (const "SHORT") view;
+  tex
+
+let bases_texture gl ~width data =
+  let n = Bytes.length data / 4 in
+  let height = max 1 ((n + width - 1) / width) in
+  let padded = Bytes.make (4 * width * height) '\000' in
+  Bytes.blit data 0 padded 0 (Bytes.length data);
+  let a = Typed_array.Bytes.to_uint8Array padded in
+  bases_texture_of_view gl ~width
+    (new%js Typed_array.int16Array_inBuffer
+       (a##.buffer##slice a##.byteOffset (a##.byteOffset + a##.byteLength))
+       0
+       (2 * width * height))
+    (width * height)
+
+let set_chunk t part ~points ~rows ~corners ~bases x y =
   let gl = t.gl in
   let bind unit tex =
     gl##activeTexture (gl##._TEXTURE0 + unit);
     gl##bindTexture gl##._TEXTURE_2D_ tex
   in
   bind rows_unit rows;
+  if has_bases part then bind bases_unit bases;
   (match part with
   | Slopes | Slope_walls -> Option.iter (bind corners_unit) corners
   | _ -> ());

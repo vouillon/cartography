@@ -317,6 +317,145 @@ function writeTallTextures(plan, pointsView, originY, dst, oTallRows, tallRowsPa
   }
 }
 
+// Exact port of web/bases.ml: the place where the ground is read for each building.
+function writeBases(plan, pointsView, dst, oBases, basesPadded) {
+  const { found } = plan;
+  const { partKind } = tallCfg;
+  const out = new Int16Array(dst.buffer, dst.byteOffset + oBases, 2 * basesPadded);
+  out.fill(0);
+  // Kinds: 0 whole, 1 standing, 2 raised, 3 face.
+  const at = [], count = [], from = [], kind = [], area = [], mx = [], my = [];
+  const x0s = [], y0s = [], x1s = [], y1s = [];
+  const px = (i) => pointsView[2 * i], py = (i) => pointsView[2 * i + 1];
+  const ring = (k, a, first, n) => {
+    const x0 = px(first), y0 = py(first);
+    let s = 0, sx = 0, sy = 0, lx = x0, hx = x0, ly = y0, hy = y0;
+    for (let i = 1; i < n; i++) {
+      const x = px(first + i), y = py(first + i);
+      if (x < lx) lx = x;
+      if (x > hx) hx = x;
+      if (y < ly) ly = y;
+      if (y > hy) hy = y;
+      if (i > 1) {
+        const ax = px(first + i - 1) - x0, ay = py(first + i - 1) - y0;
+        const bx = x - x0, by = y - y0;
+        const c = ax * by - bx * ay;
+        s += c;
+        sx += c * (ax + bx);
+        sy += c * (ay + by);
+      }
+    }
+    const wide = Math.abs(s) > 0.01;
+    at.push(a); count.push(n); from.push(first); kind.push(k); area.push(0.5 * s);
+    mx.push(wide ? x0 + sx / (3 * s) : 0.5 * (lx + hx));
+    my.push(wide ? y0 + sy / (3 * s) : 0.5 * (ly + hy));
+    x0s.push(lx); y0s.push(ly); x1s.push(hx); y1s.push(hy);
+  };
+  let cur = 0;
+  for (const g of found) {
+    const k = partKind[g.key];
+    let start = 0;
+    for (let i = 0; i <= g.pCount; i++) {
+      if (i < g.pCount) {
+        const x = px(g.pFirst + i);
+        if (x > -1e29 && x < 1e29) continue;
+      }
+      if (i > start) ring(k, cur + start, g.pFirst + start, i - start);
+      start = i + 1;
+    }
+    cur += g.pCount;
+  }
+  const n = at.length;
+  const parent = new Int32Array(n);
+  for (let i = 0; i < n; i++) parent[i] = i;
+  const root = (i) => {
+    while (parent[i] !== i) i = parent[i] = parent[parent[i]];
+    return i;
+  };
+  const join = (i, j) => {
+    i = root(i);
+    j = root(j);
+    if (i < j) parent[j] = i;
+    else if (j < i) parent[i] = j;
+  };
+  const hole = new Uint8Array(n);
+  let raised = false;
+  for (let i = 0, o = 0; i < n; i++) {
+    if (kind[i] >= 2) raised = true;
+    if (i > 0 && kind[i] === kind[o] && area[i] * area[o] < 0 && x0s[i] >= x0s[o] &&
+        x1s[i] <= x1s[o] && y0s[i] >= y0s[o] && y1s[i] <= y1s[o]) {
+      hole[i] = 1;
+      join(o, i);
+    } else o = i;
+  }
+  if (raised) {
+    const SIZE = 32;
+    const cells = new Map(), corners = new Map();
+    const add = (m, c, i) => {
+      const l = m.get(c);
+      if (!l) m.set(c, [i]);
+      else if (l[l.length - 1] !== i) l.push(i);
+    };
+    const cell = (cx, cy) => (cx + 1048576) * 2097152 + (cy + 1048576);
+    const corner = (i) =>
+      (Math.round(px(i) * 128) + 33554432) * 67108864 + (Math.round(py(i) * 128) + 33554432);
+    const lo = (v) => Math.floor(v / SIZE);
+    for (let i = 0; i < n; i++) {
+      if (kind[i] === 0 || hole[i]) continue;
+      for (let j = from[i]; j < from[i] + count[i]; j++) add(corners, corner(j), i);
+      if (kind[i] === 3) continue;
+      for (let cx = lo(x0s[i]); cx <= lo(x1s[i]); cx++) {
+        for (let cy = lo(y0s[i]); cy <= lo(y1s[i]); cy++) add(cells, cell(cx, cy), i);
+      }
+    }
+    const inside = (r, x, y) => {
+      if (!(x >= x0s[r] && x <= x1s[r] && y >= y0s[r] && y <= y1s[r])) return false;
+      let c = false;
+      const f = from[r], m = count[r];
+      for (let i = 0, j = m - 1; i < m; j = i++) {
+        const yi = py(f + i), yj = py(f + j);
+        if (yi > y !== yj > y) {
+          const xi = px(f + i);
+          if (x < xi + ((y - yi) / (yj - yi)) * (px(f + j) - xi)) c = !c;
+        }
+      }
+      return c;
+    };
+    for (let i = 0; i < n; i++) {
+      if (kind[i] < 2 || hole[i]) continue;
+      let any = false;
+      for (const j of cells.get(cell(lo(mx[i]), lo(my[i]))) || []) {
+        if (j !== i && inside(j, mx[i], my[i])) {
+          any = true;
+          join(i, j);
+        }
+      }
+      if (any) continue;
+      for (let j = from[i]; j < from[i] + count[i]; j++) {
+        for (const r of corners.get(corner(j)) || []) join(i, r);
+      }
+    }
+  }
+  const w = new Float64Array(n), sx = new Float64Array(n), sy = new Float64Array(n);
+  const add = (i, j) => {
+    const a = Math.max(0.01, Math.abs(area[i]));
+    w[j] += a;
+    sx[j] += a * mx[i];
+    sy[j] += a * my[i];
+  };
+  for (let i = 0; i < n; i++) if (!hole[i] && kind[i] < 2) add(i, root(i));
+  const standing = w.map((v) => (v > 0 ? 1 : 0));
+  for (let i = 0; i < n; i++) if (!hole[i] && !standing[root(i)]) add(i, root(i));
+  const short = (v) => Math.max(-32768, Math.min(32767, Math.round(v / 0.25)));
+  for (let i = 0; i < n; i++) {
+    const j = root(i), bx = short(sx[j] / w[j]), by = short(sy[j] / w[j]);
+    for (let k = at[i]; k < at[i] + count[i]; k++) {
+      out[2 * k] = bx;
+      out[2 * k + 1] = by;
+    }
+  }
+}
+
 function handleDecode(msg) {
   const { id, gen, chunk, buf, pos, len, points, features, fetchChunk } = msg;
   if (gen < minGen) return;
@@ -384,6 +523,7 @@ function handleDecode(msg) {
     const offsetSlicesLen = sliceCount > 0 ? 4 * sliceCount * 4 : 0;
     const tallRowsLen = tallRowsPadded > 0 ? 2 * tallRowsPadded : 0;
     const slopeCornersLen = slopeCornersPadded > 0 ? 4 * slopeCornersPadded : 0;
+    const basesLen = 4 * tallRowsPadded;
 
     // Pack all output sections into a single 4-byte-aligned ArrayBuffer so
     // postMessage transfers 1 buffer per chunk instead of up to 11.
@@ -402,6 +542,7 @@ function handleDecode(msg) {
     const oOffsetSlices = total; total += align4(offsetSlicesLen);
     const oTallRows = total; total += align4(tallRowsLen);
     const oSlopeCorners = total; total += align4(slopeCornersLen);
+    const oBases = total; total += basesLen;
 
     const packBuf = acquireBuf(total);
     const dst = new Uint8Array(packBuf);
@@ -432,6 +573,7 @@ function handleDecode(msg) {
         oSlopeCorners,
         slopeCornersPadded,
       );
+      writeBases(tallPlan, pointsView, dst, oBases, tallRowsPadded);
     }
     const decodeMs = performance.now() - t0;
 
@@ -462,6 +604,7 @@ function handleDecode(msg) {
         oTallRows,
         slopeCornersPadded,
         oSlopeCorners,
+        oBases,
         decodeMs,
         packBuf,
         oPoints,

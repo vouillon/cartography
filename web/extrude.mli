@@ -79,6 +79,7 @@ val set_chunk :
   points:WebGL.texture Js.t ->
   rows:WebGL.texture Js.t ->
   corners:WebGL.texture Js.t option ->
+  bases:WebGL.texture Js.t ->
   float ->
   float ->
   unit
@@ -111,6 +112,13 @@ val corners_texture_of_view :
   Gl.ctx -> width:int -> Typed_array.uint8Array Js.t -> int -> WebGL.texture Js.t
 (** Zero-copy {!corners_texture} from a row-padded [Uint8Array] view
     ([4 * padded] bytes). *)
+
+val bases_texture : Gl.ctx -> width:int -> Bytes.t -> WebGL.texture Js.t
+(** Of {!Bases.places}. *)
+
+val bases_texture_of_view :
+  Gl.ctx -> width:int -> Typed_array.int16Array Js.t -> int -> WebGL.texture Js.t
+(** The same, of row-padded data: two numbers a point. *)
 
 val shadow_px : metres:float -> px_per_metre:float -> dpr:float -> float
 (** The length of a shadow, device pixels. *)

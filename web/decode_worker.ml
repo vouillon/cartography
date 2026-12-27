@@ -178,6 +178,16 @@ let decode_reply s (d : Js.Unsafe.any) : Tri_wasm.decoded * (unit -> unit) =
             (4 * slope_corners_padded),
           slope_corners_padded )
   in
+  let building_bases =
+    if tall_rows_padded <= 0 then None
+    else
+      Some
+        ( new%js Typed_array.int16Array_inBuffer
+            buf
+            (to_int (get d "oBases"))
+            (2 * tall_rows_padded),
+          tall_rows_padded )
+  in
   ( {
       Tri_wasm.tier = to_int (get d "tier");
       origin_x = to_float (get d "originX");
@@ -228,6 +238,7 @@ let decode_reply s (d : Js.Unsafe.any) : Tri_wasm.decoded * (unit -> unit) =
       offset_slices;
       tall_rows;
       slope_corners;
+      building_bases;
     },
     make_recycler s buf )
 
@@ -392,7 +403,9 @@ let create ?(script = "decode_worker.js") ?prestarted ?(count = 1)
     in
     let tall_template =
       Option.map
-        (fun (frame_origin_y, style_rows, slope_kind, slope_base, slope_top) ->
+        (fun 
+          (frame_origin_y, style_rows, slope_kind, slope_base, slope_top, part_kind)
+        ->
           let int32_of a =
             let t = new%js Typed_array.int32Array (Array.length a) in
             Array.iteri (fun i v -> Typed_array.set t i (Js.number_of_float (float v))) a;
@@ -410,7 +423,8 @@ let create ?(script = "decode_worker.js") ?prestarted ?(count = 1)
             int32_of style_rows,
             uint8_of slope_kind,
             float32_of slope_base,
-            float32_of slope_top ))
+            float32_of slope_top,
+            uint8_of part_kind ))
         tall_config
     in
     let init_slot worker =
@@ -439,11 +453,12 @@ let create ?(script = "decode_worker.js") ?prestarted ?(count = 1)
       let tall_args, tall_xfers =
         match tall_template with
         | None -> ([], [])
-        | Some (foy, sr, sk, sb, st) ->
+        | Some (foy, sr, sk, sb, st, pk) ->
             let sr_b = sr##.buffer##slice 0 sr##.byteLength
             and sk_b = sk##.buffer##slice 0 sk##.byteLength
             and sb_b = sb##.buffer##slice 0 sb##.byteLength
-            and st_b = st##.buffer##slice 0 st##.byteLength in
+            and st_b = st##.buffer##slice 0 st##.byteLength
+            and pk_b = pk##.buffer##slice 0 pk##.byteLength in
             let cfg =
               Js.Unsafe.obj
                 [|
@@ -453,9 +468,10 @@ let create ?(script = "decode_worker.js") ?prestarted ?(count = 1)
                   ("slopeKind", inj (new%js Typed_array.uint8Array_fromBuffer sk_b));
                   ("slopeBase", inj (new%js Typed_array.float32Array_fromBuffer sb_b));
                   ("slopeTop", inj (new%js Typed_array.float32Array_fromBuffer st_b));
+                  ("partKind", inj (new%js Typed_array.uint8Array_fromBuffer pk_b));
                 |]
             in
-            ([ ("tall", cfg) ], [ inj sr_b; inj sk_b; inj sb_b; inj st_b ])
+            ([ ("tall", cfg) ], [ inj sr_b; inj sk_b; inj sb_b; inj st_b; inj pk_b ])
       in
       let msg =
         Js.Unsafe.obj

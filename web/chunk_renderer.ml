@@ -513,6 +513,7 @@ type tall_runs = {
   runs : tall_run list;
   rows : WebGL.texture Js.t;
   corners : WebGL.texture Js.t option;
+  bases : WebGL.texture Js.t;
   x0 : float;
   y0 : float;
   x1 : float;
@@ -1729,10 +1730,21 @@ let restyle_tall t ex =
     Extrude.set_styles ex (Array.of_list (List.rev !rows))
   end
 
+(* What stands on what, for {!Bases}. *)
+let part_kind t key =
+  let cls = key / t.manifest.buckets in
+  if not t.part_class.(cls) then Bases.Whole
+  else
+    match (t.slopes.(cls), t.extents.(key)) with
+    | Some piece, _ ->
+        if piece = Building_height.filling then Bases.Raised else Face
+    | None, Some (base, _) when base >. 0. -> Raised
+    | None, _ -> Standing
+
 (* The runs of the buildings of a chunk: of flat roofs, and of the others. *)
 (* [read ~first ~count]: the coordinates of these points of the chunk, by their place in
    it. *)
-let tall_runs ?pre_rows ?pre_corners t ~origin_y read
+let tall_runs ?pre_rows ?pre_corners ?pre_bases t ~origin_y read
     (groups : group option array) =
   let m = t.manifest in
   let found = ref [] and points = ref 0 in
@@ -1839,6 +1851,32 @@ let tall_runs ?pre_rows ?pre_corners t ~origin_y read
             Extrude.rows_texture_of_view t.gl ~width view padded
         | None -> Extrude.rows_texture t.gl ~width rows
       in
+      let bases =
+        match pre_bases with
+        | Some (view, padded) ->
+            Extrude.bases_texture_of_view t.gl ~width view padded
+        | None ->
+            let first =
+              List.fold_left
+                (fun i (_, (g : group)) -> min i g.point_first)
+                max_int found
+            and last =
+              List.fold_left
+                (fun i (_, (g : group)) -> max i (g.point_first + g.point_count))
+                0 found
+            in
+            Extrude.bases_texture t.gl ~width
+              (Bases.places
+                 ~get:(read ~first ~count:(last - first))
+                 (List.map
+                    (fun (key, (g : group)) ->
+                      {
+                        Bases.first = g.point_first;
+                        count = g.point_count;
+                        kind = part_kind t key;
+                      })
+                    found))
+      in
       let edge f pick =
         List.fold_left
           (fun v (_, g) -> f v (pick g))
@@ -1867,12 +1905,13 @@ let tall_runs ?pre_rows ?pre_corners t ~origin_y read
               !runs;
           rows = rows_tex;
           corners;
+          bases;
           x0 = edge Float.min (fun (g : group) -> g.min_x);
           y0 = edge Float.min (fun (g : group) -> g.min_y);
           x1 = edge Float.max (fun (g : group) -> g.max_x);
           y1 = edge Float.max (fun (g : group) -> g.max_y);
           max_height;
-          size = (2 * !points) + (4 * !at_corner);
+          size = (6 * !points) + (4 * !at_corner);
           ground_stamp = -1;
           ground_low = 0.;
           ground_high = 0.;
@@ -2039,7 +2078,21 @@ let tall_config t =
             slope_top.(i) <- top
         | None -> ()
       done;
-      Some (t.manifest.frame.origin_y, t.style_rows, slope_kind, slope_base, slope_top)
+      let part_kind =
+        Array.init n (fun key ->
+            match part_kind t key with
+            | Whole -> 0
+            | Standing -> 1
+            | Raised -> 2
+            | Face -> 3)
+      in
+      Some
+        ( t.manifest.frame.origin_y,
+          t.style_rows,
+          slope_kind,
+          slope_base,
+          slope_top,
+          part_kind )
 
 let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
   let m = t.manifest in
@@ -2195,7 +2248,8 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
       fun i ->
         Int32.float_of_bits (Bytes.get_int32_le bytes (4 * (i - (2 * first))))
     in
-    tall_runs ?pre_rows:d.tall_rows ?pre_corners:d.slope_corners t
+    tall_runs ?pre_rows:d.tall_rows ?pre_corners:d.slope_corners
+      ?pre_bases:d.building_bases t
       ~origin_y:d.origin_y read groups_arr
   in
   let has_elements = Option.is_some elements in
@@ -2261,6 +2315,7 @@ let free t c =
   Option.iter
     (fun r ->
       gl##deleteTexture r.rows;
+      gl##deleteTexture r.bases;
       Option.iter (fun x -> gl##deleteTexture x) r.corners)
     c.tall_runs;
   Option.iter (fun (b, _, _) -> gl##deleteBuffer b) c.elements
@@ -2976,7 +3031,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
           (fun (c, r, spans, cx, cy, range) ->
             if List.exists (fun s -> concerned s.run) spans then begin
               Extrude.set_chunk ex part ~points:c.texture ~rows:r.rows
-                ~corners:r.corners cx cy;
+                ~corners:r.corners ~bases:r.bases cx cy;
               if raised_only then Extrude.set_range ex part range;
               if bind_elements then
                 Option.iter

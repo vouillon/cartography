@@ -221,6 +221,7 @@ type decoded = {
   offset_slices : Typed_array.int32Array Js.t option;
   tall_rows : (Typed_array.uint8Array Js.t * int) option;
   slope_corners : (Typed_array.uint8Array Js.t * int) option;
+  building_bases : (Typed_array.int16Array Js.t * int) option;
 }
 
 let pad_row n row_w = if n <= 0 then 0 else (n + row_w - 1) / row_w * row_w
@@ -356,4 +357,5 @@ let decode_v3 t buf ~pos ~len ~points ~features =
     offset_slices;
     tall_rows = None;
     slope_corners = None;
+    building_bases = None;
   }
