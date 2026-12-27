@@ -9,11 +9,7 @@ let bush_radius = 0.88
 (* Metres on the ground: a tree of a line is left out this close to one mapped alone. *)
 let near = 5.
 
-type hedge = {
-  origin_x : float;
-  origin_y : float;
-  points : Map_pack.float32s;
-}
+type hedge = { origin_x : float; origin_y : float; points : Map_pack.float32s }
 
 let ground (f : Map_pack.frame) y = Float.cosh ((f.origin_y +. y) /. 6378137.)
 let opacity ~zoom = Float.max 0. (Float.min 1. ((zoom -. 16.5) /. 0.5))
@@ -370,7 +366,7 @@ let add_sculpted_dome b ~seg_u ~seg_v ~rx ~ry ~rz ~cz ~lobes ~flatten_bottom
   in
   place 0 (0., 0., -1.);
   for j = 1 to seg_v - 1 do
-    let phi = -.0.5 *. Float.pi +. (Float.pi *. float j /. float seg_v) in
+    let phi = (-0.5 *. Float.pi) +. (Float.pi *. float j /. float seg_v) in
     let cp = Float.cos phi and sp = Float.sin phi in
     for i = 0 to seg_u - 1 do
       let theta = 2. *. Float.pi *. float i /. float seg_u in
@@ -452,19 +448,23 @@ let add_scalloped_cone b ~sides ~angle_off ~z0 ~z1 ~r0 ~r1 ~p0 ~p1 =
     let rt = r1 *. (0.5 +. (0.5 *. scallop)) in
     ring_bot.(i) <- push_v (rb *. c, rb *. s, z0) (c, s, slope) p0;
     ring_top.(i) <-
-      push_v (rt *. c, rt *. s, z1)
+      push_v
+        (rt *. c, rt *. s, z1)
         (if r1 <=. 1e-4 then (0., 0., 1.) else (c, s, slope))
         p1
   done;
   (* Closed underside skirt so low camera angles never see hollow cones. *)
-  let under_center = push_v (0., 0., z0 +. 0.04) (0., 0., -1.) (Float.max 1.0 (p0 -. 0.12)) in
+  let under_center =
+    push_v (0., 0., z0 +. 0.04) (0., 0., -1.) (Float.max 1.0 (p0 -. 0.12))
+  in
   let under_ring = Array.make sides 0 in
   for i = 0 to sides - 1 do
     let a = angle_off +. (2. *. Float.pi *. float i /. float sides) in
     let c = Float.cos a and s = Float.sin a in
     let scallop = if i mod 2 = 0 then 1.0 else 0.78 in
     let rb = r0 *. scallop in
-    under_ring.(i) <- push_v (rb *. c, rb *. s, z0) (0., 0., -1.) (Float.max 1.0 (p0 -. 0.08))
+    under_ring.(i) <-
+      push_v (rb *. c, rb *. s, z0) (0., 0., -1.) (Float.max 1.0 (p0 -. 0.08))
   done;
   let pos_arr = Array.make b.vcount (0., 0., 0.) in
   List.iter (fun (id, p) -> pos_arr.(id) <- p) !all_pos;
@@ -797,8 +797,10 @@ let near_lines (h : hedge) x y reach f =
   let finish stop =
     if
       stop - !start > 1
-      && !min_x <=. x +. reach && !max_x >=. x -. reach
-      && !min_y <=. y +. reach && !max_y >=. y -. reach
+      && !min_x <=. x +. reach
+      && !max_x >=. x -. reach
+      && !min_y <=. y +. reach
+      && !max_y >=. y -. reach
     then f !start (stop - !start);
     start := stop + 1;
     min_x := Float.infinity;
@@ -948,7 +950,8 @@ let draw ?(shadows_only = false) t (cam : Camera.t) ~size:(w, h)
          In 3D (shadows_only), cast slightly further to match the raised crowns. *)
       let draw ~shadow =
         gl##uniform1f t.u_shadow
-          (Js.float (if not shadow then 0. else if shadows_only then 1.4 else 1.));
+          (Js.float
+             (if not shadow then 0. else if shadows_only then 1.4 else 1.));
         gl##drawArraysInstanced gl##._TRIANGLE_STRIP_ 0 4 t.count
       in
       if masked then begin

@@ -101,7 +101,8 @@ let open_packs ~labels ~store ~urls ~on_ready ~on_tile ~on_failure ~on_error =
                    l < h || h < !hi)
                  packs
           in
-          on_ready { retain; packs; lo = !lo; hi = !hi; count = !next; changes = 0 })
+          on_ready
+            { retain; packs; lo = !lo; hi = !hi; count = !next; changes = 0 })
     |> Promise.catch (fun _ ->
         on_error "could not mount terrain";
         Promise.resolve ()))
@@ -113,7 +114,9 @@ let find t z x y =
 let prepare ~aside t p level left top right bottom ~on_change =
   if not (Dem_source.paged p.source) then true
   else
-    match Dem_source.window ~aside p.source level left top right bottom ~on_change with
+    match
+      Dem_source.window ~aside p.source level left top right bottom ~on_change
+    with
     | None -> false
     | Some (hits, _) ->
         let place = level + (16 * aside) in
@@ -201,7 +204,8 @@ let window ?(aside = 0) t z left top right bottom ~capacity ~on_change =
           let dz = z - lvl and n = 1 lsl lvl in
           let down v = max 0 ((v lsr dz) - halo)
           and up v = min n (((v - 1) lsr dz) + 1 + halo) in
-          prepare ~aside t p lvl (down left) (down top) (up right) (up bottom) ~on_change
+          prepare ~aside t p lvl (down left) (down top) (up right) (up bottom)
+            ~on_change
         in
         let needs_more candidates =
           let missing = ref false in

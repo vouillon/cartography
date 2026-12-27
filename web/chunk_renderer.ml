@@ -574,11 +574,11 @@ type chunk = {
   tunnels : Tunnel_layer.polyline list;
       (** Whole major/minor/rail tunnel polylines for 3D X-ray rendering. *)
   road_ends : float array;
-      (** Interleaved frame coordinates of non-tunnel surface road endpoints
-          for portal detection (empty on tiers below {!Tunnel_layer.from_zoom}). *)
+      (** Interleaved frame coordinates of non-tunnel surface road endpoints for
+          portal detection (empty on tiers below {!Tunnel_layer.from_zoom}). *)
   rail_ends : float array;
-      (** Interleaved frame coordinates of non-tunnel surface rail endpoints
-          for rail tunnel portal detection. *)
+      (** Interleaved frame coordinates of non-tunnel surface rail endpoints for
+          rail tunnel portal detection. *)
   bytes : int;
 }
 
@@ -1060,8 +1060,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     | "service_private" | "service_minor" | "tunnel_major" | "tunnel_minor"
     | "footway" | "sidewalk" | "alpine_path" | "cycle_path" | "tunnel_footway"
     | "cycleway" | "tunnel_cycleway" | "track" | "track_paved" | "tunnel_track"
-    | "path_private" | "track_private"
-      ->
+    | "path_private" | "track_private" ->
         true
     | name ->
         String.ends_with ~suffix:"_lanes" name
@@ -1268,8 +1267,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       portal_rail_class =
         Array.map
           (function
-            | "rail" | "rail_service" | "tram" | "subway" -> true
-            | _ -> false)
+            | "rail" | "rail_service" | "tram" | "subway" -> true | _ -> false)
           m.classes;
       row_codes =
         Array.map
@@ -1351,6 +1349,7 @@ let overlays t = t.overlays
 let trees t = t.trees
 let bridges t = t.bridges
 let tunnels t = t.tunnels
+
 let set_kinds t k =
   t.kinds <- k;
   t.free_gen <- t.free_gen + 1
@@ -1381,6 +1380,7 @@ let tall t = t.tall_shown && can_tall t
 let set_tall t b =
   t.tall_shown <- b;
   t.free_gen <- t.free_gen + 1
+
 let bytes c = c.bytes
 let index c = c.index
 let tier c = c.tier
@@ -1636,10 +1636,12 @@ let split_deck_tris ~read_xy ~read_idx ~first ~count =
       and ty0 = Float.min y0 (Float.min y1 y2)
       and ty1 = Float.max y0 (Float.max y1 y2) in
       let same =
-        !cur_count = 0
-        || Int_tbl.mem seen i0 || Int_tbl.mem seen i1 || Int_tbl.mem seen i2
-        || (tx1 >=. !min_x -. 2. && tx0 <=. !max_x +. 2.
-           && ty1 >=. !min_y -. 2. && ty0 <=. !max_y +. 2.)
+        !cur_count = 0 || Int_tbl.mem seen i0 || Int_tbl.mem seen i1
+        || Int_tbl.mem seen i2
+        || tx1 >=. !min_x -. 2.
+           && tx0 <=. !max_x +. 2.
+           && ty1 >=. !min_y -. 2.
+           && ty0 <=. !max_y +. 2.
       in
       if not same then begin
         flush ();
@@ -1675,9 +1677,7 @@ let subtract_ranges ~first ~count skips =
           let s0 = max cur sf and s1 = min stop (sf + sc) in
           if s1 <= s0 then go cur acc rest
           else
-            let acc =
-              if s0 - cur > 1 then (cur, s0 - cur) :: acc else acc
-            in
+            let acc = if s0 - cur > 1 then (cur, s0 - cur) :: acc else acc in
             go s1 acc rest
     in
     go first [] skips
@@ -2115,7 +2115,8 @@ let tall_runs ?pre_rows ?pre_corners ?pre_bases t ~origin_y read
                 max_int found
             and last =
               List.fold_left
-                (fun i (_, (g : group)) -> max i (g.point_first + g.point_count))
+                (fun i (_, (g : group)) ->
+                  max i (g.point_first + g.point_count))
                 0 found
             in
             Extrude.bases_texture t.gl ~width
@@ -2229,11 +2230,11 @@ let make ?read_idx t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements
            (Array.to_list groups));
     freed = false;
     hedges =
-      (List.concat_map
-           (fun (g : Map_chunk.group) ->
-             hedge_lines t ~cls:g.cls ~origin_x ~origin_y xy
-               ~first:g.point_first ~count:g.point_count)
-           (Array.to_list groups));
+      List.concat_map
+        (fun (g : Map_chunk.group) ->
+          hedge_lines t ~cls:g.cls ~origin_x ~origin_y xy ~first:g.point_first
+            ~count:g.point_count)
+        (Array.to_list groups);
     bridges =
       List.concat_map
         (fun (g : Map_chunk.group) ->
@@ -2429,14 +2430,19 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
     int_of_float (Js.float_of_number (Typed_array.unsafe_get a i))
   in
   let get_f32 a i = Js.float_of_number (Typed_array.unsafe_get a i) in
-  let roads = ref [] and road_bytes = ref 0 and rows = ref [] and hedges = ref [] and bridges = ref [] and cables = ref [] and tunnels = ref [] in
+  let roads = ref []
+  and road_bytes = ref 0
+  and rows = ref []
+  and hedges = ref []
+  and bridges = ref []
+  and cables = ref []
+  and tunnels = ref [] in
   let track_portals = m.tiers.(d.tier).max_zoom >. Tunnel_layer.from_zoom in
   let road_end_buf = Tunnel_layer.make_end_buf () in
   let rail_end_buf = Tunnel_layer.make_end_buf () in
   let xy = Bigarray.array1_of_genarray (Typed_array.to_genarray d.points) in
   let read_idx =
-    if d.index_count > 0 then Some (idx_reader d.indices ~wide:d.wide)
-    else None
+    if d.index_count > 0 then Some (idx_reader d.indices ~wide:d.wide) else None
   in
   for k = 0 to d.group_count - 1 do
     let o = 9 * k in
@@ -2479,11 +2485,11 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
     if br_lvl > 0 && index_count = 0 && t.bridge_class.(cls) then
       bridges :=
         Bridge_layer.extract ~cls ~bucket ~level:br_lvl ~origin_x:d.origin_x
-          ~origin_y:d.origin_y ~read:(Bigarray.Array1.get xy)
-          ~first:point_first ~count:point_count
+          ~origin_y:d.origin_y ~read:(Bigarray.Array1.get xy) ~first:point_first
+          ~count:point_count
         @ !bridges;
-    if index_count = 0 then begin
-      if t.aerialway_class.(cls) then
+    if index_count = 0 then
+      begin if t.aerialway_class.(cls) then
         cables :=
           Cable_layer.extract ~kind:Aerialway ~origin_x:d.origin_x
             ~origin_y:d.origin_y ~read:(Bigarray.Array1.get xy)
@@ -2504,8 +2510,8 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
                 ~first:point_first ~count:point_count
               @ !tunnels
         | None ->
-            if track_portals then begin
-              if t.portal_road_class.(cls) then
+            if track_portals then
+              begin if t.portal_road_class.(cls) then
                 Tunnel_layer.add_ends road_end_buf ~origin_x:d.origin_x
                   ~origin_y:d.origin_y ~read:(Bigarray.Array1.get xy)
                   ~first:point_first ~count:point_count
@@ -2513,8 +2519,8 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
                 Tunnel_layer.add_ends rail_end_buf ~origin_x:d.origin_x
                   ~origin_y:d.origin_y ~read:(Bigarray.Array1.get xy)
                   ~first:point_first ~count:point_count
-            end
-    end;
+              end
+      end;
     let key = (cls * nbuckets) + bucket in
     if has_dist then begin
       let sf =
@@ -2635,8 +2641,7 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
         Int32.float_of_bits (Bytes.get_int32_le bytes (4 * (i - (2 * first))))
     in
     tall_runs ?pre_rows:d.tall_rows ?pre_corners:d.slope_corners
-      ?pre_bases:d.building_bases t
-      ~origin_y:d.origin_y read groups_arr
+      ?pre_bases:d.building_bases t ~origin_y:d.origin_y read groups_arr
   in
   let has_elements = Option.is_some elements in
   let layered_mask = run_mask m m.layers t.layered_runs has_elements groups_arr
@@ -2803,7 +2808,8 @@ let terrain_strength stops zoom =
   stops.(i) +. ((stops.(i + 1) -. stops.(i)) *. t *. t *. (3. -. (2. *. t)))
 
 let texture_strength ~zoom =
-  (terrain_strength woodland_rock_water zoom, terrain_strength scree_shingle zoom)
+  ( terrain_strength woodland_rock_water zoom,
+    terrain_strength scree_shingle zoom )
 
 type stage = All | Ground | Kinds | Raised of Perspective.t
 
@@ -2828,7 +2834,9 @@ let bridge_style_table t (cam : Camera.t) =
        for i = 0 to Array.length layers - 1 do
          let l = layers.(i) in
          if
-           l.kind == Segments && level m l > 0 && Option.is_none l.paint.offset
+           l.kind == Segments
+           && level m l > 0
+           && Option.is_none l.paint.offset
            && l.pass != Arrows
            && cam.zoom >=. l.paint.min_zoom
            && l.paint.colour.a >. 0.
@@ -2880,8 +2888,7 @@ let prepare_bridges ?(fast = false) t (cam : Camera.t) ~h0 ~ground ~ground_stamp
     passes =
   if t.layering && cam.zoom >=. Bridge_layer.from_zoom then
     Bridge_layer.prepare ~fast t.bridges cam ~theme:t.theme ~h0 ~ground
-      ~ground_stamp
-      ~style:(bridge_style_table t cam)
+      ~ground_stamp ~style:(bridge_style_table t cam)
       ~chunks:(bridge_chunks passes)
   else
     Bridge_layer.prepare ~fast t.bridges cam ~theme:t.theme ~h0 ~ground
@@ -3012,7 +3019,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
             (Js.float 1.) (Js.float 0.) (Js.float 0.)
       | Some s ->
           gl##uniform4f locs.g_sides (Js.float 1.) (Js.float s.inv_ex)
-            (Js.float (1. /. w)) (Js.float (1. /. h)));
+            (Js.float (1. /. w))
+            (Js.float (1. /. h)));
       gl##uniform2f locs.g_vp (Js.float (w /. 2.)) (Js.float (h /. 2.));
       gl##uniform2f locs.g_rot (Js.float cam.cos) (Js.float cam.sin);
       gl##uniform4f locs.g_step0 (Js.float gx0) (Js.float gy0) (Js.float ik0)
@@ -3027,7 +3035,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     gl##viewport 0 0 bw bh;
     let r, g, b, a =
       (* Only used where it is steep (rgb) and for water sheen (a): unknown land is rock. *)
-      if kinds then (1., 0., 0., 0.) else Line_program.premultiplied m.background
+      if kinds then (1., 0., 0., 0.)
+      else Line_program.premultiplied m.background
     in
     gl##clearColor (Js.float r) (Js.float g) (Js.float b) (Js.float a);
     if t.depth then gl##clearDepth (Js.float 1.);
@@ -3200,9 +3209,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   let line_zoom = cam.zoom -. lod_bias in
   let arrows_drawn (l : Map_manifest.layer) =
     l.pass != Arrows
-    || (lod_bias <=. 0.
+    || lod_bias <=. 0.
        && Map_pack.width_px m.frame l.paint ~zoom:cam.zoom
-          >=. arrow_min_px ~dpr:cam.dpr)
+          >=. arrow_min_px ~dpr:cam.dpr
   in
   let n_runs = Array.length runs in
   let n_words = (n_runs + 29) / 30 in
@@ -3231,7 +3240,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   let is_sea_fill (l : Map_manifest.layer) =
     l.kind == Triangles && l.pass == Fill
     && Option.is_none l.paint.pattern
-    && l.cls >= 0 && l.cls < Array.length t.sea_class && t.sea_class.(l.cls)
+    && l.cls >= 0
+    && l.cls < Array.length t.sea_class
+    && t.sea_class.(l.cls)
   in
   (* When Relief is composited inline in a single depth-buffered pass, lift [sea]
      (style z=5) just ahead of Relief so Early-Z rejects the 16-32 tap Relief
@@ -3283,7 +3294,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   let is_water_fill (l : Map_manifest.layer) =
     l.kind == Triangles && l.pass == Fill
     && Option.is_none l.paint.pattern
-    && l.cls >= 0 && l.cls < Array.length t.water_class && t.water_class.(l.cls)
+    && l.cls >= 0
+    && l.cls < Array.length t.water_class
+    && t.water_class.(l.cls)
   in
   (* The fills of the water of [chunks] in view, but for the pools. *)
   let each_water ?(accept = fun _ -> true) chunks f =
@@ -3330,7 +3343,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
      is drawn, not even the empty mask. *)
   let shore =
     match t.shore with
-    | Some sh when cam.zoom >. 7. && (not raised_only) && (not kinds) && not distant ->
+    | Some sh
+      when cam.zoom >. 7. && (not raised_only) && (not kinds) && not distant ->
         let seen = ref false in
         List.iter
           (fun chunks ->
@@ -3380,7 +3394,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
           (List.filter_map (fun c ->
                match c.tall_runs with
                | None -> None
-               | Some r ->
+               | Some r -> (
                    let cx, cy = centre c in
                    let near_view x0 y0 x1 y1 =
                      x1 >=. cx -. fill_hw -. near
@@ -3436,7 +3450,12 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                          in
                          range := (low, high);
                          Perspective.sees p ~low ~high
-                           [ at r.x0 r.y0; at r.x1 r.y0; at r.x0 r.y1; at r.x1 r.y1 ]
+                           [
+                             at r.x0 r.y0;
+                             at r.x1 r.y0;
+                             at r.x0 r.y1;
+                             at r.x1 r.y1;
+                           ]
                      | _ -> true
                    in
                    if not (near_view r.x0 r.y0 r.x1 r.y1 && on_screen ()) then
@@ -3459,182 +3478,181 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                      in
                      match spans ~seen r.runs with
                      | [] -> None
-                     | sp -> Some (c, r, sp, cx, cy, !range)))
+                     | sp -> Some (c, r, sp, cx, cy, !range))))
           passes
       in
       if List.is_empty raised then None
       else begin
-      let grain_scale z = Mercator.pixels_per_unit ~zoom:z *. 0.32 in
-      let view : Extrude.view =
-        {
-          cam;
-          ppu;
-          w;
-          h;
-          px_per_metre;
-          tilt = (match stage with Raised p -> Some p | _ -> None);
-          dark;
-          towards =
-            (* Away from the light, that comes from the top left. *)
-            (let dx, dy = on_ground (0.65 /. ppu) (0.76 /. ppu) in
-             (dx, -.dy));
-          phase =
-            (fun z ->
-              let at x =
-                let v = Float.rem (x *. grain_scale z) 256. in
-                if v <. 0. then v +. 256. else v
-              in
-              (at cam.cx, at cam.cy));
-          grain_px = (fun z -> grain_scale z /. ppu);
-        }
-      in
-      let draw_raised ?(bind_elements = false) part f =
-        let concerned run =
-          match part with
-          | Extrude.Contact | Shadow | Shadow_ends -> true
-          | Roofs | Bevel | Walls | Edges -> not run.sloping
-          | Slopes -> run.sloping
-          | Slope_walls -> run.sloping && run.walls
+        let grain_scale z = Mercator.pixels_per_unit ~zoom:z *. 0.32 in
+        let view : Extrude.view =
+          {
+            cam;
+            ppu;
+            w;
+            h;
+            px_per_metre;
+            tilt = (match stage with Raised p -> Some p | _ -> None);
+            dark;
+            towards =
+              (* Away from the light, that comes from the top left. *)
+              (let dx, dy = on_ground (0.65 /. ppu) (0.76 /. ppu) in
+               (dx, -.dy));
+            phase =
+              (fun z ->
+                let at x =
+                  let v = Float.rem (x *. grain_scale z) 256. in
+                  if v <. 0. then v +. 256. else v
+                in
+                (at cam.cx, at cam.cy));
+            grain_px = (fun z -> grain_scale z /. ppu);
+          }
         in
-        List.iter
-          (fun (c, r, spans, cx, cy, range) ->
-            if List.exists (fun s -> concerned s.run) spans then begin
-              Extrude.set_chunk ex part ~points:c.texture ~rows:r.rows
-                ~corners:r.corners ~bases:r.bases cx cy;
-              if raised_only then Extrude.set_range ex part range;
-              if bind_elements then
-                Option.iter
-                  (fun (buf, _, _) ->
-                    gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf)
-                  c.elements;
-              List.iter
-                (fun s ->
-                  if concerned s.run then begin
-                    Extrude.set_run ex part ~rows:s.run.row_shift
-                      ~corners:s.run.corner_shift;
-                    f c s;
-                    incr calls
-                  end)
-                spans
-            end)
-          raised
-      in
-      let each ?(view = view) ?bind_elements part f =
-        Extrude.use ex part view;
-        (match (part, grain, slope_grain) with
-        | Extrude.Roofs, Some (locs, _), _ -> set_grain locs
-        | Walls, Some (_, locs), _ -> set_grain locs
-        | Slopes, _, Some (locs, _) -> set_grain locs
-        | Slope_walls, _, Some (_, locs) -> set_grain locs
-        | _ -> ());
-        draw_raised ?bind_elements part f
-      in
-      let draw_roof_tris c s =
-        Option.iter
-          (fun (_, ty, size) ->
-            gl##drawElements gl##._TRIANGLES (s.i1 - s.i0) ty (size * s.i0);
-            triangles := !triangles + ((s.i1 - s.i0) / 3))
-          c.elements
-      in
-      let roofs ?view ?(part = Extrude.Roofs) () =
-        each ?view ~bind_elements:true part draw_roof_tris
-      and outlines part =
-        each part (fun _ s ->
-            let count = s.p1 - s.p0 in
-            if count > 1 then begin
-              Extrude.draw_outlines ex part ~first:s.p0 ~count;
-              triangles := !triangles + (2 * (count - 1))
-            end)
-      in
-      let shaded =
-        (not raised_only) && t.shadows && (part 'a' || part 'c')
-      in
-      let shade () =
-        if shaded then begin
+        let draw_raised ?(bind_elements = false) part f =
+          let concerned run =
+            match part with
+            | Extrude.Contact | Shadow | Shadow_ends -> true
+            | Roofs | Bevel | Walls | Edges -> not run.sloping
+            | Slopes -> run.sloping
+            | Slope_walls -> run.sloping && run.walls
+          in
+          List.iter
+            (fun (c, r, spans, cx, cy, range) ->
+              if List.exists (fun s -> concerned s.run) spans then begin
+                Extrude.set_chunk ex part ~points:c.texture ~rows:r.rows
+                  ~corners:r.corners ~bases:r.bases cx cy;
+                if raised_only then Extrude.set_range ex part range;
+                if bind_elements then
+                  Option.iter
+                    (fun (buf, _, _) ->
+                      gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf)
+                    c.elements;
+                List.iter
+                  (fun s ->
+                    if concerned s.run then begin
+                      Extrude.set_run ex part ~rows:s.run.row_shift
+                        ~corners:s.run.corner_shift;
+                      f c s;
+                      incr calls
+                    end)
+                  spans
+              end)
+            raised
+        in
+        let each ?(view = view) ?bind_elements part f =
+          Extrude.use ex part view;
+          (match (part, grain, slope_grain) with
+          | Extrude.Roofs, Some (locs, _), _ -> set_grain locs
+          | Walls, Some (_, locs), _ -> set_grain locs
+          | Slopes, _, Some (locs, _) -> set_grain locs
+          | Slope_walls, _, Some (_, locs) -> set_grain locs
+          | _ -> ());
+          draw_raised ?bind_elements part f
+        in
+        let draw_roof_tris c s =
+          Option.iter
+            (fun (_, ty, size) ->
+              gl##drawElements gl##._TRIANGLES (s.i1 - s.i0) ty (size * s.i0);
+              triangles := !triangles + ((s.i1 - s.i0) / 3))
+            c.elements
+        in
+        let roofs ?view ?(part = Extrude.Roofs) () =
+          each ?view ~bind_elements:true part draw_roof_tris
+        and outlines part =
+          each part (fun _ s ->
+              let count = s.p1 - s.p0 in
+              if count > 1 then begin
+                Extrude.draw_outlines ex part ~first:s.p0 ~count;
+                triangles := !triangles + (2 * (count - 1))
+              end)
+        in
+        let shaded = (not raised_only) && t.shadows && (part 'a' || part 'c') in
+        let shade () =
+          if shaded then begin
+            gl##bindVertexArray t.vao;
+            gl##activeTexture gl##._TEXTURE0;
+            gl##disable gl##._DEPTH_TEST_;
+            if part 'a' then
+              Extrude.make_contact ex view ~blend_max:t.blend_max (fun view ->
+                  roofs ~view ~part:Contact ());
+            Extrude.make_shade ex ~w:bw ~h:bh ~blend_max:t.blend_max (fun () ->
+                if part 'c' then begin
+                  outlines Shadow;
+                  roofs ~part:Shadow_ends ()
+                end);
+            current := `None
+          end
+        in
+        let draw () =
           gl##bindVertexArray t.vao;
           gl##activeTexture gl##._TEXTURE0;
           gl##disable gl##._DEPTH_TEST_;
-          if part 'a' then
-            Extrude.make_contact ex view ~blend_max:t.blend_max (fun view ->
-                roofs ~view ~part:Contact ());
-          Extrude.make_shade ex ~w:bw ~h:bh ~blend_max:t.blend_max (fun () ->
-              if part 'c' then begin
-                outlines Shadow;
-                roofs ~part:Shadow_ends ()
-              end);
-          current := `None
-        end
-      in
-      let draw () =
-        gl##bindVertexArray t.vao;
-        gl##activeTexture gl##._TEXTURE0;
-        gl##disable gl##._DEPTH_TEST_;
-        if shaded then begin
-          Extrude.draw_shade ~preserve_alpha:ground_mask ex view
-            ~contact:(part 'a') ~w:bw ~h:bh;
-          blend_state := 0;
-          incr calls
-        end;
-        gl##enable gl##._DEPTH_TEST_;
-        gl##depthMask Js._true;
-        gl##depthFunc gl##._LESS;
-        if stage == All then gl##clear gl##._DEPTH_BUFFER_BIT_;
-        if stage != Ground then begin
-        roofs ();
-        outlines Walls;
-        roofs ~part:Slopes ();
-        outlines Slope_walls;
-        gl##depthMask Js._false;
-        (* The sunlit edge of the roofs, as that of the flat ones: what the same roofs
+          if shaded then begin
+            Extrude.draw_shade ~preserve_alpha:ground_mask ex view
+              ~contact:(part 'a') ~w:bw ~h:bh;
+            blend_state := 0;
+            incr calls
+          end;
+          gl##enable gl##._DEPTH_TEST_;
+          gl##depthMask Js._true;
+          gl##depthFunc gl##._LESS;
+          if stage == All then gl##clear gl##._DEPTH_BUFFER_BIT_;
+          if stage != Ground then begin
+            roofs ();
+            outlines Walls;
+            roofs ~part:Slopes ();
+            outlines Slope_walls;
+            gl##depthMask Js._false;
+            (* The sunlit edge of the roofs, as that of the flat ones: what the same roofs
          moved away from the light (in screen pixels, tested against the roof depths)
          do not cover. Uses ungrained [Bevel] once for both stencil and highlight. *)
-        if stage == All && part 'r' && cam.zoom >=. 16.2 then begin
-          let bf = Float.min 1. ((cam.zoom -. 16.2) /. 0.8) in
-          let b = 1.6 *. cam.dpr in
-          let bx = 2. *. 0.85 *. b /. w and by = -.2. *. b /. h in
-          gl##clearStencil 0;
-          gl##stencilMask 0xff;
-          gl##clear gl##._STENCIL_BUFFER_BIT_;
-          gl##enable gl##._STENCIL_TEST_;
-          gl##stencilFunc gl##._ALWAYS 1 0xff;
-          gl##stencilOp gl##._KEEP gl##._KEEP gl##._REPLACE;
-          gl##colorMask Js._false Js._false Js._false Js._false;
-          gl##depthFunc gl##._LEQUAL;
-          Extrude.use ex Extrude.Bevel view;
-          Extrude.set_bevel ex bx by;
-          draw_raised ~bind_elements:true Extrude.Bevel draw_roof_tris;
-          gl##colorMask Js._true Js._true Js._true Js._true;
-          gl##stencilFunc gl##._NOTEQUAL 1 0xff;
-          Extrude.set_bevel ex 0. 0.;
-          Extrude.set_over ex
-            (Some
-               (if dark then { r = 0.76; g = 0.84; b = 0.98; a = 0.24 *. bf }
-                else { r = 1.0; g = 0.99; b = 0.95; a = 0.58 *. bf }));
-          draw_raised ~bind_elements:true Extrude.Bevel draw_roof_tris;
-          gl##disable gl##._STENCIL_TEST_;
-          gl##depthFunc gl##._LESS
-        end;
-        if part 'e' && not fast then outlines Edges
-        end;
-        gl##depthMask Js._true;
-        gl##disable gl##._DEPTH_TEST_;
-        current := `None
-      in
-      Some (shade, draw)
+            if stage == All && part 'r' && cam.zoom >=. 16.2 then begin
+              let bf = Float.min 1. ((cam.zoom -. 16.2) /. 0.8) in
+              let b = 1.6 *. cam.dpr in
+              let bx = 2. *. 0.85 *. b /. w and by = -2. *. b /. h in
+              gl##clearStencil 0;
+              gl##stencilMask 0xff;
+              gl##clear gl##._STENCIL_BUFFER_BIT_;
+              gl##enable gl##._STENCIL_TEST_;
+              gl##stencilFunc gl##._ALWAYS 1 0xff;
+              gl##stencilOp gl##._KEEP gl##._KEEP gl##._REPLACE;
+              gl##colorMask Js._false Js._false Js._false Js._false;
+              gl##depthFunc gl##._LEQUAL;
+              Extrude.use ex Extrude.Bevel view;
+              Extrude.set_bevel ex bx by;
+              draw_raised ~bind_elements:true Extrude.Bevel draw_roof_tris;
+              gl##colorMask Js._true Js._true Js._true Js._true;
+              gl##stencilFunc gl##._NOTEQUAL 1 0xff;
+              Extrude.set_bevel ex 0. 0.;
+              Extrude.set_over ex
+                (Some
+                   (if dark then
+                      { r = 0.76; g = 0.84; b = 0.98; a = 0.24 *. bf }
+                    else { r = 1.0; g = 0.99; b = 0.95; a = 0.58 *. bf }));
+              draw_raised ~bind_elements:true Extrude.Bevel draw_roof_tris;
+              gl##disable gl##._STENCIL_TEST_;
+              gl##depthFunc gl##._LESS
+            end;
+            if part 'e' && not fast then outlines Edges
+          end;
+          gl##depthMask Js._true;
+          gl##disable gl##._DEPTH_TEST_;
+          current := `None
+        in
+        Some (shade, draw)
       end
     end
     else None
   in
   let raised_buildings =
-    if t.tall_shown && not kinds then Option.bind t.tall prepare_tall
-    else None
+    if t.tall_shown && not kinds then Option.bind t.tall prepare_tall else None
   in
   Option.iter (fun (shade, _) -> shade ()) raised_buildings;
   (* On the ground, the outline of a building drawn by its parts would be seen under
      those that are open below. The others hide theirs, that is needed when they are not
      raised: this picture may be shown a little after zooming out. *)
   let parts_only =
-    ground_mask && Option.is_some raised_buildings
+    ground_mask
+    && Option.is_some raised_buildings
     && Extrude.grown ~zoom:cam.zoom >=. 0.5
   in
   let is_by_parts (l : Map_manifest.layer) =
@@ -3689,9 +3707,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   in
   let skip_viaduct_deck (c : chunk) (is_deck : bool) (gr : group) =
     check_viaducts && is_deck
-    && Bridge_layer.skip_ground_deck t.bridges
-         ~min_x:(gr.min_x +. c.origin_x) ~min_y:(gr.min_y +. c.origin_y)
-         ~max_x:(gr.max_x +. c.origin_x) ~max_y:(gr.max_y +. c.origin_y)
+    && Bridge_layer.skip_ground_deck t.bridges ~min_x:(gr.min_x +. c.origin_x)
+         ~min_y:(gr.min_y +. c.origin_y) ~max_x:(gr.max_x +. c.origin_x)
+         ~max_y:(gr.max_y +. c.origin_y)
   in
   let skip_3d_cable (l : Map_manifest.layer) =
     stage == Ground && (not distant) && l.cls >= 0
@@ -3704,25 +3722,25 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     if skip_3d_cable lj || skip_3d_tunnel lj then []
     else
       let is_deck = lj.cls >= 0 && t.bridge_deck_class.(lj.cls) in
-    if is_deck && skip_viaduct_deck c true gr then
-      match gr.deck_lines with
-      | None -> []
-      | Some pieces ->
-          let ox = c.origin_x and oy = c.origin_y in
-          let acc = ref [] in
-          for k = Array.length pieces - 1 downto 0 do
-            let dp = pieces.(k) in
-            if
-              not
-                (Bridge_layer.skip_ground_deck t.bridges
-                   ~min_x:(dp.dp_min_x +. ox) ~min_y:(dp.dp_min_y +. oy)
-                   ~max_x:(dp.dp_max_x +. ox) ~max_y:(dp.dp_max_y +. oy))
-            then acc := (dp.dp_first, dp.dp_count) :: !acc
-          done;
-          !acc
-    else
-      subtract_ranges ~first:gr.point_first ~count:gr.point_count
-        (viaduct_seg_skips c lj)
+      if is_deck && skip_viaduct_deck c true gr then (
+        match gr.deck_lines with
+        | None -> []
+        | Some pieces ->
+            let ox = c.origin_x and oy = c.origin_y in
+            let acc = ref [] in
+            for k = Array.length pieces - 1 downto 0 do
+              let dp = pieces.(k) in
+              if
+                not
+                  (Bridge_layer.skip_ground_deck t.bridges
+                     ~min_x:(dp.dp_min_x +. ox) ~min_y:(dp.dp_min_y +. oy)
+                     ~max_x:(dp.dp_max_x +. ox) ~max_y:(dp.dp_max_y +. oy))
+              then acc := (dp.dp_first, dp.dp_count) :: !acc
+            done;
+            !acc)
+      else
+        subtract_ranges ~first:gr.point_first ~count:gr.point_count
+          (viaduct_seg_skips c lj)
   in
   let draw_layers ?(prepare = false) ?(defer = false) accept =
     (* The parts of the buildings are only drawn with their height. *)
@@ -3787,7 +3805,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                   if base < n_opaque then begin
                     let len = min max_multi_batch (n_opaque - base) in
                     for j = 0 to len - 1 do
-                      let key, colour, z, unshaded, _ = opaque_runs.(base + j) in
+                      let key, colour, z, unshaded, _ =
+                        opaque_runs.(base + j)
+                      in
                       let cr, cg, cb, ca = fill_rgba ~unshaded key colour in
                       let o = 4 * j in
                       Typed_array.set md.colours o (Js.float cr);
@@ -3997,8 +4017,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                                             styled := true
                                           end;
                                           gl##drawElements gl##._TRIANGLES
-                                            dp.dp_count ty
-                                            (size * dp.dp_first);
+                                            dp.dp_count ty (size * dp.dp_first);
                                           incr calls;
                                           triangles :=
                                             !triangles + (dp.dp_count / 3)
@@ -4010,8 +4029,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                                 set_fill ~unshaded key colour;
                                 gl##uniform1f t.fp.f_depth (Js.float z);
                                 gl##drawElements gl##._TRIANGLES gr.index_count
-                                  ty
-                                  (size * gr.index_first);
+                                  ty (size * gr.index_first);
                                 incr calls;
                                 triangles := !triangles + (gr.index_count / 3)
                               end
@@ -4093,7 +4111,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                 let n =
                   Relief.draw ~cliffs:(Option.is_none sides)
                     ~shade:(stage != Ground) dem m.frame
-                    ~dark:(t.theme == Map_theme.Dark) ~depth cam
+                    ~dark:(t.theme == Map_theme.Dark)
+                    ~depth cam
                 in
                 Line_program.invalidate_tex1 t.line;
                 current := `None;
@@ -4561,17 +4580,15 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
             in
             let casing_ok =
               l.pass != Casing
-              || (t.casing
+              || t.casing
                  && (lod_bias <=. 0.
                     || Appear.width_px t.appear m.frame l ~zoom:cam.zoom
                        *. cam.dpr
-                       >=. 2.5))
+                       >=. 2.5)
             in
             if
-              accept l && zoom_ok
-              && l.paint.colour.a >. 0. && List.memq l.kind t.kinds
-              && casing_ok
-              && arrows_drawn l
+              accept l && zoom_ok && l.paint.colour.a >. 0.
+              && List.memq l.kind t.kinds && casing_ok && arrows_drawn l
               && (coastline >. 0. || not (is_coastline l))
               && (l.kind == Triangles
                  || Appear.width_px t.appear m.frame l ~zoom:cam.zoom >. 0.)
@@ -5094,9 +5111,10 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                                  && gr.min_y <=. vy1 -> (
                               match (offset, gr.offset_slices) with
                               | Some _, Some slices ->
-                                  if not (List.is_empty (kept_seg_ranges c l gr)) then
-                                    draw_offset_slices c cx cy key slices
-                              | _ -> (
+                                  if
+                                    not (List.is_empty (kept_seg_ranges c l gr))
+                                  then draw_offset_slices c cx cy key slices
+                              | _ ->
                                   let seg_ranges =
                                     match gr.route_ranges with
                                     | [] ->
@@ -5166,7 +5184,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                                     List.iter
                                       (fun (k, f, n) -> draw k f n)
                                       seg_ranges
-                                  end))
+                                  end)
                           | _ -> ()
                         else begin
                           (* The ranges of points to draw: the run's visible groups,
@@ -5317,8 +5335,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
             gl##depthMask Js._true
           end
         in
-        if defer && prepare && n_runs > 0 then
-          deferred_prep := Some run_one
+        if defer && prepare && n_runs > 0 then deferred_prep := Some run_one
         else if defer && (not prepare) && n_runs > 0 then begin
           if n_opaque > 0 then begin
             gl##disable gl##._DEPTH_TEST_;
@@ -5337,7 +5354,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     List.iteri draw_chunks passes
   in
   let can_split =
-    Option.is_some on_job && stage == Ground && List.length passes = 1
+    Option.is_some on_job && stage == Ground
+    && List.length passes = 1
     &&
     match (relief_inline, relief) with
     | Some _, _ -> true
@@ -5364,7 +5382,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     if Option.is_some t.fp.f_grain then
       draw_layers (fun l ->
           (landcover l || is_water_fill l)
-          && l.kind == Triangles && Option.is_none l.paint.pattern
+          && l.kind == Triangles
+          && Option.is_none l.paint.pattern
           && l.paint.colour.a >=. 0.99);
     gl##enable gl##._BLEND;
     gl##bindVertexArray_ Js.null;
@@ -5372,122 +5391,249 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
       { draw_calls = !calls; triangles = !triangles; segments = !segments }
   end
   else begin
-  if not can_split then (
-    match (relief_inline, relief) with
-    | _ when raised_only -> ()
-    | Some _, _ -> draw_layers (fun _ -> true)
-    | None, Some dem when Relief.ready dem ->
-        (* Fallback when multiple passes or no depth buffer: composite once
+    (if not can_split then
+       match (relief_inline, relief) with
+       | _ when raised_only -> ()
+       | Some _, _ -> draw_layers (fun _ -> true)
+       | None, Some dem when Relief.ready dem ->
+           (* Fallback when multiple passes or no depth buffer: composite once
            between landcover (10..18) and the rest (sea 5, water 20, buildings). *)
-        draw_layers landcover;
-        set_ground_blend ~shaded:false;
-        let n = Relief.draw ~cliffs:(Option.is_none sides) ~shade:(stage != Ground) dem m.frame ~dark:(t.theme == Map_theme.Dark) cam in
-        Line_program.invalidate_tex1 t.line;
-        current := `None;
-        calls := !calls + n;
-        triangles := !triangles + (2 * n);
-        draw_layers (fun l -> not (landcover l))
-    | _ -> draw_layers (fun _ -> true));
-  let finish_tail () =
-    if not !bg_drawn then draw_bg_grain ~use_depth:false;
-    (* The stencil at 1 where there is a building, for the shadows of the trees. Not by the
+           draw_layers landcover;
+           set_ground_blend ~shaded:false;
+           let n =
+             Relief.draw ~cliffs:(Option.is_none sides) ~shade:(stage != Ground)
+               dem m.frame
+               ~dark:(t.theme == Map_theme.Dark)
+               cam
+           in
+           Line_program.invalidate_tex1 t.line;
+           current := `None;
+           calls := !calls + n;
+           triangles := !triangles + (2 * n);
+           draw_layers (fun l -> not (landcover l))
+       | _ -> draw_layers (fun _ -> true));
+    let finish_tail () =
+      if not !bg_drawn then draw_bg_grain ~use_depth:false;
+      (* The stencil at 1 where there is a building, for the shadows of the trees. Not by the
        order of the layers: the roads, that have them too, are over the buildings. *)
-    let mask_buildings () =
-      t.depth && first_bldg_r >= 0
-      && List.memq Map_pack.Triangles t.kinds
-      && begin
-        gl##clearStencil 0;
-        gl##stencilMask 0xff;
-        gl##clear gl##._STENCIL_BUFFER_BIT_;
-        gl##enable gl##._STENCIL_TEST_;
-        gl##stencilFunc gl##._ALWAYS 1 0xff;
-        gl##stencilOp gl##._KEEP gl##._KEEP gl##._REPLACE;
-        gl##colorMask Js._false Js._false Js._false Js._false;
-        current := `None;
-        use `Flat_fill;
-        gl##uniform1f t.flat_fp.f_depth (Js.float 0.);
-        List.iter
-          (List.iter (fun c ->
-               match c.elements with
-               | None -> ()
-               | Some (buf, ty, size) -> (
-                   let cx, cy = centre c in
-                   let in_view x0 y0 x1 y1 =
-                     x1 >=. cx -. fill_hw && x0 <=. cx +. fill_hw
-                     && y1 >=. cy -. fill_hh && y0 <=. cy +. fill_hh
-                   in
-                   match c.tall_runs with
-                   | Some tr when in_view tr.x0 tr.y0 tr.x1 tr.y1 ->
-                       let seen (g : group) =
-                         in_view g.min_x g.min_y g.max_x g.max_y
-                       in
-                       let sp = spans ~seen tr.runs in
-                       if not (List.is_empty sp) then begin
-                         gl##bindTexture gl##._TEXTURE_2D_ c.texture;
-                         gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
-                         gl##uniform2f t.flat_fp.f_centre (Js.float cx)
-                           (Js.float cy);
-                         List.iter
-                           (fun s ->
-                             gl##drawElements gl##._TRIANGLES (s.i1 - s.i0) ty
-                               (size * s.i0);
-                             incr calls;
-                             triangles := !triangles + ((s.i1 - s.i0) / 3))
-                           sp
-                       end
-                   | Some _ -> ()
-                   | None ->
-                       let cm = chunk_mask c in
-                       let bound = ref false in
-                       for r = first_bldg_r to last_bldg_r do
-                         let w_idx = r / 30 and bit = 1 lsl (r mod 30) in
-                         if cm.(w_idx) land bit <> 0 then
-                           let l = layers.(fst runs.(r)) in
-                           if is_building_fill l && cam.zoom >=. l.paint.min_zoom
-                           then
-                             match c.groups.((l.cls * m.buckets) + l.bucket) with
-                             | Some gr
-                               when gr.index_count > 0
-                                    && in_view gr.min_x gr.min_y gr.max_x gr.max_y
-                               ->
-                                 if not !bound then begin
-                                   bound := true;
-                                   gl##bindTexture gl##._TEXTURE_2D_ c.texture;
-                                   gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
-                                   gl##uniform2f t.flat_fp.f_centre (Js.float cx)
-                                     (Js.float cy)
-                                 end;
-                                 gl##drawElements gl##._TRIANGLES gr.index_count
-                                   ty (size * gr.index_first);
-                                 incr calls;
-                                 triangles := !triangles + (gr.index_count / 3)
-                             | _ -> ()
-                       done)))
-          passes;
-        gl##colorMask Js._true Js._true Js._true Js._true;
-        gl##disable gl##._STENCIL_TEST_;
-        true
-      end
-    in
-    let tree_rows () =
-      List.concat_map
-        (List.filter_map (fun c ->
-             if Array.length c.row_trees = 0 then None
-             else Some (c.index, c.row_trees)))
-        passes
-    in
-    let tc =
-      if raised_only || distant then 0
-      else begin
-        set_ground_blend ~shaded:ground_mask;
-        Tree_layer.draw ~shadows_only:ground_mask t.trees cam ~size:(bw, bh)
-          ~theme:t.theme
-          ~rows:(tree_rows ()) ~mask:mask_buildings
-      end
-    in
-    let oc, os =
-      match stage with
-      | Raised p ->
+      let mask_buildings () =
+        t.depth && first_bldg_r >= 0
+        && List.memq Map_pack.Triangles t.kinds
+        && begin
+          gl##clearStencil 0;
+          gl##stencilMask 0xff;
+          gl##clear gl##._STENCIL_BUFFER_BIT_;
+          gl##enable gl##._STENCIL_TEST_;
+          gl##stencilFunc gl##._ALWAYS 1 0xff;
+          gl##stencilOp gl##._KEEP gl##._KEEP gl##._REPLACE;
+          gl##colorMask Js._false Js._false Js._false Js._false;
+          current := `None;
+          use `Flat_fill;
+          gl##uniform1f t.flat_fp.f_depth (Js.float 0.);
+          List.iter
+            (List.iter (fun c ->
+                 match c.elements with
+                 | None -> ()
+                 | Some (buf, ty, size) -> (
+                     let cx, cy = centre c in
+                     let in_view x0 y0 x1 y1 =
+                       x1 >=. cx -. fill_hw
+                       && x0 <=. cx +. fill_hw
+                       && y1 >=. cy -. fill_hh
+                       && y0 <=. cy +. fill_hh
+                     in
+                     match c.tall_runs with
+                     | Some tr when in_view tr.x0 tr.y0 tr.x1 tr.y1 ->
+                         let seen (g : group) =
+                           in_view g.min_x g.min_y g.max_x g.max_y
+                         in
+                         let sp = spans ~seen tr.runs in
+                         if not (List.is_empty sp) then begin
+                           gl##bindTexture gl##._TEXTURE_2D_ c.texture;
+                           gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+                           gl##uniform2f t.flat_fp.f_centre (Js.float cx)
+                             (Js.float cy);
+                           List.iter
+                             (fun s ->
+                               gl##drawElements gl##._TRIANGLES (s.i1 - s.i0) ty
+                                 (size * s.i0);
+                               incr calls;
+                               triangles := !triangles + ((s.i1 - s.i0) / 3))
+                             sp
+                         end
+                     | Some _ -> ()
+                     | None ->
+                         let cm = chunk_mask c in
+                         let bound = ref false in
+                         for r = first_bldg_r to last_bldg_r do
+                           let w_idx = r / 30 and bit = 1 lsl (r mod 30) in
+                           if cm.(w_idx) land bit <> 0 then
+                             let l = layers.(fst runs.(r)) in
+                             if
+                               is_building_fill l
+                               && cam.zoom >=. l.paint.min_zoom
+                             then
+                               match
+                                 c.groups.((l.cls * m.buckets) + l.bucket)
+                               with
+                               | Some gr
+                                 when gr.index_count > 0
+                                      && in_view gr.min_x gr.min_y gr.max_x
+                                           gr.max_y ->
+                                   if not !bound then begin
+                                     bound := true;
+                                     gl##bindTexture gl##._TEXTURE_2D_ c.texture;
+                                     gl##bindBuffer
+                                       gl##._ELEMENT_ARRAY_BUFFER_
+                                       buf;
+                                     gl##uniform2f t.flat_fp.f_centre
+                                       (Js.float cx) (Js.float cy)
+                                   end;
+                                   gl##drawElements gl##._TRIANGLES
+                                     gr.index_count ty (size * gr.index_first);
+                                   incr calls;
+                                   triangles := !triangles + (gr.index_count / 3)
+                               | _ -> ()
+                         done)))
+            passes;
+          gl##colorMask Js._true Js._true Js._true Js._true;
+          gl##disable gl##._STENCIL_TEST_;
+          true
+        end
+      in
+      let tree_rows () =
+        List.concat_map
+          (List.filter_map (fun c ->
+               if Array.length c.row_trees = 0 then None
+               else Some (c.index, c.row_trees)))
+          passes
+      in
+      let tc =
+        if raised_only || distant then 0
+        else begin
+          set_ground_blend ~shaded:ground_mask;
+          Tree_layer.draw ~shadows_only:ground_mask t.trees cam ~size:(bw, bh)
+            ~theme:t.theme ~rows:(tree_rows ()) ~mask:mask_buildings
+        end
+      in
+      let oc, os =
+        match stage with
+        | Raised p ->
+            Overlay.align t.overlays (fun add ->
+                List.iter
+                  (List.iter (fun c ->
+                       if not (List.is_empty c.roads) then
+                         add ~index:c.index ~origin_x:c.origin_x
+                           ~origin_y:c.origin_y c.roads))
+                  passes);
+            let c, s = Overlay.draw_3d t.overlays cam ~tilt:p ~ppu ~w ~h in
+            if c > 0 then Line_program.invalidate_tex1 t.line;
+            (c, s)
+        | _ -> (0, 0)
+      in
+      let bc, bt =
+        match (stage, ground) with
+        | Raised p, Some ground
+          when t.layering && cam.zoom >=. Bridge_layer.from_zoom ->
+            let chunks = bridge_chunks passes in
+            if List.is_empty chunks then (0, 0)
+            else
+              Bridge_layer.draw_3d ~fast t.bridges cam ~tilt:p ~theme:t.theme
+                ~h0 ~ground ~ground_stamp ~style:(bridge_style_table t cam)
+                ~chunks
+        | _ -> (0, 0)
+      in
+      Option.iter (fun (_, draw) -> draw ()) raised_buildings;
+      let tc3 =
+        match stage with
+        | Raised p ->
+            Tree_layer.draw_3d t.trees cam ~tilt:p ~theme:t.theme
+              ~rows:(tree_rows ())
+              ~hedges:
+                (List.concat_map
+                   (List.filter_map (fun c ->
+                        if List.is_empty c.hedges then None
+                        else Some (c.index, c.hedges)))
+                   passes)
+        | _ -> 0
+      in
+      let cc, ct =
+        let vz = Option.value ~default:cam.zoom view_zoom in
+        match (stage, ground) with
+        | Raised p, Some ground when vz >=. Cable_layer.aerialway_from_zoom ->
+            let chunks =
+              List.concat_map
+                (List.filter_map (fun (c : chunk) ->
+                     if List.is_empty c.cables then None
+                     else Some (c.index, c.cables)))
+                passes
+            in
+            if List.is_empty chunks then (0, 0)
+            else
+              Cable_layer.draw_3d t.cables cam ~view_zoom:vz ~tilt:p
+                ~theme:t.theme ~h0 ~ground ~ground_stamp ~chunks
+        | _ -> (0, 0)
+      in
+      let tc_t, tt_t =
+        let vz = Option.value ~default:cam.zoom view_zoom in
+        match (stage, ground) with
+        | Raised p, Some ground when vz >=. Tunnel_layer.from_zoom ->
+            let rec finest_pass = function
+              | [] -> []
+              | [ last ] -> last
+              | hd :: tl ->
+                  let rest = finest_pass tl in
+                  if List.is_empty rest then hd else rest
+            in
+            let vis_chunks = finest_pass passes in
+            let has_tunnels =
+              List.exists
+                (fun (c : chunk) -> not (List.is_empty c.tunnels))
+                vis_chunks
+            in
+            if not has_tunnels then (0, 0)
+            else
+              let to_data (c : chunk) : Tunnel_layer.chunk_data =
+                {
+                  c_id = c.index;
+                  c_tier = c.tier;
+                  c_box = m.chunks.(c.index).box;
+                  c_tunnels = c.tunnels;
+                  c_road_ends = c.road_ends;
+                  c_rail_ends = c.rail_ends;
+                }
+              in
+              let visible = List.map to_data vis_chunks in
+              let context_stamp, distant_ground_stamp, context =
+                match tunnel_context with
+                | Some (cs, ds, get_ctx) ->
+                    ( cs,
+                      ds,
+                      fun () ->
+                        List.filter_map
+                          (fun (c : chunk) ->
+                            if
+                              (not (List.is_empty c.tunnels))
+                              || Array.length c.road_ends > 0
+                              || Array.length c.rail_ends > 0
+                            then Some (to_data c)
+                            else None)
+                          (get_ctx ()) )
+                | None -> (0, 0, fun () -> visible)
+              in
+              let ground_nan =
+                match ground_nan with
+                | Some f -> f
+                | None -> fun x y -> h0 +. ground x y
+              in
+              Tunnel_layer.draw_3d ~fast t.tunnels cam ~view_zoom:vz ~tilt:p
+                ~theme:t.theme ~h0 ~ground_nan ~ground_stamp
+                ~distant_ground_stamp ~context_stamp ~visible ~context
+        | _ -> (0, 0)
+      in
+      let lc = match labels with Some f -> f () | None -> 0 in
+      let oc, os =
+        if stage == All then begin
           Overlay.align t.overlays (fun add ->
               List.iter
                 (List.iter (fun c ->
@@ -5495,276 +5641,160 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                        add ~index:c.index ~origin_x:c.origin_x
                          ~origin_y:c.origin_y c.roads))
                 passes);
-          let c, s = Overlay.draw_3d t.overlays cam ~tilt:p ~ppu ~w ~h in
-          if c > 0 then Line_program.invalidate_tex1 t.line;
-          (c, s)
-      | _ -> (0, 0)
-    in
-    let bc, bt =
-      match (stage, ground) with
-      | Raised p, Some ground
-        when t.layering && cam.zoom >=. Bridge_layer.from_zoom ->
-          let chunks = bridge_chunks passes in
-          if List.is_empty chunks then (0, 0)
-          else
-            Bridge_layer.draw_3d ~fast t.bridges cam ~tilt:p ~theme:t.theme ~h0
-              ~ground ~ground_stamp
-              ~style:(bridge_style_table t cam)
-              ~chunks
-      | _ -> (0, 0)
-    in
-    Option.iter (fun (_, draw) -> draw ()) raised_buildings;
-    let tc3 =
-      match stage with
-      | Raised p ->
-          Tree_layer.draw_3d t.trees cam ~tilt:p ~theme:t.theme
-            ~rows:(tree_rows ())
-            ~hedges:
-              (List.concat_map
-                 (List.filter_map (fun c ->
-                      if List.is_empty c.hedges then None
-                      else Some (c.index, c.hedges)))
-                 passes)
-      | _ -> 0
-    in
-    let cc, ct =
-      let vz = Option.value ~default:cam.zoom view_zoom in
-      match (stage, ground) with
-      | Raised p, Some ground when vz >=. Cable_layer.aerialway_from_zoom ->
-          let chunks =
-            List.concat_map
-              (List.filter_map (fun (c : chunk) ->
-                   if List.is_empty c.cables then None
-                   else Some (c.index, c.cables)))
-              passes
-          in
-          if List.is_empty chunks then (0, 0)
-          else
-            Cable_layer.draw_3d t.cables cam ~view_zoom:vz ~tilt:p
-              ~theme:t.theme ~h0 ~ground ~ground_stamp ~chunks
-      | _ -> (0, 0)
-    in
-    let tc_t, tt_t =
-      let vz = Option.value ~default:cam.zoom view_zoom in
-      match (stage, ground) with
-      | Raised p, Some ground when vz >=. Tunnel_layer.from_zoom ->
-          let rec finest_pass = function
-            | [] -> []
-            | [ last ] -> last
-            | hd :: tl ->
-                let rest = finest_pass tl in
-                if List.is_empty rest then hd else rest
-          in
-          let vis_chunks = finest_pass passes in
-          let has_tunnels =
-            List.exists (fun (c : chunk) -> not (List.is_empty c.tunnels))
-              vis_chunks
-          in
-          if not has_tunnels then (0, 0)
-          else
-            let to_data (c : chunk) : Tunnel_layer.chunk_data =
-              {
-                c_id = c.index;
-                c_tier = c.tier;
-                c_box = m.chunks.(c.index).box;
-                c_tunnels = c.tunnels;
-                c_road_ends = c.road_ends;
-                c_rail_ends = c.rail_ends;
-              }
-            in
-            let visible = List.map to_data vis_chunks in
-            let context_stamp, distant_ground_stamp, context =
-              match tunnel_context with
-              | Some (cs, ds, get_ctx) ->
-                  ( cs,
-                    ds,
-                    fun () ->
-                      List.filter_map
-                        (fun (c : chunk) ->
-                          if
-                            (not (List.is_empty c.tunnels))
-                            || Array.length c.road_ends > 0
-                            || Array.length c.rail_ends > 0
-                          then Some (to_data c)
-                          else None)
-                        (get_ctx ()) )
-              | None -> (0, 0, fun () -> visible)
-            in
-            let ground_nan =
-              match ground_nan with
-              | Some f -> f
-              | None -> fun x y -> h0 +. ground x y
-            in
-            Tunnel_layer.draw_3d ~fast t.tunnels cam ~view_zoom:vz ~tilt:p
-              ~theme:t.theme ~h0 ~ground_nan ~ground_stamp
-              ~distant_ground_stamp ~context_stamp ~visible ~context
-      | _ -> (0, 0)
-    in
-    let lc = match labels with Some f -> f () | None -> 0 in
-    let oc, os =
-      if stage == All then begin
-        Overlay.align t.overlays (fun add ->
-            List.iter
-              (List.iter (fun c ->
-                   if not (List.is_empty c.roads) then
-                     add ~index:c.index ~origin_x:c.origin_x
-                       ~origin_y:c.origin_y c.roads))
-              passes);
-        Overlay.draw t.overlays t.line cam ~ppu ~w ~h
-      end
-      else (oc, os)
-    in
-    if ground_mask then begin
-      gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
-      blend_state := 0
-    end;
-    unbind_sides ();
-    gl##bindVertexArray_ Js.null;
-    (* No getError here: it waits for the GPU process, 1 to 5 ms on a computer and up to 90
-       on a phone. The errors are kept by WebGL until they are read (__map.errors). *)
-    {
-      Renderer.draw_calls = !calls + tc + tc3 + bc + cc + tc_t + lc + oc;
-      triangles = !triangles + bt + ct + tt_t;
-      segments = !segments + os;
-    }
-  in
-  match (can_split, on_job) with
-  | true, Some (init_calls, init_ms, set_job) ->
-      let saved_gen = t.free_gen in
-      let phase =
-        ref
-          (match !deferred_prep with
-          | Some prep_one -> `Prep (0, prep_one)
-          | None ->
-              finish_prep ();
-              `Base)
+          Overlay.draw t.overlays t.line cam ~ppu ~w ~h
+        end
+        else (oc, os)
       in
-      let run_slice ~is_first ~budget_calls ~budget_ms =
-        if not is_first then begin
-          calls := 0;
-          triangles := 0;
-          segments := 0
-        end;
-        bind_target ();
-        gl##viewport 0 0 bw bh;
-        gl##enable gl##._BLEND;
+      if ground_mask then begin
         gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
-        blend_state := 0;
-        gl##blendEquation gl##._FUNC_ADD_;
-        gl##colorMask Js._true Js._true Js._true Js._true;
-        gl##disable gl##._CULL_FACE_;
-        gl##disable gl##._STENCIL_TEST_;
-        bind_sides ();
-        Line_program.invalidate_tex1 t.line;
-        current := `None;
-        fill_scale_set := false;
-        flat_scale_set := false;
-        multi_scale_set := false;
-        pattern_scale_set := false;
-        let t0 = now () in
-        let done_ = ref false in
-        (match !phase with
-        | `Prep (r0, prep_one) ->
-            gl##disable gl##._DEPTH_TEST_;
-            let r = ref r0 in
-            let prep0 = !n_prepared in
-            let calls0 = !calls in
-            while
-              !r < n_runs
-              && (!calls = calls0
-                 || (!calls - calls0 < budget_calls
-                    && !n_prepared - prep0 < 4
-                    && now () -. t0 <. budget_ms))
-            do
-              prep_one !r;
-              incr r
-            done;
-            gl##colorMask Js._true Js._true Js._true Js._true;
-            gl##blendEquation gl##._FUNC_ADD_;
-            bind_target ();
-            current := `None;
-            if !r < n_runs then phase := `Prep (!r, prep_one)
-            else begin
-              finish_prep ();
-              phase := `Base
-            end
-        | `Base | `Runs _ -> ());
-        (* If Prep finished without drawing anything (common when no layers are
-           fading), run Base immediately in the same slice. *)
-        (match !phase with
-        | `Base when !calls = 0 || is_first && !n_prepared = 0 ->
-            begin_frame ();
-            draw_layers ~defer:true (fun _ -> true);
-            (match !deferred_runs with
-            | Some (n_opaque, run_one, finish_chunks) ->
-                phase := `Runs (0, n_opaque, run_one, finish_chunks)
+        blend_state := 0
+      end;
+      unbind_sides ();
+      gl##bindVertexArray_ Js.null;
+      (* No getError here: it waits for the GPU process, 1 to 5 ms on a computer and up to 90
+       on a phone. The errors are kept by WebGL until they are read (__map.errors). *)
+      {
+        Renderer.draw_calls = !calls + tc + tc3 + bc + cc + tc_t + lc + oc;
+        triangles = !triangles + bt + ct + tt_t;
+        segments = !segments + os;
+      }
+    in
+    match (can_split, on_job) with
+    | true, Some (init_calls, init_ms, set_job) ->
+        let saved_gen = t.free_gen in
+        let phase =
+          ref
+            (match !deferred_prep with
+            | Some prep_one -> `Prep (0, prep_one)
             | None ->
-                done_ := true)
-        | `Base -> ()
-        | `Prep _ -> ()
-        | `Runs (r0, n_opaque, run_one, finish_chunks) ->
-            if n_opaque > 0 then begin
-              gl##enable gl##._DEPTH_TEST_;
-              gl##depthMask Js._false;
-              gl##depthFunc gl##._LESS
-            end
-            else begin
+                finish_prep ();
+                `Base)
+        in
+        let run_slice ~is_first ~budget_calls ~budget_ms =
+          if not is_first then begin
+            calls := 0;
+            triangles := 0;
+            segments := 0
+          end;
+          bind_target ();
+          gl##viewport 0 0 bw bh;
+          gl##enable gl##._BLEND;
+          gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
+          blend_state := 0;
+          gl##blendEquation gl##._FUNC_ADD_;
+          gl##colorMask Js._true Js._true Js._true Js._true;
+          gl##disable gl##._CULL_FACE_;
+          gl##disable gl##._STENCIL_TEST_;
+          bind_sides ();
+          Line_program.invalidate_tex1 t.line;
+          current := `None;
+          fill_scale_set := false;
+          flat_scale_set := false;
+          multi_scale_set := false;
+          pattern_scale_set := false;
+          let t0 = now () in
+          let done_ = ref false in
+          (match !phase with
+          | `Prep (r0, prep_one) ->
               gl##disable gl##._DEPTH_TEST_;
-              gl##depthMask Js._true
-            end;
-            let r = ref r0 and ran = ref 0 in
-            while
-              !r < n_runs
-              && (!ran = 0
-                 || (!calls < budget_calls && now () -. t0 <. budget_ms))
-            do
-              run_one !r;
-              incr r;
-              incr ran
-            done;
-            if !r < n_runs then begin
+              let r = ref r0 in
+              let prep0 = !n_prepared in
+              let calls0 = !calls in
+              while
+                !r < n_runs
+                && (!calls = calls0
+                   || !calls - calls0 < budget_calls
+                      && !n_prepared - prep0 < 4
+                      && now () -. t0 <. budget_ms)
+              do
+                prep_one !r;
+                incr r
+              done;
+              gl##colorMask Js._true Js._true Js._true Js._true;
+              gl##blendEquation gl##._FUNC_ADD_;
+              bind_target ();
+              current := `None;
+              if !r < n_runs then phase := `Prep (!r, prep_one)
+              else begin
+                finish_prep ();
+                phase := `Base
+              end
+          | `Base | `Runs _ -> ());
+          (* If Prep finished without drawing anything (common when no layers are
+           fading), run Base immediately in the same slice. *)
+          (match !phase with
+          | `Base when !calls = 0 || (is_first && !n_prepared = 0) -> (
+              begin_frame ();
+              draw_layers ~defer:true (fun _ -> true);
+              match !deferred_runs with
+              | Some (n_opaque, run_one, finish_chunks) ->
+                  phase := `Runs (0, n_opaque, run_one, finish_chunks)
+              | None -> done_ := true)
+          | `Base -> ()
+          | `Prep _ -> ()
+          | `Runs (r0, n_opaque, run_one, finish_chunks) ->
               if n_opaque > 0 then begin
+                gl##enable gl##._DEPTH_TEST_;
+                gl##depthMask Js._false;
+                gl##depthFunc gl##._LESS
+              end
+              else begin
                 gl##disable gl##._DEPTH_TEST_;
                 gl##depthMask Js._true
               end;
-              phase := `Runs (!r, n_opaque, run_one, finish_chunks)
-            end
-            else begin
-              finish_chunks ();
-              done_ := true
-            end);
-        if !done_ then (finish_tail (), true)
-        else begin
-          if ground_mask then begin
-            gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
-            blend_state := 0
-          end;
-          unbind_sides ();
-          gl##bindVertexArray_ Js.null;
-          ( {
-              Renderer.draw_calls = !calls;
-              triangles = !triangles;
-              segments = !segments;
-            },
-            false )
-        end
-      in
-      let slice0, finished =
-        run_slice ~is_first:true ~budget_calls:init_calls ~budget_ms:init_ms
-      in
-      if not finished then
-        set_job
-          {
-            step =
-              (fun ~budget_calls ~budget_ms ->
-                if
-                  t.free_gen <> saved_gen
-                  || List.exists (List.exists (fun c -> c.freed)) passes
-                then None
-                else Some (run_slice ~is_first:false ~budget_calls ~budget_ms));
-          };
-      slice0
-  | _ -> finish_tail ()
+              let r = ref r0 and ran = ref 0 in
+              while
+                !r < n_runs
+                && (!ran = 0
+                   || (!calls < budget_calls && now () -. t0 <. budget_ms))
+              do
+                run_one !r;
+                incr r;
+                incr ran
+              done;
+              if !r < n_runs then begin
+                if n_opaque > 0 then begin
+                  gl##disable gl##._DEPTH_TEST_;
+                  gl##depthMask Js._true
+                end;
+                phase := `Runs (!r, n_opaque, run_one, finish_chunks)
+              end
+              else begin
+                finish_chunks ();
+                done_ := true
+              end);
+          if !done_ then (finish_tail (), true)
+          else begin
+            if ground_mask then begin
+              gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
+              blend_state := 0
+            end;
+            unbind_sides ();
+            gl##bindVertexArray_ Js.null;
+            ( {
+                Renderer.draw_calls = !calls;
+                triangles = !triangles;
+                segments = !segments;
+              },
+              false )
+          end
+        in
+        let slice0, finished =
+          run_slice ~is_first:true ~budget_calls:init_calls ~budget_ms:init_ms
+        in
+        if not finished then
+          set_job
+            {
+              step =
+                (fun ~budget_calls ~budget_ms ->
+                  if
+                    t.free_gen <> saved_gen
+                    || List.exists (List.exists (fun c -> c.freed)) passes
+                  then None
+                  else Some (run_slice ~is_first:false ~budget_calls ~budget_ms));
+            };
+        slice0
+    | _ -> finish_tail ()
   end
 
 let draw ?labels ?relief ?sides ?fbo ?size ?stage ?ground ?ground_nan

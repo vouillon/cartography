@@ -129,12 +129,7 @@ val set_bridge_height :
     Changing [version] triggers a layout refresh. *)
 
 val draw :
-  ?tilt:Perspective.t ->
-  ?h0:float ->
-  ?defer_layout:bool ->
-  t ->
-  Camera.t ->
-  int
+  ?tilt:Perspective.t -> ?h0:float -> ?defer_layout:bool -> t -> Camera.t -> int
 (** Draws the labels (blending as the map: premultiplied); the draw calls (0 or
     1). When [defer_layout] is true, defers tilt layout/declutter to the next
     frame so it does not collide with a terrain picture redraw. *)

@@ -1,10 +1,12 @@
 open Js_of_ocaml
 
-(** The view tilted, for the shaders that place things from above ({!Terrain_view}). *)
+(** The view tilted, for the shaders that place things from above
+    ({!Terrain_view}). *)
 
 type layer = {
   map : (float * float * float) * (float * float * float);
-      (** From [(x, y, 1)] in the clip space of the view from above to the texture. *)
+      (** From [(x, y, 1)] in the clip space of the view from above to the
+          texture. *)
   above : float;  (** To add to the heights read. *)
   box : (float * float * float) * (float * float * float);
       (** Likewise, to the part of the ground it is there for, from 0 to 1. *)
@@ -13,19 +15,20 @@ type layer = {
 
 type t = {
   matrix : float array;
-      (** From the clip space of a view from above and metres above the ground at the
-          centre. *)
+      (** From the clip space of a view from above and metres above the ground
+          at the centre. *)
   heights : WebGL.texture Js.t;  (** Of the ground, metres. *)
   layers : layer list;  (** Those of the texture, the finest first. *)
   eye : float * float * float;  (** In this space. *)
   raise_ : float * float;
-      (** What stands on the ground: by how much it is raised, and how much of the true
-          height of what is very high. *)
+      (** What stands on the ground: by how much it is raised, and how much of
+          the true height of what is very high. *)
 }
 
 val sees : t -> low:float -> high:float -> (float * float) list -> bool
-(** Whether something may be on the screen of what stands on a part of the ground, from its
-    corners in the clip space of the view from above and its heights, metres. *)
+(** Whether something may be on the screen of what stands on a part of the
+    ground, from its corners in the clip space of the view from above and its
+    heights, metres. *)
 
 val unit_ : int
 (** The texture unit of the heights; {!Terrain_view} uses the next twelve. *)
@@ -37,7 +40,8 @@ val locs : Gl.ctx -> WebGL.program Js.t -> locs
     [u_heights] to {!unit_}. *)
 
 val glsl : string
-(** For a vertex shader: [int u_tilted] and [vec4 tilted(vec2 p, float metres)]. *)
+(** For a vertex shader: [int u_tilted] and [vec4 tilted(vec2 p, float metres)].
+*)
 
 val make :
   Camera.t ->
@@ -49,8 +53,8 @@ val make :
   heights:WebGL.texture Js.t ->
   layers:layer list ->
   t
-(** Of a view from above of these dimensions, whose centre is [y] above that of the
-    camera. CSS pixels at the camera's zoom. *)
+(** Of a view from above of these dimensions, whose centre is [y] above that of
+    the camera. CSS pixels at the camera's zoom. *)
 
 val set : Gl.ctx -> locs -> t option -> unit
 (** For the program in use. *)

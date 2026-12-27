@@ -4556,7 +4556,10 @@ let check_set_merge name db (m : Map_manifest.t) src (stats : Chunk_build.stats)
 (* The administrative areas are looked for in the classes of the polygons when they are
    known, else in their tags. *)
 let check_admin name (tables : Build.tables) ~(m : Map_manifest.t) =
-  let found () = (Osm_render.Regions.extract ~frame:m.frame tables, Osm_render.Places.extract tables) in
+  let found () =
+    ( Osm_render.Regions.extract ~frame:m.frame tables,
+      Osm_render.Places.extract tables )
+  in
   Build.clear_polygon_classes ();
   let regions, places = found () in
   ignore (Build.extent tables);

@@ -121,7 +121,8 @@ type app = {
   mutable base : float;
       (** The height of the centre of the view tilted, metres; nan: that of the
           ground there. *)
-  mutable tilting : bool;  (** The camera's still moves, or a picture is late. *)
+  mutable tilting : bool;
+      (** The camera's still moves, or a picture is late. *)
   mutable tilt_label_timer : bool;
   mutable chunk_budget : float option;
       (** Configured upload budget (ms/frame); throttled during 3D motion. *)
@@ -223,11 +224,11 @@ let chunk_lines app =
 let sync_label_bearing app =
   let cam = app.cam in
   (* Over a relief, the zoom of a tilted view changes all the time: not its names. *)
-  if
-    (not (Camera.tilted cam))
-    || Float.abs (cam.zoom -. cam.label_zoom) >. 0.4
+  if (not (Camera.tilted cam)) || Float.abs (cam.zoom -. cam.label_zoom) >. 0.4
   then cam.label_zoom <- cam.zoom;
-  if Camera.tilted cam && Float.abs (Camera.difference cam.label_bearing cam.bearing) <. 25.
+  if
+    Camera.tilted cam
+    && Float.abs (Camera.difference cam.label_bearing cam.bearing) <. 25.
   then ()
   else if
     (not (app.turning || Motion.turning app.motion))
@@ -292,7 +293,8 @@ let set_ground app tilt =
             let l = Array.unsafe_get dist i in
             if Lazy.is_val l then
               let v =
-                Relief.elevation_above_nan ~floor:floor_m (snd (Lazy.force l))
+                Relief.elevation_above_nan ~floor:floor_m
+                  (snd (Lazy.force l))
                   app.frame ~fx ~fy
               in
               if not (Float.is_nan v) then v else go (i + 1)
@@ -302,8 +304,7 @@ let set_ground app tilt =
   in
   if
     (not (Camera.tilted cam))
-    || (not app.relief_enabled)
-    || Motion.gliding app.motion
+    || (not app.relief_enabled) || Motion.gliding app.motion
   then app.base <- Float.nan;
   if Float.is_nan app.base then begin
     let h = at_nan cam.cx cam.cy in
@@ -465,9 +466,7 @@ let draw_tilted app tilt r l ~h0 =
     | None -> Some cap
   in
   let near_budget = if in_motion then cap_budget 4. else app.chunk_budget in
-  let distant_budget =
-    if in_motion then cap_budget 1.5 else app.chunk_budget
-  in
+  let distant_budget = if in_motion then cap_budget 1.5 else app.chunk_budget in
   (* Over a relief the zoom changes as the view moves: the levels stay for longer. The
      relief of each picture but the first is a level coarser, as its pixels are. *)
   Chunk_loader.set_hysteresis l 0.7;
@@ -479,9 +478,7 @@ let draw_tilted app tilt r l ~h0 =
     else if i = 1 then Some (Lazy.force tilt.middle)
     else Some (snd (Lazy.force tilt.distant.(i - 2)))
   in
-  let loader i =
-    if i < 2 then l else fst (Lazy.force tilt.distant.(i - 2))
-  in
+  let loader i = if i < 2 then l else fst (Lazy.force tilt.distant.(i - 2)) in
   for i = 0 to Array.length v.pictures - 1 do
     if i >= 2 then begin
       let l' = loader i in
@@ -525,8 +522,7 @@ let draw_tilted app tilt r l ~h0 =
       !s + 1
   in
   let ground_fn x y =
-    cam.ground x y
-    /. (Tree_layer.ground app.frame cam.cy *. Camera.rise cam)
+    cam.ground x y /. (Tree_layer.ground app.frame cam.cy *. Camera.rise cam)
   in
   Chunk_renderer.prepare_bridges ~fast:in_motion r v.pictures.(1) ~h0
     ~ground:ground_fn ~ground_stamp (Chunk_loader.passes l);
@@ -571,7 +567,8 @@ let draw_tilted app tilt r l ~h0 =
         Option.iter (fun d -> Relief.draw_heights d app.frame c ~h0) (relief i))
       ~slopes:(fun i c ->
         Option.fold ~none:false
-          ~some:(fun d -> Relief.draw ~slopes:true d app.frame ~dark:false c > 0)
+          ~some:(fun d ->
+            Relief.draw ~slopes:true d app.frame ~dark:false c > 0)
           (relief i))
       ~kinds:(fun i ~fbo ~size c ->
         count
@@ -588,10 +585,8 @@ let draw_tilted app tilt r l ~h0 =
           else 0.8
         in
         count
-          (Chunk_renderer.draw ?relief ?sides ?fbo ?size ~stage:Ground
-             ~lod_bias
-             ~distant:(i >= 2)
-             r c
+          (Chunk_renderer.draw ?relief ?sides ?fbo ?size ~stage:Ground ~lod_bias
+             ~distant:(i >= 2) r c
              (Chunk_loader.passes (loader i)));
         Option.fold ~none:0. ~some:(fun d -> Relief.interval d c) relief)
       ~start_picture:(fun i ?sides ~fbo ~size c ->
@@ -608,11 +603,8 @@ let draw_tilted app tilt r l ~h0 =
           else (4000, 12.)
         in
         let stats0, job_opt =
-          Chunk_renderer.start_ground ?relief ?sides ~fbo ~size
-            ~lod_bias
-            ~distant:(i >= 2)
-            ~budget_calls ~budget_ms
-            r c
+          Chunk_renderer.start_ground ?relief ?sides ~fbo ~size ~lod_bias
+            ~distant:(i >= 2) ~budget_calls ~budget_ms r c
             (Chunk_loader.passes (loader i))
         in
         count stats0;
@@ -628,9 +620,7 @@ let draw_tilted app tilt r l ~h0 =
                   (600, 2.5)
                 else (4000, 12.)
               in
-              match
-                Chunk_renderer.step_ground job ~budget_calls ~budget_ms
-              with
+              match Chunk_renderer.step_ground job ~budget_calls ~budget_ms with
               | None -> None
               | Some (st, done_) ->
                   count st;
@@ -642,8 +632,10 @@ let draw_tilted app tilt r l ~h0 =
   let px_per_metre =
     Tree_layer.ground app.frame cam.cy *. Camera.pixels_per_unit cam
   in
-  let place = Terrain_view.perspective tilt.view cam v ~h0
-      ~px_per_metre:(px_per_metre *. Camera.rise cam) in
+  let place =
+    Terrain_view.perspective tilt.view cam v ~h0
+      ~px_per_metre:(px_per_metre *. Camera.rise cam)
+  in
   let haze =
     match app.theme with
     | Map_theme.Dark -> (0.09, 0.11, 0.15)
@@ -658,9 +650,11 @@ let draw_tilted app tilt r l ~h0 =
          Option.fold ~none:1. ~some:(Relief.contrast ~zoom:cam.zoom) app.relief
        else 0.)
     ~dark:(app.theme == Map_theme.Dark)
-    ~background:(Chunk_renderer.background r) ~haze;
+    ~background:(Chunk_renderer.background r)
+    ~haze;
   if
-    has_tall || Tree_layer.opacity ~zoom:cam.zoom >. 0.
+    has_tall
+    || Tree_layer.opacity ~zoom:cam.zoom >. 0.
     || cam.zoom >=. Bridge_layer.from_zoom
     || Overlay.has_content (Chunk_renderer.overlays r)
   then begin
@@ -690,27 +684,22 @@ let draw_tilted app tilt r l ~h0 =
     let st =
       Chunk_renderer.draw
         ~stage:(Raised (place v.middle_box))
-        ~ground:ground_fn
-        ~ground_nan:(elevation_nan app tilt)
-        ~ground_stamp ~tunnel_context ~h0
-        ~view_zoom:cam.zoom
+        ~ground:ground_fn ~ground_nan:(elevation_nan app tilt) ~ground_stamp
+        ~tunnel_context ~h0 ~view_zoom:cam.zoom
         ~fast:(in_motion || Terrain_view.moving tilt.view)
-        r
-        v.pictures.(1)
-        (Chunk_loader.passes l)
+        r v.pictures.(1) (Chunk_loader.passes l)
     in
-    if has_tall then begin
-      if st.triangles > 60_000 then tilt.dense_buildings <- true
+    if has_tall then
+      begin if st.triangles > 60_000 then tilt.dense_buildings <- true
       else if st.triangles < 30_000 then tilt.dense_buildings <- false
-    end;
+      end;
     count st
   end;
   let n =
     match app.labels with
     | None -> 0
     | Some ll ->
-        let br = Chunk_renderer.bridges r
-        and tun = Chunk_renderer.tunnels r in
+        let br = Chunk_renderer.bridges r and tun = Chunk_renderer.tunnels r in
         Label_layer.set_bridge_height ll
           ~version:(Bridge_layer.version br + (Tunnel_layer.version tun * 1009))
           (fun ~x ~y ~tx ~ty ->
@@ -968,7 +957,9 @@ let install_input app =
         if Float.abs (y1 -. y0) <. 0.5 *. Float.abs (x1 -. x0) then
           tilting :=
             `Maybe
-              ((y0 +. y1) /. 2., Float.hypot (x1 -. x0) (y1 -. y0), Float.abs (y1 -. y0));
+              ( (y0 +. y1) /. 2.,
+                Float.hypot (x1 -. x0) (y1 -. y0),
+                Float.abs (y1 -. y0) );
         Inertia.Velocity.add samples ~time:t 0. 0. 0.
     | _ -> ()
   in
@@ -1160,8 +1151,7 @@ let install_input app =
                           in
                           Camera.hold app.cam point (x1, y1)
                         end
-                        else
-                          Camera.pan app.cam ~dx:(x1 -. x0) ~dy:(y1 -. y0);
+                        else Camera.pan app.cam ~dx:(x1 -. x0) ~dy:(y1 -. y0);
                         app.schedule_save ();
                         (* Every position the pointer went through since the last
                          event, with its time. *)
@@ -1183,10 +1173,10 @@ let install_input app =
                                   0.)
                           done)
                 | [ (ox, oy) ]
-                  when (match !tilting with
+                  when match !tilting with
                        | `Yes -> true
                        | `No -> false
-                       | `Maybe (sy, sd, turned) ->
+                       | `Maybe (sy, sd, turned) -> (
                            let my = (y1 +. oy) /. 2.
                            and d = Float.hypot (x1 -. ox) (y1 -. oy) in
                            if
@@ -1198,7 +1188,7 @@ let install_input app =
                              Inertia.Velocity.clear samples;
                              tilting := `Yes
                            end;
-                           (match !tilting with `Yes -> true | _ -> false)) ->
+                           match !tilting with `Yes -> true | _ -> false) ->
                     app.turning <- true;
                     app.pitch <-
                       Float.max 0.
@@ -2974,15 +2964,15 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                             let used =
                               Array.length (tilted_views app).pictures - 2
                             in
-                            (Array.for_all
-                                 (fun d ->
-                                   (not (Lazy.is_val d))
-                                   ||
-                                   let l, r = Lazy.force d in
-                                   Chunk_loader.settled l && Relief.settled r)
-                                 (Array.sub t.distant 0 used)
-                               && ((not (Lazy.is_val t.middle))
-                                  || Relief.settled (Lazy.force t.middle))))
+                            Array.for_all
+                              (fun d ->
+                                (not (Lazy.is_val d))
+                                ||
+                                let l, r = Lazy.force d in
+                                Chunk_loader.settled l && Relief.settled r)
+                              (Array.sub t.distant 0 used)
+                            && ((not (Lazy.is_val t.middle))
+                               || Relief.settled (Lazy.force t.middle)))
                           app.tilt
                      &&
                      match app.labels with
@@ -3183,7 +3173,8 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
        (Js.wrap_callback (fun () ->
             match app.scene with
             | Chunked (r, _) ->
-                Js.string (Tunnel_layer.debug_summary (Chunk_renderer.tunnels r))
+                Js.string
+                  (Tunnel_layer.debug_summary (Chunk_renderer.tunnels r))
             | Pack _ -> Js.string "")));
   set "frameToScreen"
     (f
@@ -4305,7 +4296,8 @@ let install_controls app =
           let tilted = app.pitch >. 0. in
           if not (Bool.equal !shown tilted) then begin
             shown := tilted;
-            b##.textContent := Js.some (Js.string (if tilted then "2D" else "3D"))
+            b##.textContent :=
+              Js.some (Js.string (if tilted then "2D" else "3D"))
           end));
   let zin = Dom_html.createButton document in
   zin##.id := Js.string "btn-zoom-in";
@@ -5582,8 +5574,8 @@ let start_map hud url buf ~fetch_ms ~routing =
                 view;
                 middle =
                   lazy
-                    (Relief.create gl ~labels:false ~store:!Offline.store
-                       ~urls ~capacity:160 ~on_change);
+                    (Relief.create gl ~labels:false ~store:!Offline.store ~urls
+                       ~capacity:160 ~on_change);
                 distant =
                   Array.init 3 (fun _ ->
                       lazy

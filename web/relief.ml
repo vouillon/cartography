@@ -130,7 +130,8 @@ in float v_invMetres;
 out vec4 colour;
 
 |}
-  ^ surface_glsl ^ light_glsl ^ shade_glsl ^ cliffs_glsl ^ {|// Detail weight and its derivatives in native texels. Only the nearest
+  ^ surface_glsl ^ light_glsl ^ shade_glsl ^ cliffs_glsl
+  ^ {|// Detail weight and its derivatives in native texels. Only the nearest
 // corner can contribute. Two exposed sides multiply their smoothsteps,
 // while a diagonal-only contact must match each adjoining side's ramp.
 vec3 edgeWeight(vec2 pos, int mask, float width) {
@@ -317,8 +318,9 @@ type layer = {
   source : Dem_stack.t;
   place_keys : int array;
   places : place array;
-      (** Those looked up last ({!elevation_level_at}), forgotten when a tile comes or
-          goes: the names of a tilted view ask for thousands of heights a frame. *)
+      (** Those looked up last ({!elevation_level_at}), forgotten when a tile
+          comes or goes: the names of a tilted view ask for thousands of heights
+          a frame. *)
   mutable places_at : int;  (** [Dem_stack.changes] then. *)
   mutable max_h : float;
   mutable max_z : int;
@@ -507,7 +509,15 @@ let wanted l i = Int_tbl.mem l.wanted i
 let create ?(atmosphere = true) gl ~labels ~store ~urls ~capacity ~on_change =
   let directory, resolve, _ = Promise.with_resolvers () in
   let t =
-    { gl; atmosphere; state = Loading; on_change; settled = false; stamp = 0; directory }
+    {
+      gl;
+      atmosphere;
+      state = Loading;
+      on_change;
+      settled = false;
+      stamp = 0;
+      directory;
+    }
   in
   let empty () =
     t.state <- Empty;
@@ -816,14 +826,17 @@ let update ?(reserve = false) ?(shift = 0) t frame cam =
           t.on_change ()
         in
         let previous = l.visible in
-        let tiles, ready = visible l frame cam ~steady:reserve ~shift ~on_change:on_window in
+        let tiles, ready =
+          visible l frame cam ~steady:reserve ~shift ~on_change:on_window
+        in
         if not (same_tiles tiles previous) then t.stamp <- t.stamp + 1;
         l.visible <- tiles;
         Int_tbl.clear l.wanted;
         iter_indices (fun i -> Int_tbl.replace l.wanted i ()) tiles;
         let kept = l.reserve in
         l.reserve <-
-          (if reserve then coarser l frame cam ~shift ~on_change:on_window else []);
+          (if reserve then coarser l frame cam ~shift ~on_change:on_window
+           else []);
         iter_indices (fun i -> Int_tbl.replace l.wanted i ()) l.reserve;
         iter_indices
           (fun i ->
@@ -945,7 +958,8 @@ let in_transition (b : Dem_stack.blend) x y =
   in
   inside b.mask (blend_width b) || inside (b.mask lsr 8) 2.
 
-let contour_step (cam : Camera.t) = int_of_float (snd (style (int_of_float cam.zoom)))
+let contour_step (cam : Camera.t) =
+  int_of_float (snd (style (int_of_float cam.zoom)))
 
 (* A coarse base tile can fill several cells beside an overlay. Assign
    anchors to their owning cell and omit temporary fallback labels. *)
@@ -1177,7 +1191,9 @@ let draw ?(cliffs = true) ?(shade = true) ?(slopes = false) t frame ~dark
     | Loaded ({ visible = first :: _; _ } as l) ->
         let gl = t.gl in
         let x, y, _, _ = geometry frame cam first.z in
-        let ex, interval = style (if l.shade > 0 then l.shade else int_of_float cam.zoom) in
+        let ex, interval =
+          style (if l.shade > 0 then l.shade else int_of_float cam.zoom)
+        in
         let ex, contrast =
           if t.atmosphere then strength t ~zoom:cam.zoom else (ex, 0.)
         in
@@ -1381,7 +1397,8 @@ type shown = int * int * int * int
 let same_shown (a, b, c, d) (a', b', c', d') =
   a = a' && b = b' && c = c' && d = d'
 
-let tile_meets (frame : Map_pack.frame) (cam : Camera.t) (tile : Dem_stack.tile) =
+let tile_meets (frame : Map_pack.frame) (cam : Camera.t) (tile : Dem_stack.tile)
+    =
   let n = float (1 lsl tile.z) in
   let size = Mercator.radius *. 2. *. Float.pi /. n in
   let min_x = ((float tile.x -. (n /. 2.)) *. size) -. frame.origin_x
@@ -1396,7 +1413,8 @@ let shown_in t (frame : Map_pack.frame) (cam : Camera.t) =
       List.filter_map
         (fun (tile : Dem_stack.tile) ->
           if tile_meets frame cam tile then
-            Option.map (fun (_, z, _, _) -> (tile.x, tile.y, tile.z, z))
+            Option.map
+              (fun (_, z, _, _) -> (tile.x, tile.y, tile.z, z))
               (resolve l tile)
           else None)
         l.visible
@@ -1489,43 +1507,42 @@ let sample_resident (r : resident) z ~nx ~ny =
 
 let elevation_level_at t (frame : Map_pack.frame) ~fx ~fy =
   match t.state with
-  | Loaded l ->
+  | Loaded l -> (
       let world = Mercator.radius *. 2. *. Float.pi in
       let nx = ((fx +. frame.origin_x) /. world) +. 0.5
       and ny = 0.5 -. ((fy +. frame.origin_y) /. world) in
       if nx <. 0. || nx >=. 1. || ny <. 0. || ny >=. 1. then None
       else
-        (match lookup_place l ~nx ~ny with
+        match lookup_place l ~nx ~ny with
         | Unknown | Nowhere -> None
         | At (r, z) -> Some (sample_resident r z ~nx ~ny, z))
   | _ -> None
 
 let elevation_nan t (frame : Map_pack.frame) ~fx ~fy =
   match t.state with
-  | Loaded l ->
+  | Loaded l -> (
       let world = Mercator.radius *. 2. *. Float.pi in
       let nx = ((fx +. frame.origin_x) /. world) +. 0.5
       and ny = 0.5 -. ((fy +. frame.origin_y) /. world) in
       if nx <. 0. || nx >=. 1. || ny <. 0. || ny >=. 1. then Float.nan
       else
-        (match lookup_place l ~nx ~ny with
+        match lookup_place l ~nx ~ny with
         | Unknown | Nowhere -> Float.nan
         | At (r, z) -> sample_resident r z ~nx ~ny)
   | _ -> Float.nan
 
 let elevation_above_nan ~floor t (frame : Map_pack.frame) ~fx ~fy =
   match t.state with
-  | Loaded l ->
+  | Loaded l -> (
       let world = Mercator.radius *. 2. *. Float.pi in
       let nx = ((fx +. frame.origin_x) /. world) +. 0.5
       and ny = 0.5 -. ((fy +. frame.origin_y) /. world) in
       if nx <. 0. || nx >=. 1. || ny <. 0. || ny >=. 1. then Float.nan
       else
-        (match lookup_place l ~nx ~ny with
+        match lookup_place l ~nx ~ny with
         | Unknown | Nowhere -> Float.nan
         | At (r, z) ->
-            if r.max_h <=. floor then r.max_h
-            else sample_resident r z ~nx ~ny)
+            if r.max_h <=. floor then r.max_h else sample_resident r z ~nx ~ny)
   | _ -> Float.nan
 
 let elevation_at t frame ~fx ~fy =

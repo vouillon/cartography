@@ -102,8 +102,8 @@ type decoded = {
       (** [(view, padded_points)] row-padded RGBA8 texture bytes when built in
           {!Decode_worker}. *)
   building_bases : (Typed_array.int16Array Js.t * int) option;
-      (** [(view, padded_points)] row-padded RG16I texture ({!Bases}) when built in
-          {!Decode_worker}. *)
+      (** [(view, padded_points)] row-padded RG16I texture ({!Bases}) when built
+          in {!Decode_worker}. *)
 }
 (** Views of the module's memory, valid until the next call. *)
 

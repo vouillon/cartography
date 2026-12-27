@@ -10,7 +10,7 @@ let max_classes = 512
 let vertex =
   "#version 300 es\n" ^ Perspective.glsl
   ^ Printf.sprintf
-    {|
+      {|
 uniform vec2 u_centre;     // view centre - reference point, frame metres
 uniform float u_ppu;       // device pixels per metre
 uniform vec2 u_rot;        // cosine and sine of the bearing
@@ -80,7 +80,7 @@ void main() {
   v_direct = a_misc.w > 1.5 ? 1.0 : 0.0;
 }
 |}
-    max_classes max_classes (max_classes - 1)
+      max_classes max_classes (max_classes - 1)
 
 let fragment =
   {|#version 300 es
@@ -2173,23 +2173,23 @@ let declutter t (cam : Camera.t) ~below entries =
            back later, with room around it, and one shown may come closer. *)
         let more =
           if not (Camera.tilted cam) then 0.
-          else if Float.is_nan it.hid then if time -. it.t0 <. 1. then 4. else -3.
+          else if Float.is_nan it.hid then
+            if time -. it.t0 <. 1. then 4. else -3.
           else 14.
         in
         let shown = Float.is_nan it.hid in
         let behind_limit = if shown then 0.01 else -0.005 in
         (more >. 0. && time -. it.hid <. 600.)
         || (Camera.tilted cam
-           && Camera.away cam (it.p.x, it.p.y) >. (if shown then 2.6 else 2.45))
-        ||
-        (item_boxes cam ~pad:1. it strips (fun x0 y0 x1 y1 ->
-             if not !hit then
-               hit :=
-                 meets (x0 -. more) (y0 -. more) (x1 +. more) (y1 +. more));
-         !hit)
-        || (Camera.tilted cam
+           && Camera.away cam (it.p.x, it.p.y) >. if shown then 2.6 else 2.45)
+        || (item_boxes cam ~pad:1. it strips (fun x0 y0 x1 y1 ->
+                if not !hit then
+                  hit :=
+                    meets (x0 -. more) (y0 -. more) (x1 +. more) (y1 +. more));
+            !hit)
+        || Camera.tilted cam
            && Camera.behind ~limit:behind_limit cam (it.p.x, it.p.y)
-              >. behind_limit)
+              >. behind_limit
       in
       List.iter
         (fun (it, _, _, strips) ->
@@ -2224,9 +2224,7 @@ let declutter t (cam : Camera.t) ~below entries =
       t.hidden <- !hidden;
       t.tilt_recent <-
         Camera.tilted cam
-        && List.exists
-             (fun (it, _, _, _) -> time -. it.hid <. 700.)
-             entries;
+        && List.exists (fun (it, _, _, _) -> time -. it.hid <. 700.) entries;
       let dt = now () -. t0 in
       t.declutter_ms <- dt;
       t.declutter_max_ms <- Float.max t.declutter_max_ms dt;
@@ -2250,7 +2248,8 @@ let same_gaps a b =
   let rec go l1 l2 =
     match (l1, l2) with
     | [], [] -> true
-    | (c1, w1) :: t1, (c2, w2) :: t2 -> c1 == c2 && Float.equal w1 w2 && go t1 t2
+    | (c1, w1) :: t1, (c2, w2) :: t2 ->
+        c1 == c2 && Float.equal w1 w2 && go t1 t2
     | _ -> false
   in
   go a b
@@ -2265,8 +2264,7 @@ let upload_buffers t ~v_from ~nv ~i_from ~ni =
       let cap = max vf (t.vbuf_cap + (t.vbuf_cap / 2) + (floats * 256)) in
       grow ~preserve_v:nv t ~vertices:(cap / floats) ~indices:0;
       let fv =
-        Gl.typed_array Typed_array.Float32
-          (Bigarray.Array1.sub t.verts 0 cap)
+        Gl.typed_array Typed_array.Float32 (Bigarray.Array1.sub t.verts 0 cap)
       in
       gl##bufferData gl##._ARRAY_BUFFER_ fv gl##._DYNAMIC_DRAW_;
       t.vbuf_cap <- cap
@@ -2316,9 +2314,7 @@ let layout_lines_only t (cam : Camera.t) t0 =
     List.fold_left (fun n (_, _, s) -> n + (2 * Array.length s)) 0 ribbons
   in
   let extra_i =
-    List.fold_left
-      (fun n (_, _, s) -> n + (6 * (Array.length s - 1)))
-      0 ribbons
+    List.fold_left (fun n (_, _, s) -> n + (6 * (Array.length s - 1))) 0 ribbons
   in
   grow ~preserve_v:t.static_nv ~preserve_i:t.static_ni t
     ~vertices:(t.static_nv + extra_v) ~indices:(t.static_ni + extra_i);
@@ -2387,278 +2383,282 @@ let layout t (cam : Camera.t) =
   let elapsed = t0 -. t.base in
   let below = is_below t cam || is_turned t cam || Camera.tilted cam in
   if
-    (not t.dirty)
-    && t.can_reuse_static && t.hidden = 0 && (not below)
+    (not t.dirty) && t.can_reuse_static && t.hidden = 0 && (not below)
     && (not (t.tilt_pitch >. 0.))
     && cam.bearing =. t.layout_bearing
     && elapsed <=. 3_600_000.
   then layout_lines_only t cam t0
   else begin
-  (* Keep fade timestamps small enough for float32 in long-lived sessions (rebase hourly). *)
-  if elapsed >. 3_600_000. then begin
-    t.base <- t0;
-    List.iter
-      (fun it ->
-        let shifted = it.t0 -. elapsed in
-        it.t0 <-
-          (if it.dir >. 0. && shifted <. -.fade_in_ms then -.fade_in_ms
-           else shifted);
-        if not (Float.is_nan it.hid) then
-          it.hid <- Float.max hidden_now (it.hid -. elapsed))
-      t.items;
-    Option.iter
-      (fun s -> s.at <- Float.max (-.fade_in_ms) (s.at -. elapsed))
-      t.step
-  end;
-  let time = t0 -. t.base in
-  t.tilt_x <- cam.cx;
-  t.tilt_y <- cam.cy;
-  t.tilt_pitch <- cam.pitch;
-  t.tilt_at <- t0;
-  let ppu = Camera.pixels_per_unit cam and dpr = cam.dpr in
-  t.ref_x <- cam.cx;
-  t.ref_y <- cam.cy;
-  let nv = ref 0 and ni = ref 0 in
-  (* An item's images: its text's (none for an icon alone) and its icon's (if any). *)
-  let entries =
-    List.filter_map
-      (fun it ->
-        let c = it.c in
-        let text =
-          if not (has_text it) then None
-          else Text_atlas.find t.atlas ~cls:c.cls c.text
-        in
-        let icon =
-          if c.icon >=. 1. then Text_atlas.find_icon t.atlas (icon_of t c)
-          else None
-        in
-        if
-          Camera.tilted cam && not (Camera.near_screen cam ~margin:200. (it.p.x, it.p.y))
-          || (has_text it && Option.is_none text)
-          || (c.icon >=. 1. && Option.is_none icon)
-        then None
-        else begin
-          if it.awaited then begin
-            it.awaited <- false;
-            if it.dir >. 0. then it.t0 <- time
-          end;
-          let already_hidden =
-            below
-            && (not (Camera.tilted cam))
-            && (not (Float.is_nan it.hid))
-            && time -. it.hid >=. fade_out_ms
+    (* Keep fade timestamps small enough for float32 in long-lived sessions (rebase hourly). *)
+    if elapsed >. 3_600_000. then begin
+      t.base <- t0;
+      List.iter
+        (fun it ->
+          let shifted = it.t0 -. elapsed in
+          it.t0 <-
+            (if it.dir >. 0. && shifted <. -.fade_in_ms then -.fade_in_ms
+             else shifted);
+          if not (Float.is_nan it.hid) then
+            it.hid <- Float.max hidden_now (it.hid -. elapsed))
+        t.items;
+      Option.iter
+        (fun s -> s.at <- Float.max (-.fade_in_ms) (s.at -. elapsed))
+        t.step
+    end;
+    let time = t0 -. t.base in
+    t.tilt_x <- cam.cx;
+    t.tilt_y <- cam.cy;
+    t.tilt_pitch <- cam.pitch;
+    t.tilt_at <- t0;
+    let ppu = Camera.pixels_per_unit cam and dpr = cam.dpr in
+    t.ref_x <- cam.cx;
+    t.ref_y <- cam.cy;
+    let nv = ref 0 and ni = ref 0 in
+    (* An item's images: its text's (none for an icon alone) and its icon's (if any). *)
+    let entries =
+      List.filter_map
+        (fun it ->
+          let c = it.c in
+          let text =
+            if not (has_text it) then None
+            else Text_atlas.find t.atlas ~cls:c.cls c.text
           in
-          let strips =
-            if c.line && (not c.shield) && not already_hidden then
-              P.ribbon ~rotation:(cam.cos, cam.sin) ~ppu c it.p
-                ~step:(Float.max 3. (c.height /. 2.5))
-            else [||]
+          let icon =
+            if c.icon >=. 1. then Text_atlas.find_icon t.atlas (icon_of t c)
+            else None
           in
-          Some (it, text, icon, strips)
-        end)
-      t.items
-  in
-  declutter t cam ~below entries;
-  let time = now () -. t.base in
-  (* Those hidden and faded out: not drawn. *)
-  let entries =
-    List.filter
-      (fun (it, _, _, _) ->
-        Float.is_nan it.hid || time -. it.hid <. fade_out_ms)
-      entries
-  in
-  t.drawn <-
-    List.filter_map
-      (fun (it, _, _, _) ->
-        if it.dir >. 0. && Float.is_nan it.hid then Some it else None)
-      entries;
-  let static_entries, dynamic_entries =
-    List.partition (fun (_, _, _, s) -> Array.length s = 0) entries
-  in
-  let quads (_, text, icon, s) =
-    if Array.length s > 0 then 0
-    else
-      (if Option.is_some text then 1 else 0)
-      + if Option.is_some icon then 1 else 0
-  in
-  let vertices =
-    List.fold_left
-      (fun n ((_, _, _, s) as e) ->
-        n + (4 * quads e) + if Array.length s = 0 then 0 else 2 * Array.length s)
-      0 entries
-  in
-  let indices =
-    List.fold_left
-      (fun n ((_, _, _, s) as e) ->
-        n
-        + (6 * quads e)
-        + if Array.length s = 0 then 0 else 6 * (Array.length s - 1))
-      0 entries
-  in
-  (* All vector images above are marked for this pass. Skip a number if
+          if
+            Camera.tilted cam
+            && not (Camera.near_screen cam ~margin:200. (it.p.x, it.p.y))
+            || (has_text it && Option.is_none text)
+            || (c.icon >=. 1. && Option.is_none icon)
+          then None
+          else begin
+            if it.awaited then begin
+              it.awaited <- false;
+              if it.dir >. 0. then it.t0 <- time
+            end;
+            let already_hidden =
+              below
+              && (not (Camera.tilted cam))
+              && (not (Float.is_nan it.hid))
+              && time -. it.hid >=. fade_out_ms
+            in
+            let strips =
+              if c.line && (not c.shield) && not already_hidden then
+                P.ribbon ~rotation:(cam.cos, cam.sin) ~ppu c it.p
+                  ~step:(Float.max 3. (c.height /. 2.5))
+              else [||]
+            in
+            Some (it, text, icon, strips)
+          end)
+        t.items
+    in
+    declutter t cam ~below entries;
+    let time = now () -. t.base in
+    (* Those hidden and faded out: not drawn. *)
+    let entries =
+      List.filter
+        (fun (it, _, _, _) ->
+          Float.is_nan it.hid || time -. it.hid <. fade_out_ms)
+        entries
+    in
+    t.drawn <-
+      List.filter_map
+        (fun (it, _, _, _) ->
+          if it.dir >. 0. && Float.is_nan it.hid then Some it else None)
+        entries;
+    let static_entries, dynamic_entries =
+      List.partition (fun (_, _, _, s) -> Array.length s = 0) entries
+    in
+    let quads (_, text, icon, s) =
+      if Array.length s > 0 then 0
+      else
+        (if Option.is_some text then 1 else 0)
+        + if Option.is_some icon then 1 else 0
+    in
+    let vertices =
+      List.fold_left
+        (fun n ((_, _, _, s) as e) ->
+          n
+          + (4 * quads e)
+          + if Array.length s = 0 then 0 else 2 * Array.length s)
+        0 entries
+    in
+    let indices =
+      List.fold_left
+        (fun n ((_, _, _, s) as e) ->
+          n
+          + (6 * quads e)
+          + if Array.length s = 0 then 0 else 6 * (Array.length s - 1))
+        0 entries
+    in
+    (* All vector images above are marked for this pass. Skip a number if
      the atlas has no room left. *)
-  let cls = Array.length t.styles in
-  let numbers =
-    List.filter_map
-      (fun (a : Relief.contour) ->
-        Option.map
-          (fun entry -> (a, entry))
-          (Text_atlas.get t.atlas ~cls (string_of_int a.metres)))
-      t.contours
-  in
-  let next_gaps =
-    List.map
-      (fun (a, (e : Text_atlas.entry)) -> (a, float e.w /. (2. *. dpr)))
-      numbers
-  in
-  if not (same_gaps t.gaps next_gaps) then t.gaps <- next_gaps;
-  let number_count = List.length numbers in
-  grow t
-    ~vertices:(vertices + (4 * number_count))
-    ~indices:(indices + (6 * number_count));
-  let v = t.verts and ix = t.idx in
-  let vert ~ax ~ay ~ox ~oy ~u ~w ~cls ~t0 ~dir ~snap ~lift =
-    let o = floats * !nv in
-    v.{o} <- ax -. t.ref_x;
-    v.{o + 1} <- ay -. t.ref_y;
-    v.{o + 2} <- ox;
-    v.{o + 3} <- oy;
-    v.{o + 4} <- u;
-    v.{o + 5} <- w;
-    v.{o + 6} <- float cls;
-    v.{o + 7} <- t0;
-    v.{o + 8} <- dir;
-    v.{o + 9} <- snap;
-    v.{o + 10} <- lift;
-    incr nv
-  in
-  let quad a b c d =
-    let i = !ni in
-    let a = Int32.of_int a and c = Int32.of_int c in
-    ix.{i} <- a;
-    ix.{i + 1} <- Int32.of_int b;
-    ix.{i + 2} <- c;
-    ix.{i + 3} <- a;
-    ix.{i + 4} <- c;
-    ix.{i + 5} <- Int32.of_int d;
-    ni := i + 6
-  in
-  List.iter
-    (fun ((a : Relief.contour), (e : Text_atlas.entry)) ->
-      let tx, ty =
-        (* Along the contour (down), on the turned map; read from left to right. *)
-        let x, y = Camera.turn cam a.tx (-.a.ty) in
-        if cam.bearing <>. 0. && x <. 0. then (-.x, y) else (x, -.y)
-      in
-      let corner x y =
-        let dx = float x -. (float e.w /. 2.)
-        and dy = float y -. (float e.h /. 2.) in
-        vert ~ax:a.x ~ay:a.y
-          ~ox:((dx *. tx) -. (dy *. ty))
-          ~oy:((dx *. ty) +. (dy *. tx))
-          ~u:(float (e.x + x))
-          ~w:(float (e.y + y))
-          ~cls ~t0:(-.fade_in_ms) ~dir:1. ~snap:0. ~lift:ground_sentinel
-      in
-      let b = !nv in
-      corner 0 0;
-      corner e.w 0;
-      corner e.w e.h;
-      corner 0 e.h;
-      quad b (b + 1) (b + 2) (b + 3))
-    numbers;
-  (* Static quads first: zoom-only frames keep [0 .. static_nv) intact on the GPU. *)
-  List.iter
-    (fun (it, text, icon, _) ->
-      let c = it.c in
-      let cls = c.cls in
-      let t0, dir =
-        if Float.is_nan it.hid then (it.t0, it.dir) else (it.hid, -1.)
-      in
-      let lift =
-        if c.line then
-          let tx, ty = path_tangent c it.p.x it.p.y in
-          lift_of t ~x:it.p.x ~y:it.p.y ~tx ~ty
-        else ground_sentinel
-      in
-      let image ?(snap = 1.) (e : Text_atlas.entry) ~ox ~oy =
-        let x0 = float e.x
-        and y0 = float e.y
-        and x1 = float (e.x + e.w)
-        and y1 = float (e.y + e.h) in
-        let ax = it.p.x and ay = it.p.y in
+    let cls = Array.length t.styles in
+    let numbers =
+      List.filter_map
+        (fun (a : Relief.contour) ->
+          Option.map
+            (fun entry -> (a, entry))
+            (Text_atlas.get t.atlas ~cls (string_of_int a.metres)))
+        t.contours
+    in
+    let next_gaps =
+      List.map
+        (fun (a, (e : Text_atlas.entry)) -> (a, float e.w /. (2. *. dpr)))
+        numbers
+    in
+    if not (same_gaps t.gaps next_gaps) then t.gaps <- next_gaps;
+    let number_count = List.length numbers in
+    grow t
+      ~vertices:(vertices + (4 * number_count))
+      ~indices:(indices + (6 * number_count));
+    let v = t.verts and ix = t.idx in
+    let vert ~ax ~ay ~ox ~oy ~u ~w ~cls ~t0 ~dir ~snap ~lift =
+      let o = floats * !nv in
+      v.{o} <- ax -. t.ref_x;
+      v.{o + 1} <- ay -. t.ref_y;
+      v.{o + 2} <- ox;
+      v.{o + 3} <- oy;
+      v.{o + 4} <- u;
+      v.{o + 5} <- w;
+      v.{o + 6} <- float cls;
+      v.{o + 7} <- t0;
+      v.{o + 8} <- dir;
+      v.{o + 9} <- snap;
+      v.{o + 10} <- lift;
+      incr nv
+    in
+    let quad a b c d =
+      let i = !ni in
+      let a = Int32.of_int a and c = Int32.of_int c in
+      ix.{i} <- a;
+      ix.{i + 1} <- Int32.of_int b;
+      ix.{i + 2} <- c;
+      ix.{i + 3} <- a;
+      ix.{i + 4} <- c;
+      ix.{i + 5} <- Int32.of_int d;
+      ni := i + 6
+    in
+    List.iter
+      (fun ((a : Relief.contour), (e : Text_atlas.entry)) ->
+        let tx, ty =
+          (* Along the contour (down), on the turned map; read from left to right. *)
+          let x, y = Camera.turn cam a.tx (-.a.ty) in
+          if cam.bearing <>. 0. && x <. 0. then (-.x, y) else (x, -.y)
+        in
+        let corner x y =
+          let dx = float x -. (float e.w /. 2.)
+          and dy = float y -. (float e.h /. 2.) in
+          vert ~ax:a.x ~ay:a.y
+            ~ox:((dx *. tx) -. (dy *. ty))
+            ~oy:((dx *. ty) +. (dy *. tx))
+            ~u:(float (e.x + x))
+            ~w:(float (e.y + y))
+            ~cls ~t0:(-.fade_in_ms) ~dir:1. ~snap:0. ~lift:ground_sentinel
+        in
         let b = !nv in
-        vert ~ax ~ay ~ox ~oy ~u:x0 ~w:y0 ~cls ~t0 ~dir ~snap ~lift;
-        vert ~ax ~ay ~ox:(ox +. float e.w) ~oy ~u:x1 ~w:y0 ~cls ~t0 ~dir ~snap
-          ~lift;
-        vert ~ax ~ay
-          ~ox:(ox +. float e.w)
-          ~oy:(oy +. float e.h)
-          ~u:x1 ~w:y1 ~cls ~t0 ~dir ~snap ~lift;
-        vert ~ax ~ay ~ox ~oy:(oy +. float e.h) ~u:x0 ~w:y1 ~cls ~t0 ~dir ~snap
-          ~lift;
-        quad b (b + 1) (b + 2) (b + 3)
-      in
-      let centred ?(snap = 1.) (e : Text_atlas.entry) =
-        image ~snap e ~ox:(float (-(e.w / 2))) ~oy:(float (-(e.h / 2)))
-      in
-      match (icon, text) with
-      | Some ie, _ ->
-          (* The icon centred on the anchor, the text centred below it. *)
-          centred ie;
-          Option.iter
-            (fun (e : Text_atlas.entry) ->
-              image e
-                ~ox:(float (-(e.w / 2)))
-                ~oy:(Float.round (((c.icon /. 2.) +. P.icon_gap) *. dpr)))
-            text
-      | None, Some e -> centred ~snap:(if c.shield then 2. else 1.) e
-      | None, None -> ())
-    static_entries;
-  t.static_nv <- !nv;
-  t.static_ni <- !ni;
-  t.line_entries <-
-    List.filter_map
-      (fun (it, text, _, _) ->
-        if it.c.line && not it.c.shield then
-          Option.map (fun e -> (it, e)) text
-        else None)
-      entries;
-  t.can_reuse_static <- (not below) && t.hidden = 0;
-  List.iter
-    (fun (it, text, _, strips) ->
-      let c = it.c in
-      let cls = c.cls in
-      let t0, dir =
-        if Float.is_nan it.hid then (it.t0, it.dir) else (it.hid, -1.)
-      in
-      let e : Text_atlas.entry = Option.get text in
-      let x0 = float e.x and y0 = float e.y in
-      let y1 = float (e.y + e.h) in
-      let hh = float e.h /. 2. in
-      Array.iteri
-        (fun k (s : P.strip) ->
-          let u = x0 +. (s.u *. float e.w) in
-          let tx, ty = strip_tangent strips k in
-          let lift = lift_of t ~x:s.px ~y:s.py ~tx ~ty in
-          vert ~ax:s.px ~ay:s.py ~ox:(-.s.nx *. hh) ~oy:(-.s.ny *. hh) ~u ~w:y0
-            ~cls ~t0 ~dir ~snap:0. ~lift;
-          vert ~ax:s.px ~ay:s.py ~ox:(s.nx *. hh) ~oy:(s.ny *. hh) ~u ~w:y1 ~cls
-            ~t0 ~dir ~snap:0. ~lift;
-          if k > 0 then
-            let b = !nv - 4 in
-            quad b (b + 2) (b + 3) (b + 1))
-        strips)
-    dynamic_entries;
-  upload_buffers t ~v_from:0 ~nv:!nv ~i_from:0 ~ni:!ni;
-  t.n_indices <- !ni;
-  t.n_vertices <- !nv;
-  t.layout_zoom <- cam.zoom;
-  t.layout_bearing <- cam.bearing;
-  t.dirty <- false;
-  t.layouts <- t.layouts + 1;
-  t.layout_ms <- now () -. t0;
-  t.f_layout <- t.layout_ms
+        corner 0 0;
+        corner e.w 0;
+        corner e.w e.h;
+        corner 0 e.h;
+        quad b (b + 1) (b + 2) (b + 3))
+      numbers;
+    (* Static quads first: zoom-only frames keep [0 .. static_nv) intact on the GPU. *)
+    List.iter
+      (fun (it, text, icon, _) ->
+        let c = it.c in
+        let cls = c.cls in
+        let t0, dir =
+          if Float.is_nan it.hid then (it.t0, it.dir) else (it.hid, -1.)
+        in
+        let lift =
+          if c.line then
+            let tx, ty = path_tangent c it.p.x it.p.y in
+            lift_of t ~x:it.p.x ~y:it.p.y ~tx ~ty
+          else ground_sentinel
+        in
+        let image ?(snap = 1.) (e : Text_atlas.entry) ~ox ~oy =
+          let x0 = float e.x
+          and y0 = float e.y
+          and x1 = float (e.x + e.w)
+          and y1 = float (e.y + e.h) in
+          let ax = it.p.x and ay = it.p.y in
+          let b = !nv in
+          vert ~ax ~ay ~ox ~oy ~u:x0 ~w:y0 ~cls ~t0 ~dir ~snap ~lift;
+          vert ~ax ~ay
+            ~ox:(ox +. float e.w)
+            ~oy ~u:x1 ~w:y0 ~cls ~t0 ~dir ~snap ~lift;
+          vert ~ax ~ay
+            ~ox:(ox +. float e.w)
+            ~oy:(oy +. float e.h)
+            ~u:x1 ~w:y1 ~cls ~t0 ~dir ~snap ~lift;
+          vert ~ax ~ay ~ox
+            ~oy:(oy +. float e.h)
+            ~u:x0 ~w:y1 ~cls ~t0 ~dir ~snap ~lift;
+          quad b (b + 1) (b + 2) (b + 3)
+        in
+        let centred ?(snap = 1.) (e : Text_atlas.entry) =
+          image ~snap e ~ox:(float (-(e.w / 2))) ~oy:(float (-(e.h / 2)))
+        in
+        match (icon, text) with
+        | Some ie, _ ->
+            (* The icon centred on the anchor, the text centred below it. *)
+            centred ie;
+            Option.iter
+              (fun (e : Text_atlas.entry) ->
+                image e
+                  ~ox:(float (-(e.w / 2)))
+                  ~oy:(Float.round (((c.icon /. 2.) +. P.icon_gap) *. dpr)))
+              text
+        | None, Some e -> centred ~snap:(if c.shield then 2. else 1.) e
+        | None, None -> ())
+      static_entries;
+    t.static_nv <- !nv;
+    t.static_ni <- !ni;
+    t.line_entries <-
+      List.filter_map
+        (fun (it, text, _, _) ->
+          if it.c.line && not it.c.shield then
+            Option.map (fun e -> (it, e)) text
+          else None)
+        entries;
+    t.can_reuse_static <- (not below) && t.hidden = 0;
+    List.iter
+      (fun (it, text, _, strips) ->
+        let c = it.c in
+        let cls = c.cls in
+        let t0, dir =
+          if Float.is_nan it.hid then (it.t0, it.dir) else (it.hid, -1.)
+        in
+        let e : Text_atlas.entry = Option.get text in
+        let x0 = float e.x and y0 = float e.y in
+        let y1 = float (e.y + e.h) in
+        let hh = float e.h /. 2. in
+        Array.iteri
+          (fun k (s : P.strip) ->
+            let u = x0 +. (s.u *. float e.w) in
+            let tx, ty = strip_tangent strips k in
+            let lift = lift_of t ~x:s.px ~y:s.py ~tx ~ty in
+            vert ~ax:s.px ~ay:s.py ~ox:(-.s.nx *. hh) ~oy:(-.s.ny *. hh) ~u
+              ~w:y0 ~cls ~t0 ~dir ~snap:0. ~lift;
+            vert ~ax:s.px ~ay:s.py ~ox:(s.nx *. hh) ~oy:(s.ny *. hh) ~u ~w:y1
+              ~cls ~t0 ~dir ~snap:0. ~lift;
+            if k > 0 then
+              let b = !nv - 4 in
+              quad b (b + 2) (b + 3) (b + 1))
+          strips)
+      dynamic_entries;
+    upload_buffers t ~v_from:0 ~nv:!nv ~i_from:0 ~ni:!ni;
+    t.n_indices <- !ni;
+    t.n_vertices <- !nv;
+    t.layout_zoom <- cam.zoom;
+    t.layout_bearing <- cam.bearing;
+    t.dirty <- false;
+    t.layouts <- t.layouts + 1;
+    t.layout_ms <- now () -. t0;
+    t.f_layout <- t.layout_ms
   end
 
 (* Zoom-only frames only need [layout] when line ribbons must be re-tessellated
@@ -2666,8 +2666,8 @@ let layout t (cam : Camera.t) =
    rescale via uniform [u_ppu] alone. *)
 let behind_tilted t (cam : Camera.t) =
   Camera.tilted cam
-  && (cam.cx <>. t.tilt_x || cam.cy <>. t.tilt_y
-     || cam.pitch <>. t.tilt_pitch || cam.bearing <>. t.layout_bearing
+  && (cam.cx <>. t.tilt_x || cam.cy <>. t.tilt_y || cam.pitch <>. t.tilt_pitch
+     || cam.bearing <>. t.layout_bearing
      || cam.zoom <>. t.layout_zoom || t.tilt_recent)
 
 let needs_layout t (cam : Camera.t) =
@@ -2804,6 +2804,7 @@ let shown_current t (cam : Camera.t) =
 let settled t cam =
   shown_current t cam
   && not (busy t || fading t || (t.enabled && behind_tilted t cam))
+
 let complete t cam = shown_current t cam && not (busy t)
 
 let flush_eligible t =

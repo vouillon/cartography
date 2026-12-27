@@ -586,9 +586,7 @@ let draw_3d t (cam : Camera.t) ~tilt ~ppu ~w ~h =
     let dpr = 2. *. cam.dpr in
     let px_per_unit = Camera.pixels_per_unit cam in
     let view =
-      let x, y =
-        Camera.extent cam (4. *. w /. ppu) (4. *. h /. ppu)
-      in
+      let x, y = Camera.extent cam (4. *. w /. ppu) (4. *. h /. ppu) in
       {
         min_x = cam.cx -. x;
         min_y = cam.cy -. y;
@@ -677,8 +675,7 @@ let draw_3d t (cam : Camera.t) ~tilt ~ppu ~w ~h =
                       let step_m, odd =
                         chevron_step ~spacing ~ppu:(Float.max px_per_unit 1e-6)
                       in
-                      gl##uniform2f p.u_chevron (Js.float step_m)
-                        (Js.float odd);
+                      gl##uniform2f p.u_chevron (Js.float step_m) (Js.float odd);
                       draw_batch ())
                     l.distances
             end)

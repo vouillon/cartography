@@ -208,7 +208,8 @@ val sees : t -> Camera.t -> int list -> int list
 (** The chunks, of these, that meet another view. *)
 
 val drawn_in : t -> Camera.t -> int list
-(** Those of {!passes} that do, but for what stands in for chunks not there yet. *)
+(** Those of {!passes} that do, but for what stands in for chunks not there yet.
+*)
 
 val touched : t -> int
 (** Monotonic counter incremented whenever loaded geometry chunks change. *)
@@ -247,13 +248,12 @@ type label_request = {
 
 val label_request : t -> label_request
 val stats : t -> stats
-
 val set_hysteresis : t -> float -> unit
 val set_budget : t -> float option -> unit
 
 val complete : t -> bool
-(** What {!passes} draws has everything for the view, perhaps from the next tier: not only
-    the main lines of the coarsest one. *)
+(** What {!passes} draws has everything for the view, perhaps from the next
+    tier: not only the main lines of the coarsest one. *)
 
 val complete_in : t -> Camera.t -> bool
 (** Same as {!complete}, restricted to chunks and index pages meeting the given

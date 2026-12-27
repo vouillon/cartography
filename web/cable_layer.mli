@@ -9,8 +9,7 @@ type kind = Aerialway | Power_line
 
 type polyline = {
   kind : kind;
-  pts : float array;
-      (** Interleaved frame coordinates [x0; y0; x1; y1; ...]. *)
+  pts : float array;  (** Interleaved frame coordinates [x0; y0; x1; y1; ...]. *)
 }
 
 type t
@@ -31,8 +30,8 @@ val extract :
   first:int ->
   count:int ->
   polyline list
-(** Extracts whole cable polylines (split on break markers) from a chunk
-    group's point range into frame coordinates. *)
+(** Extracts whole cable polylines (split on break markers) from a chunk group's
+    point range into frame coordinates. *)
 
 val draw_3d :
   t ->

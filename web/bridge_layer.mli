@@ -1,7 +1,7 @@
 open Map_format
 
-(** 3D elevated bridges and valley viaducts rendered in the tilted view's
-    raised pass: abutment-to-abutment decks with road styling, solid concrete
+(** 3D elevated bridges and valley viaducts rendered in the tilted view's raised
+    pass: abutment-to-abutment decks with road styling, solid concrete
     girders/undersides, and slender tapered piers down to the terrain. *)
 
 type span = {
@@ -99,5 +99,5 @@ val deck_height_at :
   t -> x:float -> y:float -> tx:float -> ty:float -> float option
 (** If frame point [(x, y)] with unit road tangent [(tx, ty)] lies on a lifted
     3D bridge deck, returns [Some h_abs] (exact elevation in metres above sea
-    level slightly above the deck surface) so road labels and shields sit on
-    the bridge rather than the valley floor below. *)
+    level slightly above the deck surface) so road labels and shields sit on the
+    bridge rather than the valley floor below. *)

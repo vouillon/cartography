@@ -16,8 +16,8 @@ val is_name : string -> bool
     [\ ? # % :], of the spaces and of the control characters. *)
 
 val of_offset : float array -> float -> int * float
-(** [of_offset parts offset] returns [(p, base)] where [p] is the part index
-    (0 for the base file, 1.. for overflow parts) and [base] is the virtual byte
+(** [of_offset parts offset] returns [(p, base)] where [p] is the part index (0
+    for the base file, 1.. for overflow parts) and [base] is the virtual byte
     offset where part [p] starts ([0.] for part 0, [parts.(p - 1)] for
     [p >= 1]). [parts] must be strictly increasing. *)
 
@@ -36,7 +36,7 @@ val check : total:float -> float array -> (unit, string) result
 
 val check_span :
   total:float -> float array -> offset:float -> length:int -> bool
-(** Whether [[offset, offset + length)] lies within [[0, total]] and does not
+(** Whether [\[offset, offset + length)] lies within [[0, total]] and does not
     cross any cut point in [parts]. *)
 
 val plan_cuts :

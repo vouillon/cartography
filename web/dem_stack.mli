@@ -46,8 +46,8 @@ val window :
   capacity:int ->
   on_change:(unit -> unit) ->
   window
-(** Choose the finest covering tile per cell, breaking ties in URL order. [aside]: as for
-    {!Dem_source.window}. *)
+(** Choose the finest covering tile per cell, breaking ties in URL order.
+    [aside]: as for {!Dem_source.window}. *)
 
 val find : t -> int -> int -> int -> int option
 (** Native lookup for resident ancestor fallback. *)

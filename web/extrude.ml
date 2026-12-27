@@ -16,7 +16,7 @@ let styles_width = 64
 let common ~mask ~shift =
   "#version 300 es\n" ^ Perspective.glsl
   ^ Printf.sprintf
-    {|
+      {|
 uniform highp sampler2D u_points;
 uniform mediump sampler2D u_rows;
 uniform highp sampler2D u_styles;
@@ -54,7 +54,7 @@ vec4 placed(vec2 p, float lift) {
 float behind(vec4 style) { return 4e-7 * style.w; }
 const vec4 nowhere = vec4(2.0, 2.0, 2.0, 1.0);
 |}
-    mask shift mask shift (styles_width - 1) styles_width
+      mask shift mask shift (styles_width - 1) styles_width
 
 (* In the view tilted, a building stands on the ground at one place ({!Bases}): its roof is
    level on a slope. The foot of its walls follows the ground. *)
@@ -750,9 +750,7 @@ let use t part v =
   Perspective.set gl p.persp v.tilt;
   let rate () =
     if Option.is_some v.tilt then one "u_rate" (0.001 *. grown)
-    else
-    one "u_rate"
-      (grown *. v.px_per_metre *. flat_rate ~zoom /. dpr)
+    else one "u_rate" (grown *. v.px_per_metre *. flat_rate ~zoom /. dpr)
   and shadow () =
     let x, y = v.towards in
     four "u_shadow" (x, y, 0.6 *. v.px_per_metre, 36. *. dpr)
@@ -841,7 +839,8 @@ let set_bevel t dx dy =
     (Js.float dx) (Js.float dy)
 
 (* [data]: [size] bytes a point. *)
-let bytes_texture_view (gl : Gl.ctx) ~width ~size ~internal ~format padded view =
+let bytes_texture_view (gl : Gl.ctx) ~width ~size ~internal ~format padded view
+    =
   let height = max 1 ((padded + width - 1) / width) in
   let tex = gl##createTexture in
   gl##activeTexture gl##._TEXTURE0;

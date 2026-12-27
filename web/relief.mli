@@ -19,14 +19,22 @@ val settled : t -> bool
 val ready : t -> bool
 
 val covered : t -> bool
-(** Heights are there for the whole view of the last {!update}, perhaps coarser ones. *)
+(** Heights are there for the whole view of the last {!update}, perhaps coarser
+    ones. *)
 
 val covered_in : t -> Map_format.Map_pack.frame -> Camera.t -> bool
 (** Same as {!covered}, restricted to tiles meeting the given sub-view. *)
 
-(** [reserve]: for the pictures of a tilted view: keeps some coarser tiles, and its level
-    when the zoom changes a little; [shift] levels coarser. *)
-val update : ?reserve:bool -> ?shift:int -> t -> Map_format.Map_pack.frame -> Camera.t -> unit
+val update :
+  ?reserve:bool ->
+  ?shift:int ->
+  t ->
+  Map_format.Map_pack.frame ->
+  Camera.t ->
+  unit
+(** [reserve]: for the pictures of a tilted view: keeps some coarser tiles, and
+    its level when the zoom changes a little; [shift] levels coarser. *)
+
 val stats : t -> labels:int -> Js_of_ocaml.Js.Unsafe.any
 
 type contour = {
@@ -56,12 +64,12 @@ val shade_glsl : string
     premultiplied; after {!light_glsl}. *)
 
 val light_glsl : string
-(** [light_delta(n)]: the light of a slope less that of flat ground, [n] being its normal
-    turned to the screen. *)
+(** [light_delta(n)]: the light of a slope less that of flat ground, [n] being
+    its normal turned to the screen. *)
 
 val cliffs_glsl : string
-(** [cliffs(slope)]: how much the contour lines are left out by {!draw} without [cliffs].
-    [line_ink]: their colour. *)
+(** [cliffs(slope)]: how much the contour lines are left out by {!draw} without
+    [cliffs]. [line_ink]: their colour. *)
 
 val interval : t -> Camera.t -> float
 (** Between the contour lines {!draw} would draw, metres; 0 for none. *)
@@ -98,7 +106,8 @@ val shown_in : t -> Map_format.Map_pack.frame -> Camera.t -> shown list
 (** What there is to draw, of the last {!update}, that meets another view. *)
 
 val stamp : t -> int
-(** Another number when {!draw_heights} may draw something else for the same view. *)
+(** Another number when {!draw_heights} may draw something else for the same
+    view. *)
 
 val draw_heights :
   t -> Map_format.Map_pack.frame -> Camera.t -> h0:float -> unit
@@ -122,7 +131,8 @@ val elevation_nan :
 val elevation_above_nan :
   floor:float -> t -> Map_format.Map_pack.frame -> fx:float -> fy:float -> float
 (** Like {!elevation_nan}, but if the covering tile's maximum elevation is at
-    most [floor], returns that upper bound without bilinearly sampling the tile. *)
+    most [floor], returns that upper bound without bilinearly sampling the tile.
+*)
 
 val max_elevation : t -> float
 (** Maximum elevation in metres across currently resident DEM tiles, or

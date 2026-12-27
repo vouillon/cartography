@@ -403,12 +403,17 @@ let create ?(script = "decode_worker.js") ?prestarted ?(count = 1)
     in
     let tall_template =
       Option.map
-        (fun 
-          (frame_origin_y, style_rows, slope_kind, slope_base, slope_top, part_kind)
-        ->
+        (fun ( frame_origin_y,
+               style_rows,
+               slope_kind,
+               slope_base,
+               slope_top,
+               part_kind ) ->
           let int32_of a =
             let t = new%js Typed_array.int32Array (Array.length a) in
-            Array.iteri (fun i v -> Typed_array.set t i (Js.number_of_float (float v))) a;
+            Array.iteri
+              (fun i v -> Typed_array.set t i (Js.number_of_float (float v)))
+              a;
             t
           and uint8_of a =
             let t = new%js Typed_array.uint8Array (Array.length a) in
@@ -464,14 +469,20 @@ let create ?(script = "decode_worker.js") ?prestarted ?(count = 1)
                 [|
                   ("buckets", num_i buckets);
                   ("frameOriginY", num foy);
-                  ("styleRows", inj (new%js Typed_array.int32Array_fromBuffer sr_b));
-                  ("slopeKind", inj (new%js Typed_array.uint8Array_fromBuffer sk_b));
-                  ("slopeBase", inj (new%js Typed_array.float32Array_fromBuffer sb_b));
-                  ("slopeTop", inj (new%js Typed_array.float32Array_fromBuffer st_b));
-                  ("partKind", inj (new%js Typed_array.uint8Array_fromBuffer pk_b));
+                  ( "styleRows",
+                    inj (new%js Typed_array.int32Array_fromBuffer sr_b) );
+                  ( "slopeKind",
+                    inj (new%js Typed_array.uint8Array_fromBuffer sk_b) );
+                  ( "slopeBase",
+                    inj (new%js Typed_array.float32Array_fromBuffer sb_b) );
+                  ( "slopeTop",
+                    inj (new%js Typed_array.float32Array_fromBuffer st_b) );
+                  ( "partKind",
+                    inj (new%js Typed_array.uint8Array_fromBuffer pk_b) );
                 |]
             in
-            ([ ("tall", cfg) ], [ inj sr_b; inj sk_b; inj sb_b; inj st_b; inj pk_b ])
+            ( [ ("tall", cfg) ],
+              [ inj sr_b; inj sk_b; inj sb_b; inj st_b; inj pk_b ] )
       in
       let msg =
         Js.Unsafe.obj

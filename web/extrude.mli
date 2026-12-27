@@ -11,8 +11,8 @@ val create : Gl.ctx -> quads:Quads.t -> width:int -> grain:string option -> t
     [vec4 paper_fill(vec4)], the grain of the paper. *)
 
 val flat_rate : zoom:float -> float
-(** In the map seen from above: the part of the distance to the eye that a building goes up,
-    per CSS pixel of its height. *)
+(** In the map seen from above: the part of the distance to the eye that a
+    building goes up, per CSS pixel of its height. *)
 
 val from_zoom : float
 (** Flat at this zoom, their whole height 0.7 further. *)
@@ -87,7 +87,8 @@ val set_chunk :
 *)
 
 val set_range : t -> part -> float * float -> unit
-(** In a view tilted, the lowest and the highest heights of the chunk, metres. *)
+(** In a view tilted, the lowest and the highest heights of the chunk, metres.
+*)
 
 val set_run : t -> part -> rows:int -> corners:int -> unit
 (** The point [i] is at [i + rows] in its texture, [i + corners] in that of the
@@ -101,15 +102,23 @@ val rows_texture : Gl.ctx -> width:int -> Bytes.t -> WebGL.texture Js.t
     textures of points. *)
 
 val rows_texture_of_view :
-  Gl.ctx -> width:int -> Typed_array.uint8Array Js.t -> int -> WebGL.texture Js.t
-(** Zero-copy {!rows_texture} from a row-padded [Uint8Array] view
-    ([2 * padded] bytes). *)
+  Gl.ctx ->
+  width:int ->
+  Typed_array.uint8Array Js.t ->
+  int ->
+  WebGL.texture Js.t
+(** Zero-copy {!rows_texture} from a row-padded [Uint8Array] view ([2 * padded]
+    bytes). *)
 
 val corners_texture : Gl.ctx -> width:int -> Bytes.t -> WebGL.texture Js.t
 (** Of {!Slopes.corners}. *)
 
 val corners_texture_of_view :
-  Gl.ctx -> width:int -> Typed_array.uint8Array Js.t -> int -> WebGL.texture Js.t
+  Gl.ctx ->
+  width:int ->
+  Typed_array.uint8Array Js.t ->
+  int ->
+  WebGL.texture Js.t
 (** Zero-copy {!corners_texture} from a row-padded [Uint8Array] view
     ([4 * padded] bytes). *)
 
@@ -117,7 +126,11 @@ val bases_texture : Gl.ctx -> width:int -> Bytes.t -> WebGL.texture Js.t
 (** Of {!Bases.places}. *)
 
 val bases_texture_of_view :
-  Gl.ctx -> width:int -> Typed_array.int16Array Js.t -> int -> WebGL.texture Js.t
+  Gl.ctx ->
+  width:int ->
+  Typed_array.int16Array Js.t ->
+  int ->
+  WebGL.texture Js.t
 (** The same, of row-padded data: two numbers a point. *)
 
 val shadow_px : metres:float -> px_per_metre:float -> dpr:float -> float

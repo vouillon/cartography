@@ -266,11 +266,7 @@ fn ocaml_float_cmp(a: f64, b: f64) -> Ordering {
     let an = a.is_nan();
     let bn = b.is_nan();
     if an {
-        if bn {
-            Ordering::Equal
-        } else {
-            Ordering::Less
-        }
+        if bn { Ordering::Equal } else { Ordering::Less }
     } else if bn {
         Ordering::Greater
     } else if a < b {
@@ -600,11 +596,7 @@ impl EarcutState {
         } else {
             let c = (((x as i64 - self.minx as i64) as f64) * self.grid_inv_x) as usize;
             let max_c = self.grid_g - 1;
-            if c > max_c {
-                max_c
-            } else {
-                c
-            }
+            if c > max_c { max_c } else { c }
         }
     }
 
@@ -615,11 +607,7 @@ impl EarcutState {
         } else {
             let c = (((y as i64 - self.miny as i64) as f64) * self.grid_inv_y) as usize;
             let max_c = self.grid_g - 1;
-            if c > max_c {
-                max_c
-            } else {
-                c
-            }
+            if c > max_c { max_c } else { c }
         }
     }
 
@@ -3961,11 +3949,7 @@ unsafe fn locate_scaled_i32_avx2(xs: &[i32], ys: &[i32], s: i64, px: i64, py: i6
         }
         i += 1;
     }
-    if inside {
-        2
-    } else {
-        0
-    }
+    if inside { 2 } else { 0 }
 }
 
 /// Exact point-in-ring crossing test on scaled (`s` = 1 or 2) `i32` coordinates.
@@ -4001,11 +3985,7 @@ pub unsafe extern "C" fn osmk_locate_scaled_i32(
         ax = bx;
         ay = by;
     }
-    if inside {
-        2
-    } else {
-        0
-    }
+    if inside { 2 } else { 0 }
 }
 
 /// Ring self-intersection on OCaml tagged `int array`s (already deduplicated).
@@ -4587,11 +4567,7 @@ impl SimplifyState {
             }
         } else {
             let d = Self::dist2(xs, ys, p, a, b);
-            if d > tol2 {
-                d
-            } else {
-                -1.0
-            }
+            if d > tol2 { d } else { -1.0 }
         }
     }
 
@@ -4939,11 +4915,7 @@ pub unsafe extern "C" fn osmk_simplify_ring_tagged(
 fn round_div(n: i64, d: i64) -> i64 {
     let q = if n >= 0 { n / d } else { -((-n + d - 1) / d) };
     let r = n - q * d;
-    if 2 * r >= d {
-        q + 1
-    } else {
-        q
-    }
+    if 2 * r >= d { q + 1 } else { q }
 }
 
 const SMALL_INTERP: i64 = 0x8000_0000;
@@ -6809,11 +6781,7 @@ fn locate_ring_tagged(
         ax = bx;
         ay = by;
     }
-    if inside {
-        2
-    } else {
-        0
-    }
+    if inside { 2 } else { 0 }
 }
 
 #[inline(always)]
@@ -8309,11 +8277,7 @@ pub unsafe extern "C" fn osmk_tier_snap_single_i32(
                                 y1 = y;
                             }
                         }
-                        if ok {
-                            Some((x0, y0, x1, y1))
-                        } else {
-                            None
-                        }
+                        if ok { Some((x0, y0, x1, y1)) } else { None }
                     }
                 }
                 #[cfg(not(target_arch = "x86_64"))]
@@ -8360,11 +8324,7 @@ pub unsafe extern "C" fn osmk_tier_snap_single_i32(
                             y1 = y;
                         }
                     }
-                    if ok {
-                        Some((x0, y0, x1, y1))
-                    } else {
-                        None
-                    }
+                    if ok { Some((x0, y0, x1, y1)) } else { None }
                 }
             };
 
@@ -9575,11 +9535,7 @@ pub unsafe extern "C" fn osmk_tri_fast_walk_i32(
                 st.stack.push((i << 32) | k_val);
             }
         }
-        if visited == nt {
-            dir
-        } else {
-            0
-        }
+        if visited == nt { dir } else { 0 }
     })
 }
 
@@ -9659,20 +9615,12 @@ thread_local! {
 
 #[inline(always)]
 fn half_next(h: usize) -> usize {
-    if h % 3 == 2 {
-        h - 2
-    } else {
-        h + 1
-    }
+    if h % 3 == 2 { h - 2 } else { h + 1 }
 }
 
 #[inline(always)]
 fn half_prev(h: usize) -> usize {
-    if h % 3 == 0 {
-        h + 2
-    } else {
-        h - 1
-    }
+    if h % 3 == 0 { h + 2 } else { h - 1 }
 }
 
 #[inline(always)]
@@ -10889,11 +10837,7 @@ mod small_self_intersect_tests {
                     }
                 }
             }
-            if inside {
-                2
-            } else {
-                0
-            }
+            if inside { 2 } else { 0 }
         };
         for case in 0..300 {
             let n = 3 + (next_u64() as usize % 120);

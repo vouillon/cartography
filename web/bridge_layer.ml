@@ -98,7 +98,7 @@ module Pair_tbl = Hashtbl.Make (struct
   type t = int * int
 
   let equal (a1, b1) (a2, b2) = a1 = a2 && b1 = b2
-  let hash (a, b) = ((a * 65599) lxor b) land max_int
+  let hash (a, b) = a * 65599 lxor b land max_int
 end)
 
 type t = {
@@ -238,13 +238,14 @@ let smoothstep e0 e1 x =
     t *. t *. (3. -. (2. *. t))
 
 (* Growable Float32 Bigarray buffer for zero-copy WebGL uploads. *)
-type f32_ba =
-  (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t
-
+type f32_ba = (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t
 type buf = { mutable data : f32_ba; mutable len : int }
 
 let make_buf cap =
-  { data = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout cap; len = 0 }
+  {
+    data = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout cap;
+    len = 0;
+  }
 
 let ensure b extra =
   let need = b.len + extra in
@@ -254,9 +255,7 @@ let ensure b extra =
     while !cap < need do
       cap := !cap * 2
     done;
-    let next =
-      Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout !cap
-    in
+    let next = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout !cap in
     if b.len > 0 then
       Bigarray.Array1.blit
         (Bigarray.Array1.sub b.data 0 b.len)
@@ -356,7 +355,10 @@ let subdivide (pts : float array) max_step =
       let pieces = max 1 (int_of_float (Float.ceil (seg /. max_step))) in
       for k = 1 to pieces do
         let f = float k /. float pieces in
-        add (x0 +. (f *. (x1 -. x0))) (y0 +. (f *. (y1 -. y0))) (!acc +. (f *. seg))
+        add
+          (x0 +. (f *. (x1 -. x0)))
+          (y0 +. (f *. (y1 -. y0)))
+          (!acc +. (f *. seg))
       done;
       acc := !acc +. seg
     end
@@ -388,7 +390,9 @@ let emit_pier b ~rx ~ry ~px ~py ~dx ~dy ~rx_dir ~ry_dir ~z_top ~z_bot ~pw_top
   push_quad_grad b t0 t1 b1 b0 (norm3 (-.dx) (-.dy) 0.05) col_top col_bot;
   push_quad_grad b t1 t2 b2 b1 (norm3 rx_dir ry_dir 0.05) col_top col_bot;
   push_quad_grad b t2 t3 b3 b2 (norm3 dx dy 0.05) col_top col_bot;
-  push_quad_grad b t3 t0 b0 b3 (norm3 (-.rx_dir) (-.ry_dir) 0.05) col_top col_bot
+  push_quad_grad b t3 t0 b0 b3
+    (norm3 (-.rx_dir) (-.ry_dir) 0.05)
+    col_top col_bot
 
 type node = {
   nx : float;
@@ -426,7 +430,9 @@ let update_skip_ranges t entries =
     List.iter
       (fun (c, k, f, n) ->
         let key = (c, k) in
-        let prev = Option.value ~default:[] (Pair_tbl.find_opt t.skip_ranges key) in
+        let prev =
+          Option.value ~default:[] (Pair_tbl.find_opt t.skip_ranges key)
+        in
         Pair_tbl.replace t.skip_ranges key ((f, n) :: prev))
       (List.rev sorted);
     t.skip_sig <- sorted;
@@ -437,7 +443,7 @@ module Cell_tbl = Hashtbl.Make (struct
   type t = int * int
 
   let equal (a1, b1) (a2, b2) = a1 = a2 && b1 = b2
-  let hash (a, b) = ((a * 73856093) lxor (b * 19349663)) land max_int
+  let hash (a, b) = a * 73856093 lxor (b * 19349663) land max_int
 end)
 
 let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~chunks =
@@ -475,7 +481,9 @@ let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~chunks =
     let snap_r2 = snap_r *. snap_r in
     let cell_sz = 4.0 *. g_scale in
     let inv_cell = 1. /. cell_sz in
-    let grid : (int * node) list Cell_tbl.t = Cell_tbl.create (max 16 (2 * m)) in
+    let grid : (int * node) list Cell_tbl.t =
+      Cell_tbl.create (max 16 (2 * m))
+    in
     let nodes = ref [] in
     let node_count = ref 0 in
     let find_or_add x y =
@@ -607,368 +615,373 @@ let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~chunks =
       update_skip_ranges t []
     end
     else begin
-    (* Compute exact ground abutment elevations only for candidate components. *)
-    for k = 0 to num_nodes - 1 do
-      if comp_cand.(roots.(k)) && node_arr.(k).deg = 1 then begin
-        let nd = node_arr.(k) in
-        let ha = abutment_height ~h0 ~ground nd.nx nd.ny in
-        nd.abut_h <- ha;
-        nd.h <- ha;
-        nd.pinned <- true
-      end
-    done;
-    (* Harmonic relaxation across interior bridge joints of candidate components. *)
-    let w_sum = Array.make num_nodes 0. and wh_sum = Array.make num_nodes 0. in
-    let cand_edges = ref [] in
-    for i = 0 to m - 1 do
-      let u, _ = edges.(i) in
-      if comp_cand.(roots.(u)) then cand_edges := i :: !cand_edges
-    done;
-    let cand_edges = Array.of_list !cand_edges in
-    let n_ce = Array.length cand_edges in
-    for _ = 1 to 24 do
-      for ci = 0 to n_ce - 1 do
-        let u, v = edges.(cand_edges.(ci)) in
-        w_sum.(u) <- 0.;
-        wh_sum.(u) <- 0.;
-        w_sum.(v) <- 0.;
-        wh_sum.(v) <- 0.
+      (* Compute exact ground abutment elevations only for candidate components. *)
+      for k = 0 to num_nodes - 1 do
+        if comp_cand.(roots.(k)) && node_arr.(k).deg = 1 then begin
+          let nd = node_arr.(k) in
+          let ha = abutment_height ~h0 ~ground nd.nx nd.ny in
+          nd.abut_h <- ha;
+          nd.h <- ha;
+          nd.pinned <- true
+        end
       done;
+      (* Harmonic relaxation across interior bridge joints of candidate components. *)
+      let w_sum = Array.make num_nodes 0.
+      and wh_sum = Array.make num_nodes 0. in
+      let cand_edges = ref [] in
+      for i = 0 to m - 1 do
+        let u, _ = edges.(i) in
+        if comp_cand.(roots.(u)) then cand_edges := i :: !cand_edges
+      done;
+      let cand_edges = Array.of_list !cand_edges in
+      let n_ce = Array.length cand_edges in
+      for _ = 1 to 24 do
+        for ci = 0 to n_ce - 1 do
+          let u, v = edges.(cand_edges.(ci)) in
+          w_sum.(u) <- 0.;
+          wh_sum.(u) <- 0.;
+          w_sum.(v) <- 0.;
+          wh_sum.(v) <- 0.
+        done;
+        for ci = 0 to n_ce - 1 do
+          let i = cand_edges.(ci) in
+          let _, sp, _ = items.(i) in
+          let u, v = edges.(i) in
+          let w = 1. /. Float.max 1. sp.length in
+          w_sum.(u) <- w_sum.(u) +. w;
+          wh_sum.(u) <- wh_sum.(u) +. (w *. node_arr.(v).h);
+          w_sum.(v) <- w_sum.(v) +. w;
+          wh_sum.(v) <- wh_sum.(v) +. (w *. node_arr.(u).h)
+        done;
+        for ci = 0 to n_ce - 1 do
+          let u, v = edges.(cand_edges.(ci)) in
+          if (not node_arr.(u).pinned) && w_sum.(u) >. 0. then
+            node_arr.(u).h <-
+              Float.max node_arr.(u).abut_h (wh_sum.(u) /. w_sum.(u));
+          if (not node_arr.(v).pinned) && w_sum.(v) >. 0. then
+            node_arr.(v).h <-
+              Float.max node_arr.(v).abut_h (wh_sum.(v) /. w_sum.(v))
+        done
+      done;
+      (* Pass 1: subdivide candidate spans and identify genuine valley/gorge
+       viaducts (sag >= 12 m across a real terrain drop, length >= 22 m). *)
+      let max_step = 45. *. g_scale in
+      let sub_info = Array.make m None in
+      let comp_viaduct = Array.make num_nodes false in
       for ci = 0 to n_ce - 1 do
         let i = cand_edges.(ci) in
         let _, sp, _ = items.(i) in
         let u, v = edges.(i) in
-        let w = 1. /. Float.max 1. sp.length in
-        w_sum.(u) <- w_sum.(u) +. w;
-        wh_sum.(u) <- wh_sum.(u) +. (w *. node_arr.(v).h);
-        w_sum.(v) <- w_sum.(v) +. w;
-        wh_sum.(v) <- wh_sum.(v) +. (w *. node_arr.(u).h)
+        let h_start = node_arr.(u).h and h_end = node_arr.(v).h in
+        let xs, ys, ds, total_len = subdivide sp.pts max_step in
+        let n = Array.length xs in
+        if n >= 2 && total_len >. 1.5 then begin
+          let gs = Array.init n (fun k -> h0 +. ground xs.(k) ys.(k)) in
+          let max_sag = ref 0. in
+          for k = 0 to n - 1 do
+            let frac = ds.(k) /. total_len in
+            let h_lin = ((1. -. frac) *. h_start) +. (frac *. h_end) in
+            let sag = h_lin -. gs.(k) in
+            if sag >. !max_sag then max_sag := sag
+          done;
+          let real_len = total_len /. g_scale in
+          let is_viaduct = !max_sag >=. 12.0 && real_len >=. 22.0 in
+          sub_info.(i) <- Some (xs, ys, ds, total_len, gs, is_viaduct);
+          if is_viaduct then comp_viaduct.(roots.(u)) <- true
+        end
       done;
+      let skip_entries = ref [] in
       for ci = 0 to n_ce - 1 do
-        let u, v = edges.(cand_edges.(ci)) in
-        if (not node_arr.(u).pinned) && w_sum.(u) >. 0. then
-          node_arr.(u).h <-
-            Float.max node_arr.(u).abut_h (wh_sum.(u) /. w_sum.(u));
-        if (not node_arr.(v).pinned) && w_sum.(v) >. 0. then
-          node_arr.(v).h <-
-            Float.max node_arr.(v).abut_h (wh_sum.(v) /. w_sum.(v))
-      done
-    done;
-    (* Pass 1: subdivide candidate spans and identify genuine valley/gorge
-       viaducts (sag >= 12 m across a real terrain drop, length >= 22 m). *)
-    let max_step = 45. *. g_scale in
-    let sub_info = Array.make m None in
-    let comp_viaduct = Array.make num_nodes false in
-    for ci = 0 to n_ce - 1 do
-      let i = cand_edges.(ci) in
-      let _, sp, _ = items.(i) in
-      let u, v = edges.(i) in
-      let h_start = node_arr.(u).h and h_end = node_arr.(v).h in
-      let xs, ys, ds, total_len = subdivide sp.pts max_step in
-      let n = Array.length xs in
-      if n >= 2 && total_len >. 1.5 then begin
-        let gs = Array.init n (fun k -> h0 +. ground xs.(k) ys.(k)) in
-        let max_sag = ref 0. in
-        for k = 0 to n - 1 do
-          let frac = ds.(k) /. total_len in
-          let h_lin = ((1. -. frac) *. h_start) +. (frac *. h_end) in
-          let sag = h_lin -. gs.(k) in
-          if sag >. !max_sag then max_sag := sag
-        done;
-        let real_len = total_len /. g_scale in
-        let is_viaduct = !max_sag >=. 12.0 && real_len >=. 22.0 in
-        sub_info.(i) <- Some (xs, ys, ds, total_len, gs, is_viaduct);
-        if is_viaduct then comp_viaduct.(roots.(u)) <- true
+        let i = cand_edges.(ci) in
+        let chunk_idx, sp, _ = items.(i) in
+        let u, _ = edges.(i) in
+        if comp_viaduct.(roots.(u)) && Option.is_some sub_info.(i) then
+          let key = (sp.cls lsl 16) lor sp.bucket in
+          skip_entries :=
+            (chunk_idx, key, sp.pt_first, sp.pt_count) :: !skip_entries
+      done;
+      update_skip_ranges t !skip_entries;
+      if List.is_empty !skip_entries then begin
+        t.vert_count <- 0;
+        t.built_spans <- [||];
+        t.version <- t.version + 1
       end
-    done;
-    let skip_entries = ref [] in
-    for ci = 0 to n_ce - 1 do
-      let i = cand_edges.(ci) in
-      let chunk_idx, sp, _ = items.(i) in
-      let u, _ = edges.(i) in
-      if comp_viaduct.(roots.(u)) && Option.is_some sub_info.(i) then
-        let key = (sp.cls lsl 16) lor sp.bucket in
-        skip_entries :=
-          (chunk_idx, key, sp.pt_first, sp.pt_count) :: !skip_entries
-    done;
-    update_skip_ranges t !skip_entries;
-    if List.is_empty !skip_entries then begin
-      t.vert_count <- 0;
-      t.built_spans <- [||];
-      t.version <- t.version + 1
-    end
-    else begin
-    (* Pass 2: build 3D geometry only for lifted viaduct components. *)
-    let b = make_buf (max 256 (List.length !skip_entries * 512)) in
-    let rx = t.ref_x and ry = t.ref_y in
-    let side_col =
-      if dark then (0.36, 0.39, 0.44) else (0.87, 0.86, 0.83)
-    and under_col =
-      if dark then (0.20, 0.22, 0.26) else (0.52, 0.54, 0.58)
-    and pier_top_col =
-      if dark then (0.32, 0.35, 0.40) else (0.86, 0.85, 0.82)
-    and pier_bot_col =
-      if dark then (0.24, 0.26, 0.31) else (0.72, 0.72, 0.70)
-    and parapet_col (st : style) =
-      if dark then
-        ( Float.max 0.30 (st.casing.r *. 1.15),
-          Float.max 0.32 (st.casing.g *. 1.15),
-          Float.max 0.36 (st.casing.b *. 1.15) )
-      else if st.is_rail then (0.56, 0.56, 0.58)
-      else (0.72, 0.71, 0.69)
-    in
-    for ci = 0 to n_ce - 1 do
-      let i = cand_edges.(ci) in
-      let _, sp, st = items.(i) in
-      let u, v = edges.(i) in
-      if comp_viaduct.(roots.(u)) then
-        match sub_info.(i) with
-        | None -> ()
-        | Some (xs, ys, ds, total_len, gs, is_viaduct) ->
-            let h_start = node_arr.(u).h and h_end = node_arr.(v).h in
-            let start_abut = node_arr.(u).pinned and end_abut = node_arr.(v).pinned in
-            let n = Array.length xs in
-            let ramp_d = Float.min (18. *. g_scale) (0.25 *. total_len) in
-            let hs = Array.make n 0. in
-            let max_clear = ref 0. in
-            for k = 0 to n - 1 do
-              let frac = ds.(k) /. total_len in
-              let h_lin = ((1. -. frac) *. h_start) +. (frac *. h_end) in
-              let rs = if start_abut then smoothstep 0. ramp_d ds.(k) else 1. in
-              let re =
-                if end_abut then smoothstep 0. ramp_d (total_len -. ds.(k))
-                else 1.
-              in
-              let ramp = rs *. re in
-              let min_c =
-                if is_viaduct then 0.8 *. ramp
-                else Float.min 2.4 ((1.0 *. float sp.level) +. 0.4) *. ramp
-              in
-              let h_top = Float.max h_lin (gs.(k) +. min_c) +. 0.15 in
-              hs.(k) <- h_top;
-              let cl = h_top -. gs.(k) in
-              if cl >. !max_clear then max_clear := cl
-            done;
-            (* Smooth vertex right-vectors (with clamped miter at bends). *)
-            let seg_dx = Array.make (n - 1) 1.
-            and seg_dy = Array.make (n - 1) 0. in
-            for k = 0 to n - 2 do
-              let dx = xs.(k + 1) -. xs.(k) and dy = ys.(k + 1) -. ys.(k) in
-              let l = Float.hypot dx dy in
-              if l >. 1e-5 then begin
-                seg_dx.(k) <- dx /. l;
-                seg_dy.(k) <- dy /. l
-              end
-              else if k > 0 then begin
-                seg_dx.(k) <- seg_dx.(k - 1);
-                seg_dy.(k) <- seg_dy.(k - 1)
-              end
-            done;
-            let rxs = Array.make n 0. and rys = Array.make n 0. in
-            for k = 0 to n - 1 do
-              if k = 0 then begin
-                rxs.(0) <- seg_dy.(0);
-                rys.(0) <- -.seg_dx.(0)
-              end
-              else if k = n - 1 then begin
-                rxs.(k) <- seg_dy.(n - 2);
-                rys.(k) <- -.seg_dx.(n - 2)
-              end
-              else begin
-                let rx0 = seg_dy.(k - 1) and ry0 = -.seg_dx.(k - 1) in
-                let rx1 = seg_dy.(k) and ry1 = -.seg_dx.(k) in
-                let mx = rx0 +. rx1 and my = ry0 +. ry1 in
-                let ml = Float.hypot mx my in
-                if ml >. 1e-4 then begin
-                  let ux = mx /. ml and uy = my /. ml in
-                  let proj = Float.max 0.7 ((ux *. rx0) +. (uy *. ry0)) in
-                  let s = Float.min 1.35 (1. /. proj) in
-                  rxs.(k) <- ux *. s;
-                  rys.(k) <- uy *. s
-                end
-                else begin
-                  rxs.(k) <- rx0;
-                  rys.(k) <- ry0
-                end
-              end
-            done;
-            let half_w = 0.5 *. st.width_merc in
-            built_acc :=
-              {
-                b_min_x = sp.min_x;
-                b_min_y = sp.min_y;
-                b_max_x = sp.max_x;
-                b_max_y = sp.max_y;
-                b_half_w = half_w;
-                b_xs = xs;
-                b_ys = ys;
-                b_hs = hs;
-                b_dx = seg_dx;
-                b_dy = seg_dy;
-              }
-              :: !built_acc;
-            let real_len = total_len /. g_scale in
-            let deck_w_m = st.width_merc /. g_scale in
-            let inner_w = 0.84 *. half_w in
-            let under_w = 0.88 *. half_w in
-            let thick_raw =
-              Float.max 1.1
-                (Float.min 5.5
-                   (Float.min (0.045 *. real_len) ((0.025 *. !max_clear) +. 1.3)))
-            in
-            let thick =
-              if is_viaduct then Float.max 1.2 thick_raw
-              else
-                Float.max 0.65
-                  (Float.min (Float.max 0.9 (0.38 *. deck_w_m)) thick_raw)
-            in
-            let parapet_h =
-              if is_viaduct then Float.min 0.65 (0.14 *. deck_w_m +. 0.25)
-              else Float.min 0.45 (0.15 *. deck_w_m)
-            in
-            let inline_c = (st.inline.r, st.inline.g, st.inline.b) in
-            let para_c = parapet_col st in
-            (* Emit watertight road deck, solid parapets (top + inner + outer
+      else begin
+        (* Pass 2: build 3D geometry only for lifted viaduct components. *)
+        let b = make_buf (max 256 (List.length !skip_entries * 512)) in
+        let rx = t.ref_x and ry = t.ref_y in
+        let side_col = if dark then (0.36, 0.39, 0.44) else (0.87, 0.86, 0.83)
+        and under_col = if dark then (0.20, 0.22, 0.26) else (0.52, 0.54, 0.58)
+        and pier_top_col =
+          if dark then (0.32, 0.35, 0.40) else (0.86, 0.85, 0.82)
+        and pier_bot_col =
+          if dark then (0.24, 0.26, 0.31) else (0.72, 0.72, 0.70)
+        and parapet_col (st : style) =
+          if dark then
+            ( Float.max 0.30 (st.casing.r *. 1.15),
+              Float.max 0.32 (st.casing.g *. 1.15),
+              Float.max 0.36 (st.casing.b *. 1.15) )
+          else if st.is_rail then (0.56, 0.56, 0.58)
+          else (0.72, 0.71, 0.69)
+        in
+        for ci = 0 to n_ce - 1 do
+          let i = cand_edges.(ci) in
+          let _, sp, st = items.(i) in
+          let u, v = edges.(i) in
+          if comp_viaduct.(roots.(u)) then
+            match sub_info.(i) with
+            | None -> ()
+            | Some (xs, ys, ds, total_len, gs, is_viaduct) ->
+                let h_start = node_arr.(u).h and h_end = node_arr.(v).h in
+                let start_abut = node_arr.(u).pinned
+                and end_abut = node_arr.(v).pinned in
+                let n = Array.length xs in
+                let ramp_d = Float.min (18. *. g_scale) (0.25 *. total_len) in
+                let hs = Array.make n 0. in
+                let max_clear = ref 0. in
+                for k = 0 to n - 1 do
+                  let frac = ds.(k) /. total_len in
+                  let h_lin = ((1. -. frac) *. h_start) +. (frac *. h_end) in
+                  let rs =
+                    if start_abut then smoothstep 0. ramp_d ds.(k) else 1.
+                  in
+                  let re =
+                    if end_abut then smoothstep 0. ramp_d (total_len -. ds.(k))
+                    else 1.
+                  in
+                  let ramp = rs *. re in
+                  let min_c =
+                    if is_viaduct then 0.8 *. ramp
+                    else Float.min 2.4 ((1.0 *. float sp.level) +. 0.4) *. ramp
+                  in
+                  let h_top = Float.max h_lin (gs.(k) +. min_c) +. 0.15 in
+                  hs.(k) <- h_top;
+                  let cl = h_top -. gs.(k) in
+                  if cl >. !max_clear then max_clear := cl
+                done;
+                (* Smooth vertex right-vectors (with clamped miter at bends). *)
+                let seg_dx = Array.make (n - 1) 1.
+                and seg_dy = Array.make (n - 1) 0. in
+                for k = 0 to n - 2 do
+                  let dx = xs.(k + 1) -. xs.(k) and dy = ys.(k + 1) -. ys.(k) in
+                  let l = Float.hypot dx dy in
+                  if l >. 1e-5 then begin
+                    seg_dx.(k) <- dx /. l;
+                    seg_dy.(k) <- dy /. l
+                  end
+                  else if k > 0 then begin
+                    seg_dx.(k) <- seg_dx.(k - 1);
+                    seg_dy.(k) <- seg_dy.(k - 1)
+                  end
+                done;
+                let rxs = Array.make n 0. and rys = Array.make n 0. in
+                for k = 0 to n - 1 do
+                  if k = 0 then begin
+                    rxs.(0) <- seg_dy.(0);
+                    rys.(0) <- -.seg_dx.(0)
+                  end
+                  else if k = n - 1 then begin
+                    rxs.(k) <- seg_dy.(n - 2);
+                    rys.(k) <- -.seg_dx.(n - 2)
+                  end
+                  else begin
+                    let rx0 = seg_dy.(k - 1) and ry0 = -.seg_dx.(k - 1) in
+                    let rx1 = seg_dy.(k) and ry1 = -.seg_dx.(k) in
+                    let mx = rx0 +. rx1 and my = ry0 +. ry1 in
+                    let ml = Float.hypot mx my in
+                    if ml >. 1e-4 then begin
+                      let ux = mx /. ml and uy = my /. ml in
+                      let proj = Float.max 0.7 ((ux *. rx0) +. (uy *. ry0)) in
+                      let s = Float.min 1.35 (1. /. proj) in
+                      rxs.(k) <- ux *. s;
+                      rys.(k) <- uy *. s
+                    end
+                    else begin
+                      rxs.(k) <- rx0;
+                      rys.(k) <- ry0
+                    end
+                  end
+                done;
+                let half_w = 0.5 *. st.width_merc in
+                built_acc :=
+                  {
+                    b_min_x = sp.min_x;
+                    b_min_y = sp.min_y;
+                    b_max_x = sp.max_x;
+                    b_max_y = sp.max_y;
+                    b_half_w = half_w;
+                    b_xs = xs;
+                    b_ys = ys;
+                    b_hs = hs;
+                    b_dx = seg_dx;
+                    b_dy = seg_dy;
+                  }
+                  :: !built_acc;
+                let real_len = total_len /. g_scale in
+                let deck_w_m = st.width_merc /. g_scale in
+                let inner_w = 0.84 *. half_w in
+                let under_w = 0.88 *. half_w in
+                let thick_raw =
+                  Float.max 1.1
+                    (Float.min 5.5
+                       (Float.min (0.045 *. real_len)
+                          ((0.025 *. !max_clear) +. 1.3)))
+                in
+                let thick =
+                  if is_viaduct then Float.max 1.2 thick_raw
+                  else
+                    Float.max 0.65
+                      (Float.min (Float.max 0.9 (0.38 *. deck_w_m)) thick_raw)
+                in
+                let parapet_h =
+                  if is_viaduct then Float.min 0.65 ((0.14 *. deck_w_m) +. 0.25)
+                  else Float.min 0.45 (0.15 *. deck_w_m)
+                in
+                let inline_c = (st.inline.r, st.inline.g, st.inline.b) in
+                let para_c = parapet_col st in
+                (* Emit watertight road deck, solid parapets (top + inner + outer
                walls), concrete girder walls, and underside. *)
-            for k = 0 to n - 2 do
-              let x0 = xs.(k) -. rx and y0 = ys.(k) -. ry and z0 = hs.(k) in
-              let x1 = xs.(k + 1) -. rx
-              and y1 = ys.(k + 1) -. ry
-              and z1 = hs.(k + 1) in
-              let rx0 = rxs.(k) and ry0 = rys.(k) in
-              let rx1 = rxs.(k + 1) and ry1 = rys.(k + 1) in
-              let pt0 off dz =
-                (x0 +. (off *. rx0), y0 +. (off *. ry0), z0 +. dz)
-              and pt1 off dz =
-                (x1 +. (off *. rx1), y1 +. (off *. ry1), z1 +. dz)
-              in
-              let sx = seg_dy.(k) and sy = -.seg_dx.(k) in
-              (* Inner road surface *)
-              push_quad b
-                (pt0 (-.inner_w) 0.) (pt0 inner_w 0.)
-                (pt1 inner_w 0.) (pt1 (-.inner_w) 0.)
-                (0., 0., 1.) inline_c;
-              (* Left & right parapet top strips *)
-              push_quad b
-                (pt0 (-.half_w) parapet_h) (pt0 (-.inner_w) parapet_h)
-                (pt1 (-.inner_w) parapet_h) (pt1 (-.half_w) parapet_h)
-                (0., 0., 1.) para_c;
-              push_quad b
-                (pt0 inner_w parapet_h) (pt0 half_w parapet_h)
-                (pt1 half_w parapet_h) (pt1 inner_w parapet_h)
-                (0., 0., 1.) para_c;
-              (* Left & right parapet INNER vertical walls (keeps parapet solid
+                for k = 0 to n - 2 do
+                  let x0 = xs.(k) -. rx and y0 = ys.(k) -. ry and z0 = hs.(k) in
+                  let x1 = xs.(k + 1) -. rx
+                  and y1 = ys.(k + 1) -. ry
+                  and z1 = hs.(k + 1) in
+                  let rx0 = rxs.(k) and ry0 = rys.(k) in
+                  let rx1 = rxs.(k + 1) and ry1 = rys.(k + 1) in
+                  let pt0 off dz =
+                    (x0 +. (off *. rx0), y0 +. (off *. ry0), z0 +. dz)
+                  and pt1 off dz =
+                    (x1 +. (off *. rx1), y1 +. (off *. ry1), z1 +. dz)
+                  in
+                  let sx = seg_dy.(k) and sy = -.seg_dx.(k) in
+                  (* Inner road surface *)
+                  push_quad b (pt0 (-.inner_w) 0.) (pt0 inner_w 0.)
+                    (pt1 inner_w 0.) (pt1 (-.inner_w) 0.) (0., 0., 1.) inline_c;
+                  (* Left & right parapet top strips *)
+                  push_quad b (pt0 (-.half_w) parapet_h)
+                    (pt0 (-.inner_w) parapet_h)
+                    (pt1 (-.inner_w) parapet_h)
+                    (pt1 (-.half_w) parapet_h) (0., 0., 1.) para_c;
+                  push_quad b (pt0 inner_w parapet_h) (pt0 half_w parapet_h)
+                    (pt1 half_w parapet_h) (pt1 inner_w parapet_h) (0., 0., 1.)
+                    para_c;
+                  (* Left & right parapet INNER vertical walls (keeps parapet solid
                  from side views, no air gap above the road!) *)
-              push_quad b
-                (pt0 (-.inner_w) parapet_h) (pt0 (-.inner_w) 0.)
-                (pt1 (-.inner_w) 0.) (pt1 (-.inner_w) parapet_h)
-                (norm3 sx sy 0.1) para_c;
-              push_quad b
-                (pt0 inner_w 0.) (pt0 inner_w parapet_h)
-                (pt1 inner_w parapet_h) (pt1 inner_w 0.)
-                (norm3 (-.sx) (-.sy) 0.1) para_c;
-              (* Left & right outer concrete girder walls *)
-              let nl = norm3 (-.sx) (-.sy) (-0.12)
-              and nr = norm3 sx sy (-0.12) in
-              push_quad b
-                (pt0 (-.half_w) parapet_h) (pt1 (-.half_w) parapet_h)
-                (pt1 (-.under_w) (-.thick)) (pt0 (-.under_w) (-.thick))
-                nl side_col;
-              push_quad b
-                (pt0 half_w parapet_h) (pt0 under_w (-.thick))
-                (pt1 under_w (-.thick)) (pt1 half_w parapet_h)
-                nr side_col;
-              (* Deck underside *)
-              push_quad b
-                (pt0 (-.under_w) (-.thick)) (pt1 (-.under_w) (-.thick))
-                (pt1 under_w (-.thick)) (pt0 under_w (-.thick))
-                (0., 0., -1.) under_col
-            done;
-            (* End caps (tucked down into the rock slope at ground abutments). *)
-            let cap k sign =
-              let x = xs.(k) -. rx and y = ys.(k) -. ry and z = hs.(k) in
-              let rxi = rxs.(k) and ryi = rys.(k) in
-              let dx = seg_dx.(if k = 0 then 0 else n - 2) *. sign
-              and dy = seg_dy.(if k = 0 then 0 else n - 2) *. sign in
-              let depth =
-                if (k = 0 && start_abut) || (k = n - 1 && end_abut) then
-                  thick +. 6.
-                else thick
-              in
-              push_quad b
-                (x -. (half_w *. rxi), y -. (half_w *. ryi), z +. parapet_h)
-                (x +. (half_w *. rxi), y +. (half_w *. ryi), z +. parapet_h)
-                (x +. (under_w *. rxi), y +. (under_w *. ryi), z -. depth)
-                (x -. (under_w *. rxi), y -. (under_w *. ryi), z -. depth)
-                (norm3 dx dy 0.) side_col
-            in
-            cap 0 (-1.);
-            cap (n - 1) 1.;
-            (* Tapered concrete piers only for multi-span viaducts (length >=
+                  push_quad b
+                    (pt0 (-.inner_w) parapet_h)
+                    (pt0 (-.inner_w) 0.) (pt1 (-.inner_w) 0.)
+                    (pt1 (-.inner_w) parapet_h)
+                    (norm3 sx sy 0.1) para_c;
+                  push_quad b (pt0 inner_w 0.) (pt0 inner_w parapet_h)
+                    (pt1 inner_w parapet_h) (pt1 inner_w 0.)
+                    (norm3 (-.sx) (-.sy) 0.1) para_c;
+                  (* Left & right outer concrete girder walls *)
+                  let nl = norm3 (-.sx) (-.sy) (-0.12)
+                  and nr = norm3 sx sy (-0.12) in
+                  push_quad b (pt0 (-.half_w) parapet_h)
+                    (pt1 (-.half_w) parapet_h)
+                    (pt1 (-.under_w) (-.thick))
+                    (pt0 (-.under_w) (-.thick))
+                    nl side_col;
+                  push_quad b (pt0 half_w parapet_h) (pt0 under_w (-.thick))
+                    (pt1 under_w (-.thick)) (pt1 half_w parapet_h) nr side_col;
+                  (* Deck underside *)
+                  push_quad b
+                    (pt0 (-.under_w) (-.thick))
+                    (pt1 (-.under_w) (-.thick))
+                    (pt1 under_w (-.thick)) (pt0 under_w (-.thick))
+                    (0., 0., -1.) under_col
+                done;
+                (* End caps (tucked down into the rock slope at ground abutments). *)
+                let cap k sign =
+                  let x = xs.(k) -. rx and y = ys.(k) -. ry and z = hs.(k) in
+                  let rxi = rxs.(k) and ryi = rys.(k) in
+                  let dx = seg_dx.(if k = 0 then 0 else n - 2) *. sign
+                  and dy = seg_dy.(if k = 0 then 0 else n - 2) *. sign in
+                  let depth =
+                    if (k = 0 && start_abut) || (k = n - 1 && end_abut) then
+                      thick +. 6.
+                    else thick
+                  in
+                  push_quad b
+                    (x -. (half_w *. rxi), y -. (half_w *. ryi), z +. parapet_h)
+                    (x +. (half_w *. rxi), y +. (half_w *. ryi), z +. parapet_h)
+                    (x +. (under_w *. rxi), y +. (under_w *. ryi), z -. depth)
+                    (x -. (under_w *. rxi), y -. (under_w *. ryi), z -. depth)
+                    (norm3 dx dy 0.) side_col
+                in
+                cap 0 (-1.);
+                cap (n - 1) 1.;
+                (* Tapered concrete piers only for multi-span viaducts (length >=
                95 m and clearance >= 14 m); short gorge bridges stay single-span
                without blocking the stream below. *)
-            if is_viaduct && real_len >=. 95.0 && !max_clear >=. 14.0 then begin
-              let spacing_m =
-                Float.max 55. (Float.min 320. (1.15 *. !max_clear))
-              in
-              let n_spans = int_of_float (Float.round (real_len /. spacing_m)) in
-              if n_spans >= 2 then begin
-                let seg_idx = ref 0 in
-                for p = 1 to n_spans - 1 do
-                  let target_d = total_len *. float p /. float n_spans in
-                  while !seg_idx < n - 2 && ds.(!seg_idx + 1) <. target_d do
-                    incr seg_idx
-                  done;
-                  let k = !seg_idx in
-                  let seg_len = Float.max 1e-4 (ds.(k + 1) -. ds.(k)) in
-                  let f =
-                    Float.max 0.
-                      (Float.min 1. ((target_d -. ds.(k)) /. seg_len))
+                if is_viaduct && real_len >=. 95.0 && !max_clear >=. 14.0 then begin
+                  let spacing_m =
+                    Float.max 55. (Float.min 320. (1.15 *. !max_clear))
                   in
-                  let px = xs.(k) +. (f *. (xs.(k + 1) -. xs.(k)))
-                  and py = ys.(k) +. (f *. (ys.(k + 1) -. ys.(k))) in
-                  let h_deck = hs.(k) +. (f *. (hs.(k + 1) -. hs.(k))) in
-                  let g_pier = h0 +. ground px py in
-                  let clear = h_deck -. g_pier in
-                  if clear >=. 10.0 then begin
-                    let z_top = h_deck -. thick +. 0.6 in
-                    let z_bot = g_pier -. 14.0 in
-                    let pier_h = Float.max 1. (z_top -. g_pier) in
-                    let dx = seg_dx.(k) and dy = seg_dy.(k) in
-                    let rx_dir = dy and ry_dir = -.dx in
-                    let pw_top = Float.max (0.68 *. half_w) (2.5 *. g_scale) in
-                    let pw_bot =
-                      Float.min
-                        (1.25 *. half_w +. (4. *. g_scale))
-                        (pw_top *. (1. +. (0.0022 *. pier_h)))
-                    in
-                    let pt_top =
-                      Float.max (0.30 *. half_w)
-                        (Float.min (5.5 *. g_scale)
-                           ((2.2 *. g_scale) +. (0.012 *. pier_h *. g_scale)))
-                    in
-                    let pt_bot = pt_top *. (1. +. (0.0035 *. pier_h)) in
-                    emit_pier b ~rx ~ry ~px ~py ~dx ~dy ~rx_dir ~ry_dir ~z_top
-                      ~z_bot ~pw_top ~pw_bot ~pt_top ~pt_bot
-                      ~col_top:pier_top_col ~col_bot:pier_bot_col
+                  let n_spans =
+                    int_of_float (Float.round (real_len /. spacing_m))
+                  in
+                  if n_spans >= 2 then begin
+                    let seg_idx = ref 0 in
+                    for p = 1 to n_spans - 1 do
+                      let target_d = total_len *. float p /. float n_spans in
+                      while !seg_idx < n - 2 && ds.(!seg_idx + 1) <. target_d do
+                        incr seg_idx
+                      done;
+                      let k = !seg_idx in
+                      let seg_len = Float.max 1e-4 (ds.(k + 1) -. ds.(k)) in
+                      let f =
+                        Float.max 0.
+                          (Float.min 1. ((target_d -. ds.(k)) /. seg_len))
+                      in
+                      let px = xs.(k) +. (f *. (xs.(k + 1) -. xs.(k)))
+                      and py = ys.(k) +. (f *. (ys.(k + 1) -. ys.(k))) in
+                      let h_deck = hs.(k) +. (f *. (hs.(k + 1) -. hs.(k))) in
+                      let g_pier = h0 +. ground px py in
+                      let clear = h_deck -. g_pier in
+                      if clear >=. 10.0 then begin
+                        let z_top = h_deck -. thick +. 0.6 in
+                        let z_bot = g_pier -. 14.0 in
+                        let pier_h = Float.max 1. (z_top -. g_pier) in
+                        let dx = seg_dx.(k) and dy = seg_dy.(k) in
+                        let rx_dir = dy and ry_dir = -.dx in
+                        let pw_top =
+                          Float.max (0.68 *. half_w) (2.5 *. g_scale)
+                        in
+                        let pw_bot =
+                          Float.min
+                            ((1.25 *. half_w) +. (4. *. g_scale))
+                            (pw_top *. (1. +. (0.0022 *. pier_h)))
+                        in
+                        let pt_top =
+                          Float.max (0.30 *. half_w)
+                            (Float.min (5.5 *. g_scale)
+                               ((2.2 *. g_scale) +. (0.012 *. pier_h *. g_scale)))
+                        in
+                        let pt_bot = pt_top *. (1. +. (0.0035 *. pier_h)) in
+                        emit_pier b ~rx ~ry ~px ~py ~dx ~dy ~rx_dir ~ry_dir
+                          ~z_top ~z_bot ~pw_top ~pw_bot ~pt_top ~pt_bot
+                          ~col_top:pier_top_col ~col_bot:pier_bot_col
+                      end
+                    done
                   end
-                done
-              end
-            end
-    done;
-    let gl = t.gl in
-    let floats = b.len in
-    if floats > 0 then begin
-      let arr =
-        Gl.typed_array Typed_array.Float32 (Bigarray.Array1.sub b.data 0 floats)
-      in
-      gl##bindBuffer gl##._ARRAY_BUFFER_ t.vbo;
-      gl##bufferData gl##._ARRAY_BUFFER_ arr gl##._DYNAMIC_DRAW_
-    end;
-    t.vert_count <- floats / 9;
-    t.built_spans <- Array.of_list !built_acc;
-    t.version <- t.version + 1
-    end
+                end
+        done;
+        let gl = t.gl in
+        let floats = b.len in
+        if floats > 0 then begin
+          let arr =
+            Gl.typed_array Typed_array.Float32
+              (Bigarray.Array1.sub b.data 0 floats)
+          in
+          gl##bindBuffer gl##._ARRAY_BUFFER_ t.vbo;
+          gl##bufferData gl##._ARRAY_BUFFER_ arr gl##._DYNAMIC_DRAW_
+        end;
+        t.vert_count <- floats / 9;
+        t.built_spans <- Array.of_list !built_acc;
+        t.version <- t.version + 1
+      end
     end
   end
 
@@ -987,20 +1000,22 @@ let seg_hits_box ~ax ~ay ~bx ~by ~x0 ~y0 ~x1 ~y1 =
     if Float.abs p <. 1e-9 then q >=. 0.
     else
       let r = q /. p in
-      if p <. 0. then begin
-        if r >. !t1 then false
+      if p <. 0. then
+        begin if r >. !t1 then false
         else begin
           if r >. !t0 then t0 := r;
           true
         end
-      end
+        end
       else if r <. !t0 then false
       else begin
         if r <. !t1 then t1 := r;
         true
       end
   in
-  clip (-.dx) (ax -. x0) && clip dx (x1 -. ax) && clip (-.dy) (ay -. y0)
+  clip (-.dx) (ax -. x0)
+  && clip dx (x1 -. ax)
+  && clip (-.dy) (ay -. y0)
   && clip dy (y1 -. ay)
 
 let skip_ground_deck t ~min_x ~min_y ~max_x ~max_y =
@@ -1012,8 +1027,10 @@ let skip_ground_deck t ~min_x ~min_y ~max_x ~max_y =
       let s = Array.unsafe_get spans i in
       let pad = s.b_half_w +. (10. *. t.built_g_scale) in
       if
-        max_x >=. s.b_min_x -. pad && min_x <=. s.b_max_x +. pad
-        && max_y >=. s.b_min_y -. pad && min_y <=. s.b_max_y +. pad
+        max_x >=. s.b_min_x -. pad
+        && min_x <=. s.b_max_x +. pad
+        && max_y >=. s.b_min_y -. pad
+        && min_y <=. s.b_max_y +. pad
       then
         let x0 = min_x -. pad
         and y0 = min_y -. pad
@@ -1024,8 +1041,10 @@ let skip_ground_deck t ~min_x ~min_y ~max_x ~max_y =
         let rec seg k =
           if k >= segs then false
           else if
-            seg_hits_box ~ax:xs.(k) ~ay:ys.(k) ~bx:xs.(k + 1) ~by:ys.(k + 1) ~x0
-              ~y0 ~x1 ~y1
+            seg_hits_box ~ax:xs.(k) ~ay:ys.(k)
+              ~bx:xs.(k + 1)
+              ~by:ys.(k + 1)
+              ~x0 ~y0 ~x1 ~y1
           then true
           else seg (k + 1)
         in
@@ -1045,8 +1064,10 @@ let deck_height_at t ~x ~y ~tx ~ty =
       let s = Array.unsafe_get spans i in
       let tol = Float.max (s.b_half_w +. (4. *. t.built_g_scale)) pad_min in
       if
-        x >=. s.b_min_x -. tol && x <=. s.b_max_x +. tol
-        && y >=. s.b_min_y -. tol && y <=. s.b_max_y +. tol
+        x >=. s.b_min_x -. tol
+        && x <=. s.b_max_x +. tol
+        && y >=. s.b_min_y -. tol
+        && y <=. s.b_max_y +. tol
       then begin
         let tol2 = tol *. tol in
         let xs = s.b_xs and ys = s.b_ys and hs = s.b_hs in
@@ -1079,15 +1100,15 @@ let deck_height_at t ~x ~y ~tx ~ty =
 
 let prepare ?(fast = false) t (cam : Camera.t) ~(theme : Map_theme.t) ~h0
     ~ground ~ground_stamp ~style ~chunks =
-  if cam.zoom <. from_zoom then begin
-    if t.vert_count > 0 || not (List.is_empty t.skip_sig) then begin
+  if cam.zoom <. from_zoom then
+    begin if t.vert_count > 0 || not (List.is_empty t.skip_sig) then begin
       t.vert_count <- 0;
       t.built_spans <- [||];
       t.cached <- None;
       t.version <- t.version + 1;
       update_skip_ranges t []
     end
-  end
+    end
   else begin
     let now_ms = Js.to_float Performance.performance##now in
     let throttled =
@@ -1106,7 +1127,8 @@ let prepare ?(fast = false) t (cam : Camera.t) ~(theme : Map_theme.t) ~h0
         match t.cached with
         | Some c ->
             c.ground_stamp = key.ground_stamp
-            && (t.vert_count = 0 || (c.zoom_q = key.zoom_q && c.theme == key.theme))
+            && (t.vert_count = 0
+               || (c.zoom_q = key.zoom_q && c.theme == key.theme))
             && List.equal Int.equal c.chunk_ids key.chunk_ids
         | None -> false
       in

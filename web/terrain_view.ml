@@ -8,7 +8,9 @@ type contents = { chunks : int list; tiles : Relief.shown list }
 
 (* What was not there before. What has gone is no matter: the picture still has it. *)
 let news now before =
-  List.exists (fun i -> not (List.exists (Int.equal i) before.chunks)) now.chunks
+  List.exists
+    (fun i -> not (List.exists (Int.equal i) before.chunks))
+    now.chunks
   || List.exists
        (fun i -> not (List.exists (Relief.same_shown i) before.tiles))
        now.tiles
@@ -27,7 +29,8 @@ type target = {
       (** What the ground is made of, half as wide, for the steep sides. *)
   mutable slopes : WebGL.texture Js.t option;  (** {!draw_slopes} *)
   mutable interval : float;
-      (** Between its contour lines, that are left for {!draw} on the steep sides. *)
+      (** Between its contour lines, that are left for {!draw} on the steep
+          sides. *)
 }
 
 type locs = {
@@ -104,7 +107,8 @@ type t = {
   mutable turn : int;
   height_views : Camera.t option array;
       (** North up; of the layers, of the pictures from the third. *)
-  waiting : float array;  (** Since when each waits for its heights, or [nan]. *)
+  waiting : float array;
+      (** Since when each waits for its heights, or [nan]. *)
   mutable cell : float;
   stamps : int array;  (** Of what each layer of the heights shows. *)
   mutable last : Camera.t option;
@@ -200,7 +204,10 @@ uniform sampler2D u_kinds2;
 uniform vec4 u_textures;          // of the woods and the rock, of the scree; whether there
 uniform highp vec4 u_paper;       // its place at the centre, east, north and up; units for a pixel
 uniform highp vec4 u_paper_at;    // units for a metre up; levels above the coarsest; rotation
-|} ^ Relief.light_glsl ^ Relief.shade_glsl ^ Relief.cliffs_glsl ^ Chunk_renderer.noise_glsl ^ {|
+|}
+  ^ Relief.light_glsl ^ Relief.shade_glsl ^ Relief.cliffs_glsl
+  ^ Chunk_renderer.noise_glsl
+  ^ {|
 // Single-layer elevation sample for soft cast mountain shadows.
 highp float fast_ground(highp vec2 p, out float ok) {
   highp vec3 q = vec3(p, 1.0);
@@ -425,7 +432,9 @@ void main() {
 |}
 
 let create (gl : Gl.ctx) =
-  match Js.Opt.to_option (gl##getExtension (Js.string "EXT_color_buffer_float")) with
+  match
+    Js.Opt.to_option (gl##getExtension (Js.string "EXT_color_buffer_float"))
+  with
   | None -> None
   | Some _ -> (
       try
@@ -449,8 +458,7 @@ let create (gl : Gl.ctx) =
             u_count = u "u_count";
             u_views =
               Array.init 10 (fun i -> u (Printf.sprintf "u_views[%d]" i));
-            u_lines =
-              Array.init 3 (fun i -> u (Printf.sprintf "u_lines[%d]" i));
+            u_lines = Array.init 3 (fun i -> u (Printf.sprintf "u_lines[%d]" i));
             u_shade = u "u_shade";
             u_turn = u "u_turn";
             u_haze = u "u_haze";
@@ -482,7 +490,9 @@ let create (gl : Gl.ctx) =
                       match hole with
                       | None -> false
                       | Some (x, y) ->
-                          i >= q + x && i < (3 * q) + x && j >= q + y
+                          i >= q + x
+                          && i < (3 * q) + x
+                          && j >= q + y
                           && j < (3 * q) + y
                     in
                     if not inside then begin
@@ -535,8 +545,8 @@ let create (gl : Gl.ctx) =
         gl##texStorage3D target 1 rg16f heights_size heights_size 4;
         let heights_fbo = gl##createFramebuffer in
         gl##bindFramebuffer gl##._FRAMEBUFFER heights_fbo;
-        gl##framebufferTextureLayer gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_
-          heights 0 0;
+        gl##framebufferTextureLayer
+          gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_ heights 0 0;
         let ok =
           gl##checkFramebufferStatus gl##._FRAMEBUFFER
           == gl##._FRAMEBUFFER_COMPLETE_
@@ -591,7 +601,47 @@ let create (gl : Gl.ctx) =
               (param, limit))
         in
         Some
-          { gl; program; locs; vao; meshes_coarse; meshes_fine; heights; heights_fbo; slopes_fbo; near_fbo; near_ds; full_fbo; full_ds; half_fbo; half_ds; no_slopes; no_kinds; buf_w = 0; buf_h = 0; near_w = 0; near_h = 0; pictures = [||]; stage_near = None; stage_full = None; stage_half = None; stage_slopes_near = None; stage_slopes_full = None; stage_slopes_half = None; stage_kinds = None; job = None; turn = 0; height_views = Array.make 4 None; cell = 0.; drawn_h0 = Array.make 4 0.; stamps = Array.make 4 (-1); last = None; moved = 0.; waiting = Array.make 5 Float.nan; anisotropy }
+          {
+            gl;
+            program;
+            locs;
+            vao;
+            meshes_coarse;
+            meshes_fine;
+            heights;
+            heights_fbo;
+            slopes_fbo;
+            near_fbo;
+            near_ds;
+            full_fbo;
+            full_ds;
+            half_fbo;
+            half_ds;
+            no_slopes;
+            no_kinds;
+            buf_w = 0;
+            buf_h = 0;
+            near_w = 0;
+            near_h = 0;
+            pictures = [||];
+            stage_near = None;
+            stage_full = None;
+            stage_half = None;
+            stage_slopes_near = None;
+            stage_slopes_full = None;
+            stage_slopes_half = None;
+            stage_kinds = None;
+            job = None;
+            turn = 0;
+            height_views = Array.make 4 None;
+            cell = 0.;
+            drawn_h0 = Array.make 4 0.;
+            stamps = Array.make 4 (-1);
+            last = None;
+            moved = 0.;
+            waiting = Array.make 5 Float.nan;
+            anisotropy;
+          }
       with Failure e ->
         Gl.report e;
         None)
@@ -615,15 +665,14 @@ let count (cam : Camera.t) ~below =
         let x, y = Camera.on_plane cam (-.below) p in
         let x, y = Camera.turn cam ((x -. cam.cx) *. s) ((y -. cam.cy) *. s) in
         Float.max m
-          (Float.max (y /. (2.6 *. cam.height))
+          (Float.max
+             (y /. (2.6 *. cam.height))
              (Float.abs x /. (1.8 *. cam.width))))
       0.
       [ (0., 0.); (cam.width, 0.) ]
   in
   (* One more than needed, there already when the map is zoomed out. *)
-  if cam.zoom <. 7. then 3
-  else if most <=. 4. || cam.zoom <. 9. then 4
-  else 5
+  if cam.zoom <. 7. then 3 else if most <=. 4. || cam.zoom <. 9. then 4 else 5
 
 let near_height_ratio = 1.25
 
@@ -667,7 +716,8 @@ let views (cam : Camera.t) ~below =
     Float.max 0. (Float.min (0.38 *. h) ((-0.72 *. h *. k) -. y_bot))
   in
   let up0 = (-0.18 *. h *. k) -. extra in
-  let y1 = (0.15 *. h *. k) -. extra and y2 = (1. *. h *. k) -. (0.8 *. extra) in
+  let y1 = (0.15 *. h *. k) -. extra
+  and y2 = (1. *. h *. k) -. (0.8 *. extra) in
   let all =
     [|
       flat ~height_scale:near_height_ratio ~up:up0 ~size:1. 0.;
@@ -725,7 +775,9 @@ let perspective (t : t) (cam : Camera.t) (v : views) ~h0 ~px_per_metre
       0.5 +. (0.5 *. (c +. (b *. y))) )
   in
   let layers =
-    List.init (shown t v - 1) (fun i ->
+    List.init
+      (shown t v - 1)
+      (fun i ->
         let c =
           match t.height_views.(i) with
           | Some c -> c
@@ -736,7 +788,9 @@ let perspective (t : t) (cam : Camera.t) (v : views) ~h0 ~px_per_metre
           affine cam v.pictures.(if i = 0 then 1 else picture_of i)
         in
         let middle =
-          let x, y = Camera.offset c (ahead cam (heights_ahead.(i) *. cam.height)) in
+          let x, y =
+            Camera.offset c (ahead cam (heights_ahead.(i) *. cam.height))
+          in
           let at v =
             0.5 +. Float.max (-0.05) (Float.min 0.05 (v /. float heights_size))
           in
@@ -758,8 +812,8 @@ let perspective (t : t) (cam : Camera.t) (v : views) ~h0 ~px_per_metre
 let draw_heights t layer ~h0 f =
   let gl = t.gl in
   gl##bindFramebuffer gl##._FRAMEBUFFER t.heights_fbo;
-  gl##framebufferTextureLayer gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_
-    t.heights 0 layer;
+  gl##framebufferTextureLayer
+    gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_ t.heights 0 layer;
   gl##viewport 0 0 heights_size heights_size;
   gl##disable gl##._BLEND;
   gl##disable gl##._DEPTH_TEST_;
@@ -802,7 +856,8 @@ let make_picture_tex t ~pw ~ph ~aniso =
 
 let make_pictures t n =
   let gl = t.gl in
-  let w = max 1 gl##.drawingBufferWidth and h = max 1 gl##.drawingBufferHeight in
+  let w = max 1 gl##.drawingBufferWidth
+  and h = max 1 gl##.drawingBufferHeight in
   let hw = max 1 (w / 2) and hh = max 1 (h / 2) in
   let max_tex = gl##getParameter gl##._MAX_TEXTURE_SIZE_ in
   (* Sharper than the screen up to some size, and never less, but for a texture too large
@@ -830,9 +885,7 @@ let make_pictures t n =
         Option.iter (fun k -> gl##deleteTexture k) p.kinds;
         Option.iter (fun k -> gl##deleteTexture k) p.slopes)
       t.pictures;
-    let drop_opt r =
-      Option.iter (fun tex -> gl##deleteTexture tex) r
-    in
+    let drop_opt r = Option.iter (fun tex -> gl##deleteTexture tex) r in
     drop_opt t.stage_near;
     drop_opt t.stage_full;
     drop_opt t.stage_half;
@@ -890,7 +943,19 @@ let make_pictures t n =
             else (hw, hh, 4.)
           in
           let tex = make_picture_tex t ~pw ~ph ~aniso in
-          { tex; tw = pw; th = ph; drawn = None; contents = { chunks = []; tiles = [] }; src_chunks = -1; src_tiles = -1; src_trees = -1; kinds = None; slopes = None; interval = 0. })
+          {
+            tex;
+            tw = pw;
+            th = ph;
+            drawn = None;
+            contents = { chunks = []; tiles = [] };
+            src_chunks = -1;
+            src_tiles = -1;
+            src_trees = -1;
+            kinds = None;
+            slopes = None;
+            interval = 0.;
+          })
   end
 
 (* The slopes of the ground of a picture: supersampled for near, full resolution
@@ -1046,7 +1111,8 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
     let reach, zoom, turn =
       if i < 3 then (0., 0., 0.) else (0.02 *. w.width, 0.04, 4.)
     in
-    Float.abs x <=. reach && Float.abs y <=. reach
+    Float.abs x <=. reach
+    && Float.abs y <=. reach
     && Float.abs (c.zoom -. w.zoom) <=. zoom
     && Float.abs (Camera.difference c.bearing w.bearing) <=. turn
   in
@@ -1075,7 +1141,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
     let reach, turn = slack i in
     Float.abs x <=. reach *. w.width
     && Float.abs y <=. reach *. w.height
-    && Float.abs (c.zoom -. w.zoom) <=. (if i = 0 then 0.06 else 0.1)
+    && (Float.abs (c.zoom -. w.zoom) <=. if i = 0 then 0.06 else 0.1)
     && Float.abs (Camera.difference c.bearing w.bearing) <=. turn
   in
   let same i c n =
@@ -1162,7 +1228,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
           let ex = exaggeration i in
           {
             Chunk_renderer.slopes;
-            inv_ex = if ex >. 0. then 1. /. ex else 1.;
+            inv_ex = (if ex >. 0. then 1. /. ex else 1.);
           })
         slopes_opt
     else None
@@ -1284,20 +1350,20 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
     let gl = t.gl in
     let fbo = picture_fbo i in
     let stex =
-      if i = 0 then
+      if i = 0 then (
         match t.stage_near with
         | Some s -> s
         | None ->
             let s = make_picture_tex t ~pw:p.tw ~ph:p.th ~aniso:8. in
             t.stage_near <- Some s;
-            s
-      else if i < 3 then
+            s)
+      else if i < 3 then (
         match t.stage_full with
         | Some s -> s
         | None ->
             let s = make_picture_tex t ~pw:p.tw ~ph:p.th ~aniso:8. in
             t.stage_full <- Some s;
-            s
+            s)
       else
         match t.stage_half with
         | Some s -> s
@@ -1379,8 +1445,8 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
             t.job <- None
       end
   | [], None -> ());
-  if not !stepped then begin
-    match stale with
+  if not !stepped then
+    begin match stale with
     | i :: _ ->
         (* Start an incremental split redraw for one stale picture. *)
         start_split i
@@ -1408,17 +1474,16 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
           in
           next 0
         end
-  end;
+    end;
   Option.is_some t.job || not (List.for_all exact all)
 
 (* The textures a picture is drawn with are shared with the flat view. *)
 let abandon (t : t) = t.job <- None
+let moving (t : t) = Js.to_float Performance.performance##now -. t.moved <. 80.
 
-let moving (t : t) =
-  Js.to_float Performance.performance##now -. t.moved <. 80.
-
-let draw ?(fine = true) (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_metre ~contrast
-    ~dark ~(background : Map_format.Map_pack.colour) ~haze:(r, g, b) =
+let draw ?(fine = true) (t : t) (cam : Camera.t) (v : views) tilt ~h0
+    ~px_per_metre ~contrast ~dark ~(background : Map_format.Map_pack.colour)
+    ~haze:(r, g, b) =
   let gl = t.gl and locs = t.locs in
   gl##viewport 0 0 gl##.drawingBufferWidth gl##.drawingBufferHeight;
   gl##disable gl##._BLEND;
@@ -1449,9 +1514,7 @@ let draw ?(fine = true) (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_me
     let p = t.pictures.(min i (n - 1)) in
     gl##bindTexture gl##._TEXTURE_2D_ p.tex;
     let c =
-      match p.drawn with
-      | Some (c, _) -> c
-      | None -> v.pictures.(min i (n - 1))
+      match p.drawn with Some (c, _) -> c | None -> v.pictures.(min i (n - 1))
     in
     let mx, my = affine cam c in
     three locs.u_views.(2 * i) mx;
@@ -1525,7 +1588,10 @@ let draw ?(fine = true) (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_me
   let max_down = Float.max 0. ((h0 +. 500.) *. px_per_metre *. rise) in
   let sx = d /. (cam.width /. 2.) and sy = d /. (cam.height /. 2.) in
   let near = 0.05 *. d in
-  let ccos = cam.cos and csin = cam.sin and tcos = cam.tcos and tsin = cam.tsin in
+  let ccos = cam.cos
+  and csin = cam.sin
+  and tcos = cam.tcos
+  and tsin = cam.tsin in
   let block_visible x0 y0 x1 y1 =
     let mask = ref 31 in
     let test gx gy z =
@@ -1572,7 +1638,9 @@ let draw ?(fine = true) (t : t) (cam : Camera.t) (v : views) tilt ~h0 ~px_per_me
     in
     let sqx = (x -. cam.cx) *. scale and sqy = (y -. cam.cy) *. scale in
     let cell_px = size *. scale in
-    four locs.u_square sqx sqy ((mx -. cam.cx) *. scale) ((my -. cam.cy) *. scale);
+    four locs.u_square sqx sqy
+      ((mx -. cam.cx) *. scale)
+      ((my -. cam.cy) *. scale);
     gl##uniform1f locs.u_cell (Js.float cell_px);
     let buf, blocks = meshes.(mesh) in
     gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;

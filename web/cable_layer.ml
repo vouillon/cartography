@@ -2,11 +2,7 @@ open Js_of_ocaml
 open Map_format
 
 type kind = Aerialway | Power_line
-
-type polyline = {
-  kind : kind;
-  pts : float array;
-}
+type polyline = { kind : kind; pts : float array }
 
 let aerialway_from_zoom = 12.0
 let power_from_zoom = 14.0
@@ -126,10 +122,7 @@ void main() {
 }
 |}
 
-type cache_key = {
-  chunk_ids : int list;
-  ground_stamp : int;
-}
+type cache_key = { chunk_ids : int list; ground_stamp : int }
 
 type t = {
   gl : Gl.ctx;
@@ -231,13 +224,14 @@ let extract ~kind ~origin_x ~origin_y ~read ~first ~count =
     done;
     List.rev !acc
 
-type f32_ba =
-  (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t
-
+type f32_ba = (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t
 type buf = { mutable data : f32_ba; mutable len : int }
 
 let make_buf cap =
-  { data = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout cap; len = 0 }
+  {
+    data = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout cap;
+    len = 0;
+  }
 
 let ensure b extra =
   let need = b.len + extra in
@@ -247,9 +241,7 @@ let ensure b extra =
     while !cap < need do
       cap := !cap * 2
     done;
-    let next =
-      Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout !cap
-    in
+    let next = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout !cap in
     if b.len > 0 then
       Bigarray.Array1.blit
         (Bigarray.Array1.sub b.data 0 b.len)
@@ -289,7 +281,7 @@ module Cell_tbl = Hashtbl.Make (struct
   type t = int * int
 
   let equal (a1, b1) (a2, b2) = a1 = a2 && b1 = b2
-  let hash (a, b) = ((a * 73856093) lxor (b * 19349663)) land max_int
+  let hash (a, b) = a * 73856093 lxor (b * 19349663) land max_int
 end)
 
 type chain = {
@@ -316,7 +308,8 @@ let stitch_chains ~g_scale ~h0 ~ground (items : (int * float array) list) =
   let arr =
     Array.of_list
       (List.map
-         (fun (cid, pts) -> { alive = true; cid_start = cid; cid_end = cid; pts })
+         (fun (cid, pts) ->
+           { alive = true; cid_start = cid; cid_end = cid; pts })
          items)
   in
   let m = Array.length arr in
@@ -326,7 +319,9 @@ let stitch_chains ~g_scale ~h0 ~ground (items : (int * float array) list) =
     let snap_r2 = snap_r *. snap_r in
     let cell_sz = 4.5 *. g_scale in
     let inv_cell = 1. /. cell_sz in
-    let grid : (int * bool) list Cell_tbl.t = Cell_tbl.create (max 16 (2 * m)) in
+    let grid : (int * bool) list Cell_tbl.t =
+      Cell_tbl.create (max 16 (2 * m))
+    in
     let cell_of x y =
       ( int_of_float (Float.floor (x *. inv_cell)),
         int_of_float (Float.floor (y *. inv_cell)) )
@@ -398,8 +393,7 @@ let stitch_chains ~g_scale ~h0 ~ground (items : (int * float array) list) =
                       let ok =
                         if cross then true
                         else
-                          let p1 =
-                            if is_end then c.pts else rev_pts c.pts
+                          let p1 = if is_end then c.pts else rev_pts c.pts
                           and p2 =
                             if not j_end then arr.(j).pts
                             else rev_pts arr.(j).pts
@@ -480,7 +474,13 @@ let stitch_chains ~g_scale ~h0 ~ground (items : (int * float array) list) =
   end
 
 let emit_kind b ~rx ~ry ~g_scale ~h0 ~ground ~kind (chains : chain list) =
-  let pylon_h_mid, pylon_h_end, min_clear, sag_k, max_sag_frac, cable_hw, pylon_hw =
+  let ( pylon_h_mid,
+        pylon_h_end,
+        min_clear,
+        sag_k,
+        max_sag_frac,
+        cable_hw,
+        pylon_hw ) =
     match kind with
     | Aerialway -> (13.0, 9.5, 5.0, 9_000., 0.085, 0.7, 0.65)
     | Power_line -> (24.0, 24.0, 8.5, 7_500., 0.085, 0.55, 0.65)
@@ -489,7 +489,7 @@ let emit_kind b ~rx ~ry ~g_scale ~h0 ~ground ~kind (chains : chain list) =
   let pylon_cell = 3.0 *. g_scale in
   let inv_pcell = 1. /. pylon_cell in
   let emitted_pylons : (float * float) list Cell_tbl.t = Cell_tbl.create 64 in
-  let pylon_r2 = (2.2 *. g_scale) *. (2.2 *. g_scale) in
+  let pylon_r2 = 2.2 *. g_scale *. (2.2 *. g_scale) in
   let emit_pylon x y g ph =
     let gx = int_of_float (Float.floor (x *. inv_pcell))
     and gy = int_of_float (Float.floor (y *. inv_pcell)) in
@@ -522,7 +522,9 @@ let emit_kind b ~rx ~ry ~g_scale ~h0 ~ground ~kind (chains : chain list) =
       let pts = ch.pts in
       let nv = Array.length pts / 2 in
       if nv >= 2 then begin
-        let vg = Array.init nv (fun i -> h0 +. ground pts.(2 * i) pts.((2 * i) + 1)) in
+        let vg =
+          Array.init nv (fun i -> h0 +. ground pts.(2 * i) pts.((2 * i) + 1))
+        in
         let vh =
           Array.init nv (fun i ->
               if i = 0 || i = nv - 1 then pylon_h_end else pylon_h_mid)
@@ -537,14 +539,15 @@ let emit_kind b ~rx ~ry ~g_scale ~h0 ~ground ~kind (chains : chain list) =
           let span_merc = Float.hypot (x1 -. x0) (y1 -. y0) in
           let span_m = span_merc /. g_scale in
           if span_m >. 1.0 then begin
-            let n_sub = max 1 (min 40 (int_of_float (Float.ceil (span_m /. 24.0)))) in
+            let n_sub =
+              max 1 (min 40 (int_of_float (Float.ceil (span_m /. 24.0))))
+            in
             let xs = Array.make (n_sub + 1) 0.
             and ys = Array.make (n_sub + 1) 0.
             and gs = Array.make (n_sub + 1) 0. in
             for s = 0 to n_sub do
               let f = float s /. float n_sub in
-              let x = x0 +. (f *. (x1 -. x0))
-              and y = y0 +. (f *. (y1 -. y0)) in
+              let x = x0 +. (f *. (x1 -. x0)) and y = y0 +. (f *. (y1 -. y0)) in
               xs.(s) <- x;
               ys.(s) <- y;
               gs.(s) <-
@@ -557,7 +560,7 @@ let emit_kind b ~rx ~ry ~g_scale ~h0 ~ground ~kind (chains : chain list) =
                clamped so the cable stays at least [min_clear] above terrain. *)
             let span_3d = Float.hypot span_m (z1 -. z0) in
             let d_free =
-              Float.min (max_sag_frac *. span_m) ((span_m *. span_3d) /. sag_k)
+              Float.min (max_sag_frac *. span_m) (span_m *. span_3d /. sag_k)
             in
             let d_max = ref d_free in
             for s = 1 to n_sub - 1 do
@@ -591,7 +594,11 @@ let emit_kind b ~rx ~ry ~g_scale ~h0 ~ground ~kind (chains : chain list) =
               let tmp = Array.copy zs in
               for _ = 1 to 2 do
                 for s = 1 to n_sub - 1 do
-                  let avg = (0.25 *. zs.(s - 1)) +. (0.5 *. zs.(s)) +. (0.25 *. zs.(s + 1)) in
+                  let avg =
+                    (0.25 *. zs.(s - 1))
+                    +. (0.5 *. zs.(s))
+                    +. (0.25 *. zs.(s + 1))
+                  in
                   tmp.(s) <- Float.max avg (gs.(s) +. min_clear)
                 done;
                 Array.blit tmp 1 zs 1 (n_sub - 1)
@@ -605,8 +612,12 @@ let emit_kind b ~rx ~ry ~g_scale ~h0 ~ground ~kind (chains : chain list) =
               let a1 = a0 +. seg_m in
               along_acc := a1;
               emit_seg b
-                ~x0:(xs.(s) -. rx) ~y0:(ys.(s) -. ry) ~z0:zs.(s)
-                ~x1:(xs.(s + 1) -. rx) ~y1:(ys.(s + 1) -. ry) ~z1:zs.(s + 1)
+                ~x0:(xs.(s) -. rx)
+                ~y0:(ys.(s) -. ry)
+                ~z0:zs.(s)
+                ~x1:(xs.(s + 1) -. rx)
+                ~y1:(ys.(s + 1) -. ry)
+                ~z1:zs.(s + 1)
                 ~hw:cable_hw ~along0:a0 ~along1:a1 ~seg_len_m:seg_m
             done
           end
@@ -726,7 +737,8 @@ let draw_3d t (cam : Camera.t) ~view_zoom ~tilt ~(theme : Map_theme.t) ~h0
            centre) so aerialway ticks never slide as you pan or orbit. *)
         let target_m = 16.0 /. Float.max 1e-4 view_px_per_m in
         let step_m = Float.pow 2. (Float.round (Float.log2 target_m)) in
-        gl##uniform4f t.u_col (Js.float r) (Js.float gr) (Js.float bl) (Js.float a);
+        gl##uniform4f t.u_col (Js.float r) (Js.float gr) (Js.float bl)
+          (Js.float a);
         gl##uniform1f t.u_tick_alpha (Js.float tick_alpha);
         gl##uniform1f t.u_tick_step_m (Js.float step_m);
         gl##drawArrays gl##._TRIANGLES 0 t.aerial_verts;
@@ -737,7 +749,8 @@ let draw_3d t (cam : Camera.t) ~view_zoom ~tilt ~(theme : Map_theme.t) ~h0
         let r, gr, bl, a =
           if dark then (0.58, 0.61, 0.67, 0.82) else (0.44, 0.44, 0.46, 0.84)
         in
-        gl##uniform4f t.u_col (Js.float r) (Js.float gr) (Js.float bl) (Js.float a);
+        gl##uniform4f t.u_col (Js.float r) (Js.float gr) (Js.float bl)
+          (Js.float a);
         gl##uniform1f t.u_tick_alpha (Js.float 0.);
         gl##uniform1f t.u_tick_step_m (Js.float 16.);
         gl##drawArrays gl##._TRIANGLES t.aerial_verts t.power_verts;

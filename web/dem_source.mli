@@ -50,9 +50,9 @@ val window :
   (tile list * int) option
 (** [window t z left top right bottom] returns the covered tiles and number of
     distinct blobs in a half-open rectangle, or [None] while loading. The last
-    rectangle of each level is kept, for each value of [aside] (0 to 2): two asked in
-    turn at the same place would be read for ever. Call
-    [request] on indices from the selected window. *)
+    rectangle of each level is kept, for each value of [aside] (0 to 2): two
+    asked in turn at the same place would be read for ever. Call [request] on
+    indices from the selected window. *)
 
 val blended_labels :
   t ->
@@ -81,4 +81,5 @@ val region :
 (** Per-part URLs and distinct (store key, part-local offset, length) triples
     for payloads and pages at all zoom levels intersecting a map-relative
     region. [halo] includes one extra cell of directory pages only. A whole-file
-    download is already held as the manifest and has no separate blobs to pin. *)
+    download is already held as the manifest and has no separate blobs to pin.
+*)

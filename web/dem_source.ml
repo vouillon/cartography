@@ -310,7 +310,8 @@ let window ?(aside = 0) t z left top right bottom ~on_change =
       Some (v.hits, Int_tbl.length v.payloads)
   | _ when t.loading -> None
   | _ when !(t.dead) -> Some ([], 0)
-  | _ when Poly.(t.fail_bounds = Some (place, bounds)) && now () <. t.fail_until ->
+  | _ when Poly.(t.fail_bounds = Some (place, bounds)) && now () <. t.fail_until
+    ->
       schedule_retry t ~on_change (t.fail_until -. now () +. 5.);
       Some ([], 0)
   | _ ->
@@ -408,7 +409,9 @@ let open_pack ~labels ~include_flat ~store ~url ~on_ready ~on_tile ~on_failure
               let blobs = Array.map blob (Js.to_array (field msg "blobs")) in
               let parts =
                 let raw = field msg "parts" in
-                if Js.Unsafe.equals raw Js.null || Js.Unsafe.equals raw Js.undefined
+                if
+                  Js.Unsafe.equals raw Js.null
+                  || Js.Unsafe.equals raw Js.undefined
                 then [||]
                 else Array.map Js.float_of_number (Js.to_array raw)
               in

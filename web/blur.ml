@@ -124,7 +124,8 @@ let fill_taps (buf : Typed_array.float32Array Js.t) sigma =
   let radius = min 14 (max 1 (int_of_float (Float.ceil (3. *. sigma)))) in
   let pairs = (radius + 1) / 2 in
   let g i =
-    if i > radius then 0. else Float.exp (-.float (i * i) /. (2. *. sigma *. sigma))
+    if i > radius then 0.
+    else Float.exp (-.float (i * i) /. (2. *. sigma *. sigma))
   in
   let total = ref (g 0) in
   for i = 1 to radius do

@@ -70,7 +70,9 @@ let sees t ~low ~high corners =
     (fun (x, y) ->
       List.iter
         (fun z ->
-          let at i = (m.(i) *. x) +. (m.(4 + i) *. y) +. (m.(8 + i) *. z) +. m.(12 + i) in
+          let at i =
+            (m.(i) *. x) +. (m.(4 + i) *. y) +. (m.(8 + i) *. z) +. m.(12 + i)
+          in
           let cx = at 0 and cy = at 1 and w = at 3 in
           let side b v = if b then v else 0 in
           out :=
@@ -92,8 +94,8 @@ let raised (cam : Camera.t) ~flat =
   let t = t *. t *. (3. -. (2. *. t)) in
   (((flat *. d *. (1. -. t)) +. t) /. Camera.rise cam, t)
 
-let make (cam : Camera.t) ~half_width ~half_height ~y ~px_per_metre ~flat ~heights
-    ~layers =
+let make (cam : Camera.t) ~half_width ~half_height ~y ~px_per_metre ~flat
+    ~heights ~layers =
   let d = Camera.eye_distance cam in
   let c = cam.tcos and s = cam.tsin in
   let near = 0.05 *. d and far = 80. *. d in

@@ -1555,8 +1555,7 @@ let offer t (d : Js.Unsafe.any) =
 let receive t (d : Js.Unsafe.any) =
   let rects : Typed_array.float64Array Js.t =
     Js.Unsafe.get d (Js.string "rects")
-  and strip : Typed_array.arrayBuffer Js.t =
-    Js.Unsafe.get d (Js.string "strip")
+  and strip : Typed_array.arrayBuffer Js.t = Js.Unsafe.get d (Js.string "strip")
   and stride =
     int_of_float (Js.float_of_number (Js.Unsafe.get d (Js.string "stripW")))
   in
@@ -1581,9 +1580,7 @@ let upload_arrived t ~max_bytes =
       cur_row_len := v;
       ignore
         (Js.Unsafe.meth_call gl "pixelStorei"
-           [|
-             Js.Unsafe.get gl (Js.string "UNPACK_ROW_LENGTH"); num (float v);
-           |]
+           [| Js.Unsafe.get gl (Js.string "UNPACK_ROW_LENGTH"); num (float v) |]
           : Js.Unsafe.any)
     end
   in

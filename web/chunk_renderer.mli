@@ -159,10 +159,10 @@ val masks : t -> int * bool array * bool array * Tri_wasm.smoothing option
     off-thread [tricodec.wasm] decoder. *)
 
 val tall_config :
-  t -> (float * int array * int array * float array * float array * int array)
-  option
-(** [(frame_origin_y, style_rows, slope_kind, slope_base, slope_top, part_kind)] for
-    building {!Extrude} row/slope/base textures off the main thread in
+  t ->
+  (float * int array * int array * float array * float array * int array) option
+(** [(frame_origin_y, style_rows, slope_kind, slope_base, slope_top, part_kind)]
+    for building {!Extrude} row/slope/base textures off the main thread in
     {!Decode_worker}, or [None] when 3D buildings are disabled. *)
 
 val upload_v3_decoded : t -> index:int -> Tri_wasm.decoded -> chunk * int
@@ -232,21 +232,22 @@ type stage =
   | All
   | Ground  (** Without the buildings raised: a picture of the ground. *)
   | Kinds
-      (** Only what the ground is made of, at the bottom left, half as wide and high: red
-          for rock and what is not known, green for woods, blue for scree and shingle. The camera is of that
-          size. *)
+      (** Only what the ground is made of, at the bottom left, half as wide and
+          high: red for rock and what is not known, green for woods, blue for
+          scree and shingle. The camera is of that size. *)
   | Raised of Perspective.t
       (** Only them, over what is there; the camera is of the view from above
           that the perspective places. *)
 
 val noise_glsl : string
-(** [noiseGrid], of the grain of the paper, [landcover(place, grain, kind)], of the
-    textures over it, and [sides(slope)]: how much of it is left out
-    of the pictures with {!sides}. [u_noise] is unit 2. *)
+(** [noiseGrid], of the grain of the paper, [landcover(place, grain, kind)], of
+    the textures over it, and [sides(slope)]: how much of it is left out of the
+    pictures with {!sides}. [u_noise] is unit 2. *)
 
 type sides = {
   slopes : Js_of_ocaml.WebGL.texture Js_of_ocaml.Js.t;
-      (** Half-resolution slopes from {!Relief.draw} [~slopes:true] for this view. *)
+      (** Half-resolution slopes from {!Relief.draw} [~slopes:true] for this
+          view. *)
   inv_ex : float;  (** [1. /. Relief.exaggeration] *)
 }
 
@@ -263,7 +264,7 @@ val draw :
   ?ground:(float -> float -> float) ->
   ?ground_nan:(float -> float -> float) ->
   ?ground_stamp:int ->
-  ?tunnel_context:(int * int * (unit -> chunk list)) ->
+  ?tunnel_context:int * int * (unit -> chunk list) ->
   ?h0:float ->
   ?view_zoom:float ->
   ?lod_bias:float ->
@@ -273,14 +274,14 @@ val draw :
   Camera.t ->
   chunk list list ->
   Renderer.stats
-(** [ground]: for [Raised], the height at a place, metres over that of the centre.
-    Clears, then draws each list of chunks in turn (all its layers), then
-    [labels] (which gives its draw calls), then the overlays. With [sides], without
-    grain nor contour lines on the steep sides of these heights. With [relief],
-    landcover from all passes is drawn first, then terrain once, then water and
-    the other layers. Consecutive line layers of a class and pass with the same
-    paint (a road's one-way and two-way buckets) are drawn chunk by chunk, in
-    one call where the chunk's groups are adjacent. *)
+(** [ground]: for [Raised], the height at a place, metres over that of the
+    centre. Clears, then draws each list of chunks in turn (all its layers),
+    then [labels] (which gives its draw calls), then the overlays. With [sides],
+    without grain nor contour lines on the steep sides of these heights. With
+    [relief], landcover from all passes is drawn first, then terrain once, then
+    water and the other layers. Consecutive line layers of a class and pass with
+    the same paint (a road's one-way and two-way buckets) are drawn chunk by
+    chunk, in one call where the chunk's groups are adjacent. *)
 
 type ground_job
 (** Incremental [Ground] picture render split across multiple frames into an
@@ -309,7 +310,7 @@ val step_ground :
   budget_calls:int ->
   budget_ms:float ->
   (Renderer.stats * bool) option
-(** Advances [job] by up to [budget_calls] draw calls or [budget_ms] ms.
-    Returns [None] if chunks were freed or renderer styles changed (abort),
+(** Advances [job] by up to [budget_calls] draw calls or [budget_ms] ms. Returns
+    [None] if chunks were freed or renderer styles changed (abort),
     [Some (stats, false)] if more slices remain, or [Some (stats, true)] once
     the picture is complete. *)

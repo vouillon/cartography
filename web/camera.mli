@@ -57,8 +57,9 @@ val max_pitch : float
 val set_pitch : t -> float -> unit
 
 val rise : t -> float
-(** How much of its height the ground is drawn with: next to nothing when seen from
-    above, as the flat map, then more with the pitch, up to 1. Never 0. *)
+(** How much of its height the ground is drawn with: next to nothing when seen
+    from above, as the flat map, then more with the pitch, up to 1. Never 0. *)
+
 val tilted : t -> bool
 
 val eye_distance : t -> float
@@ -68,8 +69,9 @@ val hold : t -> float * float -> float * float -> unit
 (** Moves the map: this point of the ground is then at this position. *)
 
 val behind : ?limit:float -> t -> float * float -> float
-(** Tilted: by how much the ground hides this point, over the height of the eye; negative
-    when it is in sight. Stops early as soon as a sample exceeds [limit]. *)
+(** Tilted: by how much the ground hides this point, over the height of the eye;
+    negative when it is in sight. Stops early as soon as a sample exceeds
+    [limit]. *)
 
 val away : t -> float * float -> float
 (** Its distance from the eye, that of the centre being 1. *)

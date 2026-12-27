@@ -2580,11 +2580,7 @@ unsafe fn read_str_id_fast(ptr: *const u8, i: &mut usize, nstrings: i64) -> i32 
         return -1;
     };
     let v = ((raw << 1) as i64) >> 1;
-    if v < 0 || v >= nstrings {
-        -1
-    } else {
-        v as i32
-    }
+    if v < 0 || v >= nstrings { -1 } else { v as i32 }
 }
 
 #[cfg(target_arch = "x86_64")]

@@ -12,11 +12,11 @@ module Cells = Hashtbl.Make (Int)
 
 let cell x y =
   let i v = Float.to_int (Float.floor (v /. cell_size)) in
-  (i x * 73856093) lxor (i y * 19349663) land max_int
+  i x * 73856093 lxor (i y * 19349663) land max_int
 
 let corner x y =
   let i v = Float.to_int (Float.round (v *. 128.)) in
-  (i x * 73856093) lxor (i y * 19349663) land max_int
+  i x * 73856093 lxor (i y * 19349663) land max_int
 
 (* [decode_worker.js] does the same. *)
 type ring = {
@@ -75,7 +75,8 @@ let ring ~get k ~at ~first n =
 let inside ~get r x y =
   x >=. r.min_x && x <=. r.max_x && y >=. r.min_y && y <=. r.max_y
   &&
-  let px i = get (2 * (r.get_at + i)) and py i = get ((2 * (r.get_at + i)) + 1) in
+  let px i = get (2 * (r.get_at + i))
+  and py i = get ((2 * (r.get_at + i)) + 1) in
   let c = ref false and j = ref (r.n - 1) in
   for i = 0 to r.n - 1 do
     let yi = py i and yj = py !j in
@@ -128,8 +129,10 @@ let places ~get groups =
   for i = 1 to n - 1 do
     let r = rings.(i) and o = rings.(!outer) in
     if
-      r.k == o.k && r.area *. o.area <. 0. && r.min_x >=. o.min_x
-      && r.max_x <=. o.max_x && r.min_y >=. o.min_y && r.max_y <=. o.max_y
+      r.k == o.k
+      && r.area *. o.area <. 0.
+      && r.min_x >=. o.min_x && r.max_x <=. o.max_x && r.min_y >=. o.min_y
+      && r.max_y <=. o.max_y
     then begin
       hole.(i) <- true;
       join !outer i

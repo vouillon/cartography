@@ -91,7 +91,6 @@ let rise c =
 
 (* A vertical angle of view of 37 degrees. *)
 let eye_distance c = 1.5 *. c.height
-
 let turn c x y = ((x *. c.cos) -. (y *. c.sin), (x *. c.sin) +. (y *. c.cos))
 let unturn c x y = ((x *. c.cos) +. (y *. c.sin), (y *. c.cos) -. (x *. c.sin))
 
@@ -109,8 +108,8 @@ let offset c (x, y) =
       (* Behind the eye: far below the screen, even for high ground. *)
       let k = 50. in
       ( px *. k,
-        -.Float.max (10. *. d)
-          (Float.abs ((py *. c.tcos) +. (z *. c.tsin)) *. k) )
+        -.Float.max (10. *. d) (Float.abs ((py *. c.tcos) +. (z *. c.tsin)) *. k)
+      )
     else
       let k = d /. away in
       (px *. k, ((py *. c.tcos) +. (z *. c.tsin)) *. k)
@@ -281,9 +280,9 @@ let view_box c ~margin =
       corners
   end
   else
-  let hw, hh = half_view c ~margin in
-  let hw, hh = extent c hw hh in
-  (c.cx -. hw, c.cy -. hh, c.cx +. hw, c.cy +. hh)
+    let hw, hh = half_view c ~margin in
+    let hw, hh = extent c hw hh in
+    (c.cx -. hw, c.cy -. hh, c.cx +. hw, c.cy +. hh)
 
 let meets c ~margin ~min_x ~min_y ~max_x ~max_y =
   let hw, hh = half_view c ~margin in

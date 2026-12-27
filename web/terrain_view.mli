@@ -1,13 +1,14 @@
-(** A prototype: the map tilted, over the relief of the ground. Its pictures seen from
-    above are laid on a mesh; the buildings and the names are then drawn over it
-    ({!Perspective}). *)
+(** A prototype: the map tilted, over the relief of the ground. Its pictures
+    seen from above are laid on a mesh; the buildings and the names are then
+    drawn over it ({!Perspective}). *)
 
 type t
 
 val create : Gl.ctx -> t option
 
 val abandon : t -> unit
-(** Forgets the picture being drawn, if any: something else is drawn meanwhile. *)
+(** Forgets the picture being drawn, if any: something else is drawn meanwhile.
+*)
 
 val moving : t -> bool
 (** [true] while the camera has moved within the last 120 ms. *)
@@ -17,9 +18,10 @@ type views = {
   middle_box : float * float * float;
   afar_box : float * float * float;
 }
-(** Views from above, 3 to 5: around the centre; twice as wide at half the resolution;
-    four times from the zoom below; and further ones for the horizon. The boxes, of the
-    second and of the third: half the sizes and how far the centre is up, CSS pixels. *)
+(** Views from above, 3 to 5: around the centre; twice as wide at half the
+    resolution; four times from the zoom below; and further ones for the
+    horizon. The boxes, of the second and of the third: half the sizes and how
+    far the centre is up, CSS pixels. *)
 
 val views : Camera.t -> below:float -> views
 (** [below]: how far under the centre the ground may be, CSS pixels. *)
@@ -50,7 +52,12 @@ val update :
   stamp:(int -> int) ->
   heights:(int -> Camera.t -> unit) ->
   slopes:(int -> Camera.t -> bool) ->
-  kinds:(int -> fbo:Js_of_ocaml.WebGL.framebuffer Js_of_ocaml.Js.t -> size:int * int -> Camera.t -> bool) ->
+  kinds:
+    (int ->
+    fbo:Js_of_ocaml.WebGL.framebuffer Js_of_ocaml.Js.t ->
+    size:int * int ->
+    Camera.t ->
+    bool) ->
   picture:
     (int ->
     ?sides:Chunk_renderer.sides ->
@@ -66,15 +73,16 @@ val update :
     Camera.t ->
     float * (unit -> bool option) option) ->
   bool
-(** [contents]: what there is now for a picture in such a view; it is drawn again for
-    something new, or for another [version]. [exaggeration]: the slope exaggeration used by
-    [slopes] for picture [i]. Draws again some of the pictures whose heights are [ready],
-    on the canvas or offscreen for distant ones, with their heights above [h0] from the
-    third; [stamp]: another number when [heights] would draw something else at the same
-    place. [slopes] draws {!Relief.draw} its [slopes], or returns [false]. [kinds] draws
-    what the ground is made of ({!Chunk_renderer.Kinds}), or returns [false]; [picture]
-    returns the interval of its contour lines, for {!draw} to draw them on the steep sides;
-    whether others are still of another view or version. *)
+(** [contents]: what there is now for a picture in such a view; it is drawn
+    again for something new, or for another [version]. [exaggeration]: the slope
+    exaggeration used by [slopes] for picture [i]. Draws again some of the
+    pictures whose heights are [ready], on the canvas or offscreen for distant
+    ones, with their heights above [h0] from the third; [stamp]: another number
+    when [heights] would draw something else at the same place. [slopes] draws
+    {!Relief.draw} its [slopes], or returns [false]. [kinds] draws what the
+    ground is made of ({!Chunk_renderer.Kinds}), or returns [false]; [picture]
+    returns the interval of its contour lines, for {!draw} to draw them on the
+    steep sides; whether others are still of another view or version. *)
 
 val draw :
   ?fine:bool ->
@@ -89,7 +97,8 @@ val draw :
   background:Map_format.Map_pack.colour ->
   haze:float * float * float ->
   unit
-(** The ground, with the light of {!Relief}, of this [contrast]. The perspective: of [afar].
-    What is not drawn yet has the colour of the [background], under the haze.
-    When [fine] is true (default), uses the finer [128x128] clipmap mesh; when false, uses
-    [96x96] to save vertex work under dense 3D buildings. *)
+(** The ground, with the light of {!Relief}, of this [contrast]. The
+    perspective: of [afar]. What is not drawn yet has the colour of the
+    [background], under the haze. When [fine] is true (default), uses the finer
+    [128x128] clipmap mesh; when false, uses [96x96] to save vertex work under
+    dense 3D buildings. *)

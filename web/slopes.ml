@@ -65,7 +65,9 @@ let corners ~get ~ground groups =
         and fy = -.k *. (side *. uy) /. n
         and fz = 1. /. n in
         let f = length fx fy in
-        let height o = side *. (((xs.(o) -. x0) *. ux) +. ((ys.(o) -. y0) *. uy)) in
+        let height o =
+          side *. (((xs.(o) -. x0) *. ux) +. ((ys.(o) -. y0) *. uy))
+        in
         (* The first corners at the top, up to the last one, or -1: those of a face of a
            dome are level, or it would leave a hole below the next ones. The last point
            is the first one again. *)
@@ -80,7 +82,9 @@ let corners ~get ~ground groups =
            stands for both: at the top, for the wall under its side closes the rest. *)
         let both =
           if hi - lo = 4 && run <=. rounding then begin
-            let far o = length (xs.(o) -. xs.(lo + 2)) (ys.(o) -. ys.(lo + 2)) in
+            let far o =
+              length (xs.(o) -. xs.(lo + 2)) (ys.(o) -. ys.(lo + 2))
+            in
             let d = far (lo + 1) -. far lo in
             if d >. 0.5 *. l then lo + 1 else if d <. -0.5 *. l then lo else -1
           end

@@ -2,12 +2,7 @@ open Js_of_ocaml
 open Map_format
 
 type kind = Major | Minor | Rail
-
-type polyline = {
-  kind : kind;
-  pts : float array;
-}
-
+type polyline = { kind : kind; pts : float array }
 type end_buf = { mutable e_data : float array; mutable e_len : int }
 
 type chunk_data = {
@@ -160,13 +155,14 @@ type guide = {
   g_dy : float array;
 }
 
-type f32_ba =
-  (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t
-
+type f32_ba = (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t
 type buf = { mutable data : f32_ba; mutable len : int }
 
 let make_buf cap =
-  { data = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout cap; len = 0 }
+  {
+    data = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout cap;
+    len = 0;
+  }
 
 let ensure b extra =
   let need = b.len + extra in
@@ -176,9 +172,7 @@ let ensure b extra =
     while !cap < need do
       cap := !cap * 2
     done;
-    let next =
-      Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout !cap
-    in
+    let next = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout !cap in
     if b.len > 0 then
       Bigarray.Array1.blit
         (Bigarray.Array1.sub b.data 0 b.len)
@@ -281,7 +275,6 @@ let create (gl : Gl.ctx) frame =
   }
 
 let is_break x = (not (Float.is_finite x)) || Float.abs x >. 1e29
-
 let make_end_buf () = { e_data = [||]; e_len = 0 }
 
 let push_end b x y =
@@ -379,7 +372,7 @@ module Cell_tbl = Hashtbl.Make (struct
   type t = int * int
 
   let equal (a1, b1) (a2, b2) = a1 = a2 && b1 = b2
-  let hash (a, b) = ((a * 73856093) lxor (b * 19349663)) land max_int
+  let hash (a, b) = a * 73856093 lxor (b * 19349663) land max_int
 end)
 
 type chain = {
@@ -430,7 +423,9 @@ let stitch ~g_scale (items : (bool * polyline) list) =
     let snap_r2 = snap_r *. snap_r in
     let cell_sz = 6.0 *. g_scale in
     let inv_cell = 1. /. cell_sz in
-    let grid : (int * bool) list Cell_tbl.t = Cell_tbl.create (max 16 (2 * m)) in
+    let grid : (int * bool) list Cell_tbl.t =
+      Cell_tbl.create (max 16 (2 * m))
+    in
     let cell_of x y =
       ( int_of_float (Float.floor (x *. inv_cell)),
         int_of_float (Float.floor (y *. inv_cell)) )
@@ -617,7 +612,8 @@ let mark_surface_portals ~snap_r ~is_rail (tier_chunks : chunk_data array)
     for ci = 0 to nc - 1 do
       let c = Array.unsafe_get tier_chunks ci in
       let b = c.c_box in
-      if b.max_x >=. bx0 && b.min_x <=. bx1 && b.max_y >=. by0 && b.min_y <=. by1
+      if
+        b.max_x >=. bx0 && b.min_x <=. bx1 && b.max_y >=. by0 && b.min_y <=. by1
       then begin
         let ends = if is_rail then c.c_rail_ends else c.c_road_ends in
         let m = Array.length ends in
@@ -668,7 +664,9 @@ let project_onto_guide ~tol (g : guide) ~x ~y ~dx ~dy =
       let l2 = (vx *. vx) +. (vy *. vy) in
       if l2 >. 1e-10 then begin
         let wx = x -. x0 and wy = y -. y0 in
-        let f = Float.max 0. (Float.min 1. (((wx *. vx) +. (wy *. vy)) /. l2)) in
+        let f =
+          Float.max 0. (Float.min 1. (((wx *. vx) +. (wy *. vy)) /. l2))
+        in
         let px = x0 +. (f *. vx) and py = y0 +. (f *. vy) in
         let rx = x -. px and ry = y -. py in
         let d2 = (rx *. rx) +. (ry *. ry) in
@@ -707,8 +705,10 @@ let sample_guide_unaligned (g : guide) ~x ~y =
 let chain_matches_guide ~tol (g : guide) ~min_x ~min_y ~max_x ~max_y ~xs ~ys
     ~dxs ~dys =
   if
-    max_x <. g.g_min_x -. tol || min_x >. g.g_max_x +. tol
-    || max_y <. g.g_min_y -. tol || min_y >. g.g_max_y +. tol
+    max_x <. g.g_min_x -. tol
+    || min_x >. g.g_max_x +. tol
+    || max_y <. g.g_min_y -. tol
+    || min_y >. g.g_max_y +. tol
   then None
   else
     let n = Array.length xs in
@@ -721,16 +721,15 @@ let chain_matches_guide ~tol (g : guide) ~min_x ~min_y ~max_x ~max_y ~xs ~ys
         let k = if samples = 1 then 0 else s * (n - 1) / (samples - 1) in
         let sk = min k (segs - 1) in
         match
-          project_onto_guide ~tol g ~x:xs.(k) ~y:ys.(k) ~dx:dxs.(sk) ~dy:dys.(sk)
+          project_onto_guide ~tol g ~x:xs.(k) ~y:ys.(k) ~dx:dxs.(sk)
+            ~dy:dys.(sk)
         with
         | Some (_, d2) ->
             incr hits;
             sum_d2 := !sum_d2 +. d2
         | None -> ()
       done;
-      if !hits * 5 >= samples * 3 then
-        Some (!sum_d2 /. float !hits)
-      else None
+      if !hits * 5 >= samples * 3 then Some (!sum_d2 /. float !hits) else None
     end
 
 let find_guide ~tol ~kind ~own_portals ~own_len ~g_scale ~min_x ~min_y ~max_x
@@ -744,8 +743,8 @@ let find_guide ~tol ~kind ~own_portals ~own_len ~g_scale ~min_x ~min_y ~max_x
     (fun (g : guide) ->
       let better_than_own =
         g.g_portals > own_portals
-        || (g.g_portals = 0 && own_portals = 0
-           && g.g_len >. own_len +. min_extra)
+        || g.g_portals = 0 && own_portals = 0
+           && g.g_len >. own_len +. min_extra
       in
       if g.g_kind == kind && better_than_own then
         match
@@ -755,10 +754,10 @@ let find_guide ~tol ~kind ~own_portals ~own_len ~g_scale ~min_x ~min_y ~max_x
         | Some d2 ->
             let better =
               g.g_portals > !best_p
-              || (g.g_portals = !best_p
+              || g.g_portals = !best_p
                  && (g.g_len >. !best_len +. min_extra
-                    || (Float.abs (g.g_len -. !best_len) <=. min_extra
-                       && d2 <. !best_d2)))
+                    || Float.abs (g.g_len -. !best_len) <=. min_extra
+                       && d2 <. !best_d2)
             in
             if better then begin
               best := Some g;
@@ -813,42 +812,43 @@ let make_guide ~kind ~portals ~total_merc ~xs ~ys ~ds ~h_start ~h_end =
 let remember_guide t ~g_scale (g_new : guide) =
   if g_new.g_len <. 350. *. g_scale then ()
   else begin
-  let tol = 45. *. g_scale in
-  let replaced = ref false in
-  let updated =
-    List.map
-      (fun (g : guide) ->
-        if !replaced || g.g_kind != g_new.g_kind then g
-        else
-          let overlaps =
-            Option.is_some
-              (chain_matches_guide ~tol g ~min_x:g_new.g_min_x
-                 ~min_y:g_new.g_min_y ~max_x:g_new.g_max_x ~max_y:g_new.g_max_y
-                 ~xs:g_new.g_xs ~ys:g_new.g_ys ~dxs:g_new.g_dx ~dys:g_new.g_dy)
-            || Option.is_some
-                 (chain_matches_guide ~tol g_new ~min_x:g.g_min_x
-                    ~min_y:g.g_min_y ~max_x:g.g_max_x ~max_y:g.g_max_y
-                    ~xs:g.g_xs ~ys:g.g_ys ~dxs:g.g_dx ~dys:g.g_dy)
-          in
-          if not overlaps then g
-          else begin
-            replaced := true;
-            if g.g_portals > g_new.g_portals then g
-            else if
-              g.g_portals = g_new.g_portals
-              && g.g_len >. g_new.g_len +. (50. *. g_scale)
-            then g
-            else g_new
-          end)
-      t.known_guides
-  in
-  let next = if !replaced then updated else g_new :: updated in
-  let rec take n acc = function
-    | [] -> List.rev acc
-    | _ when n <= 0 -> List.rev acc
-    | x :: xs -> take (n - 1) (x :: acc) xs
-  in
-  t.known_guides <- take 64 [] next
+    let tol = 45. *. g_scale in
+    let replaced = ref false in
+    let updated =
+      List.map
+        (fun (g : guide) ->
+          if !replaced || g.g_kind != g_new.g_kind then g
+          else
+            let overlaps =
+              Option.is_some
+                (chain_matches_guide ~tol g ~min_x:g_new.g_min_x
+                   ~min_y:g_new.g_min_y ~max_x:g_new.g_max_x
+                   ~max_y:g_new.g_max_y ~xs:g_new.g_xs ~ys:g_new.g_ys
+                   ~dxs:g_new.g_dx ~dys:g_new.g_dy)
+              || Option.is_some
+                   (chain_matches_guide ~tol g_new ~min_x:g.g_min_x
+                      ~min_y:g.g_min_y ~max_x:g.g_max_x ~max_y:g.g_max_y
+                      ~xs:g.g_xs ~ys:g.g_ys ~dxs:g.g_dx ~dys:g.g_dy)
+            in
+            if not overlaps then g
+            else begin
+              replaced := true;
+              if g.g_portals > g_new.g_portals then g
+              else if
+                g.g_portals = g_new.g_portals
+                && g.g_len >. g_new.g_len +. (50. *. g_scale)
+              then g
+              else g_new
+            end)
+        t.known_guides
+    in
+    let next = if !replaced then updated else g_new :: updated in
+    let rec take n acc = function
+      | [] -> List.rev acc
+      | _ when n <= 0 -> List.rev acc
+      | x :: xs -> take (n - 1) (x :: acc) xs
+    in
+    t.known_guides <- take 64 [] next
   end
 
 let chain_relief ~ground_nan (pts : float array) =
@@ -921,10 +921,10 @@ let build_tier_guides t ~g_scale ~ground_nan ~need_distant_dem
       let chains =
         stitch ~g_scale items
         |> List.filter (fun (ch : chain) ->
-               chain_len ch.pts >=. min_guide_len
-               &&
-               let relief, any_nan = chain_relief ~ground_nan ch.pts in
-               relief >=. 15.0 || any_nan)
+            chain_len ch.pts >=. min_guide_len
+            &&
+            let relief, any_nan = chain_relief ~ground_nan ch.pts in
+            relief >=. 15.0 || any_nan)
         |> Array.of_list
       in
       let p0_arr, p1_arr =
@@ -978,99 +978,102 @@ let build_tier_guides t ~g_scale ~ground_nan ~need_distant_dem
   process Minor false !minor_in;
   !guides
 
-let emit_kind t b built_acc debug_acc ~kind ~is_rail ~rx ~ry ~g_scale ~ground_nan ~hw
-    ~record_labels ~tier_chunks ~guides ~need_context ~need_distant_dem
-    (chains : chain list) =
+let emit_kind t b built_acc debug_acc ~kind ~is_rail ~rx ~ry ~g_scale
+    ~ground_nan ~hw ~record_labels ~tier_chunks ~guides ~need_context
+    ~need_distant_dem (chains : chain list) =
   let vis_chains =
     Array.of_list (List.filter (fun (ch : chain) -> ch.visible) chains)
   in
   let n_vis = Array.length vis_chains in
   if n_vis > 0 then begin
-  let max_step = 120. *. g_scale in
-  let snap_r = 4.5 *. g_scale in
-  let guide_tol = 45. *. g_scale in
-  let has_guides = not (List.is_empty guides) in
-  (* Partition visible chains into fast flat-terrain tunnels (zero portal hash,
+    let max_step = 120. *. g_scale in
+    let snap_r = 4.5 *. g_scale in
+    let guide_tol = 45. *. g_scale in
+    let has_guides = not (List.is_empty guides) in
+    (* Partition visible chains into fast flat-terrain tunnels (zero portal hash,
      zero subdivision, zero guide matching) and hilly/mountain tunnels. *)
-  let hilly_idx = ref [] in
-  let emit_flat (ch : chain) =
-    let pts = ch.pts in
-    let np = Array.length pts / 2 in
-    if np >= 2 then begin
-      let x0 = pts.(0) and y0 = pts.(1) in
-      let x1 = pts.(2) and y1 = pts.(3) in
-      let dx0 = x1 -. x0 and dy0 = y1 -. y0 in
-      let l0 = Float.hypot dx0 dy0 in
-      let ux = if l0 >. 1e-5 then dx0 /. l0 else 1.
-      and uy = if l0 >. 1e-5 then dy0 /. l0 else 0. in
-      let along_acc = ref (((x0 *. ux) +. (y0 *. uy)) /. g_scale) in
-      let px = ref x0 and py = ref y0 in
-      let g0 = ground_nan x0 y0 in
-      if not (Float.is_nan g0) then begin
-        let pz = ref (g0 -. 4.0) in
-        for k = 1 to np - 1 do
-          let nx = pts.(2 * k) and ny = pts.((2 * k) + 1) in
-          let vx = nx -. !px and vy = ny -. !py in
-          let seg_xy = Float.hypot vx vy in
-          if seg_xy >. 1e-4 then begin
-            let gk = ground_nan nx ny in
-            let nz = if Float.is_nan gk then !pz else gk -. 4.0 in
-            let seg_m = Float.hypot (seg_xy /. g_scale) (nz -. !pz) in
-            let a0 = !along_acc in
-            let a1 = a0 +. seg_m in
-            along_acc := a1;
-            emit_seg b
-              ~x0:(!px -. rx) ~y0:(!py -. ry) ~z0:!pz
-              ~x1:(nx -. rx) ~y1:(ny -. ry) ~z1:nz
-              ~hw ~along0:a0 ~along1:a1 ~seg_len_m:seg_m;
-            px := nx;
-            py := ny;
-            pz := nz
-          end
-        done
-      end
-    end
-  in
-  for idx = 0 to n_vis - 1 do
-    let ch = vis_chains.(idx) in
-    let relief, any_nan = chain_relief ~ground_nan ch.pts in
-    let near_guide =
-      has_guides
-      &&
+    let hilly_idx = ref [] in
+    let emit_flat (ch : chain) =
       let pts = ch.pts in
       let np = Array.length pts / 2 in
-      if np < 2 then false
-      else
+      if np >= 2 then begin
         let x0 = pts.(0) and y0 = pts.(1) in
-        let x1 = pts.(2 * (np - 1)) and y1 = pts.((2 * (np - 1)) + 1) in
-        let lo_x = Float.min x0 x1 and hi_x = Float.max x0 x1
-        and lo_y = Float.min y0 y1 and hi_y = Float.max y0 y1 in
-        let pad = 60. *. g_scale in
-        List.exists
-          (fun (g : guide) ->
-            g.g_kind == kind
-            && hi_x >=. g.g_min_x -. pad && lo_x <=. g.g_max_x +. pad
-            && hi_y >=. g.g_min_y -. pad && lo_y <=. g.g_max_y +. pad)
-          guides
+        let x1 = pts.(2) and y1 = pts.(3) in
+        let dx0 = x1 -. x0 and dy0 = y1 -. y0 in
+        let l0 = Float.hypot dx0 dy0 in
+        let ux = if l0 >. 1e-5 then dx0 /. l0 else 1.
+        and uy = if l0 >. 1e-5 then dy0 /. l0 else 0. in
+        let along_acc = ref (((x0 *. ux) +. (y0 *. uy)) /. g_scale) in
+        let px = ref x0 and py = ref y0 in
+        let g0 = ground_nan x0 y0 in
+        if not (Float.is_nan g0) then begin
+          let pz = ref (g0 -. 4.0) in
+          for k = 1 to np - 1 do
+            let nx = pts.(2 * k) and ny = pts.((2 * k) + 1) in
+            let vx = nx -. !px and vy = ny -. !py in
+            let seg_xy = Float.hypot vx vy in
+            if seg_xy >. 1e-4 then begin
+              let gk = ground_nan nx ny in
+              let nz = if Float.is_nan gk then !pz else gk -. 4.0 in
+              let seg_m = Float.hypot (seg_xy /. g_scale) (nz -. !pz) in
+              let a0 = !along_acc in
+              let a1 = a0 +. seg_m in
+              along_acc := a1;
+              emit_seg b ~x0:(!px -. rx) ~y0:(!py -. ry) ~z0:!pz ~x1:(nx -. rx)
+                ~y1:(ny -. ry) ~z1:nz ~hw ~along0:a0 ~along1:a1 ~seg_len_m:seg_m;
+              px := nx;
+              py := ny;
+              pz := nz
+            end
+          done
+        end
+      end
     in
-    if relief >=. 12.0 || any_nan || near_guide then
-      hilly_idx := idx :: !hilly_idx
-    else emit_flat ch
-  done;
-  let hilly_chains =
-    Array.of_list (List.map (fun idx -> vis_chains.(idx)) (List.rev !hilly_idx))
-  in
-  let n_hilly = Array.length hilly_chains in
-  if n_hilly > 0 then begin
-  let p0_arr, p1_arr =
-    mark_surface_portals ~snap_r ~is_rail tier_chunks hilly_chains
-  in
-  for idx = 0 to n_hilly - 1 do
-    let ch = hilly_chains.(idx) in
-    let xs, ys, ds, orig, total_merc = subdivide ch.pts max_step in
-    let n = Array.length xs in
-    let total_m = total_merc /. g_scale in
-    if n >= 2 && total_m >. 2.0 then begin
+    for idx = 0 to n_vis - 1 do
+      let ch = vis_chains.(idx) in
+      let relief, any_nan = chain_relief ~ground_nan ch.pts in
+      let near_guide =
+        has_guides
+        &&
+        let pts = ch.pts in
+        let np = Array.length pts / 2 in
+        if np < 2 then false
+        else
+          let x0 = pts.(0) and y0 = pts.(1) in
+          let x1 = pts.(2 * (np - 1)) and y1 = pts.((2 * (np - 1)) + 1) in
+          let lo_x = Float.min x0 x1
+          and hi_x = Float.max x0 x1
+          and lo_y = Float.min y0 y1
+          and hi_y = Float.max y0 y1 in
+          let pad = 60. *. g_scale in
+          List.exists
+            (fun (g : guide) ->
+              g.g_kind == kind
+              && hi_x >=. g.g_min_x -. pad
+              && lo_x <=. g.g_max_x +. pad
+              && hi_y >=. g.g_min_y -. pad
+              && lo_y <=. g.g_max_y +. pad)
+            guides
+      in
+      if relief >=. 12.0 || any_nan || near_guide then
+        hilly_idx := idx :: !hilly_idx
+      else emit_flat ch
+    done;
+    let hilly_chains =
+      Array.of_list
+        (List.map (fun idx -> vis_chains.(idx)) (List.rev !hilly_idx))
+    in
+    let n_hilly = Array.length hilly_chains in
+    if n_hilly > 0 then begin
+      let p0_arr, p1_arr =
+        mark_surface_portals ~snap_r ~is_rail tier_chunks hilly_chains
+      in
+      for idx = 0 to n_hilly - 1 do
+        let ch = hilly_chains.(idx) in
+        let xs, ys, ds, orig, total_merc = subdivide ch.pts max_step in
+        let n = Array.length xs in
+        let total_m = total_merc /. g_scale in
+        if n >= 2 && total_m >. 2.0 then begin
           let gs = Array.init n (fun k -> ground_nan xs.(k) ys.(k)) in
           let dxs = Array.make (n - 1) 1. and dys = Array.make (n - 1) 0. in
           let min_x = ref Float.infinity
@@ -1097,14 +1100,14 @@ let emit_kind t b built_acc debug_acc ~kind ~is_rail ~rx ~ry ~g_scale ~ground_na
             need_distant_dem := true;
           let h0_ok = p0 && not (Float.is_nan gs.(0))
           and h1_ok = p1 && not (Float.is_nan gs.(n - 1)) in
-          let own_portals = (if h0_ok then 1 else 0) + (if h1_ok then 1 else 0) in
+          let own_portals = (if h0_ok then 1 else 0) + if h1_ok then 1 else 0 in
           let matched_guide =
             if own_portals >= 2 || List.is_empty guides || total_m <. 80. then
               None
             else
               find_guide ~tol:guide_tol ~kind ~own_portals ~own_len:total_merc
-                ~g_scale ~min_x:!min_x ~min_y:!min_y ~max_x:!max_x
-                ~max_y:!max_y ~xs ~ys ~dxs ~dys guides
+                ~g_scale ~min_x:!min_x ~min_y:!min_y ~max_x:!max_x ~max_y:!max_y
+                ~xs ~ys ~dxs ~dys guides
           in
           let eff_portals =
             match matched_guide with
@@ -1138,8 +1141,7 @@ let emit_kind t b built_acc debug_acc ~kind ~is_rail ~rx ~ry ~g_scale ~ground_na
           end
           else if
             Option.is_none matched_guide
-            && total_m >=. 350.
-            && g_relief >=. 15.0
+            && total_m >=. 350. && g_relief >=. 15.0
             && (not (Float.is_nan gs.(0)))
             && (not (Float.is_nan gs.(n - 1)))
             && not (Float.is_nan fallback_h)
@@ -1148,102 +1150,112 @@ let emit_kind t b built_acc debug_acc ~kind ~is_rail ~rx ~ry ~g_scale ~ground_na
               (make_guide ~kind ~portals:0 ~total_merc ~xs ~ys ~ds
                  ~h_start:fallback_h ~h_end:fallback_h);
           let has_elevation =
-            Option.is_some matched_guide || own_portals >= 1
+            Option.is_some matched_guide
+            || own_portals >= 1
             || not (Float.is_nan fallback_h)
           in
           if not has_elevation then need_distant_dem := true
           else begin
-          let zs = Array.make n 0. in
-          let keep = Array.make n false in
-          let max_overburden = ref 0. in
-          let ramp_m = Float.min 14.0 (0.25 *. total_m) in
-          for k = 0 to n - 1 do
-            let d_m = ds.(k) /. g_scale in
-            let f = ds.(k) /. total_merc in
-            let z_lin =
-              match matched_guide with
-              | Some g -> (
-                  let sk = min k (n - 2) in
-                  match
-                    project_onto_guide ~tol:guide_tol g ~x:xs.(k) ~y:ys.(k)
-                      ~dx:dxs.(sk) ~dy:dys.(sk)
-                  with
-                  | Some (z, _) -> z
-                  | None -> sample_guide_unaligned g ~x:xs.(k) ~y:ys.(k))
-              | None ->
-                  if h0_ok && h1_ok then
-                    ((1. -. f) *. gs.(0)) +. (f *. gs.(n - 1))
-                  else if h0_ok then gs.(0)
-                  else if h1_ok then gs.(n - 1)
-                  else fallback_h
-            in
-            let rs = if h0_ok then smoothstep 0. ramp_m d_m else 1. in
-            let re =
-              if h1_ok then smoothstep 0. ramp_m (total_m -. d_m) else 1.
-            in
-            let min_depth = 1.5 +. (2.5 *. rs *. re) in
-            let gk = gs.(k) in
-            let z =
-              if Float.is_nan gk then z_lin
-              else Float.min z_lin (gk -. min_depth)
-            in
-            zs.(k) <- z;
-            keep.(k) <-
-              k = 0 || k = n - 1 || orig.(k) || Float.abs (z -. z_lin) >. 0.5;
-            if not (Float.is_nan gk) then begin
-              let ob = gk -. z in
-              if ob >. !max_overburden then max_overburden := ob
-            end
-          done;
-          (* Anchor dash phase in world space along the tunnel's initial axis
+            let zs = Array.make n 0. in
+            let keep = Array.make n false in
+            let max_overburden = ref 0. in
+            let ramp_m = Float.min 14.0 (0.25 *. total_m) in
+            for k = 0 to n - 1 do
+              let d_m = ds.(k) /. g_scale in
+              let f = ds.(k) /. total_merc in
+              let z_lin =
+                match matched_guide with
+                | Some g -> (
+                    let sk = min k (n - 2) in
+                    match
+                      project_onto_guide ~tol:guide_tol g ~x:xs.(k) ~y:ys.(k)
+                        ~dx:dxs.(sk) ~dy:dys.(sk)
+                    with
+                    | Some (z, _) -> z
+                    | None -> sample_guide_unaligned g ~x:xs.(k) ~y:ys.(k))
+                | None ->
+                    if h0_ok && h1_ok then
+                      ((1. -. f) *. gs.(0)) +. (f *. gs.(n - 1))
+                    else if h0_ok then gs.(0)
+                    else if h1_ok then gs.(n - 1)
+                    else fallback_h
+              in
+              let rs = if h0_ok then smoothstep 0. ramp_m d_m else 1. in
+              let re =
+                if h1_ok then smoothstep 0. ramp_m (total_m -. d_m) else 1.
+              in
+              let min_depth = 1.5 +. (2.5 *. rs *. re) in
+              let gk = gs.(k) in
+              let z =
+                if Float.is_nan gk then z_lin
+                else Float.min z_lin (gk -. min_depth)
+              in
+              zs.(k) <- z;
+              keep.(k) <-
+                k = 0 || k = n - 1 || orig.(k) || Float.abs (z -. z_lin) >. 0.5;
+              if not (Float.is_nan gk) then begin
+                let ob = gk -. z in
+                if ob >. !max_overburden then max_overburden := ob
+              end
+            done;
+            (* Anchor dash phase in world space along the tunnel's initial axis
              so adding/removing chunks never shifts dashes on straight tunnels. *)
-          let along_acc =
-            ref (((xs.(0) *. dxs.(0)) +. (ys.(0) *. dys.(0))) /. g_scale)
-          in
-          let prev = ref 0 in
-          for k = 1 to n - 1 do
-            if keep.(k) then begin
-              let p = !prev in
-              let vx = xs.(k) -. xs.(p) and vy = ys.(k) -. ys.(p) in
-              let seg_xy_m = Float.hypot vx vy /. g_scale in
-              let dz = zs.(k) -. zs.(p) in
-              let seg_m = Float.hypot seg_xy_m dz in
-              let a0 = !along_acc in
-              let a1 = a0 +. seg_m in
-              along_acc := a1;
-              emit_seg b
-                ~x0:(xs.(p) -. rx) ~y0:(ys.(p) -. ry) ~z0:zs.(p)
-                ~x1:(xs.(k) -. rx) ~y1:(ys.(k) -. ry) ~z1:zs.(k)
-                ~hw ~along0:a0 ~along1:a1 ~seg_len_m:seg_m;
-              prev := k
-            end
-          done;
-          if record_labels && !max_overburden >=. 25.0 then
-            built_acc :=
-              {
-                bt_min_x = !min_x;
-                bt_min_y = !min_y;
-                bt_max_x = !max_x;
-                bt_max_y = !max_y;
-                bt_xs = xs;
-                bt_ys = ys;
-                bt_zs = zs;
-                bt_gs = gs;
-                bt_dx = dxs;
-                bt_dy = dys;
-              }
-              :: !built_acc;
-          if total_m >=. 500. then
-            debug_acc :=
-              Printf.sprintf
-                "len=%.0fm p0=%b(g=%.0f) p1=%b(g=%.0f) own=%d eff=%d g=%b z=%.0f..%.0f ob=%.0f"
-                total_m p0 gs.(0) p1 gs.(n - 1) own_portals eff_portals
-                (Option.is_some matched_guide) zs.(0) zs.(n - 1) !max_overburden
-              :: !debug_acc
+            let along_acc =
+              ref (((xs.(0) *. dxs.(0)) +. (ys.(0) *. dys.(0))) /. g_scale)
+            in
+            let prev = ref 0 in
+            for k = 1 to n - 1 do
+              if keep.(k) then begin
+                let p = !prev in
+                let vx = xs.(k) -. xs.(p) and vy = ys.(k) -. ys.(p) in
+                let seg_xy_m = Float.hypot vx vy /. g_scale in
+                let dz = zs.(k) -. zs.(p) in
+                let seg_m = Float.hypot seg_xy_m dz in
+                let a0 = !along_acc in
+                let a1 = a0 +. seg_m in
+                along_acc := a1;
+                emit_seg b
+                  ~x0:(xs.(p) -. rx)
+                  ~y0:(ys.(p) -. ry)
+                  ~z0:zs.(p)
+                  ~x1:(xs.(k) -. rx)
+                  ~y1:(ys.(k) -. ry)
+                  ~z1:zs.(k) ~hw ~along0:a0 ~along1:a1 ~seg_len_m:seg_m;
+                prev := k
+              end
+            done;
+            if record_labels && !max_overburden >=. 25.0 then
+              built_acc :=
+                {
+                  bt_min_x = !min_x;
+                  bt_min_y = !min_y;
+                  bt_max_x = !max_x;
+                  bt_max_y = !max_y;
+                  bt_xs = xs;
+                  bt_ys = ys;
+                  bt_zs = zs;
+                  bt_gs = gs;
+                  bt_dx = dxs;
+                  bt_dy = dys;
+                }
+                :: !built_acc;
+            if total_m >=. 500. then
+              debug_acc :=
+                Printf.sprintf
+                  "len=%.0fm p0=%b(g=%.0f) p1=%b(g=%.0f) own=%d eff=%d g=%b \
+                   z=%.0f..%.0f ob=%.0f"
+                  total_m p0 gs.(0) p1
+                  gs.(n - 1)
+                  own_portals eff_portals
+                  (Option.is_some matched_guide)
+                  zs.(0)
+                  zs.(n - 1)
+                  !max_overburden
+                :: !debug_acc
           end
+        end
+      done
     end
-  done
-  end
   end
 
 let build t (cam : Camera.t) ~ground_nan ~visible ~context =
@@ -1254,13 +1266,10 @@ let build t (cam : Camera.t) ~ground_nan ~visible ~context =
   let vis_ids = Int_tbl.create (max 8 (List.length visible)) in
   List.iter (fun (c : chunk_data) -> Int_tbl.replace vis_ids c.c_id ()) visible;
   let all_by_id = Int_tbl.create 64 in
-  List.iter
-    (fun (c : chunk_data) -> Int_tbl.replace all_by_id c.c_id c)
-    visible;
+  List.iter (fun (c : chunk_data) -> Int_tbl.replace all_by_id c.c_id c) visible;
   List.iter
     (fun (c : chunk_data) ->
-      if not (Int_tbl.mem all_by_id c.c_id) then
-        Int_tbl.add all_by_id c.c_id c)
+      if not (Int_tbl.mem all_by_id c.c_id) then Int_tbl.add all_by_id c.c_id c)
     context;
   let same_tier_list = ref [] in
   let by_coarse_tier = Int_tbl.create 4 in
@@ -1280,7 +1289,8 @@ let build t (cam : Camera.t) ~ground_nan ~visible ~context =
   let fresh_guides = ref [] in
   Int_tbl.iter
     (fun _ cs ->
-      if List.exists (fun (c : chunk_data) -> not (List.is_empty c.c_tunnels)) cs
+      if
+        List.exists (fun (c : chunk_data) -> not (List.is_empty c.c_tunnels)) cs
       then
         let gs =
           build_tier_guides t ~g_scale ~ground_nan ~need_distant_dem
@@ -1377,8 +1387,10 @@ let deep_height_at t ~x ~y ~tx ~ty =
     for i = 0 to n_t - 1 do
       let s = Array.unsafe_get tunnels i in
       if
-        x >=. s.bt_min_x -. tol && x <=. s.bt_max_x +. tol
-        && y >=. s.bt_min_y -. tol && y <=. s.bt_max_y +. tol
+        x >=. s.bt_min_x -. tol
+        && x <=. s.bt_max_x +. tol
+        && y >=. s.bt_min_y -. tol
+        && y <=. s.bt_max_y +. tol
       then begin
         let xs = s.bt_xs and ys = s.bt_ys and zs = s.bt_zs and gs = s.bt_gs in
         let dxs = s.bt_dx and dys = s.bt_dy in
@@ -1507,7 +1519,8 @@ let draw_3d ?(fast = false) t (cam : Camera.t) ~view_zoom ~tilt
         let r, gr, bl, a =
           if dark then (0.76, 0.72, 0.68, 0.36) else (0.36, 0.30, 0.26, 0.42)
         in
-        gl##uniform4f t.u_col (Js.float r) (Js.float gr) (Js.float bl) (Js.float a);
+        gl##uniform4f t.u_col (Js.float r) (Js.float gr) (Js.float bl)
+          (Js.float a);
         gl##drawArrays gl##._TRIANGLES 0 t.major_verts;
         incr calls;
         tris := !tris + (t.major_verts / 3)
@@ -1516,7 +1529,8 @@ let draw_3d ?(fast = false) t (cam : Camera.t) ~view_zoom ~tilt
         let r, gr, bl, a =
           if dark then (0.68, 0.72, 0.78, 0.34) else (0.34, 0.36, 0.40, 0.36)
         in
-        gl##uniform4f t.u_col (Js.float r) (Js.float gr) (Js.float bl) (Js.float a);
+        gl##uniform4f t.u_col (Js.float r) (Js.float gr) (Js.float bl)
+          (Js.float a);
         gl##drawArrays gl##._TRIANGLES t.major_verts t.rail_verts;
         incr calls;
         tris := !tris + (t.rail_verts / 3)
@@ -1525,8 +1539,11 @@ let draw_3d ?(fast = false) t (cam : Camera.t) ~view_zoom ~tilt
         let r, gr, bl, a =
           if dark then (0.72, 0.72, 0.74, 0.30) else (0.40, 0.38, 0.36, 0.34)
         in
-        gl##uniform4f t.u_col (Js.float r) (Js.float gr) (Js.float bl) (Js.float a);
-        gl##drawArrays gl##._TRIANGLES (t.major_verts + t.rail_verts) t.minor_verts;
+        gl##uniform4f t.u_col (Js.float r) (Js.float gr) (Js.float bl)
+          (Js.float a);
+        gl##drawArrays gl##._TRIANGLES
+          (t.major_verts + t.rail_verts)
+          t.minor_verts;
         incr calls;
         tris := !tris + (t.minor_verts / 3)
       end;

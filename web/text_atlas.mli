@@ -201,13 +201,13 @@ val offer : t -> Js_of_ocaml.Js.Unsafe.any -> bool
     result's labels near the view, drawn right after sending it), by key (text
     and class, or icon): announced (fields [ecls], [etexts]: a class, or
     [-1 - i] for icon [i] and an empty text), then drawn ([icls], [itexts],
-    [rects], [strip], [stripW], as {!draw_batch} answers, [w + 1] by [h] pixels), with
-    [dpr] (others are ignored). {!get} then takes a place for an image announced
-    or drawn without asking for it: drawn, it is queued for {!upload_arrived} at
-    once; announced, when it comes (asked after [promise_ms], 1 s, if it does
-    not). Returns [true] when any offered image matched a promised slot
-    (requiring a redraw/upload), [false] when it only warmed the pre-drawn
-    cache. *)
+    [rects], [strip], [stripW], as {!draw_batch} answers, [w + 1] by [h]
+    pixels), with [dpr] (others are ignored). {!get} then takes a place for an
+    image announced or drawn without asking for it: drawn, it is queued for
+    {!upload_arrived} at once; announced, when it comes (asked after
+    [promise_ms], 1 s, if it does not). Returns [true] when any offered image
+    matched a promised slot (requiring a redraw/upload), [false] when it only
+    warmed the pre-drawn cache. *)
 
 val icon_size : dpr:float -> Map_format.Map_manifest.icon -> int * int
 (** An icon's image, device pixels. *)

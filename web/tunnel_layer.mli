@@ -10,8 +10,7 @@ type kind = Major | Minor | Rail
 
 type polyline = {
   kind : kind;
-  pts : float array;
-      (** Interleaved frame coordinates [x0; y0; x1; y1; ...]. *)
+  pts : float array;  (** Interleaved frame coordinates [x0; y0; x1; y1; ...]. *)
 }
 
 type end_buf
