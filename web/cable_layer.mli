@@ -47,3 +47,15 @@ val draw_3d :
 (** Draws 3D cables, thin pylons, and aerialway ticks for the visible chunks,
     rebuilding the GPU mesh only when visible chunks or ground heights change.
     Returns [(draw_calls, triangles)]. *)
+
+val hide : t -> unit
+(** Marks 3D cables as not drawn on the current frame (so {!has_pylon} returns
+    [false] and {!version} advances if power pylons were previously shown). *)
+
+val version : t -> int
+(** Monotonic counter that changes whenever the set of drawn vertical power
+    pylons changes. *)
+
+val has_pylon : t -> x:float -> y:float -> bool
+(** Whether a vertical 3D power pylon is currently drawn near frame coordinates
+    [(x, y)], used to suppress redundant 2D pylon POI icons. *)

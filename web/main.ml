@@ -691,8 +691,7 @@ let draw_tilted app tilt r l ~h0 =
            else
              (* All flat, at sea level. *)
              fun _ _ -> 0.)
-        ~ground_stamp
-        ~tunnel_context ~h0 ~view_zoom:cam.zoom
+        ~ground_stamp ~tunnel_context ~h0 ~view_zoom:cam.zoom
         ~fast:(in_motion || Terrain_view.moving tilt.view)
         r v.pictures.(1) (Chunk_loader.passes l)
     in
@@ -701,18 +700,23 @@ let draw_tilted app tilt r l ~h0 =
       else if st.triangles < 30_000 then tilt.dense_buildings <- false
       end;
     count st
-  end;
+  end
+  else Cable_layer.hide (Chunk_renderer.cables r);
   let n =
     match app.labels with
     | None -> 0
     | Some ll ->
-        let br = Chunk_renderer.bridges r and tun = Chunk_renderer.tunnels r in
+        let br = Chunk_renderer.bridges r
+        and tun = Chunk_renderer.tunnels r
+        and cab = Chunk_renderer.cables r in
         Label_layer.set_bridge_height ll
           ~version:(Bridge_layer.version br + (Tunnel_layer.version tun * 1009))
           (fun ~x ~y ~tx ~ty ->
             match Bridge_layer.deck_height_at br ~x ~y ~tx ~ty with
             | Some _ as h -> h
             | None -> Tunnel_layer.deep_height_at tun ~x ~y ~tx ~ty);
+        Label_layer.set_pylon_mask ll ~version:(Cable_layer.version cab)
+          (fun ~x ~y -> Cable_layer.has_pylon cab ~x ~y);
         app.gl##disable app.gl##._DEPTH_TEST_;
         Label_layer.draw ~defer_layout:(in_motion && !redrew) ~h0
           ~tilt:(place (cam.width /. 2., cam.height /. 2., 0.))
@@ -745,6 +749,7 @@ let draw_scene app =
         (fun ll ->
           Label_layer.set_bridge_height ll ~version:0
             (fun ~x:_ ~y:_ ~tx:_ ~ty:_ -> None);
+          Label_layer.set_pylon_mask ll ~version:0 (fun ~x:_ ~y:_ -> false);
           let chunks = Chunk_loader.labels l in
           Label_layer.update ll app.cam chunks;
           (let version, trees = Label_layer.trees ll in

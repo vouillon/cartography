@@ -428,6 +428,9 @@ type t = {
   mutable bridge_version : int;
   mutable bridge_height :
     x:float -> y:float -> tx:float -> ty:float -> float option;
+  power_tower_cls : bool array;
+  mutable pylon_version : int;
+  mutable hide_pylon : x:float -> y:float -> bool;
   mutable verts :
     (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t;
   mutable idx : (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t;
@@ -678,6 +681,12 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     width_max_diff = 0.;
     bridge_version = 0;
     bridge_height = (fun ~x:_ ~y:_ ~tx:_ ~ty:_ -> None);
+    power_tower_cls =
+      Array.map
+        (fun (s : Map_labels.style) -> String.equal s.name "poi_power_tower")
+        styles;
+    pylon_version = 0;
+    hide_pylon = (fun ~x:_ ~y:_ -> false);
     verts =
       Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout (floats * 4096);
     idx = Bigarray.Array1.create Bigarray.int32 Bigarray.c_layout 8192;
@@ -695,6 +704,14 @@ let set_bridge_height t ~version f =
     t.dirty <- true
   end
   else t.bridge_height <- f
+
+let set_pylon_mask t ~version f =
+  if version <> t.pylon_version then begin
+    t.pylon_version <- version;
+    t.hide_pylon <- f;
+    t.dirty <- true
+  end
+  else t.hide_pylon <- f
 
 let path_tangent (c : P.candidate) x y =
   let n = Array.length c.xs in
@@ -2423,15 +2440,23 @@ let layout t (cam : Camera.t) =
             if not (has_text it) then None
             else Text_atlas.find t.atlas ~cls:c.cls c.text
           in
+          let suppress_icon =
+            c.cls >= 0
+            && c.cls < Array.length t.power_tower_cls
+            && t.power_tower_cls.(c.cls)
+            && t.hide_pylon ~x:it.p.x ~y:it.p.y
+          in
+          let want_icon = c.icon >=. 1. && not suppress_icon in
           let icon =
-            if c.icon >=. 1. then Text_atlas.find_icon t.atlas (icon_of t c)
+            if want_icon then Text_atlas.find_icon t.atlas (icon_of t c)
             else None
           in
           if
-            Camera.tilted cam
-            && not (Camera.near_screen cam ~margin:200. (it.p.x, it.p.y))
+            ((not (has_text it)) && not want_icon)
+            || Camera.tilted cam
+               && not (Camera.near_screen cam ~margin:200. (it.p.x, it.p.y))
             || (has_text it && Option.is_none text)
-            || (c.icon >=. 1. && Option.is_none icon)
+            || (want_icon && Option.is_none icon)
           then None
           else begin
             if it.awaited then begin

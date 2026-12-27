@@ -122,6 +122,13 @@ void main() {
 }
 |}
 
+module Cell_tbl = Hashtbl.Make (struct
+  type t = int * int
+
+  let equal (a1, b1) (a2, b2) = a1 = a2 && b1 = b2
+  let hash (a, b) = a * 73856093 lxor (b * 19349663) land max_int
+end)
+
 type cache_key = { chunk_ids : int list; ground_stamp : int }
 
 type t = {
@@ -146,6 +153,10 @@ type t = {
   mutable aerial_verts : int;
   mutable power_verts : int;
   mutable cached : cache_key option;
+  mutable power_pylons : (float * float) list Cell_tbl.t;
+  mutable pylon_g_scale : float;
+  mutable power_drawn : bool;
+  mutable pylon_version : int;
 }
 
 let create (gl : Gl.ctx) frame =
@@ -186,6 +197,10 @@ let create (gl : Gl.ctx) frame =
     aerial_verts = 0;
     power_verts = 0;
     cached = None;
+    power_pylons = Cell_tbl.create 16;
+    pylon_g_scale = 0.;
+    power_drawn = false;
+    pylon_version = 0;
   }
 
 let is_break x = (not (Float.is_finite x)) || Float.abs x >. 1e29
@@ -276,13 +291,6 @@ let emit_seg b ~x0 ~y0 ~z0 ~x1 ~y1 ~z1 ~hw ~along0 ~along1 ~seg_len_m =
   push_v b x0 y0 z0 x1 y1 z1 (-1.) hw along0 sl;
   push_v b x1 y1 z1 x0 y0 z0 1. hw along1 nsl;
   push_v b x1 y1 z1 x0 y0 z0 (-1.) hw along1 nsl
-
-module Cell_tbl = Hashtbl.Make (struct
-  type t = int * int
-
-  let equal (a1, b1) (a2, b2) = a1 = a2 && b1 = b2
-  let hash (a, b) = a * 73856093 lxor (b * 19349663) land max_int
-end)
 
 type chain = {
   mutable alive : bool;
@@ -473,7 +481,8 @@ let stitch_chains ~g_scale ~h0 ~ground (items : (int * float array) list) =
     !out
   end
 
-let emit_kind b ~rx ~ry ~g_scale ~h0 ~ground ~kind (chains : chain list) =
+let emit_kind b ~rx ~ry ~g_scale ~h0 ~ground ~kind ?(on_pylon = fun _ _ -> ())
+    (chains : chain list) =
   let ( pylon_h_mid,
         pylon_h_end,
         min_clear,
@@ -512,6 +521,7 @@ let emit_kind b ~rx ~ry ~g_scale ~h0 ~ground ~kind (chains : chain list) =
         Option.value ~default:[] (Cell_tbl.find_opt emitted_pylons (gx, gy))
       in
       Cell_tbl.replace emitted_pylons (gx, gy) ((x, y) :: prev);
+      on_pylon x y;
       let dx = x -. rx and dy = y -. ry in
       emit_seg b ~x0:dx ~y0:dy ~z0:(g -. 1.5) ~x1:dx ~y1:dy ~z1:(g +. ph)
         ~hw:pylon_hw ~along0:(-1.) ~along1:(-1.) ~seg_len_m:(ph +. 1.5)
@@ -625,6 +635,8 @@ let emit_kind b ~rx ~ry ~g_scale ~h0 ~ground ~kind (chains : chain list) =
       end)
     chains
 
+let pylon_match_m = 10.0
+
 let build t (cam : Camera.t) ~h0 ~ground ~chunks =
   let g_scale = Tree_layer.ground t.frame cam.cy in
   let aerial_in = ref [] and power_in = ref [] in
@@ -637,9 +649,14 @@ let build t (cam : Camera.t) ~h0 ~ground ~chunks =
           | Power_line -> power_in := (cid, pl.pts) :: !power_in)
         pls)
     chunks;
+  let had_pylons = Cell_tbl.length t.power_pylons > 0 in
+  let next_pylons = Cell_tbl.create 64 in
   if List.is_empty !aerial_in && List.is_empty !power_in then begin
     t.aerial_verts <- 0;
-    t.power_verts <- 0
+    t.power_verts <- 0;
+    t.power_pylons <- next_pylons;
+    t.pylon_g_scale <- g_scale;
+    if had_pylons then t.pylon_version <- t.pylon_version + 1
   end
   else begin
     t.ref_x <- cam.cx;
@@ -649,9 +666,18 @@ let build t (cam : Camera.t) ~h0 ~ground ~chunks =
     emit_kind b ~rx:t.ref_x ~ry:t.ref_y ~g_scale ~h0 ~ground ~kind:Aerialway
       aerial_chains;
     let aerial_verts = b.len / 10 in
+    let inv_cell = 1. /. (pylon_match_m *. g_scale) in
+    let record_pylon x y =
+      let key =
+        ( int_of_float (Float.floor (x *. inv_cell)),
+          int_of_float (Float.floor (y *. inv_cell)) )
+      in
+      let prev = Option.value ~default:[] (Cell_tbl.find_opt next_pylons key) in
+      Cell_tbl.replace next_pylons key ((x, y) :: prev)
+    in
     let power_chains = stitch_chains ~g_scale ~h0 ~ground !power_in in
     emit_kind b ~rx:t.ref_x ~ry:t.ref_y ~g_scale ~h0 ~ground ~kind:Power_line
-      power_chains;
+      ~on_pylon:record_pylon power_chains;
     let total_verts = b.len / 10 in
     let power_verts = total_verts - aerial_verts in
     let floats = b.len in
@@ -664,8 +690,44 @@ let build t (cam : Camera.t) ~h0 ~ground ~chunks =
       gl##bufferData gl##._ARRAY_BUFFER_ arr gl##._DYNAMIC_DRAW_
     end;
     t.aerial_verts <- aerial_verts;
-    t.power_verts <- power_verts
+    t.power_verts <- power_verts;
+    t.power_pylons <- next_pylons;
+    t.pylon_g_scale <- g_scale;
+    if had_pylons || Cell_tbl.length next_pylons > 0 then
+      t.pylon_version <- t.pylon_version + 1
   end
+
+let hide t =
+  if t.power_drawn then begin
+    t.power_drawn <- false;
+    t.pylon_version <- t.pylon_version + 1
+  end
+
+let version t = t.pylon_version
+
+let has_pylon t ~x ~y =
+  if (not t.power_drawn) || t.pylon_g_scale <=. 0. then false
+  else
+    let r = pylon_match_m *. t.pylon_g_scale in
+    let r2 = r *. r in
+    let inv = 1. /. r in
+    let gx = int_of_float (Float.floor (x *. inv))
+    and gy = int_of_float (Float.floor (y *. inv)) in
+    let found = ref false in
+    for dy = -1 to 1 do
+      for dx = -1 to 1 do
+        if not !found then
+          match Cell_tbl.find_opt t.power_pylons (gx + dx, gy + dy) with
+          | None -> ()
+          | Some pts ->
+              List.iter
+                (fun (px, py) ->
+                  let ddx = px -. x and ddy = py -. y in
+                  if (ddx *. ddx) +. (ddy *. ddy) <=. r2 then found := true)
+                pts
+      done
+    done;
+    !found
 
 let smoothstep e0 e1 x =
   if e1 <=. e0 then 1.
@@ -675,7 +737,10 @@ let smoothstep e0 e1 x =
 
 let draw_3d t (cam : Camera.t) ~view_zoom ~tilt ~(theme : Map_theme.t) ~h0
     ~ground ~ground_stamp ~chunks =
-  if view_zoom <. aerialway_from_zoom then (0, 0)
+  if view_zoom <. aerialway_from_zoom then begin
+    hide t;
+    (0, 0)
+  end
   else begin
     let key = { chunk_ids = List.map fst chunks; ground_stamp } in
     let same =
@@ -691,6 +756,10 @@ let draw_3d t (cam : Camera.t) ~view_zoom ~tilt ~(theme : Map_theme.t) ~h0
     end;
     let draw_aerial = t.aerial_verts > 0 in
     let draw_power = t.power_verts > 0 && view_zoom >=. power_from_zoom in
+    if not (Bool.equal draw_power t.power_drawn) then begin
+      t.power_drawn <- draw_power;
+      t.pylon_version <- t.pylon_version + 1
+    end;
     if (not draw_aerial) && not draw_power then (0, 0)
     else begin
       let gl = t.gl in

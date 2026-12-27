@@ -763,7 +763,8 @@ type t = {
     (Map_manifest.layer array
     * Map_manifest.layer option
     * Map_manifest.layer option)
-    option;  (** Of these layers, those of the two. *)
+    option;
+      (** Of these layers, those of the two. *)
   contraflow : bool array;
       (** By key: the group is a one-way road allowing two-way cycling (bucket
           bit 8, confirmed by a matching non-contraflow arrows layer for
@@ -1355,6 +1356,7 @@ let overlays t = t.overlays
 let trees t = t.trees
 let bridges t = t.bridges
 let tunnels t = t.tunnels
+let cables t = t.cables
 
 let set_kinds t k =
   t.kinds <- k;
@@ -2246,8 +2248,7 @@ let make ?read_idx t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements
         (fun (g : Map_chunk.group) ->
           let lvl = Map_manifest.level g.bucket in
           if
-            lvl > 0 && g.index_count = 0 && g.cls >= 0
-            && t.bridge_class.(g.cls)
+            lvl > 0 && g.index_count = 0 && g.cls >= 0 && t.bridge_class.(g.cls)
           then
             Bridge_layer.extract ~cls:g.cls ~bucket:g.bucket ~level:lvl
               ~origin_x ~origin_y ~read:(Bigarray.Array1.get xy)
@@ -2969,8 +2970,7 @@ let prepare_bridges ?(fast = false) t (cam : Camera.t) ~h0 ~ground ~ground_stamp
       ~ground_stamp
       ~style:(fun ~cls:_ ~bucket:_ -> None)
       ~routes:(fun ~chunk:_ _ -> [])
-      ~routes_shown:0
-      ~chunks:[]
+      ~routes_shown:0 ~chunks:[]
 
 let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     ?ground_nan ?(ground_stamp = -1) ?tunnel_context ?(h0 = 0.) ?view_zoom
@@ -3794,7 +3794,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
          ~max_y:(gr.max_y +. c.origin_y)
   in
   let skip_3d_cable (l : Map_manifest.layer) =
-    stage == Ground && (not distant) && l.cls >= 0
+    stage == Ground && l.cls >= 0
     && (t.aerialway_class.(l.cls) || t.power_line_class.(l.cls))
   in
   let skip_3d_tunnel (l : Map_manifest.layer) =
@@ -5668,35 +5668,41 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                    passes)
         | _ -> 0
       in
+      let rec finest_pass = function
+        | [] -> []
+        | [ last ] -> last
+        | hd :: tl ->
+            let rest = finest_pass tl in
+            if List.is_empty rest then hd else rest
+      in
+      let vis_chunks = finest_pass passes in
       let cc, ct =
         let vz = Option.value ~default:cam.zoom view_zoom in
         match (stage, ground) with
         | Raised p, Some ground when vz >=. Cable_layer.aerialway_from_zoom ->
             let chunks =
-              List.concat_map
-                (List.filter_map (fun (c : chunk) ->
-                     if List.is_empty c.cables then None
-                     else Some (c.index, c.cables)))
-                passes
+              List.filter_map
+                (fun (c : chunk) ->
+                  if List.is_empty c.cables then None
+                  else Some (c.index, c.cables))
+                vis_chunks
             in
-            if List.is_empty chunks then (0, 0)
+            if List.is_empty chunks then begin
+              Cable_layer.hide t.cables;
+              (0, 0)
+            end
             else
               Cable_layer.draw_3d t.cables cam ~view_zoom:vz ~tilt:p
                 ~theme:t.theme ~h0 ~ground ~ground_stamp ~chunks
+        | Raised _, _ ->
+            Cable_layer.hide t.cables;
+            (0, 0)
         | _ -> (0, 0)
       in
       let tc_t, tt_t =
         let vz = Option.value ~default:cam.zoom view_zoom in
         match (stage, ground) with
         | Raised p, Some ground when vz >=. Tunnel_layer.from_zoom ->
-            let rec finest_pass = function
-              | [] -> []
-              | [ last ] -> last
-              | hd :: tl ->
-                  let rest = finest_pass tl in
-                  if List.is_empty rest then hd else rest
-            in
-            let vis_chunks = finest_pass passes in
             let has_tunnels =
               List.exists
                 (fun (c : chunk) -> not (List.is_empty c.tunnels))

@@ -128,6 +128,11 @@ val set_bridge_height :
     sea level) so road names and shields sit on top of lifted 3D bridges.
     Changing [version] triggers a layout refresh. *)
 
+val set_pylon_mask : t -> version:int -> (x:float -> y:float -> bool) -> unit
+(** Supplies a predicate reporting where 3D vertical power pylons are currently
+    drawn, suppressing the redundant 2D pylon POI icon there. Changing [version]
+    triggers a layout refresh. *)
+
 val draw :
   ?tilt:Perspective.t -> ?h0:float -> ?defer_layout:bool -> t -> Camera.t -> int
 (** Draws the labels (blending as the map: premultiplied); the draw calls (0 or
