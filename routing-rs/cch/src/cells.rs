@@ -2645,7 +2645,10 @@ impl PieceMetric {
             let n_need = eh[0] as usize;
             let n_tref = eh[1] as usize;
             if n_need > 0 || c.get("need_deg").is_some() {
-                let da = a.checked_mul(2).ok_or(Error::BadSection("need_deg"))?;
+                let da = pi
+                    .arcs
+                    .checked_mul(2)
+                    .ok_or(Error::BadSection("need_deg"))? as usize;
                 let deg = bp32::decode(c.u8s("need_deg", None)?, da)
                     .map_err(|_| Error::BadSection("need_deg"))?;
                 need_first.reserve(da + 1);
@@ -2663,23 +2666,20 @@ impl PieceMetric {
                 for &x in &need_items {
                     let id = x >> 1;
                     if x & 1 == 0 {
-                        if id >= ns {
+                        if id >= ns || mf.pieces[id as usize].group as usize != g {
                             return Err(Error::Invalid("need_items piece out of range"));
                         }
-                    } else if id >= npg {
+                    } else if id >= npg || mf.pages[id as usize].group as usize != g {
                         return Err(Error::Invalid("need_items page out of range"));
                     }
                 }
             }
             if n_tref > 0 {
-                let da = a.checked_mul(2).ok_or(Error::BadSection("tref_arc"))?;
-                tref_arc = from_gaps(
-                    c.u8s("tref_arc", None)?,
-                    n_tref,
-                    0,
-                    da as u32,
-                    "tref_arc",
-                )?;
+                let da = pi
+                    .arcs
+                    .checked_mul(2)
+                    .ok_or(Error::BadSection("tref_arc"))?;
+                tref_arc = from_gaps(c.u8s("tref_arc", None)?, n_tref, 0, da, "tref_arc")?;
                 let tref_local = bp32::decode(c.u8s("tref_cell", None)?, n_tref)
                     .map_err(|_| Error::BadSection("tref_cell"))?;
                 tref_root = bp32::decode(c.u8s("tref_root", None)?, n_tref)

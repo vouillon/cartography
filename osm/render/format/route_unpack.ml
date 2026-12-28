@@ -648,22 +648,28 @@ let unpack_metric_ext b c =
 
 let repack_metric_ext r =
   let count = get r in
+  if count < 0 || count > List.length metric_ext_names || count > left r then
+    fail "unpacked chunk: %d metric extension sections" count;
   List.init count (fun _ ->
       let nlen = get r in
-      let name = String.init nlen (fun _ -> Char.chr (byte r)) in
+      if nlen <= 0 || nlen > 24 then
+        fail "unpacked chunk: section name length %d" nlen;
+      let name = bytes r nlen in
       let kind = byte r in
       if kind = 1 then begin
         let n = get r in
+        let vs = values r n get_u32 in
         let a =
-          Array1.init int32 c_layout n (fun _ -> Int64.to_int32 (get_u32 r))
+          Array1.init int32 c_layout n (fun i -> Int64.to_int32 vs.(i))
         in
         (name, Container.U32 a)
       end
-      else begin
+      else if kind = 0 then begin
         let blen = get r in
-        let s = String.init blen (fun _ -> Char.chr (byte r)) in
+        let s = bytes r blen in
         (name, Container.Bytes s)
-      end)
+      end
+      else fail "unpacked chunk: metric extension kind %d" kind)
 
 let repack_metric ~extended r =
   let h = values r 3 get in
@@ -742,6 +748,8 @@ let unpack_transit b c =
 let repack_transit r =
   let h = values r 4 get in
   let nl = h.(2) and nn = h.(3) in
+  if nl < 0 || nn < 0 || nl > max_count || nn > max_count || nl > left r || nn > left r then
+    fail "unpacked chunk: transit counts %d/%d" nl nn;
   let leaf_edge = values r nl get_u32 in
   let leaf_w = values r nl get_u32 in
   let leaf_head = values r nl get_u32 in
@@ -791,7 +799,10 @@ let unpack s =
       unpack_geometry b c
   | 2 ->
       let extended =
-        List.exists (fun name -> Option.is_some (Container.find c name)) metric_ext_names
+        Int32.to_int (String.get_int32_le s 8) = Route_pack.cells_version
+        || List.exists
+             (fun name -> Option.is_some (Container.find c name))
+             metric_ext_names
       in
       Buffer.add_uint8 b (if extended then kind + with_moved else kind);
       unpack_metric b c;

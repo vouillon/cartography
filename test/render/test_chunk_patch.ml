@@ -1144,10 +1144,100 @@ let synthetic_chunks n =
           (Array.map (fun v -> if int 3 = 0 then how () else v) how_up);
       ]
   in
+  let metric_v10 =
+    let up = ints n some in
+    let how () = if int 5 = 0 then 0 else some () in
+    let how_up = ints n how in
+    let len_up = ints n some in
+    let time_up = ints n some in
+    let sparse_down a =
+      let arcs = ref [] and vals = ref [] in
+      Array.iteri
+        (fun i v ->
+          if int 5 = 0 then begin
+            arcs := i :: !arcs;
+            vals := (v + 1 + int 50) :: !vals
+          end)
+        a;
+      let arcs = Array.of_list (List.rev !arcs) in
+      let vals = Array.of_list (List.rev !vals) in
+      let gaps =
+        Array.mapi (fun i x -> if i = 0 then x else x - arcs.(i - 1) - 1) arcs
+      in
+      let ab = Bp32.encode gaps and vb = Bp32.encode vals in
+      let hdr = Bytes.create 8 in
+      Bytes.set_int32_le hdr 0 (Int32.of_int (Array.length arcs));
+      Bytes.set_int32_le hdr 4 (Int32.of_int (String.length ab));
+      Bytes.to_string hdr ^ ab ^ vb
+    in
+    let need_deg = ints (2 * n) (fun () -> int 3) in
+    let n_need = Array.fold_left ( + ) 0 need_deg in
+    let need_items = ints n_need (fun () -> int 100) in
+    let n_tref = min n (1 + int (max 1 (n / 3))) in
+    let tref_arc = ints n_tref (fun () -> int 3) in
+    let tref_cell = ints n_tref (fun () -> int 50) in
+    let tref_root = ints n_tref (fun () -> int 500) in
+    let u32_arr name l =
+      ( name,
+        Container.U32
+          (Bigarray.Array1.of_array Bigarray.int32 Bigarray.c_layout
+             (Array.of_list (List.map Int32.of_int l))) )
+    in
+    let ext =
+      [
+        packed "len_up" len_up;
+        ("len_down", Container.Bytes (sparse_down len_up));
+        packed "time_up" time_up;
+        ("time_down", Container.Bytes (sparse_down time_up));
+      ]
+      @
+      if n_need > 0 || n_tref > 0 then
+        [ u32_arr "ext_head" [ n_need; n_tref ] ]
+        @ (if n_need > 0 then
+             [ packed "need_deg" need_deg; packed "need_items" need_items ]
+           else [])
+        @
+        if n_tref > 0 then
+          [
+            packed "tref_arc" tref_arc;
+            packed "tref_cell" tref_cell;
+            packed "tref_root" tref_root;
+          ]
+        else []
+      else []
+    in
+    write ~version:Route_pack.cells_version "OSMRSEPM"
+      ([
+         head [ 1; 0; n ];
+         packed "w_up" up;
+         packed "w_down"
+           (Array.map (fun w -> if int 9 = 0 then some () else w) up);
+         packed "how_up" how_up;
+         packed "how_down"
+           (Array.map (fun v -> if int 3 = 0 then how () else v) how_up);
+       ]
+      @ ext)
+  in
+  let transit ~with_time =
+    let nl = n and nn = max 0 (n / 2) in
+    write ~version:Route_pack.cells_version "OSMRTRAN"
+      ([
+         head [ 4; (if with_time then 1 else 0); nl; nn ];
+         packed "leaf_edge" (ints nl (fun () -> int 1000));
+         packed "leaf_w" (ints nl some);
+         packed "leaf_head" (ints nl (fun () -> int 4000));
+         packed "node_left" (ints nn (fun () -> int (max 1 (nl + nn))));
+         packed "node_right" (ints nn (fun () -> int (max 1 (nl + nn))));
+       ]
+      @ if with_time then [ packed "leaf_time" (ints nl some) ] else [])
+  in
   ( [
       geometry;
       part ~drop:false ~cell:false ();
       metric;
+      metric_v10;
+      transit ~with_time:false;
+      transit ~with_time:true;
       part ~drop:false ~cell:true ();
       part ~moved:true ~drop:false ~cell:false ();
       part ~moved:true ~drop:false ~cell:true ();

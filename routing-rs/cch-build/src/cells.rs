@@ -2055,7 +2055,9 @@ pub fn split_into_keeping<W: Write>(
                 // Layer 1 + Layer 2 precomputation for `(g, k)`.
                 let mut arc_len: Vec<[u32; 2]> = Vec::new();
                 let mut arc_time: Vec<[u32; 2]> = Vec::new();
-                let mut sep_needs: Vec<Vec<(u32, u16)>> = Vec::new();
+                // Flat arena for bounded-depth `need_items` (1 allocation instead of O(sep_arcs)).
+                let mut sep_need_pool: Vec<(u32, u16)> = Vec::new();
+                let mut sep_need_span: Vec<(u32, u32)> = Vec::new();
                 struct TransitBuild {
                     leaf_map: HashMap<(u32, u32), u32>,
                     node_map: HashMap<(u32, u32), u32>,
@@ -2144,7 +2146,8 @@ pub fn split_into_keeping<W: Write>(
                     } else {
                         Vec::new()
                     };
-                    sep_needs = vec![Vec::new(); total_sep_arcs * 2];
+                    sep_need_span = vec![(0, 0); total_sep_arcs * 2];
+                    let mut merged: Vec<(u32, u16)> = Vec::new();
 
                     let push_node = |tb: &mut TransitBuild, l: u32, r: u32| -> u32 {
                         *tb.node_map.entry((l, r)).or_insert_with(|| {
@@ -2290,33 +2293,41 @@ pub fn split_into_keeping<W: Write>(
                                     if paged {
                                         let pg =
                                             group_first_page[g] + (lc / opt.page_cells) as u32;
-                                        sep_needs[2 * sa + d]
-                                            .push((2 * pg + 1, piece_depth[lp]));
+                                        let b = sep_need_pool.len() as u32;
+                                        sep_need_pool.push((2 * pg + 1, piece_depth[lp]));
+                                        sep_need_span[2 * sa + d] = (b, b + 1);
                                     }
                                 } else {
                                     let zp = z_own as usize;
                                     let sl1 = sep_arc_idx[left_a as usize] as usize;
                                     let sl2 = sep_arc_idx[right_a as usize] as usize;
-                                    let mut merged = Vec::new();
+                                    merged.clear();
                                     if zp != lp && (piece_depth[zp] as usize) <= max_item_depth {
                                         merged.push((
                                             2 * (first_piece[g] + zp) as u32,
                                             piece_depth[zp],
                                         ));
                                     }
-                                    for &(code, dep) in &sep_needs[2 * sl1 + left_d] {
+                                    let (b1, e1) = sep_need_span[2 * sl1 + left_d];
+                                    for &(code, dep) in &sep_need_pool[b1 as usize..e1 as usize] {
                                         if (dep as usize) <= max_item_depth {
                                             merged.push((code, dep));
                                         }
                                     }
-                                    for &(code, dep) in &sep_needs[2 * sl2 + right_d] {
+                                    let (b2, e2) = sep_need_span[2 * sl2 + right_d];
+                                    for &(code, dep) in &sep_need_pool[b2 as usize..e2 as usize] {
                                         if (dep as usize) <= max_item_depth {
                                             merged.push((code, dep));
                                         }
                                     }
                                     merged.sort_unstable();
                                     merged.dedup_by_key(|x| x.0);
-                                    sep_needs[2 * sa + d] = merged;
+                                    if !merged.is_empty() {
+                                        let b = sep_need_pool.len() as u32;
+                                        sep_need_pool.extend_from_slice(&merged);
+                                        sep_need_span[2 * sa + d] =
+                                            (b, sep_need_pool.len() as u32);
+                                    }
                                 }
                             }
                         }
@@ -2469,7 +2480,8 @@ pub fn split_into_keeping<W: Write>(
                                 let sa = sep_arc_idx[ga] as usize;
                                 for d in 0..2 {
                                     if is_internal {
-                                        let ns_list = &sep_needs[2 * sa + d];
+                                        let (nb, ne_i) = sep_need_span[2 * sa + d];
+                                        let ns_list = &sep_need_pool[nb as usize..ne_i as usize];
                                         need_deg.push(ns_list.len() as u32);
                                         need_items.extend(ns_list.iter().map(|&(code, _)| code));
                                     }
@@ -2494,7 +2506,9 @@ pub fn split_into_keeping<W: Write>(
                             }
                         }
                     }
-                    let has_ext = use_summaries || !need_items.is_empty() || !tref_arc.is_empty();
+                    let has_ext = (use_summaries && (!is_len_metric || !same_time))
+                        || !need_items.is_empty()
+                        || !tref_arc.is_empty();
                     let pm_ver = if has_ext { VERSION } else { VERSION_7 };
                     let mut mw = Writer::new(PIECE_METRIC_MAGIC, pm_ver);
                     mw.u32s("head", &[p_global as u32, k as u32, a_p as u32])

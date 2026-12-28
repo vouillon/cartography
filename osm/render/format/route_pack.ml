@@ -454,10 +454,16 @@ let parse_cells_sections c m ~total_chunks =
   if geom_first.(m) <> Array.length geom_chunks then
     fail "cell_geom_first: does not span cell_geom_chunk";
   let transit_secs =
-    if Option.is_some (Container.find c "cell_transit_first") then begin
+    let has_tf = Option.is_some (Container.find c "cell_transit_first") in
+    let has_tc = Option.is_some (Container.find c "cell_transit_chunk") in
+    let has_tg = Option.is_some (Container.find c "cell_tgeom_count") in
+    if has_tf || has_tc || has_tg then begin
+      if not (has_tf && has_tc && has_tg) then
+        fail "partial cell transit sections";
       let tf = get_u32 c "cell_transit_first" (m + 1) in
       let tc = get_u32_opt c "cell_transit_chunk" (-1) in
-      if tf.(m) <> Array.length tc then fail "cell_transit_first: wrong length";
+      if tf.(0) <> 0 || tf.(m) <> Array.length tc then
+        fail "cell_transit_first: wrong length";
       let tgc = get_u32 c "cell_tgeom_count" m in
       Some (tf, tc, tgc)
     end
@@ -484,11 +490,12 @@ let parse_cells_sections c m ~total_chunks =
             if cnt < 0 || cnt > Array.length gcs then
               fail "cell_tgeom_count %d out of range" cnt;
             let t0 = tf.(i) and t1 = tf.(i + 1) in
-            if t0 > t1 then fail "cell_transit_first: decreasing";
+            if t0 < 0 || t0 > t1 || t1 > Array.length tc then
+              fail "cell_transit_first: out of range";
             let tcs = Array.sub tc t0 (t1 - t0) in
             Array.iter
               (fun x ->
-                if x >= total_chunks then
+                if x < -1 || x >= total_chunks then
                   fail "cell_transit_chunk %d out of range" x)
               tcs;
             (cnt, tcs)
@@ -778,7 +785,11 @@ let piece_chunks m p =
 
 let cell_chunks m c =
   match m.c_cells_arr.(c) with
-  | Some ci -> Array.to_list ci.cl_geom_chunks @ [ ci.cl_chunk ]
+  | Some ci ->
+      let tcs =
+        Array.to_list ci.cl_transit_chunks |> List.filter (fun ch -> ch >= 0)
+      in
+      Array.to_list ci.cl_geom_chunks @ tcs @ [ ci.cl_chunk ]
   | None -> []
 
 let box_meets a i x0 y0 x1 y1 =

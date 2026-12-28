@@ -1006,17 +1006,18 @@ impl CellRouter {
         }
     }
 
-    fn need_transit(&mut self, c: usize, k: usize) {
+    fn need_transit(&mut self, c: usize, k: usize) -> bool {
         let Some(ci) = self.mf.cell(c) else {
             if let Some(pg) = self.mf.page_of_cell(c) {
                 push_need_flat(&mut self.needed_flat, NEED_PAGE, pg as u32);
+                return true;
             }
-            return;
+            return false;
         };
         let sl = self.slot[k];
         let tc = ci.transit_chunks.get(sl).copied().unwrap_or(INVALID);
         if tc == INVALID {
-            return;
+            return false;
         }
         let n = ci.tgeom_count as usize;
         for i in 0..n {
@@ -1029,6 +1030,7 @@ impl CellRouter {
         if !self.transits.contains_key(&(c as u32, sl)) {
             push_need_flat(&mut self.needed_flat, NEED_CHUNK, tc);
         }
+        true
     }
 
     /// Pushes all precomputed descendant piece & transit-cell needs for internal
@@ -1931,7 +1933,10 @@ impl CellRouter {
                     .transit_ref(st.arc as usize, st.up);
                 if let Some((cell_id, root_node)) = tref {
                     if !self.transits.contains_key(&(cell_id, sl)) {
-                        self.need_transit(cell_id as usize, k);
+                        if !self.need_transit(cell_id as usize, k) {
+                            result = Err(inconsistent);
+                            break 'top;
+                        }
                         self.push_prefetched_needs(p, st.arc, st.up, k);
                         continue;
                     }
@@ -2674,6 +2679,7 @@ impl CellRouter {
             kind: Kind::Graph,
             ..Route::default()
         };
+        self.last_slot = self.slot[self.searched];
         self.path.clone_from(&p.edges);
         let ways = p.ways.map(|w| w as usize);
         self.trace(self.searched, ways, &mut route)?;
@@ -2967,51 +2973,44 @@ impl alt::Net for Net<'_> {
         let g = r.group[self.k];
         r.clear_needed();
 
-        let mut resolve_src = |src: &[Source<Handle>], buf: &mut [Source<Handle>; 16]| -> Result<usize, CellError> {
-            let n = src.len();
-            if n > buf.len() {
-                return Err(CellError::Route(RouteError::Overflow));
-            }
-            for (i, &s) in src.iter().enumerate() {
-                let h = if s.v.0 == RANK_HANDLE {
-                    let rank = s.v.1;
-                    match r.mf.owner_of_rank(g, rank) {
-                        Ok(RankOwner::NeedPage(pg)) => {
-                            r.push_need(NEED_PAGE, pg as u32);
-                            NO_HANDLE
-                        }
-                        Ok(RankOwner::Piece(p)) => {
-                            if r.pieces[p].is_none() || r.piece_metrics[p][r.slot[self.k]].is_none() {
-                                r.need_piece(p, Some(self.k));
-                                NO_HANDLE
-                            } else {
-                                let Some(local) = r.piece(p).p.local_of_rank(rank) else {
-                                    return Err(CellError::Route(RouteError::Inconsistent));
-                                };
-                                (p as u32, local)
-                            }
-                        }
-                        Ok(RankOwner::Cell(c)) => {
-                            if !r.cells.contains_key(&(c as u32)) {
-                                r.need_cell(c);
-                                NO_HANDLE
-                            } else {
-                                let cp = r.cell(c);
-                                (ns + c as u32, rank - cp.c.rank_begin)
-                            }
-                        }
-                        Err(_) => return Err(CellError::Route(RouteError::Inconsistent)),
+        let mut resolve_one = |s: Source<Handle>| -> Result<Source<Handle>, CellError> {
+            let h = if s.v.0 == RANK_HANDLE {
+                let rank = s.v.1;
+                match r.mf.owner_of_rank(g, rank) {
+                    Ok(RankOwner::NeedPage(pg)) => {
+                        r.push_need(NEED_PAGE, pg as u32);
+                        NO_HANDLE
                     }
-                } else {
-                    s.v
-                };
-                buf[i] = Source {
-                    v: h,
-                    cost: s.cost,
-                    way: s.way,
-                };
-            }
-            Ok(n)
+                    Ok(RankOwner::Piece(p)) => {
+                        if r.pieces[p].is_none() || r.piece_metrics[p][r.slot[self.k]].is_none() {
+                            r.need_piece(p, Some(self.k));
+                            NO_HANDLE
+                        } else {
+                            let Some(local) = r.piece(p).p.local_of_rank(rank) else {
+                                return Err(CellError::Route(RouteError::Inconsistent));
+                            };
+                            (p as u32, local)
+                        }
+                    }
+                    Ok(RankOwner::Cell(c)) => {
+                        if !r.cells.contains_key(&(c as u32)) {
+                            r.need_cell(c);
+                            NO_HANDLE
+                        } else {
+                            let cp = r.cell(c);
+                            (ns + c as u32, rank - cp.c.rank_begin)
+                        }
+                    }
+                    Err(_) => return Err(CellError::Route(RouteError::Inconsistent)),
+                }
+            } else {
+                s.v
+            };
+            Ok(Source {
+                v: h,
+                cost: s.cost,
+                way: s.way,
+            })
         };
 
         let mut fbuf = [Source {
@@ -3020,13 +3019,39 @@ impl alt::Net for Net<'_> {
             way: 0,
         }; 16];
         let mut tbuf = fbuf;
-        let nf = resolve_src(from, &mut fbuf)?;
-        let nt = resolve_src(to, &mut tbuf)?;
+        let mut fvec = Vec::new();
+        let mut tvec = Vec::new();
+        let from: &[Source<Handle>] = if !from.iter().any(|s| s.v.0 == RANK_HANDLE) {
+            from
+        } else if from.len() <= fbuf.len() {
+            for (i, &s) in from.iter().enumerate() {
+                fbuf[i] = resolve_one(s)?;
+            }
+            &fbuf[..from.len()]
+        } else {
+            fvec.reserve(from.len());
+            for &s in from {
+                fvec.push(resolve_one(s)?);
+            }
+            &fvec
+        };
+        let to: &[Source<Handle>] = if !to.iter().any(|s| s.v.0 == RANK_HANDLE) {
+            to
+        } else if to.len() <= tbuf.len() {
+            for (i, &s) in to.iter().enumerate() {
+                tbuf[i] = resolve_one(s)?;
+            }
+            &tbuf[..to.len()]
+        } else {
+            tvec.reserve(to.len());
+            for &s in to {
+                tvec.push(resolve_one(s)?);
+            }
+            &tvec
+        };
         if !r.needed_flat.is_empty() {
             return Err(CellError::Need);
         }
-        let from = &fbuf[..nf];
-        let to = &tbuf[..nt];
 
         for x in from.iter().chain(to) {
             let piece = match x.v.0.checked_sub(ns) {
@@ -3425,9 +3450,15 @@ fn customize_cell_subtree(
     );
     cp.w[sl] = w;
     cp.how[sl] = how;
-    let mark = if res.is_ok() { 1u8 } else { 0u8 };
-    for &x in &scratch.sub_nodes {
-        cp.node_done[sl][x as usize] = mark;
+    if res.is_ok() {
+        for &x in &scratch.sub_nodes {
+            cp.node_done[sl][x as usize] = 1;
+        }
+    } else {
+        cp.has_init[sl] = false;
+        cp.has_how[sl] = false;
+        cp.has_w[sl] = false;
+        cp.node_done[sl].fill(0);
     }
     res
 }
@@ -3471,7 +3502,13 @@ fn customize_cell(
     );
     cp.w[sl] = w;
     cp.how[sl] = how;
-    res?;
+    if res.is_err() {
+        cp.has_init[sl] = false;
+        cp.has_how[sl] = false;
+        cp.has_w[sl] = false;
+        cp.node_done[sl].fill(0);
+        return res;
+    }
     cp.node_done[sl].fill(1);
     cp.has_how[sl] = true;
     cp.has_w[sl] = true;
