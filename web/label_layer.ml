@@ -1031,6 +1031,11 @@ and rasterise_ t (cam : Camera.t) ~moved ~force =
     in
     let time = start -. t.base in
     let ppu = Camera.pixels_per_unit cam in
+    let tilted = Camera.tilted cam in
+    (* Tilted, there may be too many around the screen for those on it, or soon. *)
+    let soon it =
+      (not tilted) || Camera.near_screen cam ~margin:150. (it.p.x, it.p.y)
+    in
     let fill () =
       (* A pass: first every image the box needs that is there is marked (so that the
          atlas evicts none of them), then the missing ones are drawn. *)
@@ -1047,6 +1052,7 @@ and rasterise_ t (cam : Camera.t) ~moved ~force =
               : Text_atlas.entry option))
         t.contours;
       let missing = ref 0
+      and missing_soon = ref false
       and pending = ref false
       and added = ref false
       and batch = ref 0 in
@@ -1056,15 +1062,11 @@ and rasterise_ t (cam : Camera.t) ~moved ~force =
           t.items
       in
       let wanted =
-        if not (Camera.tilted cam) then wanted
+        if not tilted then wanted
         else
-          (* Those on the screen first: the others may find the atlas full. *)
-          let seen, others =
-            List.partition
-              (fun it -> Camera.near_screen cam ~margin:0. (it.p.x, it.p.y))
-              wanted
-          in
-          seen @ others
+          (* First, as the others may find the atlas full. *)
+          let first, others = List.partition soon wanted in
+          first @ others
       in
       let rec loop = function
         | [] -> ()
@@ -1073,6 +1075,11 @@ and rasterise_ t (cam : Camera.t) ~moved ~force =
             (* Two labels of one text (or icon): the second finds the first's image. *)
             if ready t it then loop rest
             else if now () -. start >. budget then pending := true
+            else if (not (soon it)) && Text_atlas.needed t.atlas >. 0.8 then begin
+              (* Room left for those that come on the screen as the view turns. *)
+              incr missing;
+              loop rest
+            end
             else begin
               let text_res =
                 if not (has_text it) then `Ready
@@ -1094,7 +1101,9 @@ and rasterise_ t (cam : Camera.t) ~moved ~force =
                       else `Full
               in
               (match (text_res, icon_res) with
-              | `Full, _ | _, `Full -> incr missing
+              | `Full, _ | _, `Full ->
+                  incr missing;
+                  if soon it then missing_soon := true
               | `Waiting, _ | _, `Waiting ->
                   (* Async remote drawer request: do not flush local canvas or
                      mark dirty until uploaded; stamp [t0] once pixels arrive. *)
@@ -1111,38 +1120,79 @@ and rasterise_ t (cam : Camera.t) ~moved ~force =
             end
       in
       loop wanted;
-      (!missing, !pending, !added)
+      (!missing, !missing_soon, !pending, !added)
     in
-    let missing, pending, added = fill () in
+    let missing, missing_soon, pending, added = fill () in
     (* The atlas evicts its least recently used shelves; when that is not enough (what
        the view needs is in every shelf), the images of the labels shown are packed
        again, at most once per box: what then does not fit is dropped (no loop). It was
        emptied before December 23, 2026: every label then vanished until drawn again,
        every second or two of panning with large text on a phone. *)
-    let did_reset = missing > 0 && not t.reset_in_box in
-    let missing, pending, added =
-      if not did_reset then (missing, pending, added)
+    let did_reset = missing_soon && not t.reset_in_box in
+    let missing, _, pending, added =
+      if not did_reset then (missing, missing_soon, pending, added)
       else begin
         let used = Text_atlas.Pair_tbl.create 512 in
         let use k = Text_atlas.Pair_tbl.replace used k () in
-        List.iter
-          (fun it ->
-            (* Tilted, there may be too many around the screen for those on it. *)
-            if
-              it.dir <. 0.
-              || within ~ppu box it
-                 && ((not (Camera.tilted cam))
-                    || Camera.near_screen cam ~margin:0. (it.p.x, it.p.y))
-            then begin
-              if has_text it then use (it.c.cls, it.c.text);
-              if it.c.icon >=. 1. then
-                use (Text_atlas.icon_key (icon_of t it.c))
-            end)
-          t.items;
+        let images it use =
+          if has_text it then
+            use (it.c.cls, it.c.text)
+              (Text_atlas.find t.atlas ~cls:it.c.cls it.c.text);
+          if it.c.icon >=. 1. then
+            let ic = icon_of t it.c in
+            use (Text_atlas.icon_key ic) (Text_atlas.find_icon t.atlas ic)
+        in
+        let area = ref 0 and there = ref 0 and absent = ref 0 in
+        let add k (e : Text_atlas.entry option) =
+          if not (Text_atlas.Pair_tbl.mem used k) then begin
+            (match e with
+            | Some e ->
+                area := !area + (e.w * e.h);
+                incr there
+            | None -> incr absent);
+            use k
+          end
+        in
+        let others =
+          List.filter
+            (fun it ->
+              if it.dir <. 0. || (within ~ppu box it && soon it) then begin
+                images it add;
+                false
+              end
+              else within ~ppu box it)
+            t.items
+        in
         List.iter
           (fun (a : Relief.contour) ->
             use (Array.length t.styles, string_of_int a.metres))
           t.contours;
+        (* Those there of the others, but for some room: they would be drawn again, and
+           again at each box while turning. *)
+        let most =
+          (* Those still to be drawn first need as much each, about: all of them, once the
+             size of the text is changed. *)
+          let each =
+            let a = ref !area and n = ref !there in
+            let count _ (e : Text_atlas.entry option) =
+              Option.iter
+                (fun (e : Text_atlas.entry) ->
+                  a := !a + (e.w * e.h);
+                  incr n)
+                e
+            in
+            List.iter (fun it -> images it count) others;
+            !a / max 1 !n
+          in
+          min
+            (Text_atlas.area t.atlas * 6 / 10)
+            ((Text_atlas.area t.atlas * 3 / 4) - (!absent * each))
+        in
+        List.iter
+          (fun it ->
+            images it (fun k e ->
+                if Option.is_some e && !area <= most then add k e))
+          others;
         Text_atlas.make_room t.atlas ~keep:(Text_atlas.Pair_tbl.mem used);
         t.reset_in_box <- true;
         fill ()

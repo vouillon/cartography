@@ -170,7 +170,7 @@ type t = {
   mutable pylon_g_scale : float;
   mutable power_drawn : bool;
   mutable pylon_version : int;
-  mutable last_build_ms : float;
+  rebuild : Rebuild.t;
   mutable stale : bool;  (** A build was put off, as the view moved. *)
 }
 
@@ -218,7 +218,7 @@ let create (gl : Gl.ctx) frame =
     pylon_g_scale = 0.;
     power_drawn = false;
     pylon_version = 0;
-    last_build_ms = Float.neg_infinity;
+    rebuild = Rebuild.make ();
     stale = false;
   }
 
@@ -783,16 +783,14 @@ let draw_3d ?(fast = false) t (cam : Camera.t) ~view_zoom ~tilt ~cover
           && List.equal Int.equal c.chunk_ids key.chunk_ids
       | None -> false
     in
-    (if not same then
-       (* As the bridges: not at each frame of a move. *)
-       let now_ms = Js.to_float Performance.performance##now in
-       if fast && Option.is_some t.cached && now_ms -. t.last_build_ms <. 220.
-       then t.stale <- true
-       else begin
-         build t cam ~h0 ~ground ~chunks;
-         t.cached <- Some key;
-         t.last_build_ms <- now_ms
-       end);
+    if not same then
+      (* As the bridges: not at each frame of a move. *)
+      if Option.is_some t.cached && not (Rebuild.due t.rebuild ~fast) then
+        t.stale <- true
+      else begin
+        Rebuild.run t.rebuild (fun () -> build t cam ~h0 ~ground ~chunks);
+        t.cached <- Some key
+      end;
     let draw_aerial = t.aerial_verts > 0 in
     let draw_power = t.power_verts > 0 && view_zoom >=. power_from_zoom in
     if not (Bool.equal draw_power t.power_drawn) then begin

@@ -1130,6 +1130,16 @@ void main() { color = texelFetch(u_old, ivec2(gl_FragCoord.xy) + v_from, 0); }|}
     u_old = Gl.uniform gl program "u_old";
   }
 
+let area t = t.aw * t.ah
+
+let needed t =
+  let h =
+    List.fold_left
+      (fun h s -> if s.stamp = t.pass then h + s.sh + 1 else h)
+      0 t.shelves
+  in
+  float h /. float t.ah
+
 let copy_rectangles t ~old (rects : (entry * int * int) list) =
   let gl = t.gl in
   let packer =
@@ -1152,7 +1162,6 @@ let copy_rectangles t ~old (rects : (entry * int * int) list) =
   let call name args = (Js.Unsafe.meth_call gl name args : Js.Unsafe.any) in
   let target = constant "FRAMEBUFFER" in
   let previous = call "getParameter" [| constant "FRAMEBUFFER_BINDING" |] in
-  let viewport = call "getParameter" [| constant "VIEWPORT" |] in
   let mask = call "getParameter" [| constant "COLOR_WRITEMASK" |] in
   let on = Js.Unsafe.inject Js._true in
   ignore (call "colorMask" [| on; on; on; on |]);
@@ -1190,7 +1199,9 @@ let copy_rectangles t ~old (rects : (entry * int * int) list) =
   end;
   ignore (call "bindFramebuffer" [| target; previous |]);
   gl##deleteFramebuffer fbo;
-  ignore (call "viewport" (Array.init 4 (fun i -> Js.Unsafe.get viewport i)));
+  (* That of the canvas: asking for the one there was waits for the GPU, and what draws
+     next sets its own. *)
+  gl##viewport 0 0 gl##.drawingBufferWidth gl##.drawingBufferHeight;
   ignore (call "colorMask" (Array.init 4 (fun i -> Js.Unsafe.get mask i)));
   List.iter (fun c -> ignore (call "enable" [| c |])) enabled
 

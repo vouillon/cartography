@@ -126,7 +126,7 @@ type t = {
   skip_ranges : (int * int) list Pair_tbl.t;
   mutable skip_sig : (int * int * int * int) list;
   mutable ground_version : int;
-  mutable last_build_ms : float;
+  rebuild : Rebuild.t;
   mutable stale : bool;  (** A build put off: another frame must come. *)
   mutable unstyled : (int * int) list;
       (** Classes and buckets left out of the last build, having no style. *)
@@ -172,7 +172,7 @@ let create (gl : Gl.ctx) frame =
     skip_ranges = Pair_tbl.create 16;
     skip_sig = [];
     ground_version = 0;
-    last_build_ms = Float.neg_infinity;
+    rebuild = Rebuild.make ();
     stale = false;
     unstyled = [];
   }
@@ -1192,16 +1192,14 @@ let prepare ?(fast = false) t (cam : Camera.t) ~(theme : Map_theme.t) ~h0
           && List.equal Int.equal c.chunk_ids key.chunk_ids
       | None -> false
     in
-    if not same then begin
-      let now_ms = Js.to_float Performance.performance##now in
-      if fast && Option.is_some t.cached && now_ms -. t.last_build_ms <. 220.
-      then t.stale <- true
+    if not same then
+      if Option.is_some t.cached && not (Rebuild.due t.rebuild ~fast) then
+        t.stale <- true
       else begin
-        build t cam ~theme ~h0 ~ground ~style ~routes ~chunks;
-        t.cached <- Some key;
-        t.last_build_ms <- now_ms
+        Rebuild.run t.rebuild (fun () ->
+            build t cam ~theme ~h0 ~ground ~style ~routes ~chunks);
+        t.cached <- Some key
       end
-    end
   end
 
 let stale t = t.stale

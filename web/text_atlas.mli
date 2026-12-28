@@ -143,6 +143,13 @@ val begin_pass : t -> unit
 
 val reset : t -> unit
 
+val area : t -> int
+(** Pixels of its texture. *)
+
+val needed : t -> float
+(** The part of it whose shelves have an image used by this pass: 1 when none
+    can be freed. *)
+
 val make_room : t -> keep:(int * string -> bool) -> unit
 (** Frees the atlas of all but the images [keep] accepts (their class and text;
     {!icon_key} for an icon): packed again in a second texture (kept for the
