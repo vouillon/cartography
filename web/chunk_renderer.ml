@@ -5914,7 +5914,32 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
       let tc3 =
         match stage with
         | Raised p ->
-            Tree_layer.draw_3d t.trees cam ~tilt:p ~theme:t.theme
+            let z_range =
+              match ground with
+              | None -> (-400., 600.)
+              | Some g ->
+                  let low = ref Float.infinity
+                  and high = ref Float.neg_infinity in
+                  let min_x, min_y, max_x, max_y =
+                    Camera.view_box cam ~margin:0.1
+                  in
+                  for i = 0 to 4 do
+                    let fx = min_x +. (float i *. 0.25 *. (max_x -. min_x)) in
+                    for j = 0 to 4 do
+                      let fy = min_y +. (float j *. 0.25 *. (max_y -. min_y)) in
+                      let h = g fx fy in
+                      if Float.is_finite h then begin
+                        if h <. !low then low := h;
+                        if h >. !high then high := h
+                      end
+                    done
+                  done;
+                  if !low <=. !high then
+                    let pad = 40. +. (0.5 *. (!high -. !low)) in
+                    (!low -. pad, !high +. pad)
+                  else (-400., 600.)
+            in
+            Tree_layer.draw_3d ~z_range t.trees cam ~tilt:p ~theme:t.theme
               ~rows:(tree_rows ())
               ~hedges:
                 (List.concat_map

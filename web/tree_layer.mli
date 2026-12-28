@@ -50,6 +50,7 @@ val draw :
     pictures whose crowns are drawn by {!draw_3d}). *)
 
 val draw_3d :
+  ?z_range:float * float ->
   t ->
   Camera.t ->
   tilt:Perspective.t ->

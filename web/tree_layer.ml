@@ -542,9 +542,28 @@ let add_scalloped_cone b ~sides ~angle_off ~z0 ~z1 ~r0 ~r1 ~p0 ~p1 =
 
 let build_broad_geometry () =
   let b = create_builder () in
-  add_trunk b ~sides:6 ~r0:0.21 ~r1:0.095 ~z0:(-0.35) ~z1:1.25;
+  add_trunk b ~sides:5 ~r0:0.21 ~r1:0.095 ~z0:(-0.35) ~z1:1.25;
   let clamp01 x = Float.max 0. (Float.min 1. x) in
-  add_sculpted_dome b ~seg_u:14 ~seg_v:8 ~rx:1.03 ~ry:1.03 ~rz:0.83 ~cz:1.54
+  add_sculpted_dome b ~seg_u:10 ~seg_v:6 ~rx:1.03 ~ry:1.03 ~rz:0.83 ~cz:1.54
+    ~flatten_bottom:0.22
+    ~lobes:
+      [
+        ((0.08, 0.06, 0.99), 0.21, 2.8);
+        ((0.86, 0.40, -0.18), 0.26, 3.6);
+        ((-0.76, 0.58, 0.14), 0.25, 3.6);
+        ((-0.44, -0.85, -0.14), 0.24, 3.6);
+        ((0.58, -0.70, 0.34), 0.23, 3.6);
+      ]
+    ~part_fn:(fun ~uz ~rl ->
+      let h = clamp01 ((uz +. 0.85) /. 1.85) in
+      let cav = clamp01 ((rl -. 0.85) /. 0.28) in
+      1.0 +. clamp01 ((0.68 *. h) +. (0.32 *. cav)));
+  finish_builder b
+
+let build_broad_far_geometry () =
+  let b = create_builder () in
+  let clamp01 x = Float.max 0. (Float.min 1. x) in
+  add_sculpted_dome b ~seg_u:7 ~seg_v:4 ~rx:1.03 ~ry:1.03 ~rz:0.83 ~cz:1.54
     ~flatten_bottom:0.22
     ~lobes:
       [
@@ -562,19 +581,19 @@ let build_broad_geometry () =
 
 let build_conifer_geometry () =
   let b = create_builder () in
-  add_trunk b ~sides:6 ~r0:0.19 ~r1:0.09 ~z0:(-0.35) ~z1:0.85;
-  add_scalloped_cone b ~sides:12 ~angle_off:0.0 ~z0:0.48 ~z1:1.88 ~r0:1.05
+  add_trunk b ~sides:5 ~r0:0.19 ~r1:0.09 ~z0:(-0.35) ~z1:0.85;
+  add_scalloped_cone b ~sides:8 ~angle_off:0.0 ~z0:0.48 ~z1:1.88 ~r0:1.05
     ~r1:0.14 ~p0:1.0 ~p1:1.52;
-  add_scalloped_cone b ~sides:12 ~angle_off:(Float.pi /. 6.) ~z0:1.30 ~z1:2.68
+  add_scalloped_cone b ~sides:8 ~angle_off:(Float.pi /. 8.) ~z0:1.30 ~z1:2.68
     ~r0:0.84 ~r1:0.10 ~p0:1.22 ~p1:1.78;
-  add_scalloped_cone b ~sides:12 ~angle_off:0.0 ~z0:2.06 ~z1:3.50 ~r0:0.58
+  add_scalloped_cone b ~sides:8 ~angle_off:0.0 ~z0:2.06 ~z1:3.50 ~r0:0.58
     ~r1:0.0 ~p0:1.48 ~p1:2.0;
   finish_builder b
 
 let build_bush_geometry () =
   let b = create_builder () in
   let clamp01 x = Float.max 0. (Float.min 1. x) in
-  add_sculpted_dome b ~seg_u:12 ~seg_v:6 ~rx:1.02 ~ry:1.02 ~rz:0.84 ~cz:0.44
+  add_sculpted_dome b ~seg_u:8 ~seg_v:5 ~rx:1.02 ~ry:1.02 ~rz:0.84 ~cz:0.44
     ~flatten_bottom:0.06
     ~lobes:
       [
@@ -657,6 +676,7 @@ type t = {
   u3_haze : [ `vec3 ] WebGL.uniformLocation Js.t;
   u3_haze_d : [ `vec2 ] WebGL.uniformLocation Js.t;
   broad_mesh : mesh;
+  broad_far_mesh : mesh;
   conifer_mesh : mesh;
   bush_mesh : mesh;
   mutable version : int;
@@ -667,12 +687,24 @@ type t = {
   mutable count : int;
   mutable broad_count : int;
   mutable conifer_count : int;
+  mutable broad_src : float array;
+  mutable conif_src : float array;
   mutable built_bushes : int list option;
   mutable bush_ref_x : float;
   mutable bush_ref_y : float;
   mutable bush_count : int;
+  mutable bush_src : float array;
   mutable bush_cut : float;  (** How far from there they go. *)
   mutable bush_reach : float;  (** How far they could. *)
+  mutable cull_gen : int;
+  mutable cull_key :
+    (int * float * float * float * float * float * float * float) option;
+  mutable vis_broad_near : int;
+  mutable vis_broad_far : int;
+  mutable vis_conifer : int;
+  mutable vis_bush : int;
+  mutable scratch_near : Map_pack.float32s;
+  mutable scratch_far : Map_pack.float32s;
   mutable build_ms : float;
 }
 
@@ -716,6 +748,7 @@ let create (gl : Gl.ctx) frame =
   gl##useProgram prog3d;
   gl##uniform1i (Gl.uniform gl prog3d "u_noise") 2;
   let broad_mesh = make_mesh gl (build_broad_geometry ())
+  and broad_far_mesh = make_mesh gl (build_broad_far_geometry ())
   and conifer_mesh = make_mesh gl (build_conifer_geometry ())
   and bush_mesh = make_mesh gl (build_bush_geometry ()) in
   {
@@ -744,6 +777,7 @@ let create (gl : Gl.ctx) frame =
     u3_haze = Gl.uniform gl prog3d "u_haze";
     u3_haze_d = Gl.uniform gl prog3d "u_haze_d";
     broad_mesh;
+    broad_far_mesh;
     conifer_mesh;
     bush_mesh;
     version = 0;
@@ -754,12 +788,23 @@ let create (gl : Gl.ctx) frame =
     count = 0;
     broad_count = 0;
     conifer_count = 0;
+    broad_src = [||];
+    conif_src = [||];
     built_bushes = None;
     bush_ref_x = 0.;
     bush_ref_y = 0.;
     bush_count = 0;
+    bush_src = [||];
     bush_cut = 0.;
     bush_reach = 0.;
+    cull_gen = 0;
+    cull_key = None;
+    vis_broad_near = 0;
+    vis_broad_far = 0;
+    vis_conifer = 0;
+    vis_bush = 0;
+    scratch_near = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout 0;
+    scratch_far = Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout 0;
     build_ms = 0.;
   }
 
@@ -792,8 +837,8 @@ let build t (cam : Camera.t) rows =
   done;
   let nc = !n_conifer in
   let nb = n - nc in
-  let broad_data = new%js Typed_array.float32Array (4 * nb)
-  and conif_data = new%js Typed_array.float32Array (4 * nc) in
+  let broad_src = Array.make (4 * nb) 0.
+  and conif_src = Array.make (4 * nc) 0. in
   t.ref_x <- cam.cx;
   t.ref_y <- cam.cy;
   let bi = ref 0 and ci = ref 0 in
@@ -818,26 +863,33 @@ let build t (cam : Camera.t) rows =
       Typed_array.set arr ((4 * idx) + 2) (Js.float a2);
       Typed_array.set arr ((4 * idx) + 3) (Js.float a3)
     in
+    let put_arr arr idx a0 a1 a2 a3 =
+      let o = 4 * idx in
+      Array.unsafe_set arr o a0;
+      Array.unsafe_set arr (o + 1) a1;
+      Array.unsafe_set arr (o + 2) a2;
+      Array.unsafe_set arr (o + 3) a3
+    in
     match kind with
     | Conifer ->
         put data i dx dy r_merc (1. +. s);
-        put conif_data !ci dx dy r_merc s;
+        put_arr conif_src !ci dx dy r_merc s;
         incr ci
     | Unknown | Broadleaved ->
         put data i dx dy r_merc s;
-        put broad_data !bi dx dy r_merc s;
+        put_arr broad_src !bi dx dy r_merc s;
         incr bi
   done;
   let gl = t.gl in
   gl##bindBuffer gl##._ARRAY_BUFFER_ t.buffer;
   gl##bufferData gl##._ARRAY_BUFFER_ data gl##._DYNAMIC_DRAW_;
-  gl##bindBuffer gl##._ARRAY_BUFFER_ t.broad_mesh.instance_buf;
-  gl##bufferData gl##._ARRAY_BUFFER_ broad_data gl##._DYNAMIC_DRAW_;
-  gl##bindBuffer gl##._ARRAY_BUFFER_ t.conifer_mesh.instance_buf;
-  gl##bufferData gl##._ARRAY_BUFFER_ conif_data gl##._DYNAMIC_DRAW_;
   t.count <- n;
   t.broad_count <- nb;
   t.conifer_count <- nc;
+  t.broad_src <- broad_src;
+  t.conif_src <- conif_src;
+  t.cull_gen <- t.cull_gen + 1;
+  t.cull_key <- None;
   t.build_ms <- Float.max t.build_ms (now () -. t0)
 
 let ensure_trees t cam rows =
@@ -921,7 +973,7 @@ let build_bushes t ~g ~x ~y ~reach hedges =
       if total >. float max_bushes then max 1 b else upto (b + 1) total
   in
   let cut = reach *. float (upto 0 0.) /. float bins in
-  let data = new%js Typed_array.float32Array (4 * max_bushes) in
+  let bush_src = Array.make (4 * max_bushes) 0. in
   let n = ref 0 in
   each (fun h ->
       near_lines h x y cut (fun first count ->
@@ -935,24 +987,21 @@ let build_bushes t ~g ~x ~y ~reach hedges =
               (* Smaller and smaller, not to stop short. *)
               let r = r *. Float.min 1. (5. *. (1. -. (d /. cut))) in
               let k = 4 * !n in
-              Typed_array.set data k (Js.float (bx -. x));
-              Typed_array.set data (k + 1) (Js.float (by -. y));
-              Typed_array.set data (k + 2) (Js.float (r *. g));
-              Typed_array.set data (k + 3)
-                (Js.float (Float.min 0.999 (seed bx by)));
+              Array.unsafe_set bush_src k (bx -. x);
+              Array.unsafe_set bush_src (k + 1) (by -. y);
+              Array.unsafe_set bush_src (k + 2) (r *. g);
+              Array.unsafe_set bush_src (k + 3) (Float.min 0.999 (seed bx by));
               incr n
             end
           done));
-  let gl = t.gl in
-  gl##bindBuffer gl##._ARRAY_BUFFER_ t.bush_mesh.instance_buf;
-  gl##bufferData gl##._ARRAY_BUFFER_
-    (data##subarray 0 (4 * !n))
-    gl##._DYNAMIC_DRAW_;
   t.bush_ref_x <- x;
   t.bush_ref_y <- y;
   t.bush_count <- !n;
+  t.bush_src <- Array.sub bush_src 0 (4 * !n);
   t.bush_cut <- cut;
-  t.bush_reach <- reach
+  t.bush_reach <- reach;
+  t.cull_gen <- t.cull_gen + 1;
+  t.cull_key <- None
 
 (* [cam] is that of the second picture, twice as high as the view, from above: the bottom
    of the view, where the ground is nearest to the eye, is below its middle. *)
@@ -1041,7 +1090,25 @@ let draw ?(shadows_only = false) t (cam : Camera.t) ~size:(w, h)
     end
   end
 
-let draw_3d t (cam : Camera.t) ~tilt ~(theme : Map_theme.t) ~rows ~hedges =
+let ensure_scratch (buf : Map_pack.float32s) need =
+  let cur = Bigarray.Array1.dim buf in
+  if cur >= need then buf
+  else
+    Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout
+      (max need (cur * 2))
+
+let upload_slice (gl : Gl.ctx) (gpu_buf : WebGL.buffer Js.t)
+    (ba : Map_pack.float32s) count =
+  let sub = Bigarray.Array1.sub ba 0 (4 * count) in
+  let ta =
+    Typed_array.from_genarray Typed_array.Float32
+      (Bigarray.genarray_of_array1 sub)
+  in
+  gl##bindBuffer gl##._ARRAY_BUFFER_ gpu_buf;
+  gl##bufferData gl##._ARRAY_BUFFER_ ta gl##._DYNAMIC_DRAW_
+
+let draw_3d ?(z_range = (-400., 600.)) t (cam : Camera.t)
+    ~(tilt : Perspective.t) ~(theme : Map_theme.t) ~rows ~hedges =
   let o = opacity ~zoom:cam.zoom in
   if o <=. 0. then 0
   else begin
@@ -1052,72 +1119,200 @@ let draw_3d t (cam : Camera.t) ~tilt ~(theme : Map_theme.t) ~rows ~hedges =
       let gl = t.gl in
       let w = float gl##.drawingBufferWidth
       and h = float gl##.drawingBufferHeight in
-      let ppu = Camera.pixels_per_unit cam *. cam.dpr in
+      let cam_ppu = Camera.pixels_per_unit cam in
+      let ppu = cam_ppu *. cam.dpr in
       let sx = 2. *. ppu /. w and sy = 2. *. ppu /. h in
+      let max_scale = Float.max sx sy in
       let g = ground t.frame cam.cy in
-      gl##useProgram t.prog3d;
-      Perspective.set gl t.persp (Some tilt);
-      Gl.turned_scale gl t.u3_scale ~cos:cam.cos ~sin:cam.sin ~sx ~sy;
-      gl##uniform1f t.u3_inv_ground (Js.float (1. /. g));
-      gl##uniform1f t.u3_grow (Js.float o);
-      gl##uniform1f t.u3_max_scale (Js.float (Float.max sx sy));
-      let lx, ly = Camera.unturn cam (-0.5) 0.58 in
-      gl##uniform3f t.u3_light (Js.float lx) (Js.float ly) (Js.float 0.643);
-      let dark = theme == Map_theme.Dark in
-      gl##uniform1f t.u3_dark (Js.float (if dark then 1. else 0.));
-      (* Match Terrain_view's horizon haze (cam is v.pictures.(1) at 2x height). *)
+      let inv_g = 1. /. g in
       let eye_d = 0.75 *. cam.height in
-      let px_per_metre = g *. Camera.pixels_per_unit cam in
-      let haze_dist = Float.max (14_000. *. px_per_metre) (2.4 *. eye_d) in
-      let hz_r, hz_g, hz_b =
-        if dark then (0.09, 0.11, 0.15) else (0.80, 0.87, 0.93)
+      let z_lo, z_hi = z_range in
+      let m = tilt.matrix in
+      let m0 = m.(0)
+      and m5 = m.(5)
+      and m7 = m.(7)
+      and m9 = m.(9)
+      and m11 = m.(11)
+      and m13 = m.(13)
+      and m15 = m.(15)
+      and raise_up = fst tilt.raise_ in
+      let same_cull =
+        match t.cull_key with
+        | Some (cg, cx, cy, zm, br, k5, kz_lo, kz_hi) ->
+            cg = t.cull_gen
+            && Float.abs (cam.cx -. cx) *. cam_ppu <=. 0.08 *. cam.width
+            && Float.abs (cam.cy -. cy) *. cam_ppu <=. 0.08 *. cam.height
+            && Float.abs (cam.zoom -. zm) <=. 0.10
+            && Float.abs (Camera.difference cam.bearing br) <=. 8.0
+            && Float.abs (m5 -. k5) <=. 0.06 *. (1. +. Float.abs k5)
+            && z_lo >=. kz_lo && z_hi <=. kz_hi
+        | None -> false
       in
-      gl##uniform3f t.u3_haze (Js.float hz_r) (Js.float hz_g) (Js.float hz_b);
-      gl##uniform2f t.u3_haze_d (Js.float eye_d) (Js.float (1. /. haze_dist));
-      let bark_r, bark_g, bark_b =
-        if dark then (0.24, 0.19, 0.16) else (0.46, 0.36, 0.27)
-      in
-      gl##uniform3f t.u3_bark (Js.float bark_r) (Js.float bark_g)
-        (Js.float bark_b);
-      let { Map_pack.r = br; g = bg; b = bb; _ } = leaves theme in
-      let cr, cg, cb =
-        if dark then (0.17, 0.27, 0.25) else (0.38, 0.55, 0.44)
-      in
-      (* Hedges are slightly deeper and richer green than tall tree crowns. *)
-      let hr, hg, hb =
-        if dark then (0.19, 0.29, 0.21) else (0.45, 0.63, 0.41)
-      in
-      gl##enable gl##._DEPTH_TEST_;
-      gl##depthMask Js._true;
-      gl##depthFunc gl##._LESS;
-      gl##enable gl##._CULL_FACE_;
-      gl##cullFace gl##._BACK;
-      gl##disable gl##._BLEND;
-      let calls = ref 0 in
-      let draw_mesh (mesh : mesh) count ~rx ~ry ~colour:(r, g, b) ~ruffle =
-        if count > 0 then begin
-          gl##bindVertexArray mesh.vao;
-          gl##uniform2f t.u3_centre
-            (Js.float (cam.cx -. rx))
-            (Js.float (cam.cy -. ry));
-          gl##uniform3f t.u3_colour (Js.float r) (Js.float g) (Js.float b);
-          gl##uniform1f t.u3_ruffle (Js.float ruffle);
-          gl##drawElementsInstanced gl##._TRIANGLES mesh.index_count
-            gl##._UNSIGNED_SHORT_ 0 count;
-          incr calls
-        end
-      in
-      draw_mesh t.broad_mesh t.broad_count ~rx:t.ref_x ~ry:t.ref_y
-        ~colour:(br, bg, bb) ~ruffle:0.06;
-      draw_mesh t.conifer_mesh t.conifer_count ~rx:t.ref_x ~ry:t.ref_y
-        ~colour:(cr, cg, cb) ~ruffle:0.05;
-      draw_mesh t.bush_mesh t.bush_count ~rx:t.bush_ref_x ~ry:t.bush_ref_y
-        ~colour:(hr, hg, hb) ~ruffle:0.08;
-      gl##bindVertexArray_ Js.null;
-      gl##disable gl##._CULL_FACE_;
-      gl##disable gl##._DEPTH_TEST_;
-      gl##enable gl##._BLEND;
-      !calls
+      if not same_cull then begin
+        let cz_lo = z_lo -. 20. and cz_hi = z_hi +. 20. in
+        t.cull_key <-
+          Some
+            (t.cull_gen, cam.cx, cam.cy, cam.zoom, cam.bearing, m5, cz_lo, cz_hi);
+        let abs_m0 = Float.abs m0
+        and abs_m57 = Float.abs m5 +. Float.abs m7
+        and ccos = cam.cos
+        and csin = cam.sin in
+        let cull_upload (src : float array) total ~rx ~ry ~h_mul
+            ~(split_lod : bool) (near_buf : WebGL.buffer Js.t)
+            (far_buf : WebGL.buffer Js.t option) =
+          let need = 4 * total in
+          t.scratch_near <- ensure_scratch t.scratch_near need;
+          if split_lod then t.scratch_far <- ensure_scratch t.scratch_far need;
+          let out_n = t.scratch_near and out_f = t.scratch_far in
+          let cn = ref 0 and cf = ref 0 in
+          let ux = cam.cx -. rx and uy = cam.cy -. ry in
+          for i = 0 to total - 1 do
+            let k = 4 * i in
+            let dx = Array.unsafe_get src k
+            and dy = Array.unsafe_get src (k + 1)
+            and r_merc = Array.unsafe_get src (k + 2) in
+            let ox = dx -. ux and oy = dy -. uy in
+            let px = sx *. ((ccos *. ox) -. (csin *. oy))
+            and py = sy *. ((csin *. ox) +. (ccos *. oy)) in
+            let z1 = cz_hi +. (r_merc *. inv_g *. h_mul *. raise_up) in
+            let w0 = (m7 *. py) +. (m11 *. cz_lo) +. m15
+            and w1 = (m7 *. py) +. (m11 *. z1) +. m15 in
+            let w_max = Float.max w0 w1 in
+            if w_max >. 0. then begin
+              (* 28% clip margin absorbs camera motion between culls so most
+                 frames reuse the culled GPU buffer with zero CPU work. *)
+              let w_pad = 1.28 *. w_max in
+              let dp = r_merc *. max_scale *. 1.5 in
+              let rx_clip = dp *. abs_m0 in
+              if Float.abs (m0 *. px) <=. w_pad +. rx_clip then begin
+                let ry_clip = dp *. abs_m57 in
+                let cy0 = (m5 *. py) +. (m9 *. cz_lo) +. m13
+                and cy1 = (m5 *. py) +. (m9 *. z1) +. m13 in
+                if
+                  Float.max cy0 cy1 >=. -.w_pad -. ry_clip
+                  && Float.min cy0 cy1 <=. w_pad +. ry_clip
+                then begin
+                  let s = Array.unsafe_get src (k + 3) in
+                  let far =
+                    split_lod
+                    &&
+                    let w_mid = Float.max 1. (0.5 *. (w0 +. w1)) in
+                    r_merc *. cam_ppu *. (eye_d /. w_mid) <. 5.5
+                  in
+                  if far then begin
+                    let o = 4 * !cf in
+                    Bigarray.Array1.unsafe_set out_f o dx;
+                    Bigarray.Array1.unsafe_set out_f (o + 1) dy;
+                    Bigarray.Array1.unsafe_set out_f (o + 2) r_merc;
+                    Bigarray.Array1.unsafe_set out_f (o + 3) s;
+                    incr cf
+                  end
+                  else begin
+                    let o = 4 * !cn in
+                    Bigarray.Array1.unsafe_set out_n o dx;
+                    Bigarray.Array1.unsafe_set out_n (o + 1) dy;
+                    Bigarray.Array1.unsafe_set out_n (o + 2) r_merc;
+                    Bigarray.Array1.unsafe_set out_n (o + 3) s;
+                    incr cn
+                  end
+                end
+              end
+            end
+          done;
+          if !cn > 0 then upload_slice gl near_buf out_n !cn;
+          (match far_buf with
+          | Some fb when !cf > 0 -> upload_slice gl fb out_f !cf
+          | _ -> ());
+          (!cn, !cf)
+        in
+        let bn, bf =
+          cull_upload t.broad_src t.broad_count ~rx:t.ref_x ~ry:t.ref_y
+            ~h_mul:4.5 ~split_lod:true t.broad_mesh.instance_buf
+            (Some t.broad_far_mesh.instance_buf)
+        in
+        t.vis_broad_near <- bn;
+        t.vis_broad_far <- bf;
+        let cn, _ =
+          cull_upload t.conif_src t.conifer_count ~rx:t.ref_x ~ry:t.ref_y
+            ~h_mul:4.5 ~split_lod:false t.conifer_mesh.instance_buf None
+        in
+        t.vis_conifer <- cn;
+        let bs, _ =
+          cull_upload t.bush_src t.bush_count ~rx:t.bush_ref_x ~ry:t.bush_ref_y
+            ~h_mul:2.0 ~split_lod:false t.bush_mesh.instance_buf None
+        in
+        t.vis_bush <- bs
+      end;
+      if
+        t.vis_broad_near = 0 && t.vis_broad_far = 0 && t.vis_conifer = 0
+        && t.vis_bush = 0
+      then 0
+      else begin
+        gl##useProgram t.prog3d;
+        Perspective.set gl t.persp (Some tilt);
+        Gl.turned_scale gl t.u3_scale ~cos:cam.cos ~sin:cam.sin ~sx ~sy;
+        gl##uniform1f t.u3_inv_ground (Js.float inv_g);
+        gl##uniform1f t.u3_grow (Js.float o);
+        gl##uniform1f t.u3_max_scale (Js.float max_scale);
+        let lx, ly = Camera.unturn cam (-0.5) 0.58 in
+        gl##uniform3f t.u3_light (Js.float lx) (Js.float ly) (Js.float 0.643);
+        let dark = theme == Map_theme.Dark in
+        gl##uniform1f t.u3_dark (Js.float (if dark then 1. else 0.));
+        (* Match Terrain_view's horizon haze (cam is v.pictures.(1) at 2x height). *)
+        let px_per_metre = g *. cam_ppu in
+        let haze_dist = Float.max (14_000. *. px_per_metre) (2.4 *. eye_d) in
+        let hz_r, hz_g, hz_b =
+          if dark then (0.09, 0.11, 0.15) else (0.80, 0.87, 0.93)
+        in
+        gl##uniform3f t.u3_haze (Js.float hz_r) (Js.float hz_g) (Js.float hz_b);
+        gl##uniform2f t.u3_haze_d (Js.float eye_d) (Js.float (1. /. haze_dist));
+        let bark_r, bark_g, bark_b =
+          if dark then (0.24, 0.19, 0.16) else (0.46, 0.36, 0.27)
+        in
+        gl##uniform3f t.u3_bark (Js.float bark_r) (Js.float bark_g)
+          (Js.float bark_b);
+        let { Map_pack.r = br; g = bg; b = bb; _ } = leaves theme in
+        let cr, cg, cb =
+          if dark then (0.17, 0.27, 0.25) else (0.38, 0.55, 0.44)
+        in
+        (* Hedges are slightly deeper and richer green than tall tree crowns. *)
+        let hr, hg, hb =
+          if dark then (0.19, 0.29, 0.21) else (0.45, 0.63, 0.41)
+        in
+        gl##enable gl##._DEPTH_TEST_;
+        gl##depthMask Js._true;
+        gl##depthFunc gl##._LESS;
+        gl##enable gl##._CULL_FACE_;
+        gl##cullFace gl##._BACK;
+        gl##disable gl##._BLEND;
+        let calls = ref 0 in
+        let draw_mesh (mesh : mesh) count ~rx ~ry ~colour:(r, g, b) ~ruffle =
+          if count > 0 then begin
+            gl##bindVertexArray mesh.vao;
+            gl##uniform2f t.u3_centre
+              (Js.float (cam.cx -. rx))
+              (Js.float (cam.cy -. ry));
+            gl##uniform3f t.u3_colour (Js.float r) (Js.float g) (Js.float b);
+            gl##uniform1f t.u3_ruffle (Js.float ruffle);
+            gl##drawElementsInstanced gl##._TRIANGLES mesh.index_count
+              gl##._UNSIGNED_SHORT_ 0 count;
+            incr calls
+          end
+        in
+        draw_mesh t.broad_mesh t.vis_broad_near ~rx:t.ref_x ~ry:t.ref_y
+          ~colour:(br, bg, bb) ~ruffle:0.06;
+        draw_mesh t.broad_far_mesh t.vis_broad_far ~rx:t.ref_x ~ry:t.ref_y
+          ~colour:(br, bg, bb) ~ruffle:0.06;
+        draw_mesh t.conifer_mesh t.vis_conifer ~rx:t.ref_x ~ry:t.ref_y
+          ~colour:(cr, cg, cb) ~ruffle:0.05;
+        draw_mesh t.bush_mesh t.vis_bush ~rx:t.bush_ref_x ~ry:t.bush_ref_y
+          ~colour:(hr, hg, hb) ~ruffle:0.08;
+        gl##bindVertexArray_ Js.null;
+        gl##disable gl##._CULL_FACE_;
+        gl##disable gl##._DEPTH_TEST_;
+        gl##enable gl##._BLEND;
+        !calls
+      end
     end
   end
 

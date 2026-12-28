@@ -269,6 +269,7 @@ type resident = {
   base : float;
   step : float;
   max_h : float;
+  max_grad_merc : float;
   samples : bytes;
   anchors : Typed_array.float32Array Js.t;
   payload : Typed_array.arrayBuffer Js.t option;
@@ -302,6 +303,7 @@ vec4 bspline_w(float t) {
   return vec4(s * s * s, 3. * t3 - 6. * t2 + 4., -3. * t3 + 3. * t2 + 3. * t + 1., t3) * 0.16666667;
 }
 void main() {
+  if (u_slot < 0) { o_height = vec4(0., 0.002, 0., 1.); return; }
   highp vec2 p = uv * 256. + 2.;
   ivec2 i = clamp(ivec2(floor(p)), ivec2(2), ivec2(257));
   vec2 f = vec2(p - vec2(i));
@@ -744,15 +746,46 @@ let upload (gl : Gl.ctx) l ~z (d : Dem_source.decoded) =
           (new%js Typed_array.uint8Array_inBuffer
              d.samples##.buffer d.samples##.byteOffset d.samples##.byteLength)
       in
-      let max_raw = ref 0 in
+      let max_raw = ref 0 and max_diff = ref 0 in
       let n_bytes = Bytes.length samples in
-      let k = ref 0 in
-      while !k + 1 < n_bytes do
-        let v = Bytes.get_uint16_le samples !k in
-        if v > !max_raw then max_raw := v;
-        k := !k + 2
-      done;
+      (* Measure slope over a ~25 m ground baseline (stride 4 at z14, 2 at z13,
+         1 at z<=12) so 1-pixel LiDAR quay walls/bridges do not trigger mountain
+         cliff shaders across flat cities, while real cliffs always trigger. *)
+      let stride = 1 lsl max 0 (z - 12) in
+      if n_bytes >= 260 * 260 * 2 then
+        for row = 0 to 259 do
+          let base_off = row * 520 in
+          let has_up = row >= stride in
+          let up_delta = stride * 520 in
+          for col = 0 to 259 do
+            let off = base_off + (col lsl 1) in
+            let v = Bytes.get_uint16_le samples off in
+            if v > !max_raw then max_raw := v;
+            if col >= stride then begin
+              let dx =
+                abs (v - Bytes.get_uint16_le samples (off - (stride lsl 1)))
+              in
+              if dx > !max_diff then max_diff := dx
+            end;
+            if has_up then begin
+              let dy = abs (v - Bytes.get_uint16_le samples (off - up_delta)) in
+              if dy > !max_diff then max_diff := dy
+            end
+          done
+        done
+      else begin
+        let k = ref 0 in
+        while !k + 1 < n_bytes do
+          let v = Bytes.get_uint16_le samples !k in
+          if v > !max_raw then max_raw := v;
+          k := !k + 2
+        done
+      end;
       let max_h = d.base +. (float !max_raw *. d.step) in
+      let span_merc =
+        float stride *. Mercator.radius *. 2. *. Float.pi /. float (256 lsl z)
+      in
+      let max_grad_merc = float !max_diff *. d.step /. span_merc in
       Lru.add l.lru d.index ~bytes:1;
       Int_tbl.replace l.states d.index
         (Resident
@@ -762,6 +795,7 @@ let upload (gl : Gl.ctx) l ~z (d : Dem_source.decoded) =
              base = d.base;
              step = d.step;
              max_h;
+             max_grad_merc;
              samples;
              anchors = d.labels;
              payload = d.payload;
@@ -1405,7 +1439,19 @@ let draw_heights t frame (cam : Camera.t) ~h0 =
       List.iter
         (fun (tile : Dem_stack.tile) ->
           match resolve l tile with
-          | None -> ()
+          | None ->
+              (* Unloaded/pending land tile: fall back near h0 with tiny weight
+                 so any coarser layer with real heights overrides it, avoiding
+                 0 m sea-level cliffs if all layers are missing offline. *)
+              gl##uniform3f p.h_uv (Js.float 0.) (Js.float 0.) (Js.float 0.);
+              gl##uniform4f p.h_bounds
+                (Js.float (x tile.x))
+                (Js.float (y tile.y))
+                (Js.float (x (tile.x + 1)))
+                (Js.float (y (tile.y + 1)));
+              gl##uniform2f p.h_height (Js.float 0.) (Js.float 0.);
+              gl##uniform1i p.h_slot (-1);
+              gl##drawArrays gl##._TRIANGLE_STRIP_ 0 4
           | Some (r, z, ax, ay) ->
               let dz = tile.z - z in
               let scale = 1. /. float (1 lsl dz) in
@@ -1627,3 +1673,17 @@ let max_elevation t =
       ensure_stats l;
       l.max_h
   | _ -> Float.neg_infinity
+
+let has_steep t (frame : Map_pack.frame) (cam : Camera.t) =
+  match t.state with
+  | Loaded l ->
+      let cosh_lat =
+        Float.cosh ((cam.cy +. frame.origin_y) /. Mercator.radius)
+      in
+      List.exists
+        (fun tile ->
+          match resolve l tile with
+          | Some (r, _, _, _) -> r.max_grad_merc *. cosh_lat >=. 0.55
+          | None -> false)
+        l.visible
+  | _ -> false

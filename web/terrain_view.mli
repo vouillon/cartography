@@ -94,6 +94,7 @@ val update :
 
 val draw :
   ?fine:bool ->
+  ?steep:bool ->
   t ->
   Camera.t ->
   views ->

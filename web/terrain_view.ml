@@ -1702,15 +1702,18 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
 let abandon (t : t) = t.job <- None
 let moving (t : t) = Js.to_float Performance.performance##now -. t.moved <. 80.
 
-let draw ?(fine = true) (t : t) (cam : Camera.t) (v : views) tilt ~h0
-    ~px_per_metre ~contrast ~dark ~(background : Map_format.Map_pack.colour)
-    ~haze:(r, g, b) =
+let draw ?(fine = true) ?(steep = true) (t : t) (cam : Camera.t) (v : views)
+    tilt ~h0 ~px_per_metre ~contrast ~dark
+    ~(background : Map_format.Map_pack.colour) ~haze:(r, g, b) =
   let gl = t.gl in
   let rise = Camera.rise cam in
-  let cast_shadow = if fine && contrast >. 0. then rise *. contrast else 0. in
+  let cast_shadow =
+    if fine && steep && contrast >. 0. then rise *. contrast else 0.
+  in
   let n = shown t v in
   let pr =
-    if n <= 4 && (cam.flat_ground || contrast <=. 0.) then t.prog_flat
+    if n <= 4 && (cam.flat_ground || contrast <=. 0. || not steep) then
+      t.prog_flat
     else if n <= 4 then
       if cast_shadow >. 0.01 then t.prog_4_cast else t.prog_4_plain
     else if cast_shadow >. 0.01 then t.prog_5_cast
