@@ -759,6 +759,10 @@ let test_style () =
     (Label_style.place_class [ ("place", "city") ] = Some city
     && Label_style.place_class [ ("place", "quarter") ]
        = Some (Label_style.index "suburb")
+    && Label_style.place_class [ ("place", "region") ] = None
+    && Label_style.place_class
+         [ ("natural", "mountain_range"); ("place", "region") ]
+       = Some (Label_style.index "mountain_range")
     && Label_style.place_class [ ("place", "farm") ]
        = Some (Label_style.index "hamlet"))
     "";

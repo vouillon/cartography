@@ -218,7 +218,8 @@ let place_class tags =
        | "sea" | "square" ) as p) ->
       Some (index p)
   | Some ("quarter" | "borough") -> Some (index "suburb")
-  | Some ("province" | "region") -> Some (index "state")
+  (* Not "region": mostly historical or natural ones (Gascogne), of any size. *)
+  | Some "province" -> Some (index "state")
   | Some ("isolated_dwelling" | "farm") -> Some (index "hamlet")
   | Some "islet" -> Some (index "island")
   | _ -> (
