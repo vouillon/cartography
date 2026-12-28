@@ -3,6 +3,10 @@
 by range), threaded, for the viewer and its tests.
 
     python3 web/serve.py DIR [--port 8000] [--bind ADDR] [--latency MS] [--slow EXT] [--log FILE]
+                          [--data DIR]...
+
+A file of data/ is first looked for in each --data; without any, for a dune build of the
+site (.../default/web), in web/data/ of the sources, which the build does not copy.
 
 Serves DIR on 127.0.0.1 (--bind 0.0.0.0: on every interface, for a phone on the same
 network; anyone who can reach the machine can then read DIR, so use it on a trusted
@@ -25,7 +29,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 RANGE = re.compile(r'^bytes=(\d*)-(\d*)$')
 
 
-def make_handler(directory, latency, log, slow=''):
+def make_handler(directory, latency, log, slow='', data=()):
     lock = threading.Lock()
 
     class Handler(SimpleHTTPRequestHandler):
@@ -33,6 +37,15 @@ def make_handler(directory, latency, log, slow=''):
 
         def __init__(self, *a, **k):
             super().__init__(*a, directory=directory, **k)
+
+        def translate_path(self, path):
+            local = super().translate_path(path)
+            rel = os.path.relpath(local, os.path.join(directory, 'data'))
+            if rel != '.' and rel.split(os.sep)[0] != os.pardir:
+                for d in data:
+                    if os.path.isfile(os.path.join(d, rel)):
+                        return os.path.join(d, rel)
+            return local
 
         def log_message(self, fmt, *args):
             pass
@@ -111,8 +124,15 @@ def main():
     p.add_argument('--latency', type=float, default=0)
     p.add_argument('--slow', default='', metavar='EXT')
     p.add_argument('--log')
+    p.add_argument('--data', action='append', metavar='DIR', help='where to look first for the files of data/')
     a = p.parse_args()
-    server = ThreadingHTTPServer((a.bind, a.port), make_handler(a.directory, a.latency, a.log, a.slow))
+    # Absolute: relpath in translate_path takes the paths of http.server, which are.
+    directory = os.path.abspath(a.directory)
+    data = a.data
+    if data is None:
+        built = directory.endswith(os.path.join('default', 'web'))
+        data = [os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data')] if built else []
+    server = ThreadingHTTPServer((a.bind, a.port), make_handler(directory, a.latency, a.log, a.slow, data))
     server.daemon_threads = True
     if a.bind != '127.0.0.1':
         print(f'WARNING: serving {a.directory} to every host that can reach {a.bind}:{a.port}', file=sys.stderr, flush=True)

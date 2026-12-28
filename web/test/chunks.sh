@@ -51,7 +51,7 @@ done
 python3 - "$WORK" "$PORT" "$SLOW" "$SITE" "${OSM_NG_GL:-}" "${SHOTS:-}" <<'PY'
 import json, os, sys
 work, port, slow, site, gl, shots = sys.argv[1:7]
-has = lambda f: os.path.exists(f'{site}/data/{f}')
+has = lambda f: os.path.exists(f'web/data/{f}')
 suites = []
 if has('monaco.map') and has('monaco.pack'):
     # The street below zoom 17.5, where the pedestrian crossings appear, not in the pack.
@@ -78,7 +78,7 @@ if has('luxembourg.map'):
                    'fast_pan': {'from': [6.00, 49.60], 'to': [6.30, 49.62], 'zoom': 16.5, 'moves': 24}})
     views = [['country', 6.13, 49.78, 9.3], ['region', 5.98, 49.50, 11.8], ['city', 6.1300, 49.6116, 13.0],
              ['street', 6.1310, 49.6110, 16.5]]
-    size = os.path.getsize(f'{site}/data/luxembourg.chunks')
+    size = os.path.getsize(f'web/data/luxembourg.chunks')
     suites.append({'kind': 'views', 'map': 'data/luxembourg.map', 'views': views, 'frames': 30,
                    'shots': bool(shots), 'shot_prefix': 'luxembourg-', 'data_length': size, 'name': 'luxembourg'})
     if not os.environ.get('QUICK'):
@@ -103,7 +103,7 @@ if has('luxembourg.map'):
     # Dashes in widths of the stroke need a map of manifest version 11 (757b646): format
     # 2 maps (version 6) have no dashes, version 10 dashes in pixels only. An older map
     # is not a failure of the client: the suite is skipped, said so, exit code 3.
-    with open(f'{site}/data/luxembourg.map', 'rb') as f:
+    with open(f'web/data/luxembourg.map', 'rb') as f:
         lux_version = int.from_bytes(f.read(12)[8:12], 'little')
     dashes_ok = lux_version >= 11
     if not dashes_ok and (not os.environ.get('ONLY') or 'dashes' in os.environ['ONLY'].split(',')):
@@ -141,7 +141,7 @@ if has('luxembourg.map'):
     # sides) and Rue Antoine Meyer (residential, cycleway:right=lane only: its left side
     # must stay empty), at zooms 16.5 and 18 (the primary's width clamped to 27 px, the
     # street's to 17), dpr 1 and 2.625. A map without the section is skipped, said so, exit code 3.
-    with open(f'{site}/data/luxembourg.map', 'rb') as f:
+    with open(f'web/data/luxembourg.map', 'rb') as f:
         offsets_ok = lux_version >= 13 and b'offsets' in f.read()
     if not offsets_ok and (not os.environ.get('ONLY') or 'offsets' in os.environ['ONLY'].split(',')):
         with open(f'{work}/outdated', 'a') as f:

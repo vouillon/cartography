@@ -66,27 +66,27 @@ import json, math, os, sys
 work, port, site, ref_port = sys.argv[1:5]
 shots = []
 for name in ['monaco', 'liechtenstein']:
-    if os.path.exists(f'{site}/data/{name}.pack'):
+    if os.path.exists(f'web/data/{name}.pack'):
         shots.append({'name': name, 'query': f'pack=data/{name}.pack', 'width': 800, 'height': 600, 'bench': 5,
                       'interact': True})
 for name in ['monaco', 'liechtenstein', 'luxembourg']:
-    if os.path.exists(f'{site}/data/{name}.map'):
+    if os.path.exists(f'web/data/{name}.map'):
         shots.append({'name': f'{name}-map', 'query': f'map=data/{name}.map&routing=0', 'width': 800, 'height': 600, 'bench': 5,
                       'interact': True})
-if os.path.exists(f'{site}/data/monaco.map'):
+if os.path.exists(f'web/data/monaco.map'):
     shots.append({'name': 'monaco-map-js', 'query': 'map=data/monaco.map&routing=0&target=js', 'width': 800, 'height': 600})
 # The decoders of the coded triangles (M6c), both builds; the benchmark mode (a short
 # path, warm then cold).
 bench = "__map.bench({name: 'monaco-pan', frames: 30}).then(r => [r.valid, r.frames, r.frameMs.n, r.decoder])"
 cold = "__map.bench({name: 'monaco-pan', frames: 30, mode: 'cold'}).then(r => [r.mode, r.chunks > 0, r.fetchedBytes > 0])"
-if os.path.exists(f'{site}/data/monaco.map'):
+if os.path.exists(f'web/data/monaco.map'):
     shots.append({'name': 'monaco-decoder-wasm', 'query': 'map=data/monaco.map&routing=0', 'width': 800, 'height': 600,
                   'evals': ['__map.decoder', bench, cold]})
     shots.append({'name': 'monaco-decoder-ocaml', 'query': 'map=data/monaco.map&routing=0&decoder=ocaml', 'width': 800,
                   'height': 600, 'bench': 5, 'interact': True, 'evals': ['__map.decoder']})
     shots.append({'name': 'monaco-decoder-wasm-js', 'query': 'map=data/monaco.map&routing=0&target=js', 'width': 800,
                   'height': 600, 'evals': ['__map.decoder', bench]})
-if os.path.exists(f'{site}/data/monaco.pack'):
+if os.path.exists(f'web/data/monaco.pack'):
     shots.append({'name': 'monaco-dpr2', 'query': 'pack=data/monaco.pack', 'width': 800, 'height': 600, 'dpr': 2,
                   'resize': [640, 480]})
     shots.append({'name': 'monaco-js', 'query': 'pack=data/monaco.pack&target=js', 'width': 800, 'height': 600, 'bench': 5})
@@ -95,7 +95,7 @@ drawn = "__map.labels().filter(l => l[2] >= 0 && l[3] >= 0 && l[2] < innerWidth 
 label_views = [('luxembourg', 'country', '6.13,49.78,8.6'), ('luxembourg', 'street', '6.1300,49.6110,17'),
                ('monaco', 'whole', '7.4200,43.7380,14.3'), ('scripts', 'overview', '10.024,44.982,13.6')]
 for name, view, v in label_views:
-    if os.path.exists(f'{site}/data/{name}.map'):
+    if os.path.exists(f'web/data/{name}.map'):
         for target in ['', '&target=js']:
             shots.append({'name': f'{name}-labels-{view}{"-js" if target else ""}', 'width': 800, 'height': 600,
                           'query': f'map=data/{name}.map&routing=0&view={v}{target}', 'evals': [drawn, '__map.labelStats()']})
@@ -136,7 +136,7 @@ def colour_shapes(h, tol):
             "if (q >= 0 && q < n && Math.abs(qx - x) <= 1 && m[q]) { m[q] = 0; st.push(q); } } } "
             "if (k >= 3) { shapes++; sizes.push(Math.max(x1 - x0, y1 - y0) + 1); } } "
             "return [px, shapes, sizes.sort((a, b) => a - b)]; })()")
-if os.path.exists(f'{site}/data/luxembourg.map'):
+if os.path.exists(f'web/data/luxembourg.map'):
     lux = 'map=data/luxembourg.map&routing=0'
     for i, d in enumerate(detours):
         shots.append({'name': f'luxembourg-m9-detour{i + 1}', 'query': f'{lux}&view=6.1290,49.6105,16.6', 'width': 800,
@@ -207,7 +207,7 @@ if os.path.exists(f'{site}/data/luxembourg.map'):
                             "if (Math.abs(a.charCodeAt(i) - b.charCodeAt(i)) > 8) n++; return n; }; "
                             "const tall = await shot(); b.click(); const flat = await shot(); b.click(); "
                             "return [diff(tall, flat), diff(tall, await shot())]; })()"]})
-if os.path.exists(f'{site}/data/monaco.routing') and os.path.exists(f'{site}/data/routing.wasm'):
+if os.path.exists(f'web/data/monaco.routing') and os.path.exists(f'web/data/routing.wasm'):
     # Pan and zoom unchanged with routing on (a drag is not a click).
     shots.append({'name': 'monaco-routing', 'query': 'pack=data/monaco.pack&routing=data/monaco.routing', 'width': 800,
                   'height': 600, 'interact': True, 'evals': ['__map.routing', '__map.routeState().logged']})
@@ -237,7 +237,7 @@ def near_walk(stops):
     return (f"(async () => {{ const k = {near_key}; const out = []; for (const v of {json.dumps(stops)}) {{ "
             "__map.setView(...v); await __map.settled(60000); out.push([v, __map.labelStats().jobs, k()]); } return out; })()")
 near_here = f"(async () => {{ await __map.settled(60000); return {near_key}(); }})()"
-if os.path.exists(f'{site}/data/luxembourg.map'):
+if os.path.exists(f'web/data/luxembourg.map'):
     for dev, w, h, dpr in [('laptop', 1280, 800, 1), ('phone', 411, 788, 2.625)]:
         stops = near_stops(w, h)
         for ref, base in [('', None)] + ([('-ref', f'http://127.0.0.1:{ref_port}/')] if ref_port else []):
@@ -268,7 +268,7 @@ d = json.load(open(sys.argv[1]))
 site = sys.argv[2]
 def chunk_format(name):
     # The chunk format of data/NAME.map: 3 from manifest version 7 (Map_manifest).
-    with open(f'{site}/data/{name}.map', 'rb') as f:
+    with open(f'web/data/{name}.map', 'rb') as f:
         return 3 if int.from_bytes(f.read(12)[8:12], 'little') >= 7 else 2
 drawn = "__map.labels().filter(l => l[2] >= 0 && l[3] >= 0 && l[2] < innerWidth && l[3] < innerHeight).map(l => l[0])"
 print('browser:', d['browser'])
@@ -395,7 +395,7 @@ code=$?
 # At the same time: inertia (flings, wheel easing) through real mouse and touch events, on
 # Monaco; a lost context, also as on a phone, where the canvas is handed over
 # ({!Frame_clock}); the frames at the ticks of a worker; the tilted view. Their lines in this order.
-if [ -f "$SITE/data/monaco.map" ]; then
+if [ -f "web/data/monaco.map" ]; then
   url="http://127.0.0.1:$PORT/"
   node web/test/inertia.mjs "$url" > "$WORK/inertia.txt" 2>&1 & inertia=$!
   QUERY= node web/test/context.mjs "$url" > "$WORK/context.txt" 2>&1 & context=$!

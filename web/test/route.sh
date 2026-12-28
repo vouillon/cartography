@@ -17,8 +17,8 @@
 #                                 figures to keep (5 minutes more on Luxembourg), not on 200;
 #                                 CELLS=0 skips the cell packs of M8; BYTES_ONLY=1 only measures
 #                                 the bytes and requests of the cell packs per profile; ROUTING_DATA=DIR also takes
-#                                 NAME.routing from DIR when web/data has none, copied into the
-#                                 site for the run only, e.g. a Luxembourg pack kept out of web/data)
+#                                 NAME.routing from DIR when web/data has none, for
+#                                 the run only, e.g. a Luxembourg pack kept out of web/data)
 set -e
 BUILD=${OSM_NG_BUILD_DIR:-_build-web}  # dune build directory (env OSM_NG_BUILD_DIR)
 cd "$(dirname "$0")/../.."
@@ -29,12 +29,13 @@ if [ -z "${NO_BUILD:-}" ]; then
 fi
 SITE=$BUILD/default/web
 CCH=${CARGO_TARGET_DIR:-routing-rs/target}/release/cch; export CCH
-# Cell packs (M8) of the routing packs, written into the site (they are derived from
+# Cell packs (M8) of the routing packs, served with web/data/ (they are derived from
 # data/NAME.routing, the monolithic pack the native reference uses).
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/osm-ng-route-XXXXXX")
-COPIED=
+DATA=$WORK/data
+mkdir "$DATA"
 RELAY=
-trap 'kill $SERVER $RELAY 2>/dev/null; rm -rf "$WORK" $COPIED' EXIT INT TERM
+trap 'kill $SERVER $RELAY 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
 for r in monaco liechtenstein luxembourg; do
   # Small packs: small cells (several per group, so that they are fetched lazily);
   # Luxembourg: the tool's default (128 KiB cells).
@@ -42,15 +43,14 @@ for r in monaco liechtenstein luxembourg; do
   pack=web/data/$r.routing
   if [ ! -f $pack ] && [ -n "${ROUTING_DATA:-}" ] && [ -f "$ROUTING_DATA/$r.routing" ]; then
     pack=$ROUTING_DATA/$r.routing
-    cp "$pack" "$SITE/data/$r.routing"
-    COPIED="$COPIED $SITE/data/$r.routing"
   fi
-  if [ -f $pack ]; then
-    $CCH cells $pack "$SITE/data/$r" $size > /dev/null
+  if [ -f "$pack" ]; then
+    ln -s "$(realpath "$pack")" "$DATA/$r.routing"
+    $CCH cells "$pack" "$DATA/$r" $size > /dev/null
   fi
 done
 PORT=${PORT:-$(python3 web/test/free_port.py)}
-python3 web/serve.py "$SITE" --port "$PORT" > "$WORK/http.log" 2>&1 &
+python3 web/serve.py "$SITE" --data "$DATA" --data web/data --port "$PORT" > "$WORK/http.log" 2>&1 &
 SERVER=$!
 # The native reference: cch route, run by this relay for route.mjs (node never starts it).
 mkdir -p "$WORK/relay"
@@ -60,12 +60,12 @@ sleep 1
 for p in $SERVER; do
   kill -0 "$p" 2> /dev/null || { echo "route.sh: a server did not start (port $PORT taken?)" >&2; exit 1; }
 done
-python3 - "$WORK" "$PORT" "$SITE" "${OSM_NG_GL:-}" "${SHOTS:-}" "${RANDOM_QUERIES:-10000}" "${MAP:-map}" "${CELLS:-1}" "${REGIONS:-monaco liechtenstein luxembourg}" "${ROUTING_DATA:-}" <<'PY'
+python3 - "$WORK" "$PORT" "$DATA" "${OSM_NG_GL:-}" "${SHOTS:-}" "${RANDOM_QUERIES:-10000}" "${MAP:-map}" "${CELLS:-1}" "${REGIONS:-monaco liechtenstein luxembourg}" "${ROUTING_DATA:-}" <<'PY'
 import json, os, sys
-work, port, site, gl, shots, random, map_kind, cells, wanted, extra = sys.argv[1:11]
+work, port, data, gl, shots, random, map_kind, cells, wanted, extra = sys.argv[1:11]
 wanted = wanted.split()
 regions = []
-if 'monaco' in wanted and os.path.exists(f'{site}/data/monaco.routing'):
+if 'monaco' in wanted and os.path.exists(f'{data}/monaco.routing'):
     rock, port_, harbour_east = [7.4206, 43.7312], [7.4235, 43.7355], [7.4262, 43.7372]
     regions.append({'name': 'monaco', 'view': [7.4225, 43.7342, 16], 'width': 800, 'height': 600,
                     'box': [7.4090, 43.7230, 7.4400, 43.7520],
@@ -81,7 +81,7 @@ if 'monaco' in wanted and os.path.exists(f'{site}/data/monaco.routing'):
                          'drag': {'to': harbour_east, 'steps': 12}, 'shot': 'monaco-route-foot'},
                         {'name': 'rock-to-port', 'profile': 'bicycle', 'metric': 1, 'from': rock, 'to': port_,
                          'drag': {'slot': 0, 'to': [7.4180, 43.7322], 'steps': 6}}]})
-if 'liechtenstein' in wanted and os.path.exists(f'{site}/data/liechtenstein.routing'):
+if 'liechtenstein' in wanted and os.path.exists(f'{data}/liechtenstein.routing'):
     regions.append({'name': 'liechtenstein', 'view': [9.5300, 47.1700, 11.0], 'width': 800, 'height': 600,
                     'box': [9.4800, 47.0500, 9.6300, 47.2700],
                     'alternatives': {'profile': 'bicycle', 'metric': 1, 'other': 'foot', 'zoom': 13,
@@ -108,7 +108,7 @@ cell_cases = {
     'luxembourg': {'view': [6.1300, 49.6110, 15], 'short': {'profile': 'car', 'metric': 0, 'from': [6.1265, 49.6095], 'to': [6.1345, 49.6130]},
                    'drag': [6.1370, 49.6140], 'long': {'metric': 0, 'from': [5.9800, 49.4950], 'to': [6.1600, 50.1100]}},
 }
-if 'luxembourg' in wanted and os.path.exists(f'{site}/data/luxembourg.routing'):
+if 'luxembourg' in wanted and os.path.exists(f'{data}/luxembourg.routing'):
     regions.append({'name': 'luxembourg', 'view': [6.1300, 49.6110, 15], 'width': 800, 'height': 600,
                     'box': [5.75, 49.45, 6.50, 50.17], 'cases': []})
 # The regions asked for and not run, with why (the script's last line).
@@ -121,7 +121,7 @@ for r in regions:
     # The monolithic pack the native reference reads.
     if extra and not os.path.exists(f"web/data/{r['name']}.routing"):
         r['data'] = extra
-    if cells == '1' and os.path.exists(f"{site}/data/{r['name']}.rcells"):
+    if cells == '1' and os.path.exists(f"{data}/{r['name']}.rcells"):
         r['cells'] = cell_cases[r['name']]
 plan = {'base': f'http://127.0.0.1:{port}/', 'tmp': work, 'relay': f'{work}/relay', 'data': 'web/data',
         'out': 'web/screenshots' if shots else None, 'targets': ['wasm', 'js'],

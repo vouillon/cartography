@@ -23,7 +23,8 @@
    build_info.ml
    (echo "let profile = \"%{profile}\"\n"))))
 
-; A directory to serve: dune build --build-dir _build-web @web/site
+; A directory to serve: dune build --build-dir _build-web @web/site. Not data/, which dune
+; would copy (gigabytes): web/serve.py takes it from the sources.
 
 (rule
  (alias site)
@@ -47,12 +48,5 @@
   patch_worker.bc.js
   patch_worker.bc.wasm.js
   (glob_files_rec patch_worker.bc.wasm.assets/**)
-  (glob_files data/*.pack)
-  (glob_files data/*.dempack)
-  dem_worker.js
-  (glob_files data/*.map)
-  (glob_files data/*.mapidx)
-  (glob_files data/*.chunks)
-  (glob_files data/*.routing)
-  (glob_files data/*.wasm))
+  dem_worker.js)
  (action (progn)))

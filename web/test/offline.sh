@@ -97,7 +97,7 @@ trap 'rm -rf "$WORK"' EXIT INT TERM
 for f in "$ROOT/$BUILD/default/web"/*; do
   [ "$(basename "$f")" = data ] || ln -s "$f" "$WORK/site/"
 done
-for f in "$ROOT/$BUILD/default/web/data"/*; do
+for f in "$ROOT/web/data"/*; do
   [ -f "$f" ] && ln -s "$f" "$WORK/site/data/"
 done
 link() { [ -f "$1" ] && ln -sfn "$1" "$WORK/site/data/$2"; return 0; }

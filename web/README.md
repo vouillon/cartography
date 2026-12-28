@@ -29,8 +29,8 @@ Liechtenstein the same way
 (`data/liechtenstein-latest.osm.pbf`, `--out web/data/liechtenstein.pack`). `web/serve.sh`
 serves `_build-web/default/web/` with `web/serve.py` (a threaded static server with
 HTTP range requests; `LATENCY=MS` delays every answer), where the `site` alias gathers
-`index.html`, both builds and the packs and maps of `web/data/` (rebuild with `dune
-build --build-dir _build-web @web/site` after writing a new one). `PORT=8123
+`index.html` and both builds. The packs and maps are served from `web/data/` itself: the
+build does not copy them, and a new one needs no build. `PORT=8123
 web/serve.sh` changes the port. The page must be served over HTTP: `file://` breaks
 both the fetch and the wasm loader.
 

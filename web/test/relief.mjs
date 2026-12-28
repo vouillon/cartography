@@ -15,7 +15,7 @@ const port = process.env.PORT || '8953';
 const site = process.argv[2];
 const file = process.argv[3] || 'data/liechtenstein.dempack';
 // Inspect the prefix only. The server supplies the real payloads to Chrome.
-const {size,bytes} = inspect(join(site, file));
+const {size,bytes} = inspect(join('web', file));
 const {tiles, blobs, min} = directory(bytes.buffer);
 const root = pagedRoot(bytes.buffer);
 const work = mkdtempSync(join(tmpdir(), 'osm-ng-dem-'));
