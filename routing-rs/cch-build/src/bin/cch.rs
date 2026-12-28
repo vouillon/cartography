@@ -30,11 +30,12 @@
 //!     without it (default: the car, then the other profiles together)
 //! cch cells PACK.routing OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1]
 //!         [--share-min B] [--estimate format5|phase1] [--est-* X]
-//!         [--partition P]... [--partition-out F]
+//!         [--partition P]... [--partition-out F] [--remove-partitions 0|1]
 //!     the pack in cells (OUT.rcells, OUT.rchunks), cells of at most N vertices;
 //!     --partition: what `cch build --partition-out` wrote for each group, with
 //!     the cells of the previous build to keep; --partition-out: all of them in
-//!     one file with the cells, for the --previous of the next build
+//!     one file with the cells, for the --previous of the next build;
+//!     --remove-partitions 1: remove the --partition input files on exit
 //! cch cell-split PREFIX OUT [--max-mb 480] [--max-bytes B]
 //! cch cell-split PREFIX DIR --name NAME [--max-mb 480] [--max-bytes B]
 //!     splits PREFIX.rchunks at chunk boundaries into OUT.rchunks, OUT.001.rchunks, ...
@@ -84,7 +85,7 @@ fn die(msg: &str) -> ! {
 
 fn usage() -> ! {
     die(
-        "usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T] [--region-size N] [--nodes IDS --partition-out P [--previous F]] [--arc-edge F --restrictions F --copies-out C]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1] [--share-min B] [--estimate format5|phase1] [--est-* X] [--partition P]... [--partition-out F]\n       cch cell-split PREFIX OUT|DIR [--name NAME] [--max-mb 480] [--max-bytes B]\n       cch cell-curve PACK --max-bytes B1,B2 [--max N] [--boxes N]\n       cch cell-fetch PREFIX [--gap B] [--short LON0,LAT0,LON1,LAT1] [--long ...] [--modes M1,M2] [--profiles P1,P2]\n       cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 0|1|2] [--fields all] [--alternatives N]\n       cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--alternatives N] [--hybrid 0|1] [--budget MB]\n       cch queries PACK [--per-metric N] [--metrics K1,K2] [--seed S]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]",
+        "usage: cch build GRAPH OUT.cch [--open P1,P2] [--legacy 1] [--leaf N] [--cutter if|fc] [--dirs K] [--reduce 0|1] [--balance B] [--init F] [--threads T] [--region-size N] [--nodes IDS --partition-out P [--previous F]] [--arc-edge F --restrictions F --copies-out C]\n       cch custom GRAPH CCH [--metric NAME]... [--runs R] [--threads T]\n       cch filter GRAPH P1,P2 OUT.graph\n       cch regroup OLD.routing OUT.routing [--groups SPEC] [--threads T]\n       cch cells PACK OUT [--max N] [--max-bytes B] [--cells N] [--boxes N] [--hybrid 0|1] [--share-min B] [--estimate format5|phase1] [--est-* X] [--partition P]... [--partition-out F] [--remove-partitions 0|1]\n       cch cell-split PREFIX OUT|DIR [--name NAME] [--max-mb 480] [--max-bytes B]\n       cch cell-curve PACK --max-bytes B1,B2 [--max N] [--boxes N]\n       cch cell-fetch PREFIX [--gap B] [--short LON0,LAT0,LON1,LAT1] [--long ...] [--modes M1,M2] [--profiles P1,P2]\n       cch bench-cells OUT [--runs R] [--queries N] [--reps R] [--cells N] [--permille P] [--only-t 1]\n       cch perfect GRAPH CCH --metric NAME... [--pairs N] [--runs R]\n       cch check GRAPH CCH [--metric NAME]... [--pairs N] [--seed S] [--runs R]\n       cch stats CCH\n       cch route PACK QUERIES [--polyline 0|1|2] [--fields all] [--alternatives N]\n       cch cell-route PREFIX QUERIES [--polyline 0|1|2] [--fields all] [--alternatives N] [--hybrid 0|1] [--budget MB]\n       cch queries PACK [--per-metric N] [--metrics K1,K2] [--seed S]\n       cch bench-pack PACK [--queries N] [--runs R] [--seed S]",
     )
 }
 
@@ -599,23 +600,55 @@ fn index_slice<'a>(index: &'a [u8], pg: usize, offset: u64, length: u32) -> &'a 
     &index[b..e]
 }
 
-/// The partitions of the groups of `pack` (`--partition`, one file per
-/// `cch build`), in its order, each checked against its topology.
-fn group_partitions(pack: &cch_build::cch::pack::Pack, o: &[(String, String)]) -> Partition {
-    let files = o.iter().filter(|(k, _)| k == "partition");
-    let given = Partition {
-        groups: files.flat_map(|(_, f)| read_partition(f).groups).collect(),
-    };
-    let groups = pack.cchs.iter().enumerate().map(|(g, cch)| {
+fn try_read_partition(path: &str) -> Result<Partition, String> {
+    let bytes = cch_build::Mapped::open(path).map_err(|e| format!("{path}: {e}"))?;
+    Partition::from_bytes(&bytes).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Takes the matching group out of `groups` without cloning it, matching the
+/// exact-then-subset rule of [`Partition::group`].
+fn take_group(
+    groups: &mut Vec<cch_build::partition::GroupPartition>,
+    profiles: &str,
+) -> Option<cch_build::partition::GroupPartition> {
+    fn set(s: &str) -> Vec<&str> {
+        let mut v: Vec<&str> = s.split(',').collect();
+        v.sort_unstable();
+        v
+    }
+    let wanted = set(profiles);
+    let pos = groups
+        .iter()
+        .position(|g| set(&g.profiles) == wanted)
+        .or_else(|| {
+            groups
+                .iter()
+                .position(|g| set(&g.profiles).iter().all(|p| wanted.contains(p)))
+        });
+    pos.map(|i| groups.swap_remove(i))
+}
+
+/// Loads and validates the `--partition` files against each topology of `pack`,
+/// returning `(partition, group_names)` in `pack` order without cloning groups.
+fn try_group_partitions(
+    pack: &cch_build::cch::pack::Pack,
+    part_paths: &[&str],
+) -> Result<(Partition, Vec<String>), String> {
+    let mut given_groups = Vec::new();
+    for f in part_paths {
+        given_groups.extend(try_read_partition(f)?.groups);
+    }
+    let mut groups = Vec::with_capacity(pack.cchs.len());
+    let mut group_names = Vec::with_capacity(pack.cchs.len());
+    for (g, cch) in pack.cchs.iter().enumerate() {
         let of_group = |k: &usize| pack.metric_group[*k] == g;
         let names: Vec<&str> = (0..pack.profiles.len())
             .filter(of_group)
             .map(|k| pack.profiles[k])
             .collect();
         let name = names.join(",");
-        let p = given
-            .group(&name)
-            .unwrap_or_else(|| die(&format!("no --partition for the group {name}")));
+        let p = take_group(&mut given_groups, &name)
+            .ok_or_else(|| format!("no --partition for the group {name}"))?;
         let lift = Lift::new(pack, g);
         let same = |of: &[u32], with: &[u32]| {
             let with = with.iter().map(|&r| lift.before(r));
@@ -628,48 +661,81 @@ fn group_partitions(pack: &cch_build::cch::pack::Pack, o: &[(String, String)]) -
             || !same(&t.own_begin, &c.own_begin)
             || !same(&t.end, &c.end)
         {
-            die(&format!(
+            return Err(format!(
                 "the --partition of the group {name} is not the one of the pack's topology"
             ));
         }
-        p.clone()
-    });
-    Partition {
-        groups: groups.collect(),
+        groups.push(p);
+        group_names.push(name);
     }
+    Ok((Partition { groups }, group_names))
 }
 
 /// Cuts a routing pack into cells (format 9): writes OUT.rcells (manifest),
 /// optional OUT.rcellsidx (when paged), and OUT.rchunks; see [`cut_options`].
 fn cmd_cells(pack_path: &str, out: &str, o: &[(String, String)]) {
-    let bytes = map(pack_path);
+    let remove_partitions = flag01(o, "remove-partitions", false);
+    let part_paths: Vec<&str> = o
+        .iter()
+        .filter(|(k, _)| k == "partition")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    let res = cmd_cells_inner(pack_path, out, o, &part_paths);
+    if remove_partitions {
+        for p in &part_paths {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    if let Err(msg) = res {
+        die(&msg);
+    }
+}
+
+fn cmd_cells_inner(
+    pack_path: &str,
+    out: &str,
+    o: &[(String, String)],
+    part_paths: &[&str],
+) -> Result<(), String> {
+    let bytes = cch_build::Mapped::open(pack_path).map_err(|e| format!("{pack_path}: {e}"))?;
     let pack = cch_build::cch::pack::Pack::from_bytes_for_cells(&bytes)
-        .unwrap_or_else(|e| die(&format!("{pack_path}: {e}")));
+        .map_err(|e| format!("{pack_path}: {e}"))?;
     cch_build::memtrace("pack");
     let t = Instant::now();
     let opt = cut_options(o);
     let partition_out = text(o, "partition-out");
-    if partition_out.is_none() && text(o, "partition").is_some() {
-        die("--partition needs --partition-out");
+    if partition_out.is_none() && !part_paths.is_empty() {
+        return Err("--partition needs --partition-out".into());
     }
-    let mut partition = partition_out.map(|_| group_partitions(&pack, o));
-    // Only for the partitions: two numbers for each vertex.
-    let lifts: Vec<Lift> = (0..partition.as_ref().map_or(0, |p| p.groups.len()))
-        .map(|g| Lift::new(&pack, g))
-        .collect();
-    let groups = partition.iter().flat_map(|p| &p.groups);
-    let kept: Vec<Vec<(u32, u32)>> = groups.zip(&lifts).map(|(g, lift)| {
-        if !g.cells.is_empty() && g.cut_options != opt.key() {
-            println!(
-                "partition: cells of {} cut afresh: the previous ones were cut with other options ({}; now {})",
-                g.profiles,
-                g.cut_options,
-                opt.key()
-            );
-            return Vec::new();
-        }
-        g.cells.iter().map(|&c| lift.up(c)).collect()
-    }).collect();
+    // Validate input partitions against `pack` upfront, extract only the small
+    // list of previous cells to keep, and release the loaded partitions + lifts
+    // before `split_into_keeping` so they do not add to peak cut RSS.
+    let (kept, group_names): (Vec<Vec<(u32, u32)>>, Vec<String>) = if partition_out.is_some() {
+        let (partition, names) = try_group_partitions(&pack, part_paths)?;
+        let kept = partition
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(g, grp)| {
+                if !grp.cells.is_empty() && grp.cut_options != opt.key() {
+                    println!(
+                        "partition: cells of {} cut afresh: the previous ones were cut with other options ({}; now {})",
+                        grp.profiles,
+                        grp.cut_options,
+                        opt.key()
+                    );
+                    return Vec::new();
+                }
+                let lift = Lift::new(&pack, g);
+                grp.cells.iter().map(|&c| lift.up(c)).collect()
+            })
+            .collect();
+        drop(partition);
+        cch_build::trim();
+        (kept, names)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let (m, idx, c) = (
         format!("{out}.rcells"),
         format!("{out}.rcellsidx"),
@@ -682,12 +748,12 @@ fn cmd_cells(pack_path: &str, out: &str, o: &[(String, String)]) {
             std::io::Write::flush(&mut w)?;
             Ok(r)
         })
-        .unwrap_or_else(|e| die(&format!("{c}: {e}")));
+        .map_err(|e| format!("{c}: {e}"))?;
     cch_build::memtrace("split");
     let dt = t.elapsed();
-    std::fs::write(&m, &manifest).unwrap_or_else(|e| die(&format!("{m}: {e}")));
+    std::fs::write(&m, &manifest).map_err(|e| format!("{m}: {e}"))?;
     if !index.is_empty() {
-        std::fs::write(&idx, &index).unwrap_or_else(|e| die(&format!("{idx}: {e}")));
+        std::fs::write(&idx, &index).map_err(|e| format!("{idx}: {e}"))?;
     } else {
         let _ = std::fs::remove_file(&idx);
     }
@@ -707,29 +773,61 @@ fn cmd_cells(pack_path: &str, out: &str, o: &[(String, String)]) {
         );
     }
     print_cell_stats(&stats);
-    if let (Some(f), Some(p)) = (partition_out, &mut partition) {
-        let groups = p.groups.iter_mut().zip(&stats.groups);
-        for (((g, s), kept), lift) in groups.zip(&kept).zip(&lifts) {
+    if let Some(f) = partition_out {
+        // Project cell rank ranges back to copy-free space while `pack` is
+        // mapped, then release `manifest`, `index`, `pack`, and `bytes` before
+        // reloading and serializing the output partition file.
+        let down_cells: Vec<Vec<(u32, u32)>> = stats
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(g, s)| {
+                let lift = Lift::new(&pack, g);
+                s.cell_ranks.iter().map(|&c| lift.down(c)).collect()
+            })
+            .collect();
+        drop(manifest);
+        drop(index);
+        drop(pack);
+        drop(bytes);
+        cch_build::trim();
+        let mut given_groups = Vec::new();
+        for p in part_paths {
+            given_groups.extend(try_read_partition(p)?.groups);
+        }
+        let mut groups = Vec::with_capacity(group_names.len());
+        for (((name, s), kept_g), cells) in group_names
+            .iter()
+            .zip(&stats.groups)
+            .zip(&kept)
+            .zip(down_cells)
+        {
+            let mut g = take_group(&mut given_groups, name)
+                .ok_or_else(|| format!("no --partition for the group {name}"))?;
             let same = s
                 .cell_ranks
                 .iter()
-                .filter(|r| kept.binary_search(r).is_ok())
+                .filter(|r| kept_g.binary_search(r).is_ok())
                 .count();
-            if !kept.is_empty() {
+            if !kept_g.is_empty() {
                 println!(
                     "partition: {}: {same} of {} cells kept from the previous build ({} there)",
                     g.profiles,
                     s.cells,
-                    kept.len()
+                    kept_g.len()
                 );
             }
             g.cut_options = opt.key();
-            g.cells = s.cell_ranks.iter().map(|&c| lift.down(c)).collect();
+            g.cells = cells;
+            groups.push(g);
         }
+        drop(given_groups);
+        let p = Partition { groups };
         let bytes = p.to_bytes();
-        std::fs::write(f, &bytes).unwrap_or_else(|e| die(&format!("{f}: {e}")));
+        std::fs::write(f, &bytes).map_err(|e| format!("{f}: {e}"))?;
         println!("wrote {f}: {} bytes", bytes.len());
     }
+    Ok(())
 }
 
 /// Parses a profile group spec: groups separated by `;`, profiles by `,`;

@@ -1070,7 +1070,8 @@ let write_restrictions ~edges ~(edge_rows : Graph_file.int32s) restrictions file
                 flush ()))
       end)
 
-let write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp out =
+let write ?restrictions ?(on_before_cch = ignore) ~frame ~groups ~cch ~vertices
+    ~edges ~tmp out =
   let graph_file = tmp ^ ".graph" in
   let arc_edge_file = tmp ^ ".arc_edge" in
   let cch_file g = Printf.sprintf "%s.%d.cch" tmp g in
@@ -1142,7 +1143,8 @@ let write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp out =
             Flat_out.int32s edge_rows oc);
         ignore (Engine_buffer.try_destroy edge_rows)
       end;
-      Gc.full_major ();
+      on_before_cch ();
+      Engine.Memory.reclaim ();
       let profile_list = Array.to_list profiles in
       let group_profiles =
         Array.init ng (fun gi ->

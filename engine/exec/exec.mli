@@ -37,6 +37,11 @@ val tune_gc : unit -> unit
     current memory budget ({!Settings.memory}), respecting any user
     [OCAMLRUNPARAM] overrides. *)
 
+val reclaim_memory : unit -> unit
+(** Stops idle worker domains, trims pooled storage buffers, compacts the OCaml
+    major heap, and calls [malloc_trim(0)] so unused memory is returned to the
+    OS before invoking memory-intensive external tools. *)
+
 val run : ?batch_size:int -> Physical.t -> sink -> unit
 
 val collect : ?batch_size:int -> Physical.t -> Column.any array

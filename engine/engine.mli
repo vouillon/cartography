@@ -148,6 +148,11 @@ module Memory : sig
   val over_budget : unit -> string
   (** The operators whose forced reservations went beyond the budget since
       {!reset_peak}, the largest excess first, or [""]. *)
+
+  val reclaim : unit -> unit
+  (** Stops idle pool worker domains, trims pooled storage buffers, compacts the
+      OCaml major heap, and calls [malloc_trim(0)] to return unused anonymous
+      memory to the OS (for example before running a heavy external process). *)
 end
 
 (** Logical types. *)

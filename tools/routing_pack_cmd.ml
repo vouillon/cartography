@@ -171,10 +171,12 @@ let frame_of db map =
           Build.frame_of_extent ~min_lon ~min_lat ~max_lon ~max_lat ()
       | None -> failwith "no filled area to frame the pack: pass --map PACK")
 
-(* The cell pack (format 6) of the pack, by the Rust tool; [kib]: the cells' target
-   size (0: the tool's default); [partition]: the partitions of the groups and the file
-   to gather them in. *)
-let run_cells binary pack ~kib ~partition =
+(* The cell pack (format 9) of the pack, by the Rust tool; [kib]: the cells'
+   target size (0: the tool's default); [partition]: the partitions of the
+   groups and the file to gather them in. Replaces the current [osmq] process
+   via [Unix.execvp] so none of [osmq]'s OCaml heap, worker domains, or glibc
+   arenas remain resident while [cch cells] runs. *)
+let exec_cells binary pack ~kib ~partition =
   let prefix = Filename.remove_extension pack in
   let size =
     if kib > 0 then
@@ -186,15 +188,20 @@ let run_cells binary pack ~kib ~partition =
     | None -> []
     | Some (parts, out) ->
         List.concat_map (fun p -> [ "--partition"; p ]) parts
-        @ [ "--partition-out"; out ]
+        @ [ "--partition-out"; out; "--remove-partitions"; "1" ]
   in
-  let cmd =
-    Filename.quote_command binary ([ "cells"; pack; prefix ] @ size @ partition)
-  in
+  let args = [ "cells"; pack; prefix ] @ size @ partition in
+  let cmd = Filename.quote_command binary args in
   Printf.printf "running %s\n%!" cmd;
-  match Unix.system cmd with
-  | Unix.WEXITED 0 -> ()
-  | _ -> failwith (Printf.sprintf "%s failed" cmd)
+  Engine_pool.Pool.stop_workers ();
+  flush_all ();
+  try Unix.execvp binary (Array.of_list (binary :: args))
+  with Unix.Unix_error (e, _, _) ->
+    failwith
+      (Printf.sprintf
+         "%s failed: %s (build it with: cd routing-rs && cargo build --offline \
+          --release; or pass --cch)"
+         cmd (Unix.error_message e))
 
 let routing_pack memory domains dir out map cch cells groups reuse partition_out
     previous work dem =
@@ -279,9 +286,14 @@ let routing_pack memory domains dir out map cch cells groups reuse partition_out
       @@ fun () ->
       Option.iter (fun f -> Graph_file.write_node_ids f ~vertices) nodes;
       let s, sizes =
-        Routing_pack.write ~restrictions ~frame ~groups ~cch:build_cch ~vertices
-          ~edges ~tmp out
+        Routing_pack.write ~restrictions
+          ~on_before_cch:(fun () ->
+            Table.release vertices;
+            Table.release restrictions)
+          ~frame ~groups ~cch:build_cch ~vertices ~edges ~tmp out
       in
+      Option.iter (fun f -> try Sys.remove f with Sys_error _ -> ()) nodes;
+      Table.release edges;
       Printf.printf "wrote %s: %d bytes, %.2f s CPU (osmq), %.2f s wall\n" out
         sizes.file_bytes
         (Sys.time () -. c0)
@@ -309,7 +321,6 @@ let routing_pack memory domains dir out map cch cells groups reuse partition_out
         (match map with
         | Some f -> "from " ^ f
         | None -> "computed from the geometry tables");
-      Gc.full_major ();
       let partition_key f =
         (* tmp.<g>.cch.partition -> sort numerically by <g> *)
         let base = Filename.remove_extension (Filename.remove_extension f) in
@@ -333,7 +344,7 @@ let routing_pack memory domains dir out map cch cells groups reuse partition_out
           partition_out
       in
       Option.iter
-        (fun kib -> run_cells (cch_binary cch) out ~kib ~partition)
+        (fun kib -> exec_cells (cch_binary cch) out ~kib ~partition)
         cells)
 
 let routing_pack_cmd =

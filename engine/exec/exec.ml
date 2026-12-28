@@ -1548,6 +1548,12 @@ let tune_gc () =
 
 let () = Store.set_on_spill tune_gc
 
+let reclaim_memory () =
+  Engine_pool.Pool.stop_workers ();
+  Engine_storage.Words.trim_pool ();
+  Gc.compact ();
+  ignore (malloc_trim () : bool)
+
 let with_ctx ?(batch_size = default_batch_size) (p : Physical.t) f =
   tune_gc ();
   let root =

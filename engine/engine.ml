@@ -23,6 +23,8 @@ end
 
 module Memory = struct
   include Engine_exec.Memstat
+
+  let reclaim = Engine_exec.Exec.reclaim_memory
 end
 
 module Type = struct

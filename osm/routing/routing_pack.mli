@@ -39,6 +39,7 @@ type turns = {
 
 val write :
   ?restrictions:Table.t ->
+  ?on_before_cch:(unit -> unit) ->
   frame:Map_format.Map_pack.frame ->
   groups:string ->
   cch:

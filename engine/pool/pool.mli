@@ -13,6 +13,11 @@ val set_domains : int -> unit
     changes.
     @raise Invalid_argument if less than 1. *)
 
+val stop_workers : unit -> unit
+(** Joins and releases all idle worker domains without changing {!domains}; they
+    are respawned on demand on the next parallel call. Safe (no-op) if called
+    when no workers are running or from inside a pool task. *)
+
 val domains : unit -> int
 
 val parallel : unit -> bool

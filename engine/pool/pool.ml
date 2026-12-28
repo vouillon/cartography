@@ -148,13 +148,24 @@ let rec worker home =
       if not stopping then worker home
 
 let stop_workers () =
-  Mutex.protect state.idle_lock (fun () ->
-      Atomic.set state.stop true;
-      Condition.broadcast state.work);
-  List.iter Domain.join state.workers;
-  Mutex.protect state.idle_lock (fun () ->
-      Atomic.set state.stop false;
-      state.workers <- [])
+  if not (Domain.DLS.get in_task) then begin
+    let ws =
+      Mutex.protect state.idle_lock (fun () ->
+          match state.workers with
+          | [] -> []
+          | ws ->
+              Atomic.set state.stop true;
+              Condition.broadcast state.work;
+              ws)
+    in
+    match ws with
+    | [] -> ()
+    | ws ->
+        List.iter Domain.join ws;
+        Mutex.protect state.idle_lock (fun () ->
+            Atomic.set state.stop false;
+            state.workers <- [])
+  end
 
 let () = at_exit stop_workers
 
