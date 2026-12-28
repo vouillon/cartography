@@ -552,14 +552,16 @@ let rails =
    (fill from 14, outline from 16) instead of popping. *)
 
 (* The roads that may have cycle lanes (classes of their own, {!lane_classes}). *)
+(* The primary roads darker than the secondary ones, not only of another hue: the two are
+   of one width, and were alike for colour-blind readers. *)
 let primary =
   road "primary" ~rank:5 ~values:[ "primary" ] ~m:10.5 ~min_px:1.4 ~max_px:27.
-    ~min_zoom:7. ~lanes:true ~colour:(hex 0xfcd6a4) ~casing:(hex 0xa06b00) ()
+    ~min_zoom:7. ~lanes:true ~colour:(hex 0xfac888) ~casing:(hex 0x8a5200) ()
 
 let secondary =
   road "secondary" ~rank:4 ~values:[ "secondary" ] ~m:9.5 ~min_px:1.2
-    ~max_px:27. ~min_zoom:8. ~lanes:true ~colour:(hex 0xf7fabf)
-    ~casing:(hex 0x707d05) ()
+    ~max_px:27. ~min_zoom:8. ~lanes:true ~colour:(hex 0xfafcd0)
+    ~casing:(hex 0x8f9a30) ()
 
 let tertiary =
   road "tertiary" ~rank:3 ~values:[ "tertiary" ] ~m:8.5 ~min_px:1.0 ~max_px:27.
@@ -881,13 +883,13 @@ let class_defs =
     snd primary;
     snd
     @@ road "primary_link" ~rank:4 ~values:[ "primary_link" ] ~m:7. ~min_px:1.0
-         ~max_px:18. ~min_zoom:9. ~colour:(hex 0xfcd6a4) ~casing:(hex 0xa06b00)
+         ~max_px:18. ~min_zoom:9. ~colour:(hex 0xfac888) ~casing:(hex 0x8a5200)
          ();
     snd secondary;
     snd
     @@ road "secondary_link" ~rank:3 ~values:[ "secondary_link" ] ~m:6.5
-         ~min_px:0.9 ~max_px:18. ~min_zoom:10. ~colour:(hex 0xf7fabf)
-         ~casing:(hex 0x707d05) ();
+         ~min_px:0.9 ~max_px:18. ~min_zoom:10. ~colour:(hex 0xfafcd0)
+         ~casing:(hex 0x8f9a30) ();
     line "cyclestreet"
       (all
          [ is "highway" cyclestreet_highways; is_cyclestreet; not_ in_tunnel ])
@@ -1172,7 +1174,17 @@ let class_defs =
       ];
     line "aerialway"
       (is "aerialway"
-         [ "cable_car"; "gondola"; "chair_lift"; "mixed_lift"; "drag_lift" ])
+         [
+           "cable_car";
+           "gondola";
+           "chair_lift";
+           "mixed_lift";
+           "drag_lift";
+           "platter";
+           "t-bar";
+           "j-bar";
+           "rope_tow";
+         ])
       (* Over everything on the ground and on bridges: layered classes (roads, rail)
          are drawn at their z + 50 on the ground and up to + 150 on bridges
          ({!Layering}), so up to 231. *)
@@ -1557,6 +1569,16 @@ let class_defs =
          line "river_200km" (any []) (long_river_layers 6.);
          line "river_100km" (any []) (long_river_layers 8.);
          line "river_50km" (any []) (long_river_layers 9.);
+         (* The circuits, karting and motocross tracks: under the roads. *)
+         line "raceway"
+           (all [ is "highway" [ "raceway" ]; not_ in_tunnel ])
+           [
+             stroke ~pass:Casing ~min_zoom:13. ~extra_px:1.6 ~z:56
+               (hex 0xb07f8a)
+               (metres 7. ~min_px:1.2 ~max_px:12.);
+             stroke ~min_zoom:12.5 ~z:57 (hex 0xf3c3cd)
+               (metres 7. ~min_px:1.2 ~max_px:12.);
+           ];
        |]
   |> fun defs -> Array.append defs (low_tunnels defs)
 

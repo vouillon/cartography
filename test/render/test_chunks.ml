@@ -2726,7 +2726,15 @@ let check_labels name (m : Map_manifest.t) src =
               Hashtbl.replace ids key ();
               if
                 not
-                  (b.min_zoom < tier.max_zoom +. 0.5
+                  ((* A point of interest from the zoom of the theme that shows it
+                      first. *)
+                   List.fold_left
+                     (fun z theme ->
+                       Float.min z
+                         (Map_format.Map_theme.label_zoom theme
+                            m.label_classes.(b.cls).name b.min_zoom))
+                     b.min_zoom Map_format.Map_theme.all
+                   < tier.max_zoom +. 0.5
                   && b.max_zoom > tier.min_zoom -. 0.5)
               then incr zooms;
               if m.label_classes.(b.cls).placement = Line then
@@ -4811,13 +4819,21 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
     (List.map (Map_manifest.label_tier_tier m) early = [ 2; 3 ]
     && List.for_all
          (fun j ->
-           let tr = m.tiers.(Map_manifest.label_tier_tier m j) in
+           let k = Map_manifest.label_tier_tier m j in
+           let tr = m.tiers.(k) in
+           (* In the one before the last, also what a theme shows before zoom 14. *)
+           let expected (((c, _, z, _, _), _) as r) =
+             (is_landmark r && z < tr.max_zoom +. Osm_render.Labels.margin)
+             || k = last - 1
+                && List.exists
+                     (fun theme ->
+                       Map_format.Map_theme.label_zoom theme
+                         m.label_classes.(c).name z
+                       < 14.)
+                     Map_format.Map_theme.all
+           in
            List.sort compare (pois_of [ j ])
-           = List.sort compare
-               (List.filter
-                  (fun ((_, _, z, _, _), _) ->
-                    z < tr.max_zoom +. Osm_render.Labels.margin)
-                  landmarks))
+           = List.sort compare (List.filter expected shown))
          early
     && List.for_all
          (fun (((c, _, z, _, _), _) as r) ->

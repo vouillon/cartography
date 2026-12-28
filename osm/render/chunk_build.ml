@@ -4099,10 +4099,22 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
                 let path =
                   Printf.sprintf "render/poi_labels%d" (Poi_style.set_count + i)
                 in
+                let from = tr.Tiers.max_zoom +. Labels.margin in
+                let early =
+                  (* All the passes too: in Outdoor from zoom 13. *)
+                  if tier = last - 1 then
+                    [
+                      (table, Pois.early_expr);
+                      (landmarks, E.(Labels.Label.min_zoom >= float from));
+                    ]
+                  else []
+                in
                 if options.drop_intermediate then
-                  (Some (Labels.query landmarks tr), None, path)
+                  (Some (Labels.query ~early landmarks tr), None, path)
                 else
-                  let t = Labels.build ~path db landmarks ~index:tier tr in
+                  let t =
+                    Labels.build ~path ~early db landmarks ~index:tier tr
+                  in
                   (Some (Q.scan t), Some t, path))
               landmark_tiers
           in

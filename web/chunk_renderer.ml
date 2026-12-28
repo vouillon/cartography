@@ -1089,7 +1089,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
         match name with
         | "rail" | "rail_service" | "tram" | "subway" | "tunnel_rail" | "river"
         | "river_intermittent" | "stream" | "stream_intermittent"
-        | "tunnel_water" | "running_track_line" ->
+        | "tunnel_water" | "running_track_line" | "raceway" ->
             true
         | _ -> false
       in

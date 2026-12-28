@@ -338,6 +338,8 @@ let dark_paint cls (l : Map_manifest.layer) =
     | ("parking" | "pedestrian_area" | "platform" | "aerodrome" | "apron")
       when is_fill ->
         { p with colour = hex 0x262b33 }
+    | "raceway" ->
+        { p with colour = hex (if is_casing then 0x7d5a63 else 0x4a363c) }
     | "running_track" | "running_track_line" ->
         { p with colour = hex (if is_casing then 0x4a3d2e else 0x382e24) }
     | "building" when is_fill -> { p with colour = hex 0x323844 }
@@ -358,9 +360,9 @@ let dark_paint cls (l : Map_manifest.layer) =
     | ("primary" | "primary_link") when is_casing ->
         { p with colour = hex 0x4d3a18 }
     | ("secondary" | "secondary_link") when is_inline ->
-        { p with colour = hex 0x636238 }
+        { p with colour = hex 0x4c4e30 }
     | ("secondary" | "secondary_link") when is_casing ->
-        { p with colour = hex 0x3d3c1e }
+        { p with colour = hex 0x33341a }
     | "cyclestreet" when is_inline -> { p with colour = hex 0x273f5e }
     | "cyclestreet" when is_casing -> { p with colour = hex 0x3c7ae0 }
     | ("tertiary" | "tertiary_link") when is_inline ->
@@ -648,8 +650,8 @@ let low_zoom theme cls (l : Map_manifest.layer) =
   in
   match (base, l.pass) with
   (* On the dark map only what is in the way of the large roads, and the rivers. *)
-  | ("secondary" | "secondary_link"), Inline when dark -> edged 0x47472f
-  | ("primary" | "primary_link"), Inline when dark -> edged 0x6e572f
+  | ("secondary" | "secondary_link"), Inline when dark -> edged 0x434530
+  | ("primary" | "primary_link"), Inline when dark -> edged 0x7a5e30
   | "rail", Inline when dark -> Some (hex 0x474d5a, 10.5, 12.)
   | ("river" | "river_200km" | "river_100km" | "river_50km"), Inline when dark
     ->
@@ -661,8 +663,8 @@ let low_zoom theme cls (l : Map_manifest.layer) =
       None
   | ("motorway" | "motorway_link"), Inline -> edged 0xdd5f7c
   | ("trunk" | "trunk_link"), Inline -> edged 0xef8a68
-  | ("primary" | "primary_link"), Inline -> edged 0xefbd74
-  | ("secondary" | "secondary_link"), Inline -> edged 0xe5dc8e
+  | ("primary" | "primary_link"), Inline -> edged 0xecb05c
+  | ("secondary" | "secondary_link"), Inline -> edged 0xe8e098
   | ("tertiary" | "tertiary_link"), Inline -> edged 0xc6c0b7
   | ("minor" | "minor_unpaved" | "living_street"), Inline ->
       edged ~until:13. 0xdad5cd

@@ -2680,7 +2680,10 @@ Wikidata item, an IATA or an ICAO code and the most tags. At the earliest
 500), a pass half a zoom later, an airport with an IATA code from 10, others from 12 or
 13, a station from 12 or 13; without an elevation, or for a halt or a terminal, 14 as
 before. The elevation is part of the priority too, by steps of 18 m (24 for the passes):
-the highest first where not all fit. On an extract of France with its places and
+the highest first where not all fit. The set of zooms 12 to 14 also holds every point of
+interest of the categories that a theme shows below 14 (`Pois.early_expr`, from
+`Map_theme.label_zoom`: the huts, viewpoints and camp sites of Outdoor), with its usual
+zoom: the other themes do not show it. Without these, on an extract of France with its places and
 landmarks only, the two sets take 0.78 MB (37,060 labels).
 
 **House numbers** (December 15, 2026): with points of interest, the house numbers (class

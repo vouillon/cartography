@@ -647,6 +647,26 @@ let landmark_expr =
         E.(Labels.Label.cls = int c)
         rest
 
+(* The other categories a theme shows before the zooms of the last tier
+   ({!Map_format.Map_theme.label_zoom}: huts, viewpoints, camp sites). *)
+let early_expr =
+  let first = Tiers.(defaults.(Array.length defaults - 1).min_zoom) in
+  let early cat =
+    let c = Poi_style.categories.(cat) in
+    List.exists
+      (fun theme ->
+        Map_format.Map_theme.label_zoom theme ("poi_" ^ c.name)
+          (Poi_style.group_zoom c.group)
+        <. first)
+      Map_format.Map_theme.all
+  in
+  List.init Poi_style.count Fun.id
+  |> List.filter (fun cat -> early cat && not (Poi_style.is_landmark cat))
+  |> List.map (fun cat -> Label_style.count + cat)
+  |> List.fold_left
+       (fun e cls -> E.(e || Labels.Label.cls = int cls))
+       E.(Labels.Label.cls = int (-1))
+
 let landmarks_path = "render/landmarks"
 
 (* The landmarks of one kind compete for the room, the others do not: summits

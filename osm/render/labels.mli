@@ -106,6 +106,7 @@ val materialize_split :
 val query :
   ?where:bool Engine.E.t ->
   ?also:(Table.t * bool Engine.E.t) list ->
+  ?early:(Table.t * bool Engine.E.t) list ->
   Table.t ->
   Tiers.tier ->
   Q.t
@@ -115,6 +116,7 @@ val query :
 val query_tables :
   ?where:bool Engine.E.t ->
   ?also:(Table.t * bool Engine.E.t) list ->
+  ?early:(Table.t * bool Engine.E.t) list ->
   Table.t list ->
   Tiers.tier ->
   Q.t
@@ -125,6 +127,7 @@ val build :
   ?path:string ->
   ?where:bool Engine.E.t ->
   ?also:(Table.t * bool Engine.E.t) list ->
+  ?early:(Table.t * bool Engine.E.t) list ->
   Db.t ->
   Table.t ->
   index:int ->
@@ -135,7 +138,9 @@ val build :
     {!Tier.hilbert} (then type, id, piece): the label chunks are runs of it, cut
     by size. [also]: tables of {!Label} whose rows (those of its filter) are
     added (the house numbers of [render/labels] in a label set of [render/pois],
-    December 15, 2026); then the order is also by class. *)
+    December 15, 2026); then the order is also by class. [early]: the same,
+    whatever their zooms (points of interest that a theme shows before their
+    [min_zoom]). *)
 
 val is_poi : int -> bool
 (** A label class of a point of interest: [Label_style.count] and above

@@ -2362,7 +2362,7 @@ let compile_reach_into (tr : Tiers.tier) =
 
 let tier_path index = Printf.sprintf "render/labels%d" index
 
-let query_tables ?where ?(also = []) tables (tr : Tiers.tier) =
+let query_tables ?where ?(also = []) ?(early = []) tables (tr : Tiers.tier) =
   let hi = tr.max_zoom +. margin in
   let lo = tr.min_zoom -. margin in
   let in_tier q =
@@ -2372,8 +2372,9 @@ let query_tables ?where ?(also = []) tables (tr : Tiers.tier) =
   let also_qs =
     List.map (fun (t, keep) -> Q.scan t |> Q.filter keep |> in_tier) also
   in
+  let early_qs = List.map (fun (t, keep) -> Q.scan t |> Q.filter keep) early in
   let q =
-    match main_qs @ also_qs with
+    match main_qs @ also_qs @ early_qs with
     | [ single ] -> single
     | qs -> Q.union qs |> Q.bind Label.def
   in
@@ -2452,9 +2453,10 @@ let query_tables ?where ?(also = []) tables (tr : Tiers.tier) =
        ]
   |> Q.bind Tier.def |> Q.order_by order
 
-let query ?where ?also labels tr = query_tables ?where ?also [ labels ] tr
+let query ?where ?also ?early labels tr =
+  query_tables ?where ?also ?early [ labels ] tr
 
-let build ?path ?where ?(also = []) db labels ~index (tr : Tiers.tier) =
+let build ?path ?where ?(also = []) ?early db labels ~index (tr : Tiers.tier) =
   let path = Option.value path ~default:(tier_path index) in
-  Db.materialize db path (query ?where ~also labels tr);
+  Db.materialize db path (query ?where ~also ?early labels tr);
   Db.table db path ~def:Tier.def

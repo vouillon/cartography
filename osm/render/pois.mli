@@ -55,6 +55,10 @@ val landmarks_path : string
 val landmark_expr : bool Engine.E.t
 (** The rows of {!Labels.Label} of a landmark ({!Poi_style.is_landmark}). *)
 
+val early_expr : bool Engine.E.t
+(** The rows of the other categories that a theme shows below zoom 14
+    ({!Map_format.Map_theme.label_zoom}). *)
+
 val landmarks : Db.t -> Table.t -> Table.t
 (** [render/landmarks], from the table of {!materialize}: its landmarks, each
     with the [min_zoom] from which it stands clear ({!Labels.isolate}, twice as
