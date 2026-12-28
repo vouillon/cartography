@@ -393,6 +393,7 @@ void main() {
   ^ {|  if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { gl_Position = nowhere; return; }
   vec2 ca = u_scale * (a - u_centre);
   vec2 cb = u_scale * (b - u_centre);
+  vec2 dc = cb - ca;
 |}
   ^ (if tilted then
        "  if (off_screen(ca, cb)) { gl_Position = nowhere; return; }\n"
@@ -404,6 +405,19 @@ void main() {
     return;
   }
 |})
+  ^ {|  vec4 style = style_of(seg);
+|}
+  ^ (if not slopes then
+       (* Area outlines are CCW outside and CW around holes, so (dc.y, -dc.x) always points
+          outward. Cull back-facing ground-standing walls before DEM height lookups and
+          rasterization; keep elevated parts (style.x > 0, e.g. open arches/overhangs)
+          double-sided so their underside interior remains closed. *)
+       (if tilted then
+          "  bool back = dc.y * (u_eye.x - ca.x) - dc.x * (u_eye.y - ca.y) <= \
+           0.0;\n"
+        else "  bool back = dc.x * ca.y - dc.y * ca.x <= 0.0;\n")
+       ^ "  if (back && style.x <= 0.0) { gl_Position = nowhere; return; }\n"
+     else "")
   ^ (if tilted && has_grain then
        {|  vec2 dm = b - a;
   vec2 pt_m = (corner & 1) == 1 ? b : a;
@@ -414,28 +428,30 @@ void main() {
      else "")
   ^ {|  a = ca;
   b = cb;
-  vec4 style = style_of(seg);
   v_colour = colour_of(style);
   v_shades = mix(u_low, u_high, darker(style.y)) * vec3(1.0, 1.0, at_foot);
   float foot = lift_of(style.x), roof = lift_of(style.y);
-  vec2 d = (b - a) * u_half_viewport;
+  vec2 d = dc * u_half_viewport;
   float dlen = length(d);
-  vec2 n = vec2(-d.y, d.x) / max(dlen, 1e-6);
+|}
+  ^ (if not slopes then
+       "  vec2 n = (back ? vec2(-d.y, d.x) : vec2(d.y, -d.x)) / max(dlen, 1e-6);\n"
+     else
+       "  vec2 n = vec2(-d.y, d.x) / max(dlen, 1e-6);\n"
+       ^
+       if tilted then
+         "  if (dot(n, (a - u_eye.xy) * u_half_viewport) > 0.0) n = -n;\n"
+       else "  if (dot(n, a * u_half_viewport) > 0.0) n = -n;\n")
+  ^ {|  bool up = (corner & 2) == 2;
+  // The small recesses of a front, of one shade: they would shimmer as the map moves.
+  float seen = smoothstep(small.x, small.y, dlen);
 |}
   ^ (if tilted then
-       {|  if (dot(n, (a - u_eye.xy) * u_half_viewport) > 0.0) n = -n;
-  bool up = (corner & 2) == 2;
-  // The small recesses of a front, of one shade: they would shimmer as the map moves.
-  float seen = smoothstep(small.x, small.y, dlen);
-  v_light = vec2(0.5 + 0.5 * seen * dot(n, vec2(-0.93, -0.1)), up ? 1.0 : 0.0);
-|}
+       "  v_light = vec2(0.5 + 0.5 * seen * dot(n, vec2(-0.93, -0.1)), up ? \
+        1.0 : 0.0);\n"
      else
-       {|  if (dot(n, a * u_half_viewport) > 0.0) n = -n;
-  bool up = (corner & 2) == 2;
-  // The small recesses of a front, of one shade: they would shimmer as the map moves.
-  float seen = smoothstep(small.x, small.y, dlen);
-  v_light = vec2(0.5 + 0.5 * seen * dot(n, vec2(-0.65, 0.76)), up ? 1.0 : 0.0);
-|})
+       "  v_light = vec2(0.5 + 0.5 * seen * dot(n, vec2(-0.65, 0.76)), up ? \
+        1.0 : 0.0);\n")
   ^ {|  if (of_dome(seg)) {
     v_shades = vec3(0.0, 1.0, 0.0);
     v_light.x = shade_at((corner & 1) == 1 ? seg + 1 : seg);
@@ -598,8 +614,16 @@ void main() {
   vec2 a = point(seg), b = point(seg + 1);
   v_strength = 0.0;
   if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { gl_Position = nowhere; return; }
+  vec4 style = style_of(seg);
+  vec2 dm = b - a;
+  // Ground-standing footprints are covered by the building & contact AO; keep elevated
+  // parts (style.x > 0, e.g. bridges/arches) double-sided so ground beneath stays shaded.
+  if (style.x <= 0.0 && dm.y * u_shadow.x - dm.x * u_shadow.y <= 0.0) {
+    gl_Position = nowhere;
+    return;
+  }
   vec2 pa = u_scale * (a - u_centre), pb = u_scale * (b - u_centre);
-  vec2 sh = u_scale * shift_of(style_of(seg).y);
+  vec2 sh = u_scale * shift_of(style.y);
   vec2 lo = min(pa, pb) + min(vec2(0.0), sh);
   vec2 hi = max(pa, pb) + max(vec2(0.0), sh);
   if (lo.x > 1.0 || hi.x < -1.0 || lo.y > 1.0 || hi.y < -1.0) {
