@@ -696,6 +696,20 @@ rights reserved.
   the world edges at the finest zoom. Builds spanning more than six
   zoom steps can exceed that margin near an edge. Missing heights
   remain an error.
+- `dem-rs/mapterhorn.py` holds its source tiles in memory, and reads all those of
+  `--max-zoom` under each tile of `--min-zoom` that the box touches, and under the tiles
+  around it. Build a wide range of zooms in several runs and join them: z6-14 at once for
+  the Canary Islands took in the coast of Africa, 491,520 source tiles instead of about
+  7,000, and ran out of memory at 10 GB. `--shard-dir` alone does not avoid this, a shard
+  being at least one tile of `--min-zoom`.
+  ```sh
+  M="python3 dem-rs/mapterhorn.py --bbox -18.4 27.4 -13.2 29.6 --cache-dir CACHE"
+  $M --min-zoom 6 --max-zoom 9 --shard-dir s9 --out z9.dempack
+  $M --min-zoom 10 --max-zoom 12 --shard-dir s12 --shard-size 32 --out z12.dempack
+  $M --min-zoom 13 --max-zoom 14 --sparse-zoom 14 --sparse-tol 4 --sparse-cliff-tol 7 \
+     --shard-dir s14 --shard-size 16 --out z14.dempack
+  python3 dem-rs/merge.py --out canary-islands.dempack z9.dempack z12.dempack z14.dempack
+  ```
 - For each pack with up to 16,384 tiles, the viewer loads the
   full directory (at most 525,376 bytes). Larger packs use a paged
   directory with up to 65,535 leaves of 256 runs. The builder caps the

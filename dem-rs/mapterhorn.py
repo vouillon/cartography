@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Build DEMPACK2 archives directly from Mapterhorn PMTiles (Terrarium 512x512 WebP)."""
+"""Build DEMPACK2 archives directly from Mapterhorn PMTiles (Terrarium 512x512 WebP).
+
+Build a wide range of zooms in several runs (z6-9, z10-12, then z13-14), and join the
+packs with merge.py. Coarse tiles are reduced from those of --max-zoom, so a run reads all
+of these under each tile of --min-zoom that --bbox touches and under the tiles around it,
+and holds them in memory: z6-14 of a few islands takes in the neighbouring continent. A
+shard (--shard-dir) is at least one tile of --min-zoom, so shards alone do not avoid it.
+"""
 
 import argparse
 from collections import Counter
@@ -916,12 +923,16 @@ def build_sparse_children(source, parent_pack, child_z, out, encoder, *, step="r
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--bbox", nargs=4, type=float, metavar=("W", "S", "E", "N"))
     parser.add_argument("--parent-pack", type=Path,
                         help="existing DEMPACK2 with surviving (max-zoom - 1) tiles for parent-guided sparse build")
-    parser.add_argument("--min-zoom", type=int, default=6)
-    parser.add_argument("--max-zoom", type=int, default=13)
+    parser.add_argument("--min-zoom", type=int, default=6,
+                        help="coarsest zoom (default: %(default)s); far from --max-zoom, it "
+                             "widens the area read to whole tiles of this zoom (see above)")
+    parser.add_argument("--max-zoom", type=int, default=13,
+                        help="finest zoom, whose tiles are read (default: %(default)s)")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL,
                         help="Mapterhorn PMTiles base URL or local directory (default: %(default)s)")
