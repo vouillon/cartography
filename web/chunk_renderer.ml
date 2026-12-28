@@ -183,20 +183,15 @@ uniform highp vec4 u_grain0;
 uniform highp vec4 u_grain1;
 uniform mediump vec2 u_terrain; // woodland, rock and water; scree and shingle
 uniform highp sampler2D u_sides; // slopes from Relief.draw ~slopes:true
-uniform highp vec4 u_sides_at;   // >= 0: slopes, -1: none, -2: kinds; inv_ex; 1/w, 1/h
+uniform highp vec4 u_sides_at;   // >= 0: slopes, -1: none; inv_ex; 1/w, 1/h
 |}
   ^ noise_glsl
   ^ {|vec4 paper_fill(vec4 colour) {
-  if (u_sides_at.x == -2.0) {
-    if (colour.a < 0.99) return vec4(vec3(0.0), 0.0);
-    return vec4(colour.a == 3.0, colour.a == 2.0, colour.a == 4.0 || colour.a == 5.0, colour.a == 6.0);
-  }
   float out_a = 1.0;
   if (colour.a >= 10.0) {
     colour.a -= 10.0;
     out_a = 0.0;
   }
-  if (colour.a < 0.99) return colour;
   if (u_grain0.w <= 0.0 && u_grain1.w <= 0.0) return vec4(colour.rgb, out_a);
   float lying = 1.0;
   if (u_sides_at.x >= 0.0) {
@@ -236,7 +231,7 @@ uniform highp vec4 u_sides_at;   // >= 0: slopes, -1: none, -2: kinds; inv_ex; 1
 |}
 
 (* Paper-only grain without landcover or kinds classification: used by 2D building
-   extrusions (no [u_sides]) and the background grain pass (with [u_sides]). *)
+   extrusions (no [u_sides]), plain opaque fills, and the background grain pass. *)
 let paper_only_glsl ~sides =
   {|uniform highp vec2 u_grain_vp;
 uniform highp vec2 u_grain_rot;  // cosine and sine of the bearing
@@ -258,17 +253,19 @@ float sides(float slope) { return smoothstep(0.8, 1.4, slope); }
   return mix(mix(h.r, h.g, f.x), mix(h.b, h.a, f.x), f.y);
 }
 vec4 paper_fill(vec4 colour) {
-  if (u_grain0.w <= 0.0 && u_grain1.w <= 0.0) return colour;
 |}
   ^ (if sides then
-       {|  float lying = 1.0;
+       {|  float out_a = colour.a >= 10.0 ? 0.0 : colour.a;
+  if (u_grain0.w <= 0.0 && u_grain1.w <= 0.0) return vec4(colour.rgb, out_a);
+  float lying = 1.0;
   if (u_sides_at.x >= 0.0) {
     highp vec2 slope = textureLod(u_sides, gl_FragCoord.xy * u_sides_at.zw, 0.0).rg * u_sides_at.y;
     lying = 1.0 - sides(length(slope));
-    if (lying == 0.0) return colour;
+    if (lying == 0.0) return vec4(colour.rgb, out_a);
   }
 |}
-     else "")
+     else {|  if (u_grain0.w <= 0.0 && u_grain1.w <= 0.0) return colour;
+|})
   ^ {|  highp vec2 d = gl_FragCoord.xy - u_grain_vp;
   d = vec2(d.x * u_grain_rot.x + d.y * u_grain_rot.y, d.y * u_grain_rot.x - d.x * u_grain_rot.y);
   highp vec2 q0 = d * u_grain0.z + u_grain0.xy;
@@ -281,10 +278,9 @@ vec4 paper_fill(vec4 colour) {
   }
   float g = 0.068 * (u_grain0.w * g0 + u_grain1.w * g1);
   return vec4(clamp(colour.rgb + |}
-  ^ (if sides then "lying * g" else "g")
-  ^ {|, 0.0, 1.0), colour.a);
-}
-|}
+  ^ (if sides then "lying * g, 0.0, 1.0), out_a);"
+     else "g, 0.0, 1.0), colour.a);")
+  ^ "\n}\n"
 
 let fill_fragment_grain =
   {|#version 300 es
@@ -331,6 +327,16 @@ precision mediump float;
 flat in mediump vec4 v_colour;
 out vec4 o_colour;
 void main() { o_colour = v_colour; }
+|}
+
+let multi_fill_fragment_plain_grain =
+  {|#version 300 es
+precision mediump float;
+flat in mediump vec4 v_colour;
+out vec4 o_colour;
+|}
+  ^ paper_only_glsl ~sides:true
+  ^ {|void main() { o_colour = paper_fill(v_colour); }
 |}
 
 let multi_fill_fragment_grain =
@@ -476,14 +482,20 @@ type cov_target = {
   h : int;
 }
 
-type multi_draw = {
-  ext : Js.Unsafe.any;
+type multi_prog = {
   mp : WebGL.program Js.t;
   m_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
   m_scale : [ `mat2 ] WebGL.uniformLocation Js.t;
   m_colours : [ `vec4 ] WebGL.uniformLocation Js.t;
   m_depths : Js.number_t WebGL.uniformLocation Js.t;
   m_grain : grain_locs option;
+}
+
+type multi_draw = {
+  ext : Js.Unsafe.any;
+  md_flat : multi_prog;
+  md_plain : multi_prog;
+  md_lc : multi_prog;
   colours : Typed_array.float32Array Js.t;
   depths : Typed_array.float32Array Js.t;
   counts : Typed_array.int32Array Js.t;
@@ -721,6 +733,7 @@ type t = {
   base_manifest : Map_manifest.t;
   mutable manifest : Map_manifest.t;
   fp : fill_program;
+  plain_fp : fill_program;
   flat_fp : fill_program;
   pat : pattern_program;
   cov : cov_program;
@@ -945,6 +958,12 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     fill_program gl ~name:"chunk fill" ~has_grain:grain
       ~fragment:(if grain then fill_fragment_grain else fill_fragment)
   in
+  let plain_fp =
+    if grain then
+      fill_program gl ~name:"chunk plain fill" ~has_grain:true
+        ~fragment:fill_fragment_bg_grain
+    else fp
+  in
   let flat_fp =
     if grain then
       fill_program gl ~name:"chunk flat fill" ~has_grain:false
@@ -960,23 +979,41 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       | None -> None
       | Some ext -> (
           try
-            let mp =
-              Gl.program gl ~name:"chunk multi fill" ~vertex:multi_fill_vertex
-                ~fragment:
-                  (if grain then multi_fill_fragment_grain
-                   else multi_fill_fragment)
-            in
-            gl##useProgram mp;
-            gl##uniform1i (Gl.uniform gl mp "u_points") 0;
-            Some
+            let make_mp name ~has_grain fragment =
+              let mp =
+                Gl.program gl ~name ~vertex:multi_fill_vertex ~fragment
+              in
+              gl##useProgram mp;
+              gl##uniform1i (Gl.uniform gl mp "u_points") 0;
               {
-                ext = Js.Unsafe.inject ext;
                 mp;
                 m_centre = Gl.uniform gl mp "u_centre";
                 m_scale = Gl.uniform gl mp "u_scale";
                 m_colours = Gl.uniform gl mp "u_colours";
                 m_depths = Gl.uniform gl mp "u_depths";
-                m_grain = (if grain then Some (grain_locs gl mp) else None);
+                m_grain = (if has_grain then Some (grain_locs gl mp) else None);
+              }
+            in
+            let md_flat =
+              make_mp "chunk multi flat" ~has_grain:false multi_fill_fragment
+            in
+            let md_plain =
+              if grain then
+                make_mp "chunk multi plain" ~has_grain:true
+                  multi_fill_fragment_plain_grain
+              else md_flat
+            and md_lc =
+              if grain then
+                make_mp "chunk multi fill" ~has_grain:true
+                  multi_fill_fragment_grain
+              else md_flat
+            in
+            Some
+              {
+                ext = Js.Unsafe.inject ext;
+                md_flat;
+                md_plain;
+                md_lc;
                 colours = new%js Typed_array.float32Array (4 * max_multi_batch);
                 depths = new%js Typed_array.float32Array max_multi_batch;
                 counts = new%js Typed_array.int32Array max_multi_batch;
@@ -1228,6 +1265,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       base_manifest = m;
       manifest = m;
       fp;
+      plain_fp;
       flat_fp;
       pat;
       cov;
@@ -3113,6 +3151,28 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   in
   let cover = terrain_strength woodland_rock_water cam.zoom
   and stones = terrain_strength scree_shingle cam.zoom in
+  let surface_tag key =
+    match m.classes.(key / m.buckets) with
+    | ("wood" | "wood_mixed" | "wood_conifer") when cover >. 0. -> 2.
+    | "rock" when cover >. 0. -> 3.
+    | "scree" when stones >. 0. -> 4.
+    | "shingle" when stones >. 0. -> 5.
+    | ("water" | "sea" | "swimming_pool") when kinds || cover >. 0. -> 6.
+    | _ -> 1.
+  in
+  let is_landcover_key key = surface_tag key >. 1. in
+  let kinds_rgba key colour =
+    let _, _, _, a = Line_program.premultiplied colour in
+    if a <. 0.99 then (0., 0., 0., 0.)
+    else
+      match m.classes.(key / m.buckets) with
+      | "rock" when cover >. 0. -> (1., 0., 0., 0.)
+      | ("wood" | "wood_mixed" | "wood_conifer") when cover >. 0. ->
+          (0., 1., 0., 0.)
+      | ("scree" | "shingle") when stones >. 0. -> (0., 0., 1., 0.)
+      | "water" | "sea" | "swimming_pool" -> (0., 0., 0., 1.)
+      | _ -> (0., 0., 0., 0.)
+  in
   (* For opaque fills the fourth component is free to identify the surface
      after premultiplication. Both grain shaders restore alpha to 1 (or 0 for
      unshaded above-landcover fills in [Ground] stage, signalled by +10). *)
@@ -3122,22 +3182,13 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
       if a <. 1. then a
       else if Option.is_none t.fp.f_grain then if unshaded then 0. else a
       else
-        let base =
-          match m.classes.(key / m.buckets) with
-          | ("wood" | "wood_mixed" | "wood_conifer") when cover >. 0. -> 2.
-          | "rock" when cover >. 0. -> 3.
-          | "scree" when stones >. 0. -> 4.
-          | "shingle" when stones >. 0. -> 5.
-          | ("water" | "sea" | "swimming_pool") when kinds || cover >. 0. -> 6.
-          | _ -> a
-        in
+        let base = surface_tag key in
         if unshaded then base +. 10. else base
     in
     (r, g, b, tag)
   in
-  let set_fill ?unshaded key colour =
-    let r, g, b, a = fill_rgba ?unshaded key colour in
-    gl##uniform4f t.fp.f_colour (Js.float r) (Js.float g) (Js.float b)
+  let set_fill_on (fp : fill_program) (r, g, b, a) =
+    gl##uniform4f fp.f_colour (Js.float r) (Js.float g) (Js.float b)
       (Js.float a)
   in
   let set_grain =
@@ -3162,9 +3213,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
       gl##uniform2f locs.g_terrain (Js.float cover) (Js.float stones);
       (match sides with
       | None ->
-          gl##uniform4f locs.g_sides
-            (Js.float (if kinds then -2. else -1.))
-            (Js.float 1.) (Js.float 0.) (Js.float 0.)
+          gl##uniform4f locs.g_sides (Js.float (-1.)) (Js.float 1.)
+            (Js.float 0.) (Js.float 0.)
       | Some s ->
           gl##uniform4f locs.g_sides (Js.float 1.) (Js.float s.inv_ex)
             (Js.float (1. /. w))
@@ -3204,8 +3254,11 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   let current = ref `None
   and bg_drawn = ref (raised_only || kinds)
   and fill_scale_set = ref false
+  and plain_scale_set = ref false
   and flat_scale_set = ref false
-  and multi_scale_set = ref false
+  and multi_flat_scale_set = ref false
+  and multi_plain_scale_set = ref false
+  and multi_lc_scale_set = ref false
   and pattern_scale_set = ref false in
   let draw_bg_grain ~use_depth =
     if not !bg_drawn then begin
@@ -3245,6 +3298,15 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
             Option.iter set_grain t.fp.f_grain;
             fill_scale_set := true
           end
+      | `Plain_fill ->
+          gl##useProgram t.plain_fp.fp;
+          gl##bindVertexArray t.vao;
+          gl##activeTexture gl##._TEXTURE0;
+          if not !plain_scale_set then begin
+            set_scale t.plain_fp.f_scale;
+            Option.iter set_grain t.plain_fp.f_grain;
+            plain_scale_set := true
+          end
       | `Flat_fill ->
           gl##useProgram t.flat_fp.fp;
           gl##bindVertexArray t.vao;
@@ -3253,16 +3315,39 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
             set_scale t.flat_fp.f_scale;
             flat_scale_set := true
           end
-      | `Multi_fill -> (
+      | `Multi_flat -> (
           match t.multi_draw with
           | Some md ->
-              gl##useProgram md.mp;
+              gl##useProgram md.md_flat.mp;
               gl##bindVertexArray t.vao;
               gl##activeTexture gl##._TEXTURE0;
-              if not !multi_scale_set then begin
-                set_scale md.m_scale;
-                Option.iter set_grain md.m_grain;
-                multi_scale_set := true
+              if not !multi_flat_scale_set then begin
+                set_scale md.md_flat.m_scale;
+                multi_flat_scale_set := true
+              end
+          | None -> ())
+      | `Multi_plain -> (
+          match t.multi_draw with
+          | Some md ->
+              gl##useProgram md.md_plain.mp;
+              gl##bindVertexArray t.vao;
+              gl##activeTexture gl##._TEXTURE0;
+              if not !multi_plain_scale_set then begin
+                set_scale md.md_plain.m_scale;
+                Option.iter set_grain md.md_plain.m_grain;
+                multi_plain_scale_set := true
+              end
+          | None -> ())
+      | `Multi_lc -> (
+          match t.multi_draw with
+          | Some md ->
+              gl##useProgram md.md_lc.mp;
+              gl##bindVertexArray t.vao;
+              gl##activeTexture gl##._TEXTURE0;
+              if not !multi_lc_scale_set then begin
+                set_scale md.md_lc.m_scale;
+                Option.iter set_grain md.md_lc.m_grain;
+                multi_lc_scale_set := true
               end
           | None -> ())
       | `Pattern ->
@@ -3988,133 +4073,168 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
             gl##disable gl##._BLEND;
             gl##enable gl##._DEPTH_TEST_;
             gl##depthFunc gl##._LESS;
+            let has_grain = Option.is_some t.fp.f_grain in
+            let split_runs () =
+              let plain = ref [] and lc = ref [] in
+              for j = n_opaque - 1 downto 0 do
+                let ((key, _, _, _, _) as item) = opaque_runs.(j) in
+                if is_landcover_key key then lc := item :: !lc
+                else plain := item :: !plain
+              done;
+              (Array.of_list !plain, Array.of_list !lc)
+            in
             (match t.multi_draw with
             | Some md ->
-                use `Multi_fill;
                 let partial_decks = ref [] in
-                let rec batch base =
-                  if base < n_opaque then begin
-                    let len = min max_multi_batch (n_opaque - base) in
-                    for j = 0 to len - 1 do
-                      let key, colour, z, unshaded, _ =
-                        opaque_runs.(base + j)
-                      in
-                      let cr, cg, cb, ca = fill_rgba ~unshaded key colour in
-                      let o = 4 * j in
-                      Typed_array.set md.colours o (Js.float cr);
-                      Typed_array.set md.colours (o + 1) (Js.float cg);
-                      Typed_array.set md.colours (o + 2) (Js.float cb);
-                      Typed_array.set md.colours (o + 3) (Js.float ca);
-                      Typed_array.set md.depths j (Js.float z)
-                    done;
-                    let inj = Js.Unsafe.inject in
-                    ignore
-                      (Js.Unsafe.meth_call gl "uniform4fv"
-                         [|
-                           inj md.m_colours; inj md.colours; inj 0; inj (4 * len);
-                         |]
-                        : Js.Unsafe.any);
-                    ignore
-                      (Js.Unsafe.meth_call gl "uniform1fv"
-                         [| inj md.m_depths; inj md.depths; inj 0; inj len |]
-                        : Js.Unsafe.any);
-                    List.iter
-                      (fun c ->
-                        match c.elements with
-                        | None -> ()
-                        | Some (buf, ty, size) ->
-                            let cx, cy = centre c in
-                            let vx0 = cx -. fill_hw
-                            and vx1 = cx +. fill_hw
-                            and vy0 = cy -. fill_hh
-                            and vy1 = cy +. fill_hh in
-                            let last_nz = ref (-1) in
-                            for j = 0 to len - 1 do
-                              let key, colour, z, unshaded, is_deck =
-                                opaque_runs.(base + j)
-                              in
-                              match c.groups.(key) with
-                              | Some gr
-                                when gr.index_count > 0 && gr.max_x >=. vx0
-                                     && gr.min_x <=. vx1 && gr.max_y >=. vy0
-                                     && gr.min_y <=. vy1 ->
-                                  if skip_viaduct_deck c is_deck gr then begin
-                                    if md.counts_shadow.(j) <> 0 then begin
-                                      md.counts_shadow.(j) <- 0;
-                                      Typed_array.set md.counts j
+                let run_multi tag (mp : multi_prog) runs rgba_of =
+                  let n = Array.length runs in
+                  if n > 0 then begin
+                    use tag;
+                    let rec batch base =
+                      if base < n then begin
+                        let len = min max_multi_batch (n - base) in
+                        for j = 0 to len - 1 do
+                          let key, colour, z, unshaded, _ = runs.(base + j) in
+                          let cr, cg, cb, ca = rgba_of ~unshaded key colour in
+                          let o = 4 * j in
+                          Typed_array.set md.colours o (Js.float cr);
+                          Typed_array.set md.colours (o + 1) (Js.float cg);
+                          Typed_array.set md.colours (o + 2) (Js.float cb);
+                          Typed_array.set md.colours (o + 3) (Js.float ca);
+                          Typed_array.set md.depths j (Js.float z)
+                        done;
+                        let inj = Js.Unsafe.inject in
+                        ignore
+                          (Js.Unsafe.meth_call gl "uniform4fv"
+                             [|
+                               inj mp.m_colours;
+                               inj md.colours;
+                               inj 0;
+                               inj (4 * len);
+                             |]
+                            : Js.Unsafe.any);
+                        ignore
+                          (Js.Unsafe.meth_call gl "uniform1fv"
+                             [|
+                               inj mp.m_depths; inj md.depths; inj 0; inj len;
+                             |]
+                            : Js.Unsafe.any);
+                        List.iter
+                          (fun c ->
+                            match c.elements with
+                            | None -> ()
+                            | Some (buf, ty, size) ->
+                                let cx, cy = centre c in
+                                let vx0 = cx -. fill_hw
+                                and vx1 = cx +. fill_hw
+                                and vy0 = cy -. fill_hh
+                                and vy1 = cy +. fill_hh in
+                                let last_nz = ref (-1) in
+                                for j = 0 to len - 1 do
+                                  let key, colour, z, unshaded, is_deck =
+                                    runs.(base + j)
+                                  in
+                                  match c.groups.(key) with
+                                  | Some gr
+                                    when gr.index_count > 0 && gr.max_x >=. vx0
+                                         && gr.min_x <=. vx1 && gr.max_y >=. vy0
+                                         && gr.min_y <=. vy1 ->
+                                      if skip_viaduct_deck c is_deck gr then begin
+                                        if md.counts_shadow.(j) <> 0 then begin
+                                          md.counts_shadow.(j) <- 0;
+                                          Typed_array.set md.counts j
+                                            (Js.number_of_float 0.)
+                                        end;
+                                        (* As below. *)
+                                        Typed_array.set md.offsets j
+                                          (Js.number_of_float 0.);
+                                        Option.iter
+                                          (fun pieces ->
+                                            partial_decks :=
+                                              ( c,
+                                                buf,
+                                                ty,
+                                                size,
+                                                cx,
+                                                cy,
+                                                key,
+                                                colour,
+                                                z,
+                                                unshaded,
+                                                pieces )
+                                              :: !partial_decks)
+                                          gr.deck_tris
+                                      end
+                                      else begin
+                                        let cnt = gr.index_count in
+                                        if md.counts_shadow.(j) <> cnt then begin
+                                          md.counts_shadow.(j) <- cnt;
+                                          Typed_array.set md.counts j
+                                            (Js.number_of_float (float cnt))
+                                        end;
+                                        Typed_array.set md.offsets j
+                                          (Js.number_of_float
+                                             (float (size * gr.index_first)));
+                                        last_nz := j;
+                                        triangles := !triangles + (cnt / 3)
+                                      end
+                                  | _ ->
+                                      if md.counts_shadow.(j) <> 0 then begin
+                                        md.counts_shadow.(j) <- 0;
+                                        Typed_array.set md.counts j
+                                          (Js.number_of_float 0.)
+                                      end;
+                                      (* Checked even so: that of a chunk before may not
+                                         be aligned for the indices of this one. *)
+                                      Typed_array.set md.offsets j
                                         (Js.number_of_float 0.)
-                                    end;
-                                    (* As below. *)
-                                    Typed_array.set md.offsets j
-                                      (Js.number_of_float 0.);
-                                    Option.iter
-                                      (fun pieces ->
-                                        partial_decks :=
-                                          ( c,
-                                            buf,
-                                            ty,
-                                            size,
-                                            cx,
-                                            cy,
-                                            key,
-                                            colour,
-                                            z,
-                                            unshaded,
-                                            pieces )
-                                          :: !partial_decks)
-                                      gr.deck_tris
-                                  end
-                                  else begin
-                                    let cnt = gr.index_count in
-                                    if md.counts_shadow.(j) <> cnt then begin
-                                      md.counts_shadow.(j) <- cnt;
-                                      Typed_array.set md.counts j
-                                        (Js.number_of_float (float cnt))
-                                    end;
-                                    Typed_array.set md.offsets j
-                                      (Js.number_of_float
-                                         (float (size * gr.index_first)));
-                                    last_nz := j;
-                                    triangles := !triangles + (cnt / 3)
-                                  end
-                              | _ ->
-                                  if md.counts_shadow.(j) <> 0 then begin
-                                    md.counts_shadow.(j) <- 0;
-                                    Typed_array.set md.counts j
-                                      (Js.number_of_float 0.)
-                                  end;
-                                  (* Checked even so: that of a chunk before may not
-                                     be aligned for the indices of this one. *)
-                                  Typed_array.set md.offsets j
-                                    (Js.number_of_float 0.)
-                            done;
-                            if !last_nz >= 0 then begin
-                              gl##bindTexture gl##._TEXTURE_2D_ c.texture;
-                              gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
-                              gl##uniform2f md.m_centre (Js.float cx)
-                                (Js.float cy);
-                              ignore
-                                (Js.Unsafe.meth_call md.ext
-                                   "multiDrawElementsWEBGL"
-                                   [|
-                                     inj gl##._TRIANGLES;
-                                     inj md.counts;
-                                     inj 0;
-                                     inj ty;
-                                     inj md.offsets;
-                                     inj 0;
-                                     inj (!last_nz + 1);
-                                   |]
-                                  : Js.Unsafe.any);
-                              incr calls
-                            end)
-                      chunks;
-                    batch (base + len)
+                                done;
+                                if !last_nz >= 0 then begin
+                                  gl##bindTexture gl##._TEXTURE_2D_ c.texture;
+                                  gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+                                  gl##uniform2f mp.m_centre (Js.float cx)
+                                    (Js.float cy);
+                                  ignore
+                                    (Js.Unsafe.meth_call md.ext
+                                       "multiDrawElementsWEBGL"
+                                       [|
+                                         inj gl##._TRIANGLES;
+                                         inj md.counts;
+                                         inj 0;
+                                         inj ty;
+                                         inj md.offsets;
+                                         inj 0;
+                                         inj (!last_nz + 1);
+                                       |]
+                                      : Js.Unsafe.any);
+                                  incr calls
+                                end)
+                          chunks;
+                        batch (base + len)
+                      end
+                    in
+                    batch 0
                   end
                 in
-                batch 0;
+                let opaque_rgba ~unshaded key colour =
+                  fill_rgba ~unshaded key colour
+                in
+                if kinds then
+                  run_multi `Multi_flat md.md_flat opaque_runs
+                    (fun ~unshaded:_ key colour -> kinds_rgba key colour)
+                else if not has_grain then
+                  run_multi `Multi_flat md.md_flat opaque_runs opaque_rgba
+                else begin
+                  let plain_runs, lc_runs = split_runs () in
+                  run_multi `Multi_plain md.md_plain plain_runs opaque_rgba;
+                  run_multi `Multi_lc md.md_lc lc_runs opaque_rgba
+                end;
                 if not (List.is_empty !partial_decks) then begin
-                  use `Fill;
+                  let deck_tag, deck_fp =
+                    if kinds || not has_grain then (`Flat_fill, t.flat_fp)
+                    else (`Plain_fill, t.plain_fp)
+                  in
+                  use deck_tag;
                   List.iter
                     (fun ( c,
                            buf,
@@ -4142,10 +4262,12 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                             if not !bound then begin
                               gl##bindTexture gl##._TEXTURE_2D_ c.texture;
                               gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
-                              gl##uniform2f t.fp.f_centre (Js.float cx)
+                              gl##uniform2f deck_fp.f_centre (Js.float cx)
                                 (Js.float cy);
-                              set_fill ~unshaded key colour;
-                              gl##uniform1f t.fp.f_depth (Js.float z);
+                              set_fill_on deck_fp
+                                (if kinds then kinds_rgba key colour
+                                 else fill_rgba ~unshaded key colour);
+                              gl##uniform1f deck_fp.f_depth (Js.float z);
                               bound := true
                             end;
                             gl##drawElements gl##._TRIANGLES dp.dp_count ty
@@ -4157,79 +4279,102 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                     !partial_decks
                 end
             | None ->
-                use `Fill;
-                List.iter
-                  (fun c ->
-                    match c.elements with
-                    | None -> ()
-                    | Some (buf, ty, size) ->
-                        let cx, cy = centre c in
-                        let vx0 = cx -. fill_hw
-                        and vx1 = cx +. fill_hw
-                        and vy0 = cy -. fill_hh
-                        and vy1 = cy +. fill_hh in
-                        let bound = ref false in
-                        let ensure_bound () =
-                          if not !bound then begin
-                            gl##bindTexture gl##._TEXTURE_2D_ c.texture;
-                            gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
-                            gl##uniform2f t.fp.f_centre (Js.float cx)
-                              (Js.float cy);
-                            bound := true
-                          end
-                        in
-                        for j = 0 to n_opaque - 1 do
-                          let key, colour, z, unshaded, is_deck =
-                            opaque_runs.(j)
-                          in
-                          match c.groups.(key) with
-                          | Some gr
-                            when gr.index_count > 0 && gr.max_x >=. vx0
-                                 && gr.min_x <=. vx1 && gr.max_y >=. vy0
-                                 && gr.min_y <=. vy1 ->
-                              if skip_viaduct_deck c is_deck gr then
-                                Option.iter
-                                  (fun pieces ->
-                                    let ox = c.origin_x and oy = c.origin_y in
-                                    let styled = ref false in
-                                    Array.iter
-                                      (fun dp ->
-                                        if
-                                          not
-                                            (Bridge_layer.skip_ground_deck
-                                               t.bridges
-                                               ~min_x:(dp.dp_min_x +. ox)
-                                               ~min_y:(dp.dp_min_y +. oy)
-                                               ~max_x:(dp.dp_max_x +. ox)
-                                               ~max_y:(dp.dp_max_y +. oy))
-                                        then begin
-                                          ensure_bound ();
-                                          if not !styled then begin
-                                            set_fill ~unshaded key colour;
-                                            gl##uniform1f t.fp.f_depth
-                                              (Js.float z);
-                                            styled := true
-                                          end;
-                                          gl##drawElements gl##._TRIANGLES
-                                            dp.dp_count ty (size * dp.dp_first);
-                                          incr calls;
-                                          triangles :=
-                                            !triangles + (dp.dp_count / 3)
-                                        end)
-                                      pieces)
-                                  gr.deck_tris
-                              else begin
-                                ensure_bound ();
-                                set_fill ~unshaded key colour;
-                                gl##uniform1f t.fp.f_depth (Js.float z);
-                                gl##drawElements gl##._TRIANGLES gr.index_count
-                                  ty (size * gr.index_first);
-                                incr calls;
-                                triangles := !triangles + (gr.index_count / 3)
+                let run_single tag (fp : fill_program) runs rgba_of =
+                  let n = Array.length runs in
+                  if n > 0 then begin
+                    use tag;
+                    List.iter
+                      (fun c ->
+                        match c.elements with
+                        | None -> ()
+                        | Some (buf, ty, size) ->
+                            let cx, cy = centre c in
+                            let vx0 = cx -. fill_hw
+                            and vx1 = cx +. fill_hw
+                            and vy0 = cy -. fill_hh
+                            and vy1 = cy +. fill_hh in
+                            let bound = ref false in
+                            let ensure_bound () =
+                              if not !bound then begin
+                                gl##bindTexture gl##._TEXTURE_2D_ c.texture;
+                                gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ buf;
+                                gl##uniform2f fp.f_centre (Js.float cx)
+                                  (Js.float cy);
+                                bound := true
                               end
-                          | _ -> ()
-                        done)
-                  chunks);
+                            in
+                            for j = 0 to n - 1 do
+                              let key, colour, z, unshaded, is_deck =
+                                runs.(j)
+                              in
+                              match c.groups.(key) with
+                              | Some gr
+                                when gr.index_count > 0 && gr.max_x >=. vx0
+                                     && gr.min_x <=. vx1 && gr.max_y >=. vy0
+                                     && gr.min_y <=. vy1 ->
+                                  if skip_viaduct_deck c is_deck gr then
+                                    Option.iter
+                                      (fun pieces ->
+                                        let ox = c.origin_x
+                                        and oy = c.origin_y in
+                                        let styled = ref false in
+                                        Array.iter
+                                          (fun dp ->
+                                            if
+                                              not
+                                                (Bridge_layer.skip_ground_deck
+                                                   t.bridges
+                                                   ~min_x:(dp.dp_min_x +. ox)
+                                                   ~min_y:(dp.dp_min_y +. oy)
+                                                   ~max_x:(dp.dp_max_x +. ox)
+                                                   ~max_y:(dp.dp_max_y +. oy))
+                                            then begin
+                                              ensure_bound ();
+                                              if not !styled then begin
+                                                set_fill_on fp
+                                                  (rgba_of ~unshaded key colour);
+                                                gl##uniform1f fp.f_depth
+                                                  (Js.float z);
+                                                styled := true
+                                              end;
+                                              gl##drawElements gl##._TRIANGLES
+                                                dp.dp_count ty
+                                                (size * dp.dp_first);
+                                              incr calls;
+                                              triangles :=
+                                                !triangles + (dp.dp_count / 3)
+                                            end)
+                                          pieces)
+                                      gr.deck_tris
+                                  else begin
+                                    ensure_bound ();
+                                    set_fill_on fp
+                                      (rgba_of ~unshaded key colour);
+                                    gl##uniform1f fp.f_depth (Js.float z);
+                                    gl##drawElements gl##._TRIANGLES
+                                      gr.index_count ty (size * gr.index_first);
+                                    incr calls;
+                                    triangles :=
+                                      !triangles + (gr.index_count / 3)
+                                  end
+                              | _ -> ()
+                            done)
+                      chunks
+                  end
+                in
+                let opaque_rgba ~unshaded key colour =
+                  fill_rgba ~unshaded key colour
+                in
+                if kinds then
+                  run_single `Flat_fill t.flat_fp opaque_runs
+                    (fun ~unshaded:_ key colour -> kinds_rgba key colour)
+                else if not has_grain then
+                  run_single `Flat_fill t.flat_fp opaque_runs opaque_rgba
+                else begin
+                  let plain_runs, lc_runs = split_runs () in
+                  run_single `Plain_fill t.plain_fp plain_runs opaque_rgba;
+                  run_single `Fill t.fp lc_runs opaque_rgba
+                end);
             gl##enable gl##._BLEND;
             gl##depthMask Js._false
           end
@@ -4864,12 +5009,31 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                                 let fp =
                                   match l.paint.pattern with
                                   | None ->
-                                      use `Fill;
+                                      let tag, fp, rgba =
+                                        if kinds then
+                                          ( `Flat_fill,
+                                            t.flat_fp,
+                                            kinds_rgba key colour )
+                                        else if
+                                          colour.a <. 1.
+                                          || Option.is_none t.fp.f_grain
+                                        then
+                                          ( `Flat_fill,
+                                            t.flat_fp,
+                                            Line_program.premultiplied colour )
+                                        else if is_landcover_key key then
+                                          (`Fill, t.fp, fill_rgba key colour)
+                                        else
+                                          ( `Plain_fill,
+                                            t.plain_fp,
+                                            fill_rgba key colour )
+                                      in
+                                      use tag;
                                       if !first then begin
-                                        set_fill key colour;
-                                        gl##uniform1f t.fp.f_depth (Js.float z)
+                                        set_fill_on fp rgba;
+                                        gl##uniform1f fp.f_depth (Js.float z)
                                       end;
-                                      t.fp
+                                      fp
                                   | Some q ->
                                       use `Pattern;
                                       if !first then begin
@@ -5921,8 +6085,11 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
           Line_program.invalidate_tex1 t.line;
           current := `None;
           fill_scale_set := false;
+          plain_scale_set := false;
           flat_scale_set := false;
-          multi_scale_set := false;
+          multi_flat_scale_set := false;
+          multi_plain_scale_set := false;
+          multi_lc_scale_set := false;
           pattern_scale_set := false;
           let t0 = now () in
           let done_ = ref false in
