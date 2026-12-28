@@ -29,7 +29,6 @@
 //! every path, so one search routine serves both sides.
 
 const NONE: u32 = u32::MAX;
-const FREE: u8 = 0;
 
 /// Refresh `oth` reachability lazily every `OTH_REFRESH_STRIDE` augmentations
 /// (or on `time == 1` / when `act` catches up to `oth.count`), eliminating
@@ -39,7 +38,14 @@ const OTH_REFRESH_STRIDE: u32 = 8;
 
 // Packed 1-byte per-node state: fits all hot search & reachability flags in L3
 // (~13.5 MB for France vs ~200+ MB across separate side/reach/stamp arrays).
-const SIDE_MASK: u8 = 0b0000_0011; // 0 = FREE, 1 = term 1, 2 = term 2
+// Bit 0 distinguishes free nodes from terminals; bit 1 encodes `HAS_FLOW` on
+// free nodes (`flow_in[v] != NONE`, invariant under `swap_roles`) and terminal
+// id on terminals (`TERM1` vs `TERM2`). Terminals always have all upper bits 0
+// during search, so `fw == oth_term` is an exact single-byte compare.
+const IS_TERM: u8 = 0b0000_0001;
+const HAS_FLOW: u8 = 0b0000_0010;
+const TERM1: u8 = 0b0000_0001;
+const TERM2: u8 = 0b0000_0011;
 const R1_IN: u8 = 0b0000_0100;
 const R1_OUT: u8 = 0b0000_1000;
 const R2_IN: u8 = 0b0001_0000;
@@ -141,8 +147,8 @@ impl Default for FlowCutterScratch {
             join: Vec::new(),
             flow_in: Vec::new(),
             flow_out: Vec::new(),
-            act: Side::new(1, R1_IN, R1_OUT, false),
-            oth: Side::new(2, R2_IN, R2_OUT, true),
+            act: Side::new(TERM1, R1_IN, R1_OUT, false),
+            oth: Side::new(TERM2, R2_IN, R2_OUT, true),
             dfs_stack: Vec::new(),
             queue: Vec::new(),
             visited: Vec::new(),
@@ -249,9 +255,12 @@ impl<'g> FlowCutter<'g> {
 
     fn reset(&mut self) {
         self.flags.fill(0);
-        self.join.fill(0);
-        self.flow_in.fill(NONE);
-        self.flow_out.fill(NONE);
+        #[cfg(debug_assertions)]
+        {
+            self.join.fill(u32::MAX);
+            self.flow_in.fill(NONE);
+            self.flow_out.fill(NONE);
+        }
         self.flow = 0;
         for s in [&mut self.act, &mut self.oth] {
             s.boundary.clear();
@@ -261,7 +270,7 @@ impl<'g> FlowCutter<'g> {
             s.dirty = false;
             s.boundary_dirty = false;
         }
-        if self.act.term != 1 {
+        if self.act.term != TERM1 {
             self.swap_roles();
         }
     }
@@ -298,7 +307,7 @@ impl<'g> FlowCutter<'g> {
     /// current multi-path DFS pass.
     #[inline]
     fn augment_stack(&mut self, sink_t: u32) {
-        let flags = self.flags.as_ptr();
+        let flags = self.flags.as_mut_ptr();
         let flow_in = self.flow_in.as_mut_ptr();
         let flow_out = self.flow_out.as_mut_ptr();
         let len = self.dfs_stack.len();
@@ -315,17 +324,25 @@ impl<'g> FlowCutter<'g> {
                 if (cur & 1) == 1 || u != v {
                     // Forward edge u_out -> v_in (and when cur & 1 == 1, straight
                     // through flow-free v_in -> v_out).
-                    if (unsafe { *flags.add(u as usize) } & SIDE_MASK) == FREE {
+                    if (unsafe { *flags.add(u as usize) } & IS_TERM) == 0 {
                         unsafe { *flow_out.add(u as usize) = v };
                     }
-                    if (unsafe { *flags.add(v as usize) } & SIDE_MASK) == FREE {
-                        unsafe { *flow_in.add(v as usize) = u };
+                    let fv = unsafe { *flags.add(v as usize) };
+                    if (fv & IS_TERM) == 0 {
+                        unsafe {
+                            *flow_in.add(v as usize) = u;
+                            *flags.add(v as usize) = fv | HAS_FLOW;
+                        }
                     }
                 } else {
                     // Reverse node arc v_out -> v_in: v loses its flow path.
                     unsafe {
-                        *flow_in.add(v as usize) = NONE;
-                        *flow_out.add(v as usize) = NONE;
+                        *flags.add(v as usize) &= !HAS_FLOW;
+                        #[cfg(debug_assertions)]
+                        {
+                            *flow_in.add(v as usize) = NONE;
+                            *flow_out.add(v as usize) = NONE;
+                        }
                     }
                 }
             }
@@ -333,11 +350,10 @@ impl<'g> FlowCutter<'g> {
         }
         self.flow += 1;
         self.oth.dirty = true;
-        let flags_mut = self.flags.as_mut_ptr();
         for idx in 1..len {
             let v = (unsafe { self.dfs_stack.get_unchecked(idx).0 } >> 1) as usize;
             unsafe {
-                *flags_mut.add(v) |= VIS_MASK;
+                *flags.add(v) |= VIS_MASK;
             }
         }
     }
@@ -352,7 +368,7 @@ impl<'g> FlowCutter<'g> {
             let s = unsafe { *self.visited.get_unchecked(i) };
             let v = (s >> 1) as usize;
             let f = unsafe { *flags.add(v) };
-            if (f & SIDE_MASK) != FREE {
+            if (f & IS_TERM) != 0 {
                 continue;
             }
             if s & 1 == 1 {
@@ -384,7 +400,6 @@ impl<'g> FlowCutter<'g> {
     /// compacting `act.reached` in place to hold only the remaining frontier.
     fn assimilate(&mut self, time: u32) {
         let term = self.act.term;
-        let clear = !(SIDE_MASK | self.act.ri_bit | self.act.ro_bit);
         let ro = self.act.ro_bit;
         let mut keep = 0usize;
         let mut added = false;
@@ -393,12 +408,12 @@ impl<'g> FlowCutter<'g> {
             let v = unsafe { *self.act.reached.get_unchecked(i) };
             let vi = v as usize;
             let f = unsafe { *self.flags.get_unchecked(vi) };
-            if (f & SIDE_MASK) != FREE {
+            if (f & IS_TERM) != 0 {
                 continue;
             }
             if (f & ro) != 0 {
                 unsafe {
-                    *self.flags.get_unchecked_mut(vi) = (f & clear) | term;
+                    *self.flags.get_unchecked_mut(vi) = term;
                     *self.join.get_unchecked_mut(vi) = time;
                 }
                 self.act.term_count += 1;
@@ -434,7 +449,7 @@ impl<'g> FlowCutter<'g> {
             self.act.boundary.retain(|&v| {
                 g.nb(v)
                     .iter()
-                    .any(|&w| (unsafe { *flags_ref.get_unchecked(w as usize) } & SIDE_MASK) != term)
+                    .any(|&w| unsafe { *flags_ref.get_unchecked(w as usize) } != term)
             });
             self.act.boundary_dirty = false;
         }
@@ -451,8 +466,10 @@ impl<'g> FlowCutter<'g> {
     /// than snaking across the 2D graph.
     fn saturate_from(&mut self, starts: &[u32]) {
         let oth_term = self.oth.term;
-        let in_reject = SIDE_MASK | self.act.ri_bit | VIS_IN;
-        let out_reject = SIDE_MASK | self.act.ro_bit | VIS_OUT;
+        let in_reject = IS_TERM | self.act.ri_bit | VIS_IN;
+        let out_reject = IS_TERM | self.act.ro_bit | VIS_OUT;
+        let fast_out_reject = out_reject | HAS_FLOW;
+        let rev_mask = in_reject | HAS_FLOW;
         let flip_mask = if self.act.key_flip { u32::MAX } else { 0 };
         let first_out = self.g.first_out.as_ptr();
         let head = self.g.head.as_ptr();
@@ -487,6 +504,7 @@ impl<'g> FlowCutter<'g> {
                         // to the sink side. When only 1 candidate remains, advance
                         // `edge_i = e` immediately to avoid re-scanning on backtrack.
                         let mut best_w = 0u32;
+                        let mut best_fw = 0u8;
                         let mut best_i = e;
                         let mut best_key = 0u32;
                         let mut first_unvis = e;
@@ -497,6 +515,7 @@ impl<'g> FlowCutter<'g> {
                             if (fw & in_reject) == 0 {
                                 if cands == 0 {
                                     best_w = w;
+                                    best_fw = fw;
                                     best_i = i;
                                     first_unvis = i;
                                     cands = 1;
@@ -508,11 +527,12 @@ impl<'g> FlowCutter<'g> {
                                     if k > best_key {
                                         best_key = k;
                                         best_w = w;
+                                        best_fw = fw;
                                         best_i = i;
                                     }
                                     cands += 1;
                                 }
-                            } else if (fw & SIDE_MASK) == oth_term {
+                            } else if fw == oth_term {
                                 sink_t = Some(w << 1);
                                 break;
                             }
@@ -531,28 +551,29 @@ impl<'g> FlowCutter<'g> {
                                 }
                                 let w = best_w;
                                 let wi = w as usize;
-                                let fw = unsafe { *flags.add(wi) };
+                                let fw = best_fw;
                                 states_visited += 1;
-                                let f = unsafe { *flow_in.add(wi) };
-                                if f == NONE {
-                                    if (fw & out_reject) == 0 {
-                                        unsafe { *flags.add(wi) = fw | VIS_IN | VIS_OUT };
-                                        let wo = (w << 1) | 1;
-                                        self.visited.push(wo);
-                                        self.dfs_stack.push((wo, unsafe { *first_out.add(wi) }));
+                                debug_assert_eq!(
+                                    (fw & HAS_FLOW) != 0,
+                                    unsafe { *flow_in.add(wi) } != NONE
+                                );
+                                if (fw & fast_out_reject) == 0 {
+                                    unsafe { *flags.add(wi) = fw | VIS_IN | VIS_OUT };
+                                    let wo = (w << 1) | 1;
+                                    self.visited.push(wo);
+                                    self.dfs_stack.push((wo, unsafe { *first_out.add(wi) }));
+                                    continue;
+                                }
+                                unsafe { *flags.add(wi) = fw | VIS_IN };
+                                self.visited.push(w << 1);
+                                if (fw & HAS_FLOW) == 0 {
+                                    if cands > 1 {
                                         pushed = true;
                                     } else {
-                                        unsafe { *flags.add(wi) = fw | VIS_IN };
-                                        self.visited.push(w << 1);
-                                        if cands > 1 {
-                                            pushed = true;
-                                        } else {
-                                            edge_i = e;
-                                        }
+                                        edge_i = e;
                                     }
                                 } else {
-                                    unsafe { *flags.add(wi) = fw | VIS_IN };
-                                    self.visited.push(w << 1);
+                                    let f = unsafe { *flow_in.add(wi) };
                                     let fi = f as usize;
                                     let ff = unsafe { *flags.add(fi) };
                                     if (ff & out_reject) == 0 {
@@ -562,7 +583,7 @@ impl<'g> FlowCutter<'g> {
                                         self.dfs_stack.push((w << 1, u32::MAX));
                                         self.dfs_stack.push((uo, unsafe { *first_out.add(fi) }));
                                         pushed = true;
-                                    } else if (ff & SIDE_MASK) == oth_term {
+                                    } else if ff == oth_term {
                                         self.dfs_stack.push((w << 1, u32::MAX));
                                         sink_t = Some((f << 1) | 1);
                                     } else if cands > 1 {
@@ -583,25 +604,25 @@ impl<'g> FlowCutter<'g> {
                             let fw = unsafe { *flags.add(wi) };
                             if (fw & in_reject) == 0 {
                                 states_visited += 1;
-                                let f = unsafe { *flow_in.add(wi) };
-                                if f == NONE {
-                                    if (fw & out_reject) == 0 {
-                                        unsafe { *flags.add(wi) = fw | VIS_IN | VIS_OUT };
-                                        let wo = (w << 1) | 1;
-                                        self.visited.push(wo);
-                                        unsafe {
-                                            self.dfs_stack.last_mut().unwrap_unchecked().1 = edge_i;
-                                        }
-                                        self.dfs_stack.push((wo, unsafe { *first_out.add(wi) }));
-                                        pushed = true;
-                                        break;
-                                    } else {
-                                        unsafe { *flags.add(wi) = fw | VIS_IN };
-                                        self.visited.push(w << 1);
+                                debug_assert_eq!(
+                                    (fw & HAS_FLOW) != 0,
+                                    unsafe { *flow_in.add(wi) } != NONE
+                                );
+                                if (fw & fast_out_reject) == 0 {
+                                    unsafe { *flags.add(wi) = fw | VIS_IN | VIS_OUT };
+                                    let wo = (w << 1) | 1;
+                                    self.visited.push(wo);
+                                    unsafe {
+                                        self.dfs_stack.last_mut().unwrap_unchecked().1 = edge_i;
                                     }
-                                } else {
-                                    unsafe { *flags.add(wi) = fw | VIS_IN };
-                                    self.visited.push(w << 1);
+                                    self.dfs_stack.push((wo, unsafe { *first_out.add(wi) }));
+                                    pushed = true;
+                                    break;
+                                }
+                                unsafe { *flags.add(wi) = fw | VIS_IN };
+                                self.visited.push(w << 1);
+                                if (fw & HAS_FLOW) != 0 {
+                                    let f = unsafe { *flow_in.add(wi) };
                                     let fi = f as usize;
                                     let ff = unsafe { *flags.add(fi) };
                                     if (ff & out_reject) == 0 {
@@ -615,7 +636,7 @@ impl<'g> FlowCutter<'g> {
                                         self.dfs_stack.push((uo, unsafe { *first_out.add(fi) }));
                                         pushed = true;
                                         break;
-                                    } else if (ff & SIDE_MASK) == oth_term {
+                                    } else if ff == oth_term {
                                         unsafe {
                                             self.dfs_stack.last_mut().unwrap_unchecked().1 = edge_i;
                                         }
@@ -624,7 +645,7 @@ impl<'g> FlowCutter<'g> {
                                         break;
                                     }
                                 }
-                            } else if (fw & SIDE_MASK) == oth_term {
+                            } else if fw == oth_term {
                                 unsafe {
                                     self.dfs_stack.last_mut().unwrap_unchecked().1 = edge_i;
                                 }
@@ -649,31 +670,30 @@ impl<'g> FlowCutter<'g> {
                     if edge_i == e {
                         unsafe { self.dfs_stack.last_mut().unwrap_unchecked().1 = u32::MAX };
                         let fv = unsafe { *flags.add(v) };
-                        if (fv & in_reject) == 0 {
+                        if (fv & rev_mask) == HAS_FLOW {
                             let f = unsafe { *flow_in.add(v) };
-                            if f != NONE {
-                                states_visited += 1;
-                                unsafe { *flags.add(v) = fv | VIS_IN };
-                                self.visited.push((v as u32) << 1);
-                                let fi = f as usize;
-                                let ff = unsafe { *flags.add(fi) };
-                                if (ff & out_reject) == 0 {
-                                    unsafe { *flags.add(fi) = ff | VIS_OUT };
-                                    let uo = (f << 1) | 1;
-                                    self.visited.push(uo);
-                                    self.dfs_stack.push(((v as u32) << 1, u32::MAX));
-                                    self.dfs_stack.push((uo, unsafe { *first_out.add(fi) }));
-                                    continue;
-                                } else if (ff & SIDE_MASK) == oth_term {
-                                    self.dfs_stack.push(((v as u32) << 1, u32::MAX));
-                                    self.augment_stack((f << 1) | 1);
-                                    augmented += 1;
-                                    if single_start {
-                                        break;
-                                    }
-                                    self.dfs_stack.truncate(1);
-                                    continue;
+                            debug_assert_ne!(f, NONE);
+                            states_visited += 1;
+                            unsafe { *flags.add(v) = fv | VIS_IN };
+                            self.visited.push((v as u32) << 1);
+                            let fi = f as usize;
+                            let ff = unsafe { *flags.add(fi) };
+                            if (ff & out_reject) == 0 {
+                                unsafe { *flags.add(fi) = ff | VIS_OUT };
+                                let uo = (f << 1) | 1;
+                                self.visited.push(uo);
+                                self.dfs_stack.push(((v as u32) << 1, u32::MAX));
+                                self.dfs_stack.push((uo, unsafe { *first_out.add(fi) }));
+                                continue;
+                            } else if ff == oth_term {
+                                self.dfs_stack.push(((v as u32) << 1, u32::MAX));
+                                self.augment_stack((f << 1) | 1);
+                                augmented += 1;
+                                if single_start {
+                                    break;
                                 }
+                                self.dfs_stack.truncate(1);
+                                continue;
                             }
                         }
                     }
@@ -711,8 +731,9 @@ impl<'g> FlowCutter<'g> {
         let ri = self.act.ri_bit;
         let ro = self.act.ro_bit;
         let oth_term = self.oth.term;
-        let in_mask = SIDE_MASK | ri;
-        let out_mask = SIDE_MASK | ro;
+        let in_mask = IS_TERM | ri;
+        let out_mask = IS_TERM | ro;
+        let rev_mask = in_mask | HAS_FLOW;
         let flags = self.flags.as_mut_ptr();
         let first_out = self.g.first_out.as_ptr();
         let head = self.g.head.as_ptr();
@@ -727,11 +748,11 @@ impl<'g> FlowCutter<'g> {
                 let w = unsafe { *head.add(i) };
                 let wi = w as usize;
                 let fw = unsafe { *flags.add(wi) };
-                debug_assert_ne!(fw & SIDE_MASK, oth_term);
+                debug_assert_ne!(fw, oth_term);
                 if (fw & in_mask) == 0 {
                     states += 1;
-                    let f = unsafe { *flow_in.add(wi) };
-                    if f == NONE {
+                    debug_assert_eq!((fw & HAS_FLOW) != 0, unsafe { *flow_in.add(wi) } != NONE);
+                    if (fw & HAS_FLOW) == 0 {
                         if (fw & ro) == 0 {
                             self.act.reached.push(w);
                             unsafe {
@@ -745,6 +766,7 @@ impl<'g> FlowCutter<'g> {
                             }
                         }
                     } else {
+                        let f = unsafe { *flow_in.add(wi) };
                         if (fw & ro) == 0 {
                             self.act.reached.push(w);
                         }
@@ -753,7 +775,7 @@ impl<'g> FlowCutter<'g> {
                         }
                         let fi = f as usize;
                         let ff = unsafe { *flags.add(fi) };
-                        debug_assert_ne!(ff & SIDE_MASK, oth_term);
+                        debug_assert_ne!(ff, oth_term);
                         if (ff & out_mask) == 0 {
                             if (ff & ri) == 0 {
                                 self.act.reached.push(f);
@@ -769,26 +791,25 @@ impl<'g> FlowCutter<'g> {
             }
             // Reverse node arc when v is free, carries flow, and v_in not yet reached.
             let fv = unsafe { *flags.add(vi) };
-            if (fv & in_mask) == 0 {
+            if (fv & rev_mask) == HAS_FLOW {
                 let f = unsafe { *flow_in.add(vi) };
-                if f != NONE {
-                    states += 1;
+                debug_assert_ne!(f, NONE);
+                states += 1;
+                unsafe {
+                    *flags.add(vi) = fv | ri;
+                }
+                let fi = f as usize;
+                let ff = unsafe { *flags.add(fi) };
+                debug_assert_ne!(ff, oth_term);
+                if (ff & out_mask) == 0 {
+                    if (ff & ri) == 0 {
+                        self.act.reached.push(f);
+                    }
                     unsafe {
-                        *flags.add(vi) = fv | ri;
+                        *flags.add(fi) = ff | ro;
                     }
-                    let fi = f as usize;
-                    let ff = unsafe { *flags.add(fi) };
-                    debug_assert_ne!(ff & SIDE_MASK, oth_term);
-                    if (ff & out_mask) == 0 {
-                        if (ff & ri) == 0 {
-                            self.act.reached.push(f);
-                        }
-                        unsafe {
-                            *flags.add(fi) = ff | ro;
-                        }
-                        self.act.count += 1;
-                        self.queue.push(f);
-                    }
+                    self.act.count += 1;
+                    self.queue.push(f);
                 }
             }
         }
@@ -803,8 +824,9 @@ impl<'g> FlowCutter<'g> {
         let ri = self.act.ri_bit;
         let ro = self.act.ro_bit;
         let oth_term = self.oth.term;
-        let in_mask = SIDE_MASK | ri;
-        let out_mask = SIDE_MASK | ro;
+        let in_mask = IS_TERM | ri;
+        let out_mask = IS_TERM | ro;
+        let rev_mask = in_mask | HAS_FLOW;
         let flags = self.flags.as_mut_ptr();
         let first_out = self.g.first_out.as_ptr();
         let head = self.g.head.as_ptr();
@@ -825,14 +847,10 @@ impl<'g> FlowCutter<'g> {
                 let w = unsafe { *head.add(i) };
                 let wi = w as usize;
                 let fw = unsafe { *flags.add(wi) };
-                if (fw & SIDE_MASK) == oth_term {
-                    hit_sink = true;
-                    break 'outer;
-                }
                 if (fw & in_mask) == 0 {
                     states += 1;
-                    let f = unsafe { *flow_in.add(wi) };
-                    if f == NONE {
+                    debug_assert_eq!((fw & HAS_FLOW) != 0, unsafe { *flow_in.add(wi) } != NONE);
+                    if (fw & HAS_FLOW) == 0 {
                         if (fw & ro) == 0 {
                             self.act.reached.push(w);
                             unsafe {
@@ -846,6 +864,7 @@ impl<'g> FlowCutter<'g> {
                             }
                         }
                     } else {
+                        let f = unsafe { *flow_in.add(wi) };
                         if (fw & ro) == 0 {
                             self.act.reached.push(w);
                         }
@@ -854,10 +873,6 @@ impl<'g> FlowCutter<'g> {
                         }
                         let fi = f as usize;
                         let ff = unsafe { *flags.add(fi) };
-                        if (ff & SIDE_MASK) == oth_term {
-                            hit_sink = true;
-                            break 'outer;
-                        }
                         if (ff & out_mask) == 0 {
                             if (ff & ri) == 0 {
                                 self.act.reached.push(f);
@@ -869,36 +884,40 @@ impl<'g> FlowCutter<'g> {
                             }
                             self.act.count += 1;
                             self.queue.push(f);
+                        } else if ff == oth_term {
+                            hit_sink = true;
+                            break 'outer;
                         }
                     }
+                } else if fw == oth_term {
+                    hit_sink = true;
+                    break 'outer;
                 }
             }
             let fv = unsafe { *flags.add(vi) };
-            if (fv & in_mask) == 0 {
+            if (fv & rev_mask) == HAS_FLOW {
                 let f = unsafe { *flow_in.add(vi) };
-                if f != NONE {
-                    states += 1;
+                debug_assert_ne!(f, NONE);
+                states += 1;
+                unsafe {
+                    *flags.add(vi) = fv | ri;
+                }
+                let fi = f as usize;
+                let ff = unsafe { *flags.add(fi) };
+                if (ff & out_mask) == 0 {
+                    if (ff & ri) == 0 {
+                        self.act.reached.push(f);
+                    } else {
+                        self.visited.push(f);
+                    }
                     unsafe {
-                        *flags.add(vi) = fv | ri;
+                        *flags.add(fi) = ff | ro;
                     }
-                    let fi = f as usize;
-                    let ff = unsafe { *flags.add(fi) };
-                    if (ff & SIDE_MASK) == oth_term {
-                        hit_sink = true;
-                        break 'outer;
-                    }
-                    if (ff & out_mask) == 0 {
-                        if (ff & ri) == 0 {
-                            self.act.reached.push(f);
-                        } else {
-                            self.visited.push(f);
-                        }
-                        unsafe {
-                            *flags.add(fi) = ff | ro;
-                        }
-                        self.act.count += 1;
-                        self.queue.push(f);
-                    }
+                    self.act.count += 1;
+                    self.queue.push(f);
+                } else if ff == oth_term {
+                    hit_sink = true;
+                    break 'outer;
                 }
             }
         }
@@ -981,7 +1000,7 @@ impl<'g> FlowCutter<'g> {
         let oterm = self.oth.term;
         let ori = self.oth.ri_bit;
         let ari = self.act.ri_bit;
-        let check = SIDE_MASK | ari | self.act.ro_bit;
+        let check = IS_TERM | ari | self.act.ro_bit;
         let mut pick: Option<(bool, u32, u32)> = None;
         for i in 0..self.act.reached.len() {
             let v = unsafe { *self.act.reached.get_unchecked(i) };
@@ -991,7 +1010,7 @@ impl<'g> FlowCutter<'g> {
                 .g
                 .nb(v)
                 .iter()
-                .any(|&w| (unsafe { *self.flags.get_unchecked(w as usize) } & SIDE_MASK) == oterm)
+                .any(|&w| unsafe { *self.flags.get_unchecked(w as usize) } == oterm)
             {
                 continue;
             }
@@ -1019,7 +1038,10 @@ impl<'g> FlowCutter<'g> {
         }
         let k = init.clamp(1, n / 3);
         for &v in &order[..k] {
-            unsafe { *self.flags.get_unchecked_mut(v as usize) = 1 };
+            unsafe {
+                *self.flags.get_unchecked_mut(v as usize) = TERM1;
+                *self.join.get_unchecked_mut(v as usize) = 0;
+            }
         }
         self.act.term_count = k;
         // Sinks: the last k, minus those adjacent to a source (an edge
@@ -1030,9 +1052,12 @@ impl<'g> FlowCutter<'g> {
                 .g
                 .nb(v)
                 .iter()
-                .all(|&w| (unsafe { *self.flags.get_unchecked(w as usize) } & SIDE_MASK) != 1)
+                .all(|&w| unsafe { *self.flags.get_unchecked(w as usize) } != TERM1)
             {
-                unsafe { *self.flags.get_unchecked_mut(v as usize) = 2 };
+                unsafe {
+                    *self.flags.get_unchecked_mut(v as usize) = TERM2;
+                    *self.join.get_unchecked_mut(v as usize) = 0;
+                }
                 oth_k += 1;
             }
         }
@@ -1045,18 +1070,18 @@ impl<'g> FlowCutter<'g> {
                 .g
                 .nb(v)
                 .iter()
-                .any(|&w| (unsafe { *self.flags.get_unchecked(w as usize) } & SIDE_MASK) != 1)
+                .any(|&w| unsafe { *self.flags.get_unchecked(w as usize) } != TERM1)
             {
                 self.act.boundary.push(v);
             }
         }
         for &v in &order[n - k..] {
-            if (unsafe { *self.flags.get_unchecked(v as usize) } & SIDE_MASK) == 2
+            if unsafe { *self.flags.get_unchecked(v as usize) } == TERM2
                 && self
                     .g
                     .nb(v)
                     .iter()
-                    .any(|&w| (unsafe { *self.flags.get_unchecked(w as usize) } & SIDE_MASK) != 2)
+                    .any(|&w| unsafe { *self.flags.get_unchecked(w as usize) } != TERM2)
             {
                 self.oth.boundary.push(v);
             }
@@ -1129,9 +1154,8 @@ impl<'g> FlowCutter<'g> {
             self.stats[3] += 1;
             let xi = x as usize;
             let fx = unsafe { *self.flags.get_unchecked(xi) };
-            let clear = !(SIDE_MASK | self.act.ri_bit | self.act.ro_bit);
             unsafe {
-                *self.flags.get_unchecked_mut(xi) = (fx & clear) | self.act.term;
+                *self.flags.get_unchecked_mut(xi) = self.act.term;
                 *self.join.get_unchecked_mut(xi) = time + 1;
             }
             self.act.term_count += 1;
@@ -1164,7 +1188,7 @@ impl<'g> FlowCutter<'g> {
         let mut cut = Cut::default();
         for v in 0..n {
             let f = unsafe { *self.flags.get_unchecked(v) };
-            if (f & SIDE_MASK) == bb.term && unsafe { *self.join.get_unchecked(v) } <= bb.time {
+            if f == bb.term && unsafe { *self.join.get_unchecked(v) } <= bb.time {
                 unsafe { *self.flags.get_unchecked_mut(v) = f | VIS_IN };
             }
         }
@@ -1221,8 +1245,8 @@ impl<'g> FlowCutter<'g> {
             if vi >= n {
                 return None;
             }
-            if (self.flags[vi] & SIDE_MASK) == FREE {
-                self.flags[vi] = 1;
+            if (self.flags[vi] & IS_TERM) == 0 {
+                self.flags[vi] = TERM1;
                 src_count += 1;
             }
         }
@@ -1232,39 +1256,39 @@ impl<'g> FlowCutter<'g> {
             if vi >= n {
                 return None;
             }
-            let side = self.flags[vi] & SIDE_MASK;
-            if side == 1 {
+            let f = self.flags[vi];
+            if f == TERM1 {
                 return None;
             }
-            if side == 2 {
+            if f == TERM2 {
                 continue;
             }
             for &w in self.g.nb(v) {
-                if (self.flags[w as usize] & SIDE_MASK) == 1 {
+                if self.flags[w as usize] == TERM1 {
                     return None;
                 }
             }
-            self.flags[vi] = 2;
+            self.flags[vi] = TERM2;
             snk_count += 1;
         }
         self.act.term_count = src_count;
         self.oth.term_count = snk_count;
         for v in 0..n as u32 {
-            let side = self.flags[v as usize] & SIDE_MASK;
-            if side == 1
+            let f = self.flags[v as usize];
+            if f == TERM1
                 && self
                     .g
                     .nb(v)
                     .iter()
-                    .any(|&w| (self.flags[w as usize] & SIDE_MASK) != 1)
+                    .any(|&w| self.flags[w as usize] != TERM1)
             {
                 self.act.boundary.push(v);
-            } else if side == 2
+            } else if f == TERM2
                 && self
                     .g
                     .nb(v)
                     .iter()
-                    .any(|&w| (self.flags[w as usize] & SIDE_MASK) != 2)
+                    .any(|&w| self.flags[w as usize] != TERM2)
             {
                 self.oth.boundary.push(v);
             }
@@ -1290,7 +1314,7 @@ impl<'g> FlowCutter<'g> {
         let mut cut = Cut::default();
         for v in 0..n {
             let f = self.flags[v];
-            if (f & SIDE_MASK) == chosen_term {
+            if f == chosen_term {
                 self.flags[v] = f | VIS_IN;
             }
         }

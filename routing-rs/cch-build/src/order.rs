@@ -270,7 +270,9 @@ pub fn nested_dissection(
 struct WorkerScratch {
     fc: FlowCutterScratch,
     pairs: Vec<(u64, u32)>,
-    tmp: Vec<(u64, u32)>,
+    proj: Vec<f64>,
+    radix: Vec<u64>,
+    tmp: Vec<u64>,
     order: Vec<u32>,
     sub: Vec<u32>,
 }
@@ -502,20 +504,13 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
             head: &job.part.head,
         };
         let init = ((job.part.n() as f64 * cfg.init_fraction) as usize).max(1);
-        inertial_order_into(
-            ctx,
-            &job.part,
-            dir,
-            k,
-            &mut ws.pairs,
-            &mut ws.tmp,
-            &mut ws.order,
-        );
+        inertial_order_into(ctx, &job.part, dir, k, ws);
         let mut fc = FlowCutter::with_scratch(&g, std::mem::take(&mut ws.fc));
         let res = fc.run(&ws.order, init, cfg.min_balance);
         ws.fc = fc.into_scratch();
-        if ws.pairs.capacity() > 524_288 {
-            ws.pairs = Vec::new();
+        if ws.proj.capacity() > 524_288 {
+            ws.proj = Vec::new();
+            ws.radix = Vec::new();
             ws.tmp = Vec::new();
             ws.order = Vec::new();
         }
@@ -808,70 +803,142 @@ fn f64_order_key(x: f64) -> u64 {
     b ^ mask
 }
 
-/// The inertial order of a part for direction `d` of `k`, reusing scratch buffers.
-fn inertial_order_into(
-    ctx: &Ctx,
-    p: &Part,
-    d: usize,
-    k: usize,
-    pairs: &mut Vec<(u64, u32)>,
-    tmp: &mut Vec<(u64, u32)>,
-    out: &mut Vec<u32>,
-) {
+/// The inertial order of a part for direction `d` of `k`, reusing `ws` scratch buffers.
+fn inertial_order_into(ctx: &Ctx, p: &Part, d: usize, k: usize, ws: &mut WorkerScratch) {
     let a = std::f64::consts::PI * d as f64 / k as f64;
     let (dx, dy) = (a.cos(), a.sin());
     let n = p.n();
-    if pairs.capacity() > 524_288 && n < pairs.capacity() / 2 {
-        *pairs = Vec::new();
-        *tmp = Vec::new();
-        *out = Vec::new();
+    if ws.proj.capacity() > 524_288 && n < ws.proj.capacity() / 2 {
+        ws.proj = Vec::new();
+        ws.radix = Vec::new();
+        ws.tmp = Vec::new();
+        ws.order = Vec::new();
     }
-    pairs.clear();
-    pairs.reserve(n);
-    for (i, &u) in p.ids.iter().enumerate() {
-        let (ux, uy) = unsafe { *ctx.xy.get_unchecked(u as usize) };
-        let proj = dx * ux + dy * uy;
-        pairs.push((f64_order_key(proj), i as u32));
-    }
+    let out = &mut ws.order;
     out.clear();
     out.reserve(n);
-    if n >= 1024 {
-        // Stable 11-bit LSD radix sort over the 64-bit key (6 passes max, skipping
-        // constant high passes; 2048-entry count array fits in L1 cache). Since initial
-        // `i` is strictly ascending `0..n`, equal keys stay in ascending `i` order.
-        tmp.resize(n, (0u64, 0u32));
-        let mut src = pairs;
-        let mut dst = tmp;
-        for pass in 0..6u32 {
-            let shift = pass * 11;
-            let mask: u64 = if pass == 5 { 0x1ff } else { 0x7ff };
-            let buckets = (mask as usize) + 1;
-            let mut cnt = [0usize; 2048];
-            for &(key, _) in src.iter() {
-                cnt[((key >> shift) & mask) as usize] += 1;
-            }
-            // Skip pass if all keys share the same digit.
-            if cnt[..buckets].iter().any(|&c| c == n) {
-                continue;
-            }
-            let mut sum = 0usize;
-            for c in &mut cnt[..buckets] {
-                let v = *c;
-                *c = sum;
-                sum += v;
-            }
-            for &entry in src.iter() {
-                let b = ((entry.0 >> shift) & mask) as usize;
-                let pos = cnt[b];
-                cnt[b] = pos + 1;
-                unsafe { *dst.get_unchecked_mut(pos) = entry };
-            }
-            std::mem::swap(&mut src, &mut dst);
+    if n < 1024 {
+        let pairs = &mut ws.pairs;
+        pairs.clear();
+        pairs.reserve(n);
+        for (i, &u) in p.ids.iter().enumerate() {
+            let (ux, uy) = unsafe { *ctx.xy.get_unchecked(u as usize) };
+            pairs.push((f64_order_key(dx * ux + dy * uy), i as u32));
         }
-        out.extend(src.iter().map(|&(_, i)| i));
-    } else {
         pairs.sort_unstable();
         out.extend(pairs.iter().map(|&(_, i)| i));
+        return;
+    }
+
+    let proj = &mut ws.proj;
+    proj.clear();
+    proj.reserve(n);
+    let mut min_p = f64::INFINITY;
+    let mut max_p = f64::NEG_INFINITY;
+    let mut all_finite = true;
+    for &u in &p.ids {
+        let (ux, uy) = unsafe { *ctx.xy.get_unchecked(u as usize) };
+        let v = dx * ux + dy * uy;
+        all_finite &= v.is_finite();
+        if v < min_p {
+            min_p = v;
+        }
+        if v > max_p {
+            max_p = v;
+        }
+        proj.push(v);
+    }
+
+    const MAX_Q: f64 = 4_194_303.0; // 2^22 - 1
+    let span = max_p - min_p;
+    let scale = MAX_Q / span;
+    if all_finite && min_p < max_p && scale.is_finite() && scale > 0.0 {
+        // 2-pass 11-bit LSD radix sort over uniformly quantized 22-bit projections
+        // packed with node index into 8-byte `u64` entries. Monotonicity of IEEE-754
+        // `(v - min_p) * scale` guarantees `q(a) < q(b) => a < b`; any colliding run
+        // (`q` equal, length > 1) is fixed up with exact `total_cmp` + index tie-break.
+        let radix = &mut ws.radix;
+        radix.clear();
+        radix.reserve(n);
+        let mut cnt0 = [0u32; 2048];
+        let mut cnt1 = [0u32; 2048];
+        for (i, &v) in proj.iter().enumerate() {
+            let q = ((v - min_p) * scale).clamp(0.0, MAX_Q) as u32;
+            cnt0[(q & 0x7ff) as usize] += 1;
+            cnt1[((q >> 11) & 0x7ff) as usize] += 1;
+            radix.push(((q as u64) << 32) | (i as u64));
+        }
+        let tmp = &mut ws.tmp;
+        tmp.resize(n, 0);
+        let mut sum = 0u32;
+        for c in &mut cnt0 {
+            let v = *c;
+            *c = sum;
+            sum += v;
+        }
+        for &entry in radix.iter() {
+            let b = ((entry >> 32) & 0x7ff) as usize;
+            let pos = cnt0[b] as usize;
+            cnt0[b] = (pos + 1) as u32;
+            unsafe { *tmp.get_unchecked_mut(pos) = entry };
+        }
+        let mut sum = 0u32;
+        for c in &mut cnt1 {
+            let v = *c;
+            *c = sum;
+            sum += v;
+        }
+        for &entry in tmp.iter() {
+            let b = ((entry >> 43) & 0x7ff) as usize;
+            let pos = cnt1[b] as usize;
+            cnt1[b] = (pos + 1) as u32;
+            unsafe { *radix.get_unchecked_mut(pos) = entry };
+        }
+        let mut i = 0usize;
+        while i < n {
+            let e0 = unsafe { *radix.get_unchecked(i) };
+            let q = e0 >> 32;
+            out.push(e0 as u32);
+            let mut j = i + 1;
+            while j < n {
+                let ej = unsafe { *radix.get_unchecked(j) };
+                if (ej >> 32) != q {
+                    break;
+                }
+                out.push(ej as u32);
+                j += 1;
+            }
+            let run_len = j - i;
+            if run_len == 2 {
+                let a = unsafe { *out.get_unchecked(i) };
+                let b = unsafe { *out.get_unchecked(i + 1) };
+                let pa = unsafe { *proj.get_unchecked(a as usize) };
+                let pb = unsafe { *proj.get_unchecked(b as usize) };
+                // Both LSD passes are stable and initial indices are ascending, so a < b.
+                if pa.total_cmp(&pb) == Ordering::Greater {
+                    unsafe {
+                        *out.get_unchecked_mut(i) = b;
+                        *out.get_unchecked_mut(i + 1) = a;
+                    }
+                }
+            } else if run_len > 2 {
+                out[i..j].sort_unstable_by(|&a, &b| {
+                    let pa = unsafe { *proj.get_unchecked(a as usize) };
+                    let pb = unsafe { *proj.get_unchecked(b as usize) };
+                    pa.total_cmp(&pb).then_with(|| a.cmp(&b))
+                });
+            }
+            i = j;
+        }
+    } else if all_finite && min_p.to_bits() == max_p.to_bits() {
+        out.extend(0..n as u32);
+    } else {
+        out.extend(0..n as u32);
+        out.sort_unstable_by(|&a, &b| {
+            let pa = unsafe { *proj.get_unchecked(a as usize) };
+            let pb = unsafe { *proj.get_unchecked(b as usize) };
+            pa.total_cmp(&pb).then_with(|| a.cmp(&b))
+        });
     }
 }
 
@@ -888,7 +955,7 @@ fn cut_seq(ctx: &Ctx, p: &Part, ws: &mut WorkerScratch) -> (Vec<u32>, Vec<u32>, 
         let mut fc = FlowCutter::with_scratch(&g, std::mem::take(&mut ws.fc));
         let mut results: Vec<Option<crate::cutter::Cut>> = Vec::with_capacity(k);
         for d in 0..k {
-            inertial_order_into(ctx, p, d, k, &mut ws.pairs, &mut ws.tmp, &mut ws.order);
+            inertial_order_into(ctx, p, d, k, ws);
             results.push(fc.run(&ws.order, init, cfg.min_balance));
         }
         ws.fc = fc.into_scratch();

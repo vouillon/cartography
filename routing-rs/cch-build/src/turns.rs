@@ -244,14 +244,16 @@ fn evading_u_turns(net: &Net, sequences: &Forbidden, limit: u32, threads: usize)
     }
     let m = net.g.edge_count();
     let mut has_turn = vec![0u64; m.div_ceil(64)];
-    let mut turns: FxHashSet<(u32, u32)> = FxHashSet::default();
+    let mut turns: FxHashSet<u64> = FxHashSet::default();
+    let pack_turn = |a: u32, b: u32| ((a as u64) << 32) | (b as u64);
     for p in sequences.keys() {
         if p.len() == 2 {
             bit_set(&mut has_turn, p[0] as usize);
-            turns.insert((p[0], p[1]));
+            turns.insert(pack_turn(p[0], p[1]));
         }
     }
-    let allowed = |a: u32, b: u32| !bit_get(&has_turn, a as usize) || !turns.contains(&(a, b));
+    let allowed =
+        |a: u32, b: u32| !bit_get(&has_turn, a as usize) || !turns.contains(&pack_turn(a, b));
     // There is no way on from `a` but back.
     let dead_end = |a: u32| {
         net.out(net.head(a))
@@ -261,84 +263,185 @@ fn evading_u_turns(net: &Net, sequences: &Forbidden, limit: u32, threads: usize)
     let next = AtomicUsize::new(0);
     let all = Mutex::new(BTreeSet::new());
     let search = || {
-        // A state of the search: (arc, matched_prefix_len, moved_past_start).
-        type State = (u32, u32, bool);
-        let mut seen: FxHashMap<State, (u32, State)> = FxHashMap::default();
-        let mut heap: BinaryHeap<Reverse<(u32, State)>> = BinaryHeap::new();
+        use std::collections::hash_map::Entry;
+        // Fast-path scratch for 2-edge restrictions (~99% of OSM restrictions):
+        // state is simply the current arc `u32`, heap packs `(dist << 32) | arc`.
+        let mut seen2: FxHashMap<u32, (u32, u32)> = FxHashMap::default();
+        let mut heap2: BinaryHeap<Reverse<u64>> = BinaryHeap::new();
+        // General scratch for multi-edge restrictions: packed `(arc, done, moved)` in `u64`.
+        let pack_state = |arc: u32, done: u32, moved: bool| -> u64 {
+            ((arc as u64) << 17) | ((done as u64) << 1) | u64::from(moved)
+        };
+        let mut seen: FxHashMap<u64, (u32, u64)> = FxHashMap::default();
+        let mut heap: BinaryHeap<Reverse<(u32, u64)>> = BinaryHeap::new();
         let mut mine: Vec<u32> = Vec::new();
         let mut local_all: BTreeSet<u32> = BTreeSet::new();
         let mut kmp: Vec<usize> = Vec::new();
-        while let Some(sequence) = sequences.get(next.fetch_add(1, Ordering::Relaxed)) {
-            let (last, start) = (sequence[sequence.len() - 1], (sequence[0], 1, false));
-            // Exact KMP prefix table for `sequence` (handles repeating via-way prefixes).
-            kmp.clear();
-            kmp.resize(sequence.len(), 0);
-            let mut k = 0usize;
-            for i in 1..sequence.len() {
-                while k > 0 && sequence[k] != sequence[i] {
-                    k = kmp[k - 1];
-                }
-                if sequence[k] == sequence[i] {
-                    k += 1;
-                }
-                kmp[i] = k;
+        const BATCH: usize = 16;
+        loop {
+            let start_i = next.fetch_add(BATCH, Ordering::Relaxed);
+            if start_i >= sequences.len() {
+                break;
             }
-            mine.clear();
-            // Until the shortest detour has no U-turn to forbid.
-            loop {
-                seen.clear();
-                heap.clear();
-                seen.insert(start, (0, start));
-                heap.push(Reverse((0u32, start)));
-                let mut end = None;
-                while let Some(Reverse((x, state))) = heap.pop() {
-                    if seen[&state].0 < x {
-                        continue;
+            let end_i = (start_i + BATCH).min(sequences.len());
+            for &sequence in &sequences[start_i..end_i] {
+                mine.clear();
+                if sequence.len() == 2 && sequence[0] != sequence[1] {
+                    let (a0, last) = (sequence[0], sequence[1]);
+                    loop {
+                        if seen2.capacity() > 2048 {
+                            seen2 = FxHashMap::default();
+                        } else {
+                            seen2.clear();
+                        }
+                        heap2.clear();
+                        seen2.insert(a0, (0, a0));
+                        heap2.push(Reverse(a0 as u64));
+                        let mut found = false;
+                        'dijkstra: while let Some(Reverse(entry)) = heap2.pop() {
+                            let x = (entry >> 32) as u32;
+                            let a = entry as u32;
+                            if seen2[&a].0 < x {
+                                continue;
+                            }
+                            let a_has_turn = bit_get(&has_turn, a as usize);
+                            let a_mine = mine.contains(&a);
+                            let back_edge = net.arc_edge[a as usize] ^ 1;
+                            for b in net.out(net.head(a)) {
+                                if (a == a0 && b == last)
+                                    || (a_has_turn && turns.contains(&pack_turn(a, b)))
+                                    || (a_mine && net.arc_edge[b as usize] == back_edge)
+                                {
+                                    continue;
+                                }
+                                if b == last {
+                                    // `last` has 0 cost (`y == x`, minimum in heap) and
+                                    // strict `<` prevents any equal-distance overwrite.
+                                    seen2.insert(last, (x, a));
+                                    found = true;
+                                    break 'dijkstra;
+                                }
+                                let y = x.saturating_add(net.w[b as usize]);
+                                if y > limit {
+                                    continue;
+                                }
+                                match seen2.entry(b) {
+                                    Entry::Occupied(mut e) => {
+                                        if y < e.get().0 {
+                                            *e.get_mut() = (y, a);
+                                            heap2.push(Reverse(((y as u64) << 32) | (b as u64)));
+                                        }
+                                    }
+                                    Entry::Vacant(e) => {
+                                        e.insert((y, a));
+                                        heap2.push(Reverse(((y as u64) << 32) | (b as u64)));
+                                    }
+                                }
+                            }
+                        }
+                        if !found {
+                            break;
+                        }
+                        let before = mine.len();
+                        let mut at = last;
+                        while at != a0 {
+                            let from = seen2[&at].1;
+                            if net.back(from, at) && !dead_end(from) && !mine.contains(&from) {
+                                mine.push(from);
+                            }
+                            at = from;
+                        }
+                        if mine.len() == before {
+                            break;
+                        }
                     }
-                    let (a, done, moved) = state;
-                    if a == last && moved {
-                        end = Some(state);
-                        break;
+                } else {
+                    let (last, start) = (
+                        sequence[sequence.len() - 1],
+                        pack_state(sequence[0], 1, false),
+                    );
+                    // Exact KMP prefix table for `sequence` (handles repeating via-way prefixes).
+                    kmp.clear();
+                    kmp.resize(sequence.len(), 0);
+                    let mut k = 0usize;
+                    for i in 1..sequence.len() {
+                        while k > 0 && sequence[k] != sequence[i] {
+                            k = kmp[k - 1];
+                        }
+                        if sequence[k] == sequence[i] {
+                            k += 1;
+                        }
+                        kmp[i] = k;
                     }
-                    for b in net.out(net.head(a)) {
-                        let mut next_done = done as usize;
-                        while next_done > 0 && sequence[next_done] != b {
-                            next_done = kmp[next_done - 1];
+                    // Until the shortest detour has no U-turn to forbid.
+                    loop {
+                        seen.clear();
+                        heap.clear();
+                        seen.insert(start, (0, start));
+                        heap.push(Reverse((0u32, start)));
+                        let mut end = None;
+                        while let Some(Reverse((x, state))) = heap.pop() {
+                            if seen[&state].0 < x {
+                                continue;
+                            }
+                            let a = (state >> 17) as u32;
+                            let done = ((state >> 1) & 0xffff) as usize;
+                            let moved = (state & 1) != 0;
+                            if a == last && moved {
+                                end = Some(state);
+                                break;
+                            }
+                            for b in net.out(net.head(a)) {
+                                let mut next_done = done;
+                                while next_done > 0 && sequence[next_done] != b {
+                                    next_done = kmp[next_done - 1];
+                                }
+                                if sequence[next_done] == b {
+                                    next_done += 1;
+                                }
+                                let ends = next_done == sequence.len();
+                                if !allowed(a, b) || ends || (net.back(a, b) && mine.contains(&a)) {
+                                    continue;
+                                }
+                                // What the detour costs until the last edge.
+                                let cost = if b == last { 0 } else { net.w[b as usize] };
+                                let y = x.saturating_add(cost);
+                                if y > limit {
+                                    continue;
+                                }
+                                let to = pack_state(b, next_done as u32, true);
+                                match seen.entry(to) {
+                                    Entry::Occupied(mut e) => {
+                                        if y < e.get().0 {
+                                            *e.get_mut() = (y, state);
+                                            heap.push(Reverse((y, to)));
+                                        }
+                                    }
+                                    Entry::Vacant(e) => {
+                                        e.insert((y, state));
+                                        heap.push(Reverse((y, to)));
+                                    }
+                                }
+                            }
                         }
-                        if sequence[next_done] == b {
-                            next_done += 1;
+                        let Some(mut at) = end else { break };
+                        let before = mine.len();
+                        while at != start {
+                            let from = seen[&at].1;
+                            let fa = (from >> 17) as u32;
+                            let aa = (at >> 17) as u32;
+                            if net.back(fa, aa) && !dead_end(fa) && !mine.contains(&fa) {
+                                mine.push(fa);
+                            }
+                            at = from;
                         }
-                        let ends = next_done == sequence.len();
-                        if !allowed(a, b) || ends || (net.back(a, b) && mine.contains(&a)) {
-                            continue;
-                        }
-                        // What the detour costs until the last edge.
-                        let cost = if b == last { 0 } else { net.w[b as usize] };
-                        let y = x.saturating_add(cost);
-                        if y > limit {
-                            continue;
-                        }
-                        let to = (b, next_done as u32, true);
-                        if seen.get(&to).is_none_or(|s| y < s.0) {
-                            seen.insert(to, (y, state));
-                            heap.push(Reverse((y, to)));
+                        if mine.len() == before {
+                            break;
                         }
                     }
                 }
-                let Some(mut at) = end else { break };
-                let before = mine.len();
-                while at != start {
-                    let from = seen[&at].1;
-                    if net.back(from.0, at.0) && !dead_end(from.0) && !mine.contains(&from.0) {
-                        mine.push(from.0);
-                    }
-                    at = from;
-                }
-                if mine.len() == before {
-                    break;
-                }
+                local_all.extend(mine.iter().copied());
             }
-            local_all.extend(mine.iter().copied());
         }
         if !local_all.is_empty() {
             all.lock().unwrap().extend(local_all);

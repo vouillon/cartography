@@ -155,6 +155,10 @@ pub(crate) trait Net {
         middle: usize,
         out: &mut Vec<Self::E>,
     ) -> Result<usize, Self::Error>;
+    /// Appends any unloaded chunks/pages needed to unpack `arcs` into the
+    /// router's pending need list without clearing existing needs (used to
+    /// batch lazy-fetch rounds across upcoming alternative candidates).
+    fn prefetch_expand(&mut self, _arcs: &[Arc]) {}
     /// The road an edge of a path is, whatever its direction, and its cost.
     fn road(&self, e: Self::E) -> (u32, u32);
     /// The vertex where an edge of a path arrives.
@@ -203,6 +207,8 @@ pub(crate) struct Search<V, E> {
     pub stats: Stats,
     /// Resume cursor inside `candidates` when `try_one` pauses on `Need`.
     next_candidate: usize,
+    /// Number of lazy-fetch waves triggered during this search (for adaptive batching).
+    fetch_waves: u32,
     most_shared: u32,
     local: u32,
 }
@@ -241,6 +247,7 @@ impl<V, E> Default for Search<V, E> {
             shared: Vec::new(),
             stats: Stats::default(),
             next_candidate: 0,
+            fetch_waves: 0,
             most_shared: 0,
             local: 0,
         }
@@ -288,6 +295,7 @@ impl<V: Copy + PartialEq, E: Copy> Search<V, E> {
         self.shared.clear();
         self.stats = Stats::default();
         self.next_candidate = 0;
+        self.fetch_waves = 0;
         self.most_shared = 0;
         self.local = 0;
     }
@@ -428,7 +436,64 @@ impl<V: Copy + PartialEq, E: Copy> Search<V, E> {
                 self.next_candidate += 1;
                 continue;
             }
-            self.try_one(net, c, most_shared, local, &long)?;
+            if let Err(err) = self.try_one(net, c, most_shared, local, &long) {
+                // Before returning `Need` for a network round-trip, opportunistically
+                // append missing chunks/pages of the next few distinct candidates
+                // (growing batch size 1 -> 3 -> 6 across waves) so multi-round
+                // searches coalesce into 2-3 waves instead of 7-10.
+                let extra_budget = match self.fetch_waves {
+                    0 => usize::from(max > self.count + 1),
+                    1 => 3,
+                    _ => 6,
+                };
+                let rem_tries = limits
+                    .tries
+                    .saturating_sub(self.stats.tried as usize + 1)
+                    .min(extra_budget);
+                self.fetch_waves = self.fetch_waves.saturating_add(1);
+                if rem_tries > 0 {
+                    let mut peeked = 0usize;
+                    let mut prev_cost = c.cost;
+                    let mut prev_ends = ends;
+                    let mut idx = self.next_candidate + 1;
+                    while idx < self.candidates.len() && peeked < rem_tries {
+                        let cand = self.candidates[idx];
+                        idx += 1;
+                        let near = (1..=self.count).any(|bit| {
+                            let of =
+                                |e: usize| joined(&self.labels[e], &self.marks[e], cand.at[e], bit);
+                            of(0).saturating_add(of(1)) > most_shared
+                        });
+                        if near {
+                            continue;
+                        }
+                        let c_ends =
+                            [0, 1].map(|e| joined(&self.labels[e], &self.marks[e], cand.at[e], 0));
+                        if (cand.cost, c_ends) == (prev_cost, prev_ends)
+                            || self.done.contains(&(cand.cost, c_ends))
+                        {
+                            continue;
+                        }
+                        prev_cost = cand.cost;
+                        prev_ends = c_ends;
+                        self.arcs.clear();
+                        for end in 0..2 {
+                            let labels = &self.labels[end];
+                            let mut l = labels[cand.at[end] as usize];
+                            while l.next != INVALID {
+                                self.arcs.push(l.arc);
+                                l = labels[l.next as usize];
+                            }
+                            if end == 0 {
+                                self.arcs.reverse();
+                            }
+                        }
+                        net.prefetch_expand(&self.arcs);
+                        peeked += 1;
+                    }
+                }
+                return Err(err);
+            }
             self.done.push((c.cost, ends));
             self.stats.tried += 1;
             self.next_candidate += 1;

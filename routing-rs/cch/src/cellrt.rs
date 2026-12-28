@@ -2249,6 +2249,111 @@ impl CellRouter {
         result.map(|_| before)
     }
 
+    /// Walks loaded pieces of `self.top` and appends any missing pages, pieces,
+    /// cells, or transits into `self.needed_flat` (without clearing existing
+    /// needs, customising cells, or writing `self.path`).
+    fn prefetch_top(&mut self, k: usize) {
+        // Bound a single prefetch wave so tight-budget clients never overshoot.
+        const MAX_NEEDED_PAIRS: usize = 64;
+        if self.needed_flat.len() >= 2 * MAX_NEEDED_PAIRS {
+            return;
+        }
+        let g = self.group[k];
+        let sl = self.slot[k];
+        let ns = self.pieces.len() as u32;
+        let top = core::mem::take(&mut self.top);
+        let mut stack = core::mem::take(&mut self.stack);
+        'top: for &step0 in &top {
+            if self.needed_flat.len() >= 2 * MAX_NEEDED_PAIRS {
+                break;
+            }
+            stack.clear();
+            stack.push(step0);
+            while let Some(st) = stack.pop() {
+                if self.needed_flat.len() >= 2 * MAX_NEEDED_PAIRS {
+                    break 'top;
+                }
+                if st.part >= ns {
+                    continue;
+                }
+                let p = st.part as usize;
+                let h = {
+                    let pp = self.piece(p);
+                    let pm = self.piece_metrics[p][sl].as_ref().expect("piece metric");
+                    let tail_rank = pp.p.rank[st.lo as usize];
+                    match pm.how(st.arc as usize, st.up, tail_rank, pp.p.edges.count() as u32) {
+                        Ok(h) => h,
+                        Err(_) => break 'top,
+                    }
+                };
+                if h == NO_HOW || !is_mid(h) {
+                    continue;
+                }
+                let mid_rank = h;
+                if let Some(z) = self.piece(p).p.local_of_rank(mid_rank) {
+                    let pp = self.piece(p);
+                    if let (Some(z_lo), Some(z_hi)) = (pp.find_arc(z, st.lo), pp.find_arc(z, st.hi))
+                    {
+                        push_triangle(&mut stack, st.part, z, st.lo, st.hi, z_lo, z_hi, st.up);
+                    }
+                    continue;
+                }
+                let tref = self.piece_metrics[p][sl]
+                    .as_ref()
+                    .expect("piece metric")
+                    .transit_ref(st.arc as usize, st.up);
+                if let Some((cell_id, _)) = tref {
+                    if !self.transits.contains_key(&(cell_id, sl)) {
+                        let _ = self.need_transit(cell_id as usize, k);
+                        self.push_prefetched_needs(p, st.arc, st.up, k);
+                    }
+                    continue;
+                }
+                let Ok(owner) = self.mf.owner_of_rank(g, mid_rank) else {
+                    break 'top;
+                };
+                match owner {
+                    RankOwner::NeedPage(pg) => {
+                        self.push_need(NEED_PAGE, pg as u32);
+                        self.push_prefetched_needs(p, st.arc, st.up, k);
+                    }
+                    RankOwner::Piece(zp) => {
+                        if self.pieces[zp].is_none() || self.piece_metrics[zp][sl].is_none() {
+                            self.need_piece(zp, Some(k));
+                            self.push_prefetched_needs(p, st.arc, st.up, k);
+                            continue;
+                        }
+                        let (hi_p, hi_l) = self.mf.resolve_anc(p, st.hi);
+                        let (Some(z_lo_h), Some(z_hi_h)) = (
+                            self.mf.to_anc_id(zp, p as u32, st.lo),
+                            self.mf.to_anc_id(zp, hi_p, hi_l),
+                        ) else {
+                            continue;
+                        };
+                        let zpp = self.piece(zp);
+                        let Some(z) = zpp.p.local_of_rank(mid_rank) else {
+                            continue;
+                        };
+                        if let (Some(z_lo), Some(z_hi)) =
+                            (zpp.find_arc(z, z_lo_h), zpp.find_arc(z, z_hi_h))
+                        {
+                            push_triangle(
+                                &mut stack, zp as u32, z, z_lo_h, z_hi_h, z_lo, z_hi, st.up,
+                            );
+                        }
+                    }
+                    RankOwner::Cell(zc) => {
+                        if !self.cells.contains_key(&(zc as u32)) {
+                            self.need_cell(zc);
+                        }
+                    }
+                }
+            }
+        }
+        self.top = top;
+        self.stack = stack;
+    }
+
     // ---- Snapping and routing ----
 
     fn geom(&self, q: u32) -> &Geom<'static> {
@@ -3198,6 +3303,24 @@ impl alt::Net for Net<'_> {
         Ok(before)
     }
 
+    fn prefetch_expand(&mut self, arcs: &[Arc]) {
+        let r = &mut *self.r;
+        let mut top = core::mem::take(&mut r.top);
+        top.clear();
+        top.extend(arcs.iter().map(|&Arc { part, arc, up }| {
+            let (lo, hi) = r.arc_ends(part, arc);
+            Step {
+                part,
+                arc,
+                lo,
+                hi,
+                up,
+            }
+        }));
+        r.top = top;
+        r.prefetch_top(self.k);
+    }
+
     fn road(&self, e: PathEdge) -> (u32, u32) {
         let r = &self.r;
         if e.part & TRANSIT_PART != 0 {
@@ -3245,7 +3368,7 @@ impl alt::Net for Net<'_> {
                     }
                     Ok(RankOwner::Piece(p)) => {
                         if r.pieces[p].is_none() || r.piece_metrics[p][r.slot[self.k]].is_none() {
-                            r.need_piece(p, Some(self.k));
+                            r.need_ancestor_chain(p as u32, self.k);
                             NO_HANDLE
                         } else {
                             let Some(local) = r.piece(p).p.local_of_rank(rank) else {
@@ -3257,6 +3380,11 @@ impl alt::Net for Net<'_> {
                     Ok(RankOwner::Cell(c)) => {
                         if !r.cells.contains_key(&(c as u32)) {
                             r.need_cell(c);
+                            if let Some(ci) = r.mf.cell(c)
+                                && ci.parent_piece != INVALID
+                            {
+                                r.need_ancestor_chain(ci.parent_piece, self.k);
+                            }
                             NO_HANDLE
                         } else {
                             let cp = r.cell(c);
