@@ -613,8 +613,8 @@ let draw_tilted app tilt r l ~h0 =
           else 0.8
         in
         let budget_calls, budget_ms =
-          if tilt.in_motion || Terrain_view.moving tilt.view then (600, 2.5)
-          else (4000, 12.)
+          if tilt.in_motion || Terrain_view.moving tilt.view then (60, 1.5)
+          else (150, 4.)
         in
         let stats0, job_opt =
           Chunk_renderer.start_ground ?relief ?sides ~fbo ~size ~lod_bias
@@ -630,9 +630,8 @@ let draw_tilted app tilt r l ~h0 =
             (fun job () ->
               redrew := true;
               let budget_calls, budget_ms =
-                if tilt.in_motion || Terrain_view.moving tilt.view then
-                  (600, 2.5)
-                else (4000, 12.)
+                if tilt.in_motion || Terrain_view.moving tilt.view then (60, 1.5)
+                else (150, 4.)
               in
               match Chunk_renderer.step_ground job ~budget_calls ~budget_ms with
               | None -> None

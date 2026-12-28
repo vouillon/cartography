@@ -3475,6 +3475,15 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
           Some dem
       | _ -> None
   in
+  let can_split =
+    Option.is_some on_job && stage == Ground
+    && List.length passes = 1
+    &&
+    match (relief_inline, relief) with
+    | Some _, _ -> true
+    | None, Some dem when Relief.ready dem -> false
+    | _ -> true
+  in
   let last_landcover_r =
     let r1 = ref (-1) in
     for r = 0 to n_runs - 1 do
@@ -3587,7 +3596,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   (* One mask for all the passes: the chunks of a tier not there yet are no land,
      the tier standing in for them has their water. Without water in view, nothing
      is drawn, not even the empty mask. *)
-  let shore =
+  let shore = ref None in
+  let run_shore () =
     match t.shore with
     | Some sh
       when cam.zoom >. 7. && (not raised_only) && (not kinds) && not distant ->
@@ -3614,11 +3624,11 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
         if !seen then begin
           let sigma = 6. +. Float.max 0. (Float.min 4. (cam.zoom -. 12.)) in
           Shore.end_mask sh.sh ~w ~h ~sigma ~dpr:cam.dpr ~bw ~bh;
-          Some sh
+          shore := Some sh
         end
-        else None
-    | _ -> None
+    | _ -> ()
   in
+  if not can_split then run_shore ();
   (* Over the map and the trees, under the names and the routes. *)
   let prepare_tall (ex, grain, slope_grain) =
     if
@@ -3885,7 +3895,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
           gl##disable gl##._DEPTH_TEST_;
           current := `None
         in
-        Some (shade, draw)
+        Some ((if shaded then Some shade else None), draw)
       end
     end
     else None
@@ -3893,7 +3903,10 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   let raised_buildings =
     if t.tall_shown && not kinds then Option.bind t.tall prepare_tall else None
   in
-  Option.iter (fun (shade, _) -> shade ()) raised_buildings;
+  if not can_split then
+    Option.iter
+      (fun (shade, _) -> Option.iter (fun s -> s ()) shade)
+      raised_buildings;
   (* On the ground, the outline of a building drawn by its parts would be seen under
      those that are open below. The others hide theirs, that is needed when they are not
      raised: this picture may be shown a little after zooming out. *)
@@ -4389,7 +4402,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
           !r0
         in
         let draw_shore () =
-          match shore with
+          match !shore with
           | Some { sh; tint = fp; tint_map; _ }
             when n_opaque > 0 && first_water_r >= 0 && not kinds ->
               current := `None;
@@ -5715,15 +5728,6 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     in
     List.iteri draw_chunks passes
   in
-  let can_split =
-    Option.is_some on_job && stage == Ground
-    && List.length passes = 1
-    &&
-    match (relief_inline, relief) with
-    | Some _, _ -> true
-    | None, Some dem when Relief.ready dem -> false
-    | _ -> true
-  in
   let finish_prep () =
     if !n_prepared > 0 then begin
       bind_target ();
@@ -6058,110 +6062,149 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     match (can_split, on_job) with
     | true, Some (init_calls, init_ms, set_job) ->
         let saved_gen = t.free_gen in
-        let phase =
-          ref
-            (match !deferred_prep with
-            | Some prep_one -> `Prep (0, prep_one)
-            | None ->
-                finish_prep ();
-                `Base)
+        let after_shade () =
+          match !deferred_prep with
+          | Some prep_one -> `Prep (0, prep_one)
+          | None ->
+              finish_prep ();
+              `Base
         in
+        let phase = ref `Shore in
         let run_slice ~is_first ~budget_calls ~budget_ms =
           if not is_first then begin
             calls := 0;
             triangles := 0;
             segments := 0
           end;
-          bind_target ();
-          gl##viewport 0 0 bw bh;
-          gl##enable gl##._BLEND;
-          gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
-          blend_state := 0;
-          gl##blendEquation gl##._FUNC_ADD_;
-          gl##colorMask Js._true Js._true Js._true Js._true;
-          gl##disable gl##._CULL_FACE_;
-          gl##disable gl##._STENCIL_TEST_;
-          bind_sides ();
-          Line_program.invalidate_tex1 t.line;
-          current := `None;
-          fill_scale_set := false;
-          plain_scale_set := false;
-          flat_scale_set := false;
-          multi_flat_scale_set := false;
-          multi_plain_scale_set := false;
-          multi_lc_scale_set := false;
-          pattern_scale_set := false;
           let t0 = now () in
-          let done_ = ref false in
+          let done_ = ref false and yield = ref false in
+          let reset_target () =
+            bind_target ();
+            gl##viewport 0 0 bw bh;
+            gl##enable gl##._BLEND;
+            gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
+            blend_state := 0;
+            gl##blendEquation gl##._FUNC_ADD_;
+            gl##colorMask Js._true Js._true Js._true Js._true;
+            gl##disable gl##._CULL_FACE_;
+            gl##disable gl##._STENCIL_TEST_;
+            bind_sides ();
+            Line_program.invalidate_tex1 t.line;
+            current := `None;
+            fill_scale_set := false;
+            plain_scale_set := false;
+            flat_scale_set := false;
+            multi_flat_scale_set := false;
+            multi_plain_scale_set := false;
+            multi_lc_scale_set := false;
+            pattern_scale_set := false
+          in
           (match !phase with
-          | `Prep (r0, prep_one) ->
-              gl##disable gl##._DEPTH_TEST_;
-              let r = ref r0 in
-              let prep0 = !n_prepared in
-              let calls0 = !calls in
-              while
-                !r < n_runs
-                && (!calls = calls0
-                   || !calls - calls0 < budget_calls
-                      && !n_prepared - prep0 < 4
-                      && now () -. t0 <. budget_ms)
-              do
-                prep_one !r;
-                incr r
-              done;
-              gl##colorMask Js._true Js._true Js._true Js._true;
-              gl##blendEquation gl##._FUNC_ADD_;
-              bind_target ();
-              current := `None;
-              if !r < n_runs then phase := `Prep (!r, prep_one)
-              else begin
-                finish_prep ();
-                phase := `Base
-              end
-          | `Base | `Runs _ -> ());
-          (* If Prep finished without drawing anything (common when no layers are
-           fading), run Base immediately in the same slice. *)
+          | `Shore ->
+              run_shore ();
+              phase := `Tall_shade;
+              if Option.is_some !shore then yield := true
+          | _ -> ());
           (match !phase with
-          | `Base when !calls = 0 || (is_first && !n_prepared = 0) -> (
-              begin_frame ();
-              draw_layers ~defer:true (fun _ -> true);
-              match !deferred_runs with
-              | Some (n_opaque, run_one, finish_chunks) ->
-                  phase := `Runs (0, n_opaque, run_one, finish_chunks)
-              | None -> done_ := true)
-          | `Base -> ()
-          | `Prep _ -> ()
-          | `Runs (r0, n_opaque, run_one, finish_chunks) ->
-              if n_opaque > 0 then begin
-                gl##enable gl##._DEPTH_TEST_;
-                gl##depthMask Js._false;
-                gl##depthFunc gl##._LESS
-              end
-              else begin
+          | `Tall_shade when not !yield ->
+              let did_shade = ref false in
+              Option.iter
+                (fun (shade, _) ->
+                  Option.iter
+                    (fun s ->
+                      s ();
+                      did_shade := true)
+                    shade)
+                raised_buildings;
+              phase := after_shade ();
+              if !did_shade then yield := true
+          | _ -> ());
+          if not !yield then begin
+            reset_target ();
+            (match !phase with
+            | `Prep (r0, prep_one) ->
                 gl##disable gl##._DEPTH_TEST_;
-                gl##depthMask Js._true
-              end;
-              let r = ref r0 and ran = ref 0 in
-              while
-                !r < n_runs
-                && (!ran = 0
-                   || (!calls < budget_calls && now () -. t0 <. budget_ms))
-              do
-                run_one !r;
-                incr r;
-                incr ran
-              done;
-              if !r < n_runs then begin
+                let r = ref r0 in
+                let prep0 = !n_prepared in
+                let calls0 = !calls in
+                while
+                  !r < n_runs
+                  && (!calls = calls0
+                     || !calls - calls0 < budget_calls
+                        && !n_prepared - prep0 < 4
+                        && now () -. t0 <. budget_ms)
+                do
+                  prep_one !r;
+                  incr r
+                done;
+                gl##colorMask Js._true Js._true Js._true Js._true;
+                gl##blendEquation gl##._FUNC_ADD_;
+                bind_target ();
+                current := `None;
+                if !r < n_runs then phase := `Prep (!r, prep_one)
+                else begin
+                  finish_prep ();
+                  phase := `Base
+                end
+            | _ -> ());
+            (* If Prep finished without drawing anything (common when no layers are
+               fading), run Base immediately in the same slice. *)
+            match !phase with
+            | `Base when !calls = 0 -> (
+                begin_frame ();
+                draw_layers ~defer:true (fun _ -> true);
+                match !deferred_runs with
+                | Some (n_opaque, run_one, finish_chunks) ->
+                    phase := `Runs (0, n_opaque, run_one, finish_chunks)
+                | None -> done_ := true)
+            | `Runs (r0, n_opaque, run_one, finish_chunks) ->
                 if n_opaque > 0 then begin
+                  gl##enable gl##._DEPTH_TEST_;
+                  gl##depthMask Js._false;
+                  gl##depthFunc gl##._LESS
+                end
+                else begin
                   gl##disable gl##._DEPTH_TEST_;
                   gl##depthMask Js._true
                 end;
-                phase := `Runs (!r, n_opaque, run_one, finish_chunks)
-              end
-              else begin
+                let r = ref r0 and ran = ref 0 in
+                while
+                  !r < n_runs
+                  && (!ran = 0
+                     || (!calls < budget_calls && now () -. t0 <. budget_ms))
+                do
+                  run_one !r;
+                  incr r;
+                  incr ran
+                done;
+                if !r < n_runs then begin
+                  if n_opaque > 0 then begin
+                    gl##disable gl##._DEPTH_TEST_;
+                    gl##depthMask Js._true
+                  end;
+                  phase := `Runs (!r, n_opaque, run_one, finish_chunks)
+                end
+                else if !calls > 30 then begin
+                  if n_opaque > 0 then begin
+                    gl##disable gl##._DEPTH_TEST_;
+                    gl##depthMask Js._true
+                  end;
+                  phase := `Finish (n_opaque, finish_chunks)
+                end
+                else begin
+                  finish_chunks ();
+                  done_ := true
+                end
+            | `Finish (n_opaque, finish_chunks) ->
+                if n_opaque > 0 then begin
+                  gl##enable gl##._DEPTH_TEST_;
+                  gl##depthMask Js._false;
+                  gl##depthFunc gl##._LESS
+                end;
                 finish_chunks ();
                 done_ := true
-              end);
+            | `Shore | `Tall_shade | `Prep _ | `Base -> ()
+          end;
           if !done_ then (finish_tail (), true)
           else begin
             if ground_mask then begin

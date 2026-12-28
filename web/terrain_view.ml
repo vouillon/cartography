@@ -69,8 +69,9 @@ type split_job = {
   contents : contents;
   fbo : WebGL.framebuffer Js.t;
   tex : WebGL.texture Js.t;
-  interval : float;
+  mutable interval : float;
   step : unit -> bool option;
+  mutable ready_to_commit : bool;
 }
 
 type prog = { program : WebGL.program Js.t; locs : locs }
@@ -1361,6 +1362,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
       || time -. t.waiting.(i) >. 4000.
     end
   in
+  let heights_drawn = ref false in
   let ensure_heights i =
     if i <> 1 then begin
       let layer = max 0 (i - 1) in
@@ -1376,6 +1378,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
         | None -> false
       in
       if not kept then begin
+        heights_drawn := true;
         draw_heights t layer ~h0 (fun () -> heights i above);
         t.height_views.(layer) <- Some above;
         t.drawn_h0.(layer) <- h0;
@@ -1509,7 +1512,6 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
         draw_kinds_tex t ~reuse:t.stage_kinds (fun ~fbo ~size () ->
             kinds i ~fbo ~size { c with cx = c.cx; dpr = c.dpr /. 2. })
     end;
-    let gl = t.gl in
     let fbo = picture_fbo i in
     let stex =
       if i = 0 then (
@@ -1537,33 +1539,40 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
     let snap_cam = { c with cx = c.cx } in
     let snap_contents = contents i c in
     let sc = chunk_stamp i and st = stamp i in
-    gl##bindFramebuffer gl##._FRAMEBUFFER fbo;
-    gl##framebufferTexture2D gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_
-      gl##._TEXTURE_2D_ stex 0;
-    let interval, step_opt =
-      start_picture i ?sides ~fbo ~size:(p.tw, p.th) draw_cam
+    (* Frame 0 already rendered heights, slopes, and (for i=1,2) kinds;
+       defer starting Chunk_renderer until the next frame so FBO passes
+       do not pile up on one frame. *)
+    let inner : (unit -> bool option) option ref = ref None in
+    let rec job =
+      {
+        idx = i;
+        cam = snap_cam;
+        version;
+        src_chunks = sc;
+        src_tiles = st;
+        src_trees = tree_stamp;
+        contents = snap_contents;
+        fbo;
+        tex = stex;
+        interval = 0.;
+        step =
+          (fun () ->
+            match !inner with
+            | Some s -> s ()
+            | None -> (
+                let iv, step_opt =
+                  start_picture i ?sides ~fbo ~size:(p.tw, p.th) draw_cam
+                in
+                job.interval <- iv;
+                match step_opt with
+                | None -> Some true
+                | Some s ->
+                    inner := Some s;
+                    Some false));
+        ready_to_commit = false;
+      }
     in
-    detach_colour gl fbo;
-    match step_opt with
-    | None ->
-        commit_stage ~idx:i ~cam:snap_cam ~version ~src_chunks:sc ~src_tiles:st
-          ~src_trees:tree_stamp ~contents:snap_contents ~tex:stex ~interval
-    | Some step ->
-        t.job <-
-          Some
-            {
-              idx = i;
-              cam = snap_cam;
-              version;
-              src_chunks = sc;
-              src_tiles = st;
-              src_trees = tree_stamp;
-              contents = snap_contents;
-              fbo;
-              tex = stex;
-              interval;
-              step;
-            }
+    t.job <- Some job
   in
   let all = List.filter can (List.init n (fun i -> n - 1 - i)) in
   (* Keep height layers synced with the camera independently of picture redraw
@@ -1582,12 +1591,24 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
       t.job <- None;
       List.iter draw_sync missing;
       stepped := true
+  | [], _ when !heights_drawn ->
+      (* DEM height layers already consumed this frame's offscreen budget;
+         avoid stacking slopes or ground-picture draws on the same frame. *)
+      stepped := true
   | [], Some job ->
       if
         job.idx >= n || job.version <> version
         || (not (overlaps job.cam wanted.(job.idx)))
         || not (List.memq job.idx all)
       then t.job <- None
+      else if job.ready_to_commit then begin
+        commit_stage ~idx:job.idx ~cam:job.cam ~version:job.version
+          ~src_chunks:job.src_chunks ~src_tiles:job.src_tiles
+          ~src_trees:job.src_trees ~contents:job.contents ~tex:job.tex
+          ~interval:job.interval;
+        t.job <- None;
+        stepped := true
+      end
       else begin
         let gl = t.gl in
         gl##bindFramebuffer gl##._FRAMEBUFFER job.fbo;
@@ -1599,12 +1620,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
         match res with
         | None -> t.job <- None
         | Some false -> ()
-        | Some true ->
-            commit_stage ~idx:job.idx ~cam:job.cam ~version:job.version
-              ~src_chunks:job.src_chunks ~src_tiles:job.src_tiles
-              ~src_trees:job.src_trees ~contents:job.contents ~tex:job.tex
-              ~interval:job.interval;
-            t.job <- None
+        | Some true -> job.ready_to_commit <- true
       end
   | [], None -> ());
   if not !stepped then
