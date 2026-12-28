@@ -1255,6 +1255,35 @@ let test_classifier () =
       (fun name -> (name, contrast name))
       [ "admin_national"; "admin_boundary"; "admin_local"; "sidewalk" ]
   in
+  let at zoom pass name =
+    let l =
+      List.find
+        (fun (l : Map_format.Map_manifest.layer) ->
+          classes.(l.cls) = name
+          && l.pass = pass
+          && Option.is_none l.paint.offset)
+        dark
+    in
+    (luminance (T.layer_colour T.Dark name l ~zoom) +. 0.05) /. (ground +. 0.05)
+  in
+  let order zoom =
+    List.map
+      (at zoom Map_format.Map_pack.Inline)
+      [ "motorway"; "trunk"; "primary"; "secondary" ]
+  in
+  let rec falls = function
+    | a :: (b :: _ as l) -> a > b +. 0.1 && falls l
+    | _ -> true
+  in
+  let show l = String.concat " " (List.map (Printf.sprintf "%.2f") l) in
+  check "Map_theme dark: motorways first, then trunk, primary, secondary"
+    (List.for_all (fun z -> falls (order z)) [ 8.; 11.; 14. ])
+    (show (order 8.) ^ " / " ^ show (order 14.));
+  let water = at 14. Map_format.Map_pack.Fill "water"
+  and rail = at 9. Map_format.Map_pack.Inline "rail" in
+  check "Map_theme dark: water apart from the ground, railways behind"
+    (water > 1.3 && rail < List.hd (order 9.) -. 0.5)
+    (Printf.sprintf "water %.2f, rail %.2f" water rail);
   check "Map_theme dark: borders and pavements stand out from the ground"
     (List.for_all (fun (_, c) -> c >= 2.5 && c < infinity) contrasts)
     (String.concat ", "

@@ -2350,6 +2350,10 @@ ones), and their pale colours were lost under the railways and the borders of th
 There the light themes draw the roads and rivers darker, the railways and these borders
 lighter, blending into the colours of the map by the zoom of the edges
 (`Map_theme.layer_colour`: the app only, no new map).
+The dark theme (December 28, 2026) does the opposite with what is in the way of the large
+roads: primary and secondary roads and railways are duller there, the rivers lighter.
+Motorways lead at every zoom, and water, woods, grass, glaciers, rock and sand each have a
+dark colour of their own (`Map_theme.dark_paint`).
 
 **Private ways** (for maps built since December 26, 2026): paths, footways and cycleways
 (`path_private`), tracks (`track_private`) and steps (`steps_private`) are grey with longer
