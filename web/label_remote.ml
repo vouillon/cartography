@@ -253,8 +253,11 @@ let set_routes t (cycling, hiking) =
 let set_text_scale t k = t.text_scale <- k
 let set_icon_paths t text = t.icon_paths <- Some text
 
-(* Images of texts of another size are not the page's. *)
-let offer t d = to_float (field d "textScale") =. t.text_scale && t.on_offer d
+(* Images of texts of another size, or of signs of another theme, are not the page's. *)
+let offer t d =
+  to_float (field d "textScale") =. t.text_scale
+  && String.equal (to_string (field d "theme")) (Map_theme.to_string t.theme)
+  && t.on_offer d
 
 (* The view left the box last sent, or the atlas was emptied: sent again. *)
 let images_moved t =

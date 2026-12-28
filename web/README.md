@@ -2351,6 +2351,11 @@ the motorways, trunk, primary and secondary roads (not of the slip roads) have s
 of the classes `motorway_tunnel` and so on (`Style.low_tunnel`, id
 `Line_merge.low_tunnel_id`), drawn as the roads, only in the tiers below zoom 12.
 
+**Signs of the road numbers**: their boxes are drawn with their text, so the atlas is
+emptied when the dark theme is chosen or left (`Text_atlas.set_theme`). Their colours are
+those of `Map_theme.shield_colours`: darker boxes in the dark theme, junctions included, and
+a darker orange for the primary roads in the others (white had a contrast of 2.9 on it).
+
 **Low zooms** (December 28, 2026): the roads have no edges below zoom 12 (13 for the minor
 ones), and their pale colours were lost under the railways and the borders of the regions.
 There the light themes draw the roads and rivers darker, the railways and these borders

@@ -55,6 +55,10 @@ val restyled : t -> unit
 (** The array of styles was changed in place: the atlas and the measures are
     reset. *)
 
+val set_theme : t -> Map_format.Map_theme.t -> unit
+(** The theme of the signs ({!Map_format.Map_theme.shield_colours}), whose
+    colours are in their images: the atlas is reset when they change. *)
+
 val set_dpr : t -> float -> bool
 (** The device pixel ratio to rasterise at; [true] if it changed (the atlas and
     the measures are then reset). *)

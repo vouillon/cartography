@@ -63,6 +63,16 @@ val label_zoom : t -> string -> float -> float
     POI style class (e.g. ["poi_peak"], ["poi_bicycle_shop"]). Identity for
     {!General}. *)
 
+val shield_colours :
+  t ->
+  string ->
+  text:Map_pack.colour ->
+  fill:Map_pack.colour ->
+  border:Map_pack.colour ->
+  Map_pack.colour * Map_pack.colour * Map_pack.colour
+(** The text, box and border of the sign of a road number or a junction, by the
+    name of its label class. The light themes give the same colours. *)
+
 val label_colours :
   t ->
   string ->

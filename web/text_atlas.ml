@@ -101,6 +101,7 @@ type t = {
   promised : (int * float) Pair_tbl.t;
   mutable predrawn : int;
   mutable generation : int;  (** Times emptied. *)
+  mutable theme : Map_theme.t;  (** Of the boxes of the signs. *)
   mutable zeros : Typed_array.uint8Array Js.t;
 }
 
@@ -257,6 +258,7 @@ let create ?rows ?(icons = [||]) gl styles =
     promised = Pair_tbl.create 64;
     predrawn = 0;
     generation = 0;
+    theme = Map_theme.General;
     zeros = new%js Typed_array.uint8Array 0;
   }
 
@@ -306,6 +308,18 @@ let restyled t =
   Pair_tbl.reset t.pre;
   t.pre_bytes <- 0;
   reset t
+
+(* The texts are coloured when drawn, but not the signs of the road numbers: only the
+   dark theme has others. *)
+let set_theme t theme =
+  let dark = function Map_theme.Dark -> true | _ -> false in
+  let changed = not (Bool.equal (dark theme) (dark t.theme)) in
+  t.theme <- theme;
+  if changed then begin
+    Pair_tbl.reset t.pre;
+    t.pre_bytes <- 0;
+    reset t
+  end
 
 (* The images drawn without them are dropped. *)
 let icons_changed t =
@@ -569,8 +583,13 @@ let css_colour (col : Map_pack.colour) =
   else
     Printf.sprintf "rgba(%d,%d,%d,%.3f)" (ch col.r) (ch col.g) (ch col.b) col.a
 
-let draw_shield (c : Js.Unsafe.any) ~font ~tracking ~(sh : Map_labels.shield)
-    ~text_colour ~dpr text ~x0 ~y0 ~w ~h ~cw ~ch =
+let draw_shield (c : Js.Unsafe.any) ~font ~tracking ~theme
+    ~(style : Map_labels.style) ~(sh : Map_labels.shield) ~dpr text ~x0 ~y0 ~w
+    ~h ~cw ~ch =
+  let text_colour, fill, border =
+    Map_theme.shield_colours theme style.name ~text:style.colour ~fill:sh.fill
+      ~border:sh.border
+  in
   let call name args =
     ignore (Js.Unsafe.meth_call c name args : Js.Unsafe.any)
   in
@@ -599,11 +618,11 @@ let draw_shield (c : Js.Unsafe.any) ~font ~tracking ~(sh : Map_labels.shield)
   call "arcTo" [| num rx; num (ry +. ph); num rx; num ry; num rad |];
   call "arcTo" [| num rx; num ry; num (rx +. pw); num ry; num rad |];
   call "closePath" [||];
-  set c "fillStyle" (str (css_colour sh.fill));
+  set c "fillStyle" (str (css_colour fill));
   call "fill" [||];
-  if bw >. 0. && sh.border.a >. 0. then begin
+  if bw >. 0. && border.a >. 0. then begin
     set c "lineWidth" (num bw);
-    set c "strokeStyle" (str (css_colour sh.border));
+    set c "strokeStyle" (str (css_colour border));
     call "stroke" [||]
   end;
   set c "font" (str font);
@@ -973,7 +992,7 @@ let rasterise t ~cls text ~x0 ~y0 ~sh (w, h) =
       draw_signs t.ctx ~font:(font t cls) s ~dpr:t.dpr text ~x0 ~y0 ~w ~h ~cw
         ~ch
   | Some sh ->
-      draw_shield t.ctx ~font:(font t cls) ~tracking ~sh ~text_colour:s.colour
+      draw_shield t.ctx ~font:(font t cls) ~tracking ~theme:t.theme ~style:s ~sh
         ~dpr:t.dpr text ~x0 ~y0 ~w ~h ~cw ~ch
   | None ->
       draw_text t.ctx ~font:(font t cls) ~halo:(s.halo_px *. t.dpr) ~tracking
@@ -1342,6 +1361,7 @@ let send t =
              ("texts", strings (Array.map (fun r -> r.r_text) l));
              ("fonts", strings (Array.map (fun r -> r.r_font) l));
              ("dpr", num t.dpr);
+             ("theme", str (Map_theme.to_string t.theme));
            |])
         [| Js.Unsafe.inject reqs##.buffer |]
   | _ -> ()
@@ -1360,6 +1380,10 @@ let draw_batch ~canvas ~ctx ~paths ~(icons : Map_manifest.icon array)
     Js.Unsafe.get d (Js.string "fonts")
   in
   let dpr = Js.float_of_number (Js.Unsafe.get d (Js.string "dpr")) in
+  let theme =
+    Option.value ~default:Map_theme.General
+      (Map_theme.of_string (Js.to_string (Js.Unsafe.get d (Js.string "theme"))))
+  in
   let n = reqs##.length / 8 in
   let g i j = Js.float_of_number (Typed_array.unsafe_get reqs ((8 * i) + j)) in
   let gi i j = int_of_float (g i j) in
@@ -1425,9 +1449,9 @@ let draw_batch ~canvas ~ctx ~paths ~(icons : Map_manifest.icon array)
            | Some s when is_signs s ->
                draw_signs ctx ~font:(get_s fonts i) s ~dpr (get_s texts i) ~x0
                  ~y0 ~w ~h ~cw ~ch
-           | Some ({ shield = Some sh; colour; _ } : Map_labels.style) ->
-               draw_shield ctx ~font:(get_s fonts i) ~tracking ~sh
-                 ~text_colour:colour ~dpr (get_s texts i) ~x0 ~y0 ~w ~h ~cw ~ch
+           | Some ({ shield = Some sh; _ } as style : Map_labels.style) ->
+               draw_shield ctx ~font:(get_s fonts i) ~tracking ~theme ~style ~sh
+                 ~dpr (get_s texts i) ~x0 ~y0 ~w ~h ~cw ~ch
            | _ ->
                draw_text ctx ~font:(get_s fonts i) ~halo ~tracking
                  (get_s texts i) ~x0 ~y0 ~w ~h ~cw ~ch

@@ -794,6 +794,9 @@ let set_theme t theme =
   if t.theme != theme then begin
     t.theme <- theme;
     upload_palette t;
+    Text_atlas.set_theme t.atlas theme;
+    t.dirty <- true;
+    t.raster_pending <- true;
     choose_again t;
     Option.iter (fun rem -> Label_remote.set_theme rem.r theme) t.remote
   end

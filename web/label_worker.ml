@@ -1390,6 +1390,7 @@ and draw_batch st (batch : img_item list) =
           ("texts", inj (Js.array texts));
           ("fonts", inj (Js.array fonts));
           ("dpr", num dpr);
+          ("theme", str (Map_theme.to_string st.theme));
         |]
     in
     let canvas, ctx = Lazy.force pen in
@@ -1404,6 +1405,7 @@ and draw_batch st (batch : img_item list) =
     set "itexts" (inj txt);
     set "dpr" (num dpr);
     set "textScale" (num st.text_scale);
+    set "theme" (str (Map_theme.to_string st.theme));
     set "n" (inj n);
     let dt = now () -. t0 in
     set "ms" (num dt);
@@ -1586,6 +1588,7 @@ and send st (j : job) k own_placed poi_placed =
       ("bearing", num st.bearing);
       ("dpr", num st.ms.dpr);
       ("textScale", num st.text_scale);
+      ("theme", str (Map_theme.to_string st.theme));
       ("k", inj k);
       ("own", inj n0);
       ("placed", inj placed);

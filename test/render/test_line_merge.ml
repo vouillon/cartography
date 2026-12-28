@@ -1288,6 +1288,34 @@ let test_classifier () =
   check "Map_theme dark: motorways first, then trunk, primary, secondary"
     (List.for_all (fun z -> falls (order z)) [ 8.; 11.; 14. ])
     (show (order 8.) ^ " / " ^ show (order 14.));
+  let signs =
+    List.concat_map
+      (fun th ->
+        List.filter_map
+          (fun (c : Osm_render.Label_style.t) ->
+            let s = c.style in
+            match s.shield with
+            | Some sh
+              when String.starts_with ~prefix:"ref_" s.name
+                   || s.name = "motorway_junction" ->
+                let text, fill, _ =
+                  T.shield_colours th s.name ~text:s.colour ~fill:sh.fill
+                    ~border:sh.border
+                in
+                let a = luminance text +. 0.05 and b = luminance fill +. 0.05 in
+                Some
+                  ( T.to_string th ^ " " ^ s.name,
+                    Float.max a b /. Float.min a b,
+                    th <> T.Dark || luminance fill < 0.15 )
+            | _ -> None)
+          (Array.to_list Osm_render.Label_style.classes))
+      T.all
+  in
+  check "Map_theme signs: readable, and no light box on the dark map"
+    (List.length signs = 20
+    && List.for_all (fun (_, c, dim) -> c >= 4. && dim) signs)
+    (String.concat ", "
+       (List.map (fun (n, c, _) -> Printf.sprintf "%s %.1f" n c) signs));
   check "Map_theme low zooms: tunnels in the colours of the roads"
     (List.for_all
        (fun th ->

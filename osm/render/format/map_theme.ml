@@ -754,6 +754,19 @@ let label_colours theme style_name ~(colour : colour) ~(halo : colour) =
       in
       (fg, bg)
 
+(* White on the map's orange has a contrast of 2.9 only. In the dark theme, no box is
+   lighter than the names. *)
+let shield_colours theme style_name ~(text : colour) ~(fill : colour)
+    ~(border : colour) =
+  match (theme, style_name) with
+  | Dark, "ref_motorway" -> (hex 0xe6ebf2, hex 0x265688, hex 0x7f9cbb)
+  | Dark, "ref_trunk" -> (hex 0xe6f0e8, hex 0x2b6539, hex 0x7ba586)
+  | Dark, "ref_primary" -> (hex 0xf6e9dc, hex 0x87501f, hex 0xb48a62)
+  | Dark, "ref_secondary" -> (hex 0xf0dc96, hex 0x50451f, hex 0x8f7c3c)
+  | Dark, "motorway_junction" -> (hex 0xe2e5ea, hex 0x2b303a, hex 0x7c8493)
+  | (General | Outdoor | Cycling), "ref_primary" -> (text, hex 0xb4611a, border)
+  | _ -> (text, fill, border)
+
 (* The house numbers: where the buildings are wide enough for them not to fill the map. *)
 let housenumber_zoom = 18.5
 
