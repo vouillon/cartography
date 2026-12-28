@@ -666,3 +666,30 @@ let crossings ~lines (t : Build.tables) =
                  ~osm_id:id [| x0; x1 |] [| y0; y1 |] parts_arr;
                Rows.commit out
              done)
+
+(* ---- Dykes ---- *)
+
+let dykes (t : Build.tables) =
+  let dyke = Style.index "dyke" in
+  Q.scan t.lines
+  |> Q.flat_map_batch ~at_most_one:true "dykes" def
+       [ L.tag_keys; L.tag_values; L.osm_id; L.lons; L.lats ] (fun b out ->
+         let kc = C.of_slice (Batch.column b L.tag_keys)
+         and vc = C.of_slice (Batch.column b L.tag_values) in
+         let id_c = Slice.Int.of_slice (Batch.column b L.osm_id)
+         and lons_c = Batch.column b L.lons
+         and lats_c = Batch.column b L.lats in
+         let any = C.find_code vc "dyke" >= 0 in
+         let classify = Style.compile_classifier Line ~keys:kc ~values:vc in
+         fun row ->
+           if any && is "dyke" (find kc vc row "man_made") then
+             let c = classify row in
+             if c >= 0 && c <> dyke then begin
+               let xs = Slice.get_int_array lons_c row
+               and ys = Slice.get_int_array lats_c row in
+               let o = Rows.record out in
+               set_feature o ~cls:dyke ~bucket:0 ~osm_type:"way"
+                 ~osm_id:(Slice.Int.get id_c row) xs ys
+                 [| 0; Array.length xs |];
+               Rows.commit out
+             end)

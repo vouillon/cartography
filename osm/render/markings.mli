@@ -1,7 +1,8 @@
 (** Markings on the ground that OSM describes without drawing them: the lines of
     the sports pitches, at the size of the rules in the rectangle of the pitch,
-    and the pedestrian crossings of the roads. Both are line features of the
-    last tier ({!Tiers}), of the classes ["pitch_marking"] and ["crossing"]. *)
+    and the pedestrian crossings of the roads; and the dykes that a road runs
+    on. They are line features of the last tier ({!Tiers}), of the classes
+    ["pitch_marking"], ["crossing"] and ["dyke"]. *)
 
 open Engine
 
@@ -47,6 +48,11 @@ val crossings : lines:Table.t option -> Build.tables -> Q.t
     the width of the road ({!Style.crossing_widths}). None at a junction. When
     [lines] ([render/lines]) is supplied, reuses its classified geometry instead
     of re-scanning and re-classifying [t.lines]. *)
+
+val dykes : Build.tables -> Q.t
+(** The dykes ([man_made=dyke]) that are something else too, more than half of
+    them: a road, mostly. The way has the class of the road; this is the dyke
+    under it. The others are of the class ["dyke"] by themselves. *)
 
 val striped : Style.tags -> bool
 (** The tags of a crossing node say that it has stripes: [crossing:markings]

@@ -1579,6 +1579,25 @@ let class_defs =
              stroke ~min_zoom:12.5 ~z:57 (hex 0xf3c3cd)
                (metres 7. ~min_px:1.2 ~max_px:12.);
            ];
+         (* Ticks on both sides, from the edge of the road that runs on most dykes
+            ({!Markings.dykes}). *)
+         line "dyke" (is "man_made" [ "dyke" ])
+           (let ticks side =
+              stroke ~min_zoom:14. ~z:54
+                ~dash:(dashes ~ornament:true 1.2 4.)
+                ~offset:
+                  {
+                    ref_width = metres 9.5 ~min_px:1.2 ~max_px:27.;
+                    ref_k = 0.5 *. side;
+                    px = 2.8 *. side;
+                  }
+                (hex 0x8d8672) (pixels 3.)
+            in
+            [
+              stroke ~min_zoom:14. ~z:54 (hex 0x8d8672) (pixels 1.);
+              ticks 1.;
+              ticks (-1.);
+            ]);
        |]
   |> fun defs -> Array.append defs (low_tunnels defs)
 
@@ -1595,6 +1614,22 @@ let road_of_lanes name =
   strip [ "_lanes"; "_lane_right"; "_lane_left" ]
 
 let preds = Array.map fst class_defs
+
+let vocabulary =
+  let rec words acc = function
+    | Is (k, vs) -> List.fold_left (fun acc v -> (k, v) :: acc) acc vs
+    | Has k -> (k, "yes") :: (k, "no") :: acc
+    | Any ps | All ps -> List.fold_left words acc ps
+    | Not p -> words acc p
+    | Int_tag (k, low, high) ->
+        let near = [ low - 1; low; high; high + 1 ] in
+        let near = List.filter (fun n -> -100 < n && n < 100) near in
+        List.fold_left (fun acc n -> (k, string_of_int n) :: acc) acc near
+  in
+  Array.fold_left words [] preds
+  |> List.sort_uniq (fun (k, v) (k', v') ->
+      match String.compare k k' with 0 -> String.compare v v' | c -> c)
+
 let count = Array.length classes
 let name i = classes.(i).name
 
@@ -1985,6 +2020,7 @@ let build_line_classifier kc vc =
            || !v_svc = v_crossover)
       || (!v_hw >= 0 && !v_rw >= 0)
       || (!v_hw >= 0 && !v_pt >= 0)
+      || (!v_rw >= 0 && !v_pt >= 0)
       || (!v_hw >= 0 && !v_ww >= 0)
       || ((!has_disused || !v_mm >= 0) && !v_ww >= 0)
       || (!has_tree_tag && !v_nat >= 0 && !v_nat = v_tree_row)
@@ -2021,59 +2057,24 @@ let build_line_classifier kc vc =
           classify Line (row_tags kc vc k0 v0 len)
         else r
       in
-      if r >= 0 then r
-      else
-        let r =
-          if !v_rw >= 0 then
-            map_find (if tun then rw_tunnel else rw_normal) !v_rw
-          else -1
-        in
-        if r >= 0 then r
+      (* The first class in the order of the table, whichever the key. *)
+      let[@inline] or_ r map v =
+        if v < 0 then r
         else
-          let r =
-            if !v_pt >= 0 && not tun then map_find pt_normal !v_pt else -1
-          in
-          if r >= 0 then r
-          else
-            let r =
-              if !v_ww >= 0 then
-                map_find (if tun then ww_tunnel else ww_normal) !v_ww
-              else -1
-            in
-            if r >= 0 then r
-            else
-              let r = if !v_aero >= 0 then map_find aero_map !v_aero else -1 in
-              if r >= 0 then r
-              else
-                let r =
-                  if !v_aerial >= 0 then map_find aerial_map !v_aerial else -1
-                in
-                if r >= 0 then r
-                else
-                  let r = if !v_mm >= 0 then map_find mm_map !v_mm else -1 in
-                  if r >= 0 then r
-                  else
-                    let r =
-                      if !v_route >= 0 then map_find route_map !v_route else -1
-                    in
-                    if r >= 0 then r
-                    else
-                      let r =
-                        if !v_nat >= 0 then map_find nat_map !v_nat else -1
-                      in
-                      if r >= 0 then r
-                      else
-                        let r =
-                          if !v_bar >= 0 then map_find bar_map !v_bar else -1
-                        in
-                        if r >= 0 then r
-                        else
-                          let r =
-                            if !v_pow >= 0 then map_find pow_map !v_pow else -1
-                          in
-                          if r >= 0 then r
-                          else if !v_leis >= 0 then map_find leis_map !v_leis
-                          else -1
+          let c = map_find map v in
+          if c >= 0 && (r < 0 || c < r) then c else r
+      in
+      let r = or_ r (if tun then rw_tunnel else rw_normal) !v_rw in
+      let r = if tun then r else or_ r pt_normal !v_pt in
+      let r = or_ r (if tun then ww_tunnel else ww_normal) !v_ww in
+      let r = or_ r aero_map !v_aero in
+      let r = or_ r aerial_map !v_aerial in
+      let r = or_ r mm_map !v_mm in
+      let r = or_ r route_map !v_route in
+      let r = or_ r nat_map !v_nat in
+      let r = or_ r bar_map !v_bar in
+      let r = or_ r pow_map !v_pow in
+      or_ r leis_map !v_leis
 
 let build_area_classifier kc vc =
   let v_no = C.find_code vc "no" in

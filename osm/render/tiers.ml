@@ -692,8 +692,30 @@ let sources_with ?(shared_routes = false) ~filter_tier ?coarse_polygons ?lines
               ~box:(P.min_lon, P.min_lat, P.max_lon, P.max_lat)
               ~hilbert:P.hilbert)
   in
+  let borders = Borders.find t in
+  let poly_source, borders =
+    if Borders.is_empty borders then (poly_source, [])
+    else
+      ( poly_source
+        |> Q.filter
+             (E.not
+                (Borders.at_sea borders ~cls:cls_col
+                   ~osm_type:(col ~ty:Type.string "osm_type")
+                   ~osm_id:(col ~ty:Type.int "osm_id"))),
+        [
+          (let q = Borders.lines t borders in
+           made false
+             (match keep with
+             | Some pred ->
+                 Q.filter
+                   (E.func1 "in_tier_border" Type.int Type.bool pred
+                      Markings.cls)
+                   q
+             | None -> q));
+        ] )
+  in
   let flags = Build.route_flags t and networks = Build.route_networks t in
-  (([ poly_source ]
+  (((poly_source :: borders)
    @ (match lines with
      | Some table ->
          [
@@ -720,7 +742,9 @@ let sources_with ?(shared_routes = false) ~filter_tier ?coarse_polygons ?lines
    @
    if detailed then
      [
-       made false (Markings.pitches t); made false (Markings.crossings ~lines t);
+       made false (Markings.pitches t);
+       made false (Markings.crossings ~lines t);
+       made false (Markings.dykes t);
      ]
    else [])
   |> List.map (fun q -> (None, q)))

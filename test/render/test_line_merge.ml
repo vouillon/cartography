@@ -619,6 +619,118 @@ let test_tracks () =
         joined := Row.get r LM.Place.chain = 100);
   check "the track of a road joined to the next one" !joined ""
 
+(* The compiled classifiers against Style.classify, on sets of tags drawn at random (the
+   same each time) from those that the classes test, those of the access and values that
+   they do not know. *)
+let test_random_tags () =
+  let rng = Random.State.make [| 2026 |] in
+  let pick a = a.(Random.State.int rng (Array.length a)) in
+  let by_key = Hashtbl.create 64 in
+  List.iter
+    (fun (k, v) ->
+      Hashtbl.replace by_key k
+        (v :: Option.value (Hashtbl.find_opt by_key k) ~default:[]))
+    (List.filter
+       (* Not a tag: the routes, given to the build another way. *)
+       (fun (k, _) -> not (String.starts_with ~prefix:"__" k))
+       Style.vocabulary
+    @ List.concat_map
+        (fun k -> List.map (fun v -> (k, v)) [ "yes"; "no"; "private"; "left" ])
+        [
+          "access";
+          "foot";
+          "bicycle";
+          "vehicle";
+          "motor_vehicle";
+          "motorcar";
+          "cycleway";
+          "cycleway:left";
+          "cycleway:right";
+          "oneway";
+          "covered";
+        ]);
+  let keys =
+    Hashtbl.fold (fun k vs l -> (k, Array.of_list vs) :: l) by_key []
+    |> List.sort (fun (a, _) (b, _) -> String.compare a b)
+    |> Array.of_list
+  in
+  let main =
+    Array.of_list
+      (List.filter
+         (fun (k, _) ->
+           List.mem k
+             [
+               "highway";
+               "railway";
+               "waterway";
+               "natural";
+               "man_made";
+               "landuse";
+               "leisure";
+               "building";
+               "boundary";
+               "aeroway";
+               "amenity";
+             ])
+         (Array.to_list keys))
+  in
+  let tags () =
+    let one (k, vs) =
+      (k, if Random.State.int rng 12 = 0 then "unheard_of" else pick vs)
+    in
+    one (pick main)
+    :: List.init (Random.State.int rng 5) (fun i ->
+        one (pick (if i = 0 && Random.State.bool rng then main else keys)))
+    |> List.sort_uniq (fun (a, _) (b, _) -> String.compare a b)
+  in
+  let cases = Array.init 40_000 (fun _ -> tags ()) in
+  let table =
+    lines_table F.Lines.def
+      (module F.Lines)
+      (List.mapi
+         (fun i tags -> road ~tags (i + 1) [ n 1 0 0; n 2 100 0 ])
+         (Array.to_list cases))
+  in
+  List.iter
+    (fun (what, geometry) ->
+      let wrong = ref [] and drawn = ref 0 and classes = Hashtbl.create 64 in
+      Q.scan table
+      |> Q.iter_batches (fun b ->
+          let ids = Batch.column b F.Lines.osm_id in
+          let kc =
+            Slice.String_list_codes.of_slice (Batch.column b F.Lines.tag_keys)
+          and vc =
+            Slice.String_list_codes.of_slice (Batch.column b F.Lines.tag_values)
+          in
+          let compiled =
+            Style.compile_classifier geometry ~keys:kc ~values:vc
+          in
+          for r = 0 to Batch.length b - 1 do
+            let tags = cases.(Slice.get ids r - 1) in
+            let want = Style.classify geometry tags and got = compiled r in
+            if want >= 0 then begin
+              incr drawn;
+              Hashtbl.replace classes want ()
+            end;
+            if got <> want then wrong := (tags, got, want) :: !wrong
+          done);
+      let name c = if c < 0 then "-" else Style.name c in
+      Printf.printf "     %s: %d drawn, %d classes\n" what !drawn
+        (Hashtbl.length classes);
+      check
+        (Printf.sprintf "random tags: compiled %s classifier = Style.classify"
+           what)
+        (!wrong = [] && !drawn > 5_000)
+        (Printf.sprintf "%d: %s" (List.length !wrong)
+           (String.concat "; "
+              (List.filteri (fun i _ -> i < 40) !wrong
+              |> List.map (fun (tags, got, want) ->
+                  Printf.sprintf "%s: %s/%s"
+                    (String.concat " "
+                       (List.map (fun (k, v) -> k ^ "=" ^ v) tags))
+                    (name got) (name want))))))
+    [ ("line", Style.Line); ("area", Style.Area) ]
+
 (* The compiled line classifier (Style.compile_classifier, which reads only the keys
    the line classes test) agrees with Style.classify, pavements (footway=sidewalk,
    crossing) included. *)
@@ -1562,6 +1674,7 @@ let test_classifier () =
 let () =
   test_tracks ();
   test_classifier ();
+  test_random_tags ();
   test_pair ();
   test_chains ();
   test_concat ();

@@ -292,6 +292,111 @@ let test_crossings () =
               (String.concat "," (List.map string_of_int y)))
           got))
 
+let test_dykes () =
+  let none = points [] in
+  let dyke = ("man_made", "dyke") in
+  let tables : Osm_render.Build.tables =
+    {
+      points = none;
+      polygons = none;
+      coastlines = none;
+      sea = none;
+      lines =
+        lines
+          [
+            (1, [ dyke; ("highway", "secondary") ], [ (0, 0); (1000, 0) ]);
+            (2, [ dyke ], [ (0, 0); (1000, 0) ]);
+            (3, [ ("highway", "secondary") ], [ (0, 0); (1000, 0) ]);
+          ];
+    }
+  in
+  let got = ref [] in
+  M.dykes tables
+  |> Q.iter_rows (fun r -> got := (Row.get r M.osm_id, Row.get r M.cls) :: !got);
+  check "dykes: under the road, not twice the bare ones"
+    (!got = [ (1, Style.index "dyke") ]
+    && Style.classify Line [ dyke ] = Style.index "dyke")
+    ""
+
+(* The borders at sea ({!Osm_render.Borders}). *)
+let test_borders () =
+  let module B = Osm_render.Borders in
+  let module P = F.Polygons in
+  let xs = [| 0; 10; 10; 0 |] and ys = [| 0; 0; 10; 10 |] in
+  let sea l p q = List.mem (p, q) l || List.mem (q, p) l in
+  let south = ((0, 0), (10, 0)) and east = ((10, 0), (10, 10)) in
+  let north = ((10, 10), (0, 10)) and west = ((0, 10), (0, 0)) in
+  let cut l = B.cut ~at_sea:(sea l) xs ys [| 0; 4 |] in
+  check "borders: nothing at sea" (cut [] = None) "";
+  check "borders: a side at sea, the rest in one run"
+    (cut [ east ] = Some ([| 10; 0; 0; 10 |], [| 10; 10; 0; 0 |], [| 0; 4 |]))
+    "";
+  check "borders: two runs"
+    (cut [ south; north ]
+    = Some ([| 10; 10; 0; 0 |], [| 0; 10; 10; 0 |], [| 0; 2; 4 |]))
+    "";
+  check "borders: wholly at sea"
+    (cut [ south; east; north; west ] = Some ([||], [||], [| 0 |]))
+    "";
+  check "borders: a closed ring as an open one"
+    (B.cut ~at_sea:(sea [ east ]) [| 0; 10; 10; 0; 0 |] [| 0; 0; 10; 10; 0 |]
+       [| 0; 5 |]
+    = cut [ east ])
+    "";
+  let country = [ ("admin_level", "2"); ("boundary", "administrative") ] in
+  let rows =
+    [ (1, country, xs); (2, country, Array.map (fun x -> x + 100) xs) ]
+  in
+  let c d f = Table.values d (List.map f rows) in
+  let polygons =
+    Table.build P.def
+      [
+        c P.osm_type (fun _ -> "relation");
+        c P.osm_id (fun (i, _, _) -> i);
+        c P.lons (fun (_, _, x) -> Array.to_list x);
+        c P.lats (fun _ -> Array.to_list ys);
+        c P.rings (fun _ -> [ 0; 4 ]);
+        c P.polygons (fun _ -> [ 0; 1 ]);
+        c P.complete (fun _ -> true);
+        c P.diagnostics (fun _ -> "");
+        c P.tag_keys (fun (_, t, _) -> List.map fst t);
+        c P.tag_values (fun (_, t, _) -> List.map snd t);
+        c P.min_lon (fun (_, _, x) -> x.(0));
+        c P.min_lat (fun _ -> 0);
+        c P.max_lon (fun (_, _, x) -> x.(1));
+        c P.max_lat (fun _ -> 10);
+        c P.hilbert (fun _ -> 0);
+      ]
+  in
+  let tables : Osm_render.Build.tables =
+    {
+      points = polygons;
+      coastlines = polygons;
+      sea = polygons;
+      polygons;
+      lines =
+        lines
+          [
+            (1, [ ("maritime", "yes") ], [ (10, 10); (10, 0) ]);
+            (2, [ ("maritime", "no") ], [ (100, 0); (110, 0) ]);
+          ];
+    }
+  in
+  let b = B.find tables and got = ref [] and kept = ref [] in
+  B.lines tables b
+  |> Q.iter_rows (fun r ->
+      got := (Row.get r M.osm_id, Row.get r M.lons) :: !got);
+  Q.scan polygons
+  |> Q.filter
+       (E.not
+          (B.at_sea b
+             ~cls:(E.int (Style.index "admin_national"))
+             ~osm_type:P.osm_type ~osm_id:P.osm_id))
+  |> Q.iter_rows (fun r -> kept := Row.get r P.osm_id :: !kept);
+  check "borders: the one with a maritime way becomes a line"
+    (!got = [ (1, [ 10; 0; 0; 10 ]) ] && !kept = [ 2 ])
+    ""
+
 let test_empty () =
   let rows = ref 0 in
   Osm_render.Markings.empty ()
@@ -318,6 +423,8 @@ let () =
   test_rectangle ();
   test_striped ();
   test_crossings ();
+  test_dykes ();
+  test_borders ();
   test_empty ();
   test_wood ();
   if !failures > 0 then begin

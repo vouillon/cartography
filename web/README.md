@@ -443,7 +443,7 @@ per second").
 
 ## Crossings, pitches, forests
 
-`Markings` makes two kinds of lines when the map is built, for the last tier only:
+`Markings` makes three kinds of lines when the map is built, for the last tier only:
 
 - pedestrian crossings (class `crossing`), at the nodes `highway=crossing` whose tags say
   that there are stripes, on roads at ground level and not at junctions: a segment of 4
@@ -457,7 +457,15 @@ per second").
   basketball, handball, rugby, volleyball and padel, at the size of the rules, in the
   rectangle of the pitch. Nothing is drawn when the outline is not a rectangle, when its
   size does not suit the sport, or when the direction of the courts is not known (two
-  tennis courts side by side make a square).
+  tennis courts side by side make a square);
+- the dykes (`man_made=dyke`) that a road runs on, more than half of them in France: the
+  way has the class of the road, and once more the class `dyke`, whose ticks, from zoom
+  14, start at the edges of the road. Those without a road have
+  that class by themselves.
+
+The borders at sea are not drawn (`Borders`): they follow the limit of the territorial
+waters. The outline of a country, a region or a commune loses the edges that a way with
+`maritime=yes` also has, and what is left is stored as lines of the same class.
 
 The forests of conifers (`leaf_type=needleleaved`) are slightly bluer, the mixed ones in
 between (`wood_conifer`, `wood_mixed`): a change of tint more than of brightness, so that
@@ -575,9 +583,10 @@ at the same elevation. Flat ground stays transparent. From z9 to z15,
 hillshade contrast rises smoothly from 75% to 100% while vertical exaggeration
 decreases continuously from 1.5× to 1×. Contour ink follows the same light
 as the hillshade, with a lighter brown on sunlit slopes and a deeper brown
-in shadow. In dark mode it is brighter on both, as darker ink would sink into
-the ground. This reuses the shader's existing light calculation and leaves
-line positions, widths, opacity and label gaps unchanged. Append
+in shadow. In dark mode the light on a slope makes the ground as bright as that
+brown: the ink goes to a pale sand there, and is brown and fainter in the shade
+(`line_ink`, also used for the lines drawn on the steep sides of the tilted
+view). Line positions, widths and label gaps do not depend on it. Append
 `&atmosphere=0` for the original lighting, uniform contour ink and stepped
 exaggeration.
 

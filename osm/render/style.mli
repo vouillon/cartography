@@ -30,6 +30,9 @@ type style_class = {
 val classes : style_class array
 (** In classification order; a class id is its index. *)
 
+val vocabulary : (string * string) list
+(** The tags that the conditions of the classes test, for the tests. *)
+
 val count : int
 val name : int -> string
 

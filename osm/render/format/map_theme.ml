@@ -415,7 +415,7 @@ let dark_paint cls (l : Map_manifest.layer) =
     | "admin_national" -> { p with colour = hex ~a:p.colour.a 0x8d6bb8 }
     | "admin_boundary" -> { p with colour = hex ~a:p.colour.a 0x705a90 }
     | "admin_local" -> { p with colour = hex ~a:p.colour.a 0x665582 }
-    | "cliff" | "embankment" | "city_wall" | "wall" | "fence" | "power_line"
+    | "cliff" | "embankment" | "dyke" | "city_wall" | "wall" | "fence" | "power_line"
     | "power_minor" | "aerialway" | "dam" | "pier_line" ->
         { p with colour = hex 0x5c6473 }
     | "hedge" | "tree_row" | "tree_row_conifer" ->
