@@ -642,9 +642,9 @@ let places (t : Build.tables) =
     Q.scan pts
     |> Q.flat_map_batch ~at_most_one:true "place_label" Place_row.def
          [ Pt.osm_id; Pt.lon; Pt.lat; Pt.tag_keys; Pt.tag_values ] (fun b out ->
-           let osm_id_c = Batch.column b Pt.osm_id in
-           let lon_c = Batch.column b Pt.lon in
-           let lat_c = Batch.column b Pt.lat in
+           let osm_id_v = Slice.Int.of_slice (Batch.column b Pt.osm_id) in
+           let lon_v = Slice.Int.of_slice (Batch.column b Pt.lon) in
+           let lat_v = Slice.Int.of_slice (Batch.column b Pt.lat) in
            let keys_c = Batch.column b Pt.tag_keys in
            let vals_c = Batch.column b Pt.tag_values in
            let kc = Slice.String_list_codes.of_slice keys_c in
@@ -690,9 +690,11 @@ let places (t : Build.tables) =
                          Record.set_float o Place_row.max_zoom c.max_zoom;
                          Record.set_string o Place_row.text text;
                          Record.set_int o Place_row.osm_id
-                           (Slice.get osm_id_c row);
-                         Record.set_int o Place_row.lon (Slice.get lon_c row);
-                         Record.set_int o Place_row.lat (Slice.get lat_c row);
+                           (Slice.Int.get osm_id_v row);
+                         Record.set_int o Place_row.lon
+                           (Slice.Int.get lon_v row);
+                         Record.set_int o Place_row.lat
+                           (Slice.Int.get lat_v row);
                          Rows.commit out))
     |> Q.select
          [
@@ -957,12 +959,10 @@ let landuse_label = Label_style.index "landuse"
    it gets no area label. The same test as {!Pois.areas}: [maybe_poi] is
    {!Poi_style.compile} of the batch; the tags are only decoded for these two label
    classes. *)
-let is_poi_area ~maybe_poi ~keys_c ~vals_c ~cls row =
+let is_poi_area ~maybe_poi ~poi_classify ~cls row =
   (cls = building_label || cls = landuse_label)
   && maybe_poi row
-  && Poi_style.classify ~named:true
-       (Rules.zip (Slice.get keys_c row) (Slice.get vals_c row))
-     >= 0
+  && fst (poi_classify ~named:true row) >= 0
 
 (* Named areas of the classes with an area label (water, parks, woods, ...), except
    points of interest among buildings and landuse ({!is_poi_area}).
@@ -1014,6 +1014,9 @@ let areas (t : Build.tables) =
              let kc = Slice.String_list_codes.of_slice keys_c in
              let vc = Slice.String_list_codes.of_slice vals_c in
              let maybe_poi = Poi_style.compile ~keys:kc ~values:vc in
+             let poi_classify =
+               Poi_style.compile_classifier ~keys:kc ~values:vc
+             in
              let text_of =
                Label_style.compile_text ~lang:None ~keys:kc ~values:vc
              in
@@ -1021,8 +1024,7 @@ let areas (t : Build.tables) =
                let cls = Slice.Int.get cls_v row in
                match text_of ~cls row with
                | None -> ()
-               | Some _ when is_poi_area ~maybe_poi ~keys_c ~vals_c ~cls row ->
-                   ()
+               | Some _ when is_poi_area ~maybe_poi ~poi_classify ~cls row -> ()
                | Some text -> (
                    match
                      area_anchor_views lons_v lats_v rings_v polygons_v row
@@ -1069,6 +1071,9 @@ let areas (t : Build.tables) =
              let kc = Slice.String_list_codes.of_slice keys_c in
              let vc = Slice.String_list_codes.of_slice vals_c in
              let maybe_poi = Poi_style.compile ~keys:kc ~values:vc in
+             let poi_classify =
+               Poi_style.compile_classifier ~keys:kc ~values:vc
+             in
              let k_name = Slice.String_list_codes.find_code kc "name" in
              let classify = Style.compile_classifier Area ~keys:kc ~values:vc in
              let text_of =
@@ -1091,7 +1096,7 @@ let areas (t : Build.tables) =
                        match text_of ~cls row with
                        | None -> ()
                        | Some _
-                         when is_poi_area ~maybe_poi ~keys_c ~vals_c ~cls row ->
+                         when is_poi_area ~maybe_poi ~poi_classify ~cls row ->
                            ()
                        | Some text -> (
                            match
@@ -1548,6 +1553,9 @@ let polygon_labels_direct (t : Build.tables) cls_ba flg_ba =
            and vals_c = Batch.column b P.tag_values in
            let kc = Slice.String_list_codes.of_slice keys_c
            and vc = Slice.String_list_codes.of_slice vals_c in
+           let poi_classify =
+             Poi_style.compile_classifier ~keys:kc ~values:vc
+           in
            let text_of =
              Label_style.compile_text ~lang:None ~keys:kc ~values:vc
            in
@@ -1561,7 +1569,7 @@ let polygon_labels_direct (t : Build.tables) cls_ba flg_ba =
                | Some _
                  when is_poi_area
                         ~maybe_poi:(fun _ -> m land label_meta_maybe_poi <> 0)
-                        ~keys_c ~vals_c ~cls:acls row ->
+                        ~poi_classify ~cls:acls row ->
                    ()
                | Some text -> (
                    match

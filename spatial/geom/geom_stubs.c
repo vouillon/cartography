@@ -82,6 +82,12 @@ extern intptr_t osmk_tier_snap_single_i32(
     uint32_t flags, int64_t cx, int64_t cy, int64_t gcell,
     intptr_t *out_x_tagged, intptr_t *out_y_tagged);
 
+extern intptr_t osmk_tier_snap_single_i32_to_i32(
+    const int32_t *lons, const int32_t *lats, uintptr_t nv_in,
+    double origin_x, double origin_y, double quantum,
+    uint32_t flags, int64_t cx, int64_t cy, int64_t gcell,
+    int32_t *out_x_i32, int32_t *out_y_i32);
+
 extern void osmk_project_y_tagged(
     const intptr_t *ys_tagged, intptr_t *py_tagged, uintptr_t n);
 
@@ -578,6 +584,85 @@ value caml_osmg_tier_snap_single_i32_byte(value *argv, int argn)
       Double_val(argv[5]), Double_val(argv[6]), Double_val(argv[7]),
       Long_val(argv[8]), Long_val(argv[9]), Long_val(argv[10]), Long_val(argv[11]),
       argv[12], argv[13]));
+}
+
+intnat caml_osmg_tier_snap_single_i32_ba(
+    value lons_ba, intnat l0, value lats_ba, intnat t0, intnat nv_in,
+    double origin_x, double origin_y, double quantum,
+    intnat flags, intnat cx, intnat cy, intnat gcell,
+    value out_x_ba, value out_y_ba)
+{
+  if (nv_in <= 0) return 0;
+  intnat ldim = Caml_ba_array_val(lons_ba)->dim[0];
+  intnat tdim = Caml_ba_array_val(lats_ba)->dim[0];
+  intnat oxdim = Caml_ba_array_val(out_x_ba)->dim[0];
+  intnat oydim = Caml_ba_array_val(out_y_ba)->dim[0];
+  if (l0 < 0 || t0 < 0 || l0 + nv_in > ldim || t0 + nv_in > tdim) return 0;
+  if (nv_in > oxdim || nv_in > oydim) return 0;
+  const int32_t *pl = (const int32_t *)Caml_ba_data_val(lons_ba) + l0;
+  const int32_t *pt = (const int32_t *)Caml_ba_data_val(lats_ba) + t0;
+  int32_t *ox = (int32_t *)Caml_ba_data_val(out_x_ba);
+  int32_t *oy = (int32_t *)Caml_ba_data_val(out_y_ba);
+  return (intnat)osmk_tier_snap_single_i32_to_i32(
+      pl, pt, (uintptr_t)nv_in,
+      origin_x, origin_y, quantum,
+      (uint32_t)flags, (int64_t)cx, (int64_t)cy, (int64_t)gcell,
+      ox, oy);
+}
+
+value caml_osmg_tier_snap_single_i32_ba_byte(value *argv, int argn)
+{
+  (void)argn;
+  return Val_long(caml_osmg_tier_snap_single_i32_ba(
+      argv[0], Long_val(argv[1]), argv[2], Long_val(argv[3]), Long_val(argv[4]),
+      Double_val(argv[5]), Double_val(argv[6]), Double_val(argv[7]),
+      Long_val(argv[8]), Long_val(argv[9]), Long_val(argv[10]), Long_val(argv[11]),
+      argv[12], argv[13]));
+}
+
+value caml_osmg_tier_snap_single_i32_ba_rel(
+    value lons_ba, value v_l0, value lats_ba, value v_t0, value v_nv_in,
+    value v_origin_x, value v_origin_y, value v_quantum,
+    value v_flags, value v_cx, value v_cy, value v_gcell,
+    value out_x_ba, value out_y_ba)
+{
+  CAMLparam4(lons_ba, lats_ba, out_x_ba, out_y_ba);
+  intnat l0 = Long_val(v_l0);
+  intnat t0 = Long_val(v_t0);
+  intnat nv_in = Long_val(v_nv_in);
+  if (nv_in <= 0) CAMLreturn(Val_long(0));
+  intnat ldim = Caml_ba_array_val(lons_ba)->dim[0];
+  intnat tdim = Caml_ba_array_val(lats_ba)->dim[0];
+  intnat oxdim = Caml_ba_array_val(out_x_ba)->dim[0];
+  intnat oydim = Caml_ba_array_val(out_y_ba)->dim[0];
+  if (l0 < 0 || t0 < 0 || l0 + nv_in > ldim || t0 + nv_in > tdim) CAMLreturn(Val_long(0));
+  if (nv_in > oxdim || nv_in > oydim) CAMLreturn(Val_long(0));
+  double origin_x = Double_val(v_origin_x);
+  double origin_y = Double_val(v_origin_y);
+  double quantum = Double_val(v_quantum);
+  uint32_t flags = (uint32_t)Long_val(v_flags);
+  int64_t cx = (int64_t)Long_val(v_cx);
+  int64_t cy = (int64_t)Long_val(v_cy);
+  int64_t gcell = (int64_t)Long_val(v_gcell);
+  const int32_t *pl = (const int32_t *)Caml_ba_data_val(lons_ba) + l0;
+  const int32_t *pt = (const int32_t *)Caml_ba_data_val(lats_ba) + t0;
+  int32_t *ox = (int32_t *)Caml_ba_data_val(out_x_ba);
+  int32_t *oy = (int32_t *)Caml_ba_data_val(out_y_ba);
+  caml_release_runtime_system();
+  intptr_t r = osmk_tier_snap_single_i32_to_i32(
+      pl, pt, (uintptr_t)nv_in, origin_x, origin_y, quantum, flags, cx, cy, gcell, ox, oy);
+  caml_acquire_runtime_system();
+  CAMLreturn(Val_long((intnat)r));
+}
+
+value caml_osmg_tier_snap_single_i32_ba_rel_byte(value *argv, int argn)
+{
+  (void)argn;
+  return caml_osmg_tier_snap_single_i32_ba_rel(
+      argv[0], argv[1], argv[2], argv[3], argv[4],
+      argv[5], argv[6], argv[7],
+      argv[8], argv[9], argv[10], argv[11],
+      argv[12], argv[13]);
 }
 
 value caml_osmg_project_y_tagged(value ys, value py)

@@ -83,6 +83,7 @@ and record_out = {
   float_vals : float array;
   str_vals : string array;
   arr_vals : int array array;
+  ba32_vals : Engine_buffer.int32s array;
   arr_pos : int array;
   arr_len : int array;
   slice_cols : Column.any array;
@@ -281,6 +282,8 @@ let agg_prefixed_name : type a. a t -> string option = function
 let dummy_col =
   Column.Any (Column.of_bools (Engine_buffer.create Engine_buffer.uint8 0))
 
+let empty_ba32 = Engine_buffer.create Engine_buffer.int32 0
+
 let record_out (r : record_udf) =
   let fields = Array.of_list r.outputs in
   let n = Array.length fields in
@@ -293,6 +296,7 @@ let record_out (r : record_udf) =
     float_vals = Array.make n 0.;
     str_vals = Array.make n "";
     arr_vals = Array.make n [||];
+    ba32_vals = Array.make n empty_ba32;
     arr_pos = Array.make n 0;
     arr_len = Array.make n 0;
     slice_cols = Array.make n dummy_col;
@@ -307,6 +311,7 @@ let clear_record_out_refs (out : record_out) =
   let n = Array.length out.tags in
   Array.fill out.str_vals 0 n "";
   Array.fill out.arr_vals 0 n [||];
+  Array.fill out.ba32_vals 0 n empty_ba32;
   Array.fill out.slice_cols 0 n dummy_col;
   Array.fill out.slots 0 n Unset
 
@@ -497,6 +502,33 @@ let[@inline] record_set_int_array (out : record_out) (e : int list t)
     (arr : int array) =
   record_set_int_subarray out e arr 0 (Array.length arr)
 
+let[@inline never] record_set_int32_subarray_slow (out : record_out)
+    (e : int list t) (ba : Engine_buffer.int32s) (pos : int) (len : int) =
+  let name, k = find_field_index ~fn:"Record.set_int32_subarray" out e in
+  let (Type.Any declared) = snd (Array.unsafe_get out.fields k) in
+  match Type.equal (Type.List Type.Int) declared with
+  | None ->
+      Error.fail
+        "Record.set_int32_subarray (%s): %s has type %s, used as int list"
+        out.out_name name (Type.to_string declared)
+  | Some Equal ->
+      Array.unsafe_set out.ba32_vals k ba;
+      Array.unsafe_set out.arr_pos k pos;
+      Array.unsafe_set out.arr_len k len;
+      Array.unsafe_set out.tags k 8
+
+let[@inline] record_set_int32_subarray (out : record_out) (e : int list t)
+    (ba : Engine_buffer.int32s) (pos : int) (len : int) =
+  match e with
+  | Column c
+    when c.table.id = out.out_origin.id && c.index < Array.length out.tags ->
+      let idx = c.index in
+      Array.unsafe_set out.ba32_vals idx ba;
+      Array.unsafe_set out.arr_pos idx pos;
+      Array.unsafe_set out.arr_len idx len;
+      Array.unsafe_set out.tags idx 8
+  | _ -> record_set_int32_subarray_slow out e ba pos len
+
 let record_set_float_array (out : record_out) (e : float list t)
     (arr : float array) =
   match e with
@@ -619,13 +651,19 @@ let make_slot_writer (type a) ~clear_tag (out : record_out) (k : int)
         else assert false
   | Type.List Type.Int -> (
       let arr_vals = out.arr_vals
+      and ba32_vals = out.ba32_vals
       and arr_pos = out.arr_pos
       and arr_len = out.arr_len in
       let slots = out.slots in
       fun () ->
         let t = Array.unsafe_get tags k in
         if clear_tag then Array.unsafe_set tags k 0;
-        if t = 5 then
+        if t = 8 then
+          Column.Builder.add_int32_subarray bld
+            (Array.unsafe_get ba32_vals k)
+            ~pos:(Array.unsafe_get arr_pos k)
+            ~len:(Array.unsafe_get arr_len k)
+        else if t = 5 then
           Column.Builder.add_int_subarray bld
             (Array.unsafe_get arr_vals k)
             ~pos:(Array.unsafe_get arr_pos k)
@@ -718,7 +756,12 @@ let copy_slot_to_builder (type a) (out : record_out) (k : int)
           | None -> assert false
         else assert false
     | Type.List Type.Int -> (
-        if t = 5 then
+        if t = 8 then
+          Column.Builder.add_int32_subarray bld
+            (Array.unsafe_get out.ba32_vals k)
+            ~pos:(Array.unsafe_get out.arr_pos k)
+            ~len:(Array.unsafe_get out.arr_len k)
+        else if t = 5 then
           Column.Builder.add_int_subarray bld
             (Array.unsafe_get out.arr_vals k)
             ~pos:(Array.unsafe_get out.arr_pos k)

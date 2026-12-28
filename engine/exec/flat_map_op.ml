@@ -30,6 +30,7 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
   let float_vals = r.float_vals in
   let str_vals = r.str_vals in
   let arr_vals = r.arr_vals in
+  let ba32_vals = r.ba32_vals in
   let arr_pos = r.arr_pos in
   let arr_len = r.arr_len in
   let slice_cols = r.slice_cols in
@@ -269,8 +270,8 @@ let flat_map ~batch_size ~inputs ~passthrough ~outputs ~kept ~ordinal ~name
           Builder.commit_bools ab.w_bool_b w_bool_k tags int_vals n_bool
             w_bool_c slice_cols slice_rows;
         if n_il > 0 then
-          Builder.commit_int_lists ab.w_il_b w_il_k tags arr_vals arr_pos
-            arr_len ab.w_il_fb n_il w_il_c slice_cols slice_rows;
+          Builder.commit_int_lists ab.w_il_b w_il_k tags arr_vals ba32_vals
+            arr_pos arr_len ab.w_il_fb n_il w_il_c slice_cols slice_rows;
         if n_flt > 0 then
           Builder.commit_floats ab.w_flt_b w_flt_k tags float_vals n_flt w_flt_c
             slice_cols slice_rows;

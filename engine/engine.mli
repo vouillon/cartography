@@ -474,6 +474,10 @@ module Record : sig
   (** Sets an [int list] output directly from an [int array], avoiding
       intermediate lists. *)
 
+  val set_int32_subarray :
+    t -> int list E.t -> Engine_buffer.int32s -> int -> int -> unit
+  (** Sets an [int list] output directly from an [int32] bigarray slice. *)
+
   val set_float_array : t -> float list E.t -> float array -> unit
   (** Sets a [float list] output directly from a [float array], avoiding
       intermediate lists. *)

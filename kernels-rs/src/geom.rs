@@ -266,7 +266,11 @@ fn ocaml_float_cmp(a: f64, b: f64) -> Ordering {
     let an = a.is_nan();
     let bn = b.is_nan();
     if an {
-        if bn { Ordering::Equal } else { Ordering::Less }
+        if bn {
+            Ordering::Equal
+        } else {
+            Ordering::Less
+        }
     } else if bn {
         Ordering::Greater
     } else if a < b {
@@ -596,7 +600,11 @@ impl EarcutState {
         } else {
             let c = (((x as i64 - self.minx as i64) as f64) * self.grid_inv_x) as usize;
             let max_c = self.grid_g - 1;
-            if c > max_c { max_c } else { c }
+            if c > max_c {
+                max_c
+            } else {
+                c
+            }
         }
     }
 
@@ -607,7 +615,11 @@ impl EarcutState {
         } else {
             let c = (((y as i64 - self.miny as i64) as f64) * self.grid_inv_y) as usize;
             let max_c = self.grid_g - 1;
-            if c > max_c { max_c } else { c }
+            if c > max_c {
+                max_c
+            } else {
+                c
+            }
         }
     }
 
@@ -3949,7 +3961,11 @@ unsafe fn locate_scaled_i32_avx2(xs: &[i32], ys: &[i32], s: i64, px: i64, py: i6
         }
         i += 1;
     }
-    if inside { 2 } else { 0 }
+    if inside {
+        2
+    } else {
+        0
+    }
 }
 
 /// Exact point-in-ring crossing test on scaled (`s` = 1 or 2) `i32` coordinates.
@@ -3985,7 +4001,11 @@ pub unsafe extern "C" fn osmk_locate_scaled_i32(
         ax = bx;
         ay = by;
     }
-    if inside { 2 } else { 0 }
+    if inside {
+        2
+    } else {
+        0
+    }
 }
 
 /// Ring self-intersection on OCaml tagged `int array`s (already deduplicated).
@@ -4567,7 +4587,11 @@ impl SimplifyState {
             }
         } else {
             let d = Self::dist2(xs, ys, p, a, b);
-            if d > tol2 { d } else { -1.0 }
+            if d > tol2 {
+                d
+            } else {
+                -1.0
+            }
         }
     }
 
@@ -4915,7 +4939,11 @@ pub unsafe extern "C" fn osmk_simplify_ring_tagged(
 fn round_div(n: i64, d: i64) -> i64 {
     let q = if n >= 0 { n / d } else { -((-n + d - 1) / d) };
     let r = n - q * d;
-    if 2 * r >= d { q + 1 } else { q }
+    if 2 * r >= d {
+        q + 1
+    } else {
+        q
+    }
 }
 
 const SMALL_INTERP: i64 = 0x8000_0000;
@@ -6275,7 +6303,10 @@ impl PolylabelState {
         self.edx.reserve(ne);
         self.edy.reserve(ne);
         self.elen2.reserve(ne);
-        self.eboxes.reserve(ne);
+        let need_boxes = ne >= 16;
+        if need_boxes {
+            self.eboxes.reserve(ne);
+        }
         for k in r0_idx..r1_idx {
             let a0 = (rings_tagged[k] >> 1) as usize;
             let a1 = (rings_tagged[k + 1] >> 1) as usize;
@@ -6295,15 +6326,21 @@ impl PolylabelState {
                 self.edx.push(dx);
                 self.edy.push(dy);
                 self.elen2.push(dx * dx + dy * dy);
-                self.eboxes.push(EdgeBox {
-                    min_x: if ax < bx { ax } else { bx },
-                    max_x: if ax > bx { ax } else { bx },
-                    min_y: if ay < by { ay } else { by },
-                    max_y: if ay > by { ay } else { by },
-                });
+                if need_boxes {
+                    self.eboxes.push(EdgeBox {
+                        min_x: if ax < bx { ax } else { bx },
+                        max_x: if ax > bx { ax } else { bx },
+                        min_y: if ay < by { ay } else { by },
+                        max_y: if ay > by { ay } else { by },
+                    });
+                }
             }
         }
-        self.build_blocks();
+        if ne >= POLYLABEL_BLOCK_MIN_EDGES {
+            self.build_blocks();
+        } else {
+            self.blocks.clear();
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -6372,7 +6409,113 @@ impl PolylabelState {
             x += cell_size;
         }
 
-        if ne < 16 {
+        if ne == 4 {
+            use std::arch::x86_64::*;
+            let vzero = _mm256_setzero_pd();
+            let vone = _mm256_set1_pd(1.0);
+            let eax4 = [
+                _mm256_set1_pd(self.eax[0]),
+                _mm256_set1_pd(self.eax[1]),
+                _mm256_set1_pd(self.eax[2]),
+                _mm256_set1_pd(self.eax[3]),
+            ];
+            let eay4 = [
+                _mm256_set1_pd(self.eay[0]),
+                _mm256_set1_pd(self.eay[1]),
+                _mm256_set1_pd(self.eay[2]),
+                _mm256_set1_pd(self.eay[3]),
+            ];
+            let eby4 = [
+                _mm256_set1_pd(self.eby[0]),
+                _mm256_set1_pd(self.eby[1]),
+                _mm256_set1_pd(self.eby[2]),
+                _mm256_set1_pd(self.eby[3]),
+            ];
+            let edx4 = [
+                _mm256_set1_pd(self.edx[0]),
+                _mm256_set1_pd(self.edx[1]),
+                _mm256_set1_pd(self.edx[2]),
+                _mm256_set1_pd(self.edx[3]),
+            ];
+            let edy4 = [
+                _mm256_set1_pd(self.edy[0]),
+                _mm256_set1_pd(self.edy[1]),
+                _mm256_set1_pd(self.edy[2]),
+                _mm256_set1_pd(self.edy[3]),
+            ];
+            let elen2_s = [self.elen2[0], self.elen2[1], self.elen2[2], self.elen2[3]];
+            let elen2_4 = [
+                _mm256_set1_pd(elen2_s[0]),
+                _mm256_set1_pd(elen2_s[1]),
+                _mm256_set1_pd(elen2_s[2]),
+                _mm256_set1_pd(elen2_s[3]),
+            ];
+            let all_nz =
+                elen2_s[0] != 0.0 && elen2_s[1] != 0.0 && elen2_s[2] != 0.0 && elen2_s[3] != 0.0;
+            while !self.heap.is_empty() {
+                let c = self.heap_pop();
+                if c.max - best.d <= precision {
+                    break;
+                }
+                let h = c.h / 2.0;
+                let x_lo = c.cx - h;
+                let x_hi = c.cx + h;
+                let y_lo = c.cy - h;
+                let y_hi = c.cy + h;
+                let xs4 = [x_lo, x_hi, x_lo, x_hi];
+                let ys4 = [y_lo, y_lo, y_hi, y_hi];
+                let vx = unsafe { _mm256_loadu_pd(xs4.as_ptr()) };
+                let vy = unsafe { _mm256_loadu_pd(ys4.as_ptr()) };
+                let mut vbest = _mm256_set1_pd(f64::INFINITY);
+                let mut inside_bits: u32 = 0;
+                for e in 0..4 {
+                    let ax = eax4[e];
+                    let ay = eay4[e];
+                    let by = eby4[e];
+                    let dx = edx4[e];
+                    let dy = edy4[e];
+                    let ay_gt = _mm256_cmp_pd::<_CMP_GT_OQ>(ay, vy);
+                    let by_gt = _mm256_cmp_pd::<_CMP_GT_OQ>(by, vy);
+                    let straddle = _mm256_xor_pd(ay_gt, by_gt);
+                    let x_cross = _mm256_add_pd(
+                        _mm256_div_pd(_mm256_mul_pd(dx, _mm256_sub_pd(vy, ay)), dy),
+                        ax,
+                    );
+                    let x_lt = _mm256_cmp_pd::<_CMP_LT_OQ>(vx, x_cross);
+                    let hit = _mm256_and_pd(straddle, x_lt);
+                    inside_bits ^= _mm256_movemask_pd(hit) as u32;
+                    let d2 = if all_nz || elen2_s[e] != 0.0 {
+                        let num = _mm256_add_pd(
+                            _mm256_mul_pd(_mm256_sub_pd(vx, ax), dx),
+                            _mm256_mul_pd(_mm256_sub_pd(vy, ay), dy),
+                        );
+                        let t0 = _mm256_div_pd(num, elen2_4[e]);
+                        let t = _mm256_max_pd(_mm256_min_pd(t0, vone), vzero);
+                        let qx = _mm256_sub_pd(_mm256_add_pd(ax, _mm256_mul_pd(t, dx)), vx);
+                        let qy = _mm256_sub_pd(_mm256_add_pd(ay, _mm256_mul_pd(t, dy)), vy);
+                        _mm256_add_pd(_mm256_mul_pd(qx, qx), _mm256_mul_pd(qy, qy))
+                    } else {
+                        let qx = _mm256_sub_pd(ax, vx);
+                        let qy = _mm256_sub_pd(ay, vy);
+                        _mm256_add_pd(_mm256_mul_pd(qx, qx), _mm256_mul_pd(qy, qy))
+                    };
+                    vbest = _mm256_min_pd(vbest, d2);
+                }
+                let vsqrt = _mm256_sqrt_pd(vbest);
+                let mut ds = [0.0f64; 4];
+                unsafe { _mm256_storeu_pd(ds.as_mut_ptr(), vsqrt) };
+                for k in 0..4 {
+                    let b = ds[k];
+                    if b != 0.0 && ((inside_bits >> k) & 1) == 0 {
+                        ds[k] = -b;
+                    }
+                }
+                consider_d(self, &mut best, x_lo, y_lo, h, ds[0], 0);
+                consider_d(self, &mut best, x_hi, y_lo, h, ds[1], 0);
+                consider_d(self, &mut best, x_lo, y_hi, h, ds[2], 0);
+                consider_d(self, &mut best, x_hi, y_hi, h, ds[3], 0);
+            }
+        } else if ne < 16 {
             while !self.heap.is_empty() {
                 let c = self.heap_pop();
                 if c.max - best.d <= precision {
@@ -6781,7 +6924,11 @@ fn locate_ring_tagged(
         ax = bx;
         ay = by;
     }
-    if inside { 2 } else { 0 }
+    if inside {
+        2
+    } else {
+        0
+    }
 }
 
 #[inline(always)]
@@ -8191,8 +8338,8 @@ fn bounds_i32(xs: &[i32], ys: &[i32]) -> (i32, i32, i32, i32) {
 /// Returns 0 if not handled (caller falls back to general `transform_full`), or
 /// `(n << 3) | ((clean as isize) << 2) | ((undecided as isize) << 1) | 1` with cleaned
 /// tagged grid coordinates written to `out_x_tagged[0..n]` and `out_y_tagged[0..n]`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn osmk_tier_snap_single_i32(
+#[inline(always)]
+unsafe fn tier_snap_single_i32_impl<const TO_I32: bool>(
     lons: *const i32,
     lats: *const i32,
     nv_in: usize,
@@ -8205,6 +8352,8 @@ pub unsafe extern "C" fn osmk_tier_snap_single_i32(
     gcell: i64,
     out_x_tagged: *mut isize,
     out_y_tagged: *mut isize,
+    out_x_i32: *mut i32,
+    out_y_i32: *mut i32,
 ) -> isize {
     unsafe {
         if nv_in == 0 {
@@ -8277,7 +8426,11 @@ pub unsafe extern "C" fn osmk_tier_snap_single_i32(
                                 y1 = y;
                             }
                         }
-                        if ok { Some((x0, y0, x1, y1)) } else { None }
+                        if ok {
+                            Some((x0, y0, x1, y1))
+                        } else {
+                            None
+                        }
                     }
                 }
                 #[cfg(not(target_arch = "x86_64"))]
@@ -8324,7 +8477,11 @@ pub unsafe extern "C" fn osmk_tier_snap_single_i32(
                             y1 = y;
                         }
                     }
-                    if ok { Some((x0, y0, x1, y1)) } else { None }
+                    if ok {
+                        Some((x0, y0, x1, y1))
+                    } else {
+                        None
+                    }
                 }
             };
 
@@ -8361,9 +8518,14 @@ pub unsafe extern "C" fn osmk_tier_snap_single_i32(
                 {
                     return 0;
                 }
-                for i in 0..w {
-                    *out_x_tagged.add(i) = ((*bx_s.get_unchecked(i) as isize) << 1) | 1;
-                    *out_y_tagged.add(i) = ((*by_s.get_unchecked(i) as isize) << 1) | 1;
+                if TO_I32 {
+                    std::ptr::copy_nonoverlapping(bx_s.as_ptr(), out_x_i32, w);
+                    std::ptr::copy_nonoverlapping(by_s.as_ptr(), out_y_i32, w);
+                } else {
+                    for i in 0..w {
+                        *out_x_tagged.add(i) = ((*bx_s.get_unchecked(i) as isize) << 1) | 1;
+                        *out_y_tagged.add(i) = ((*by_s.get_unchecked(i) as isize) << 1) | 1;
+                    }
                 }
                 ((w as isize) << 3) | ((clean as isize) << 2) | 1
             } else {
@@ -8411,13 +8573,88 @@ pub unsafe extern "C" fn osmk_tier_snap_single_i32(
                     }
                     r != 0
                 };
-                for i in 0..n {
-                    *out_x_tagged.add(i) = ((*bx_s.get_unchecked(i) as isize) << 1) | 1;
-                    *out_y_tagged.add(i) = ((*by_s.get_unchecked(i) as isize) << 1) | 1;
+                if TO_I32 {
+                    std::ptr::copy_nonoverlapping(bx_s.as_ptr(), out_x_i32, n);
+                    std::ptr::copy_nonoverlapping(by_s.as_ptr(), out_y_i32, n);
+                } else {
+                    for i in 0..n {
+                        *out_x_tagged.add(i) = ((*bx_s.get_unchecked(i) as isize) << 1) | 1;
+                        *out_y_tagged.add(i) = ((*by_s.get_unchecked(i) as isize) << 1) | 1;
+                    }
                 }
                 ((n as isize) << 3) | ((clean as isize) << 2) | ((undecided as isize) << 1) | 1
             }
         })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_tier_snap_single_i32(
+    lons: *const i32,
+    lats: *const i32,
+    nv_in: usize,
+    origin_x: f64,
+    origin_y: f64,
+    quantum: f64,
+    flags: u32,
+    cx: i64,
+    cy: i64,
+    gcell: i64,
+    out_x_tagged: *mut isize,
+    out_y_tagged: *mut isize,
+) -> isize {
+    unsafe {
+        tier_snap_single_i32_impl::<false>(
+            lons,
+            lats,
+            nv_in,
+            origin_x,
+            origin_y,
+            quantum,
+            flags,
+            cx,
+            cy,
+            gcell,
+            out_x_tagged,
+            out_y_tagged,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn osmk_tier_snap_single_i32_to_i32(
+    lons: *const i32,
+    lats: *const i32,
+    nv_in: usize,
+    origin_x: f64,
+    origin_y: f64,
+    quantum: f64,
+    flags: u32,
+    cx: i64,
+    cy: i64,
+    gcell: i64,
+    out_x_i32: *mut i32,
+    out_y_i32: *mut i32,
+) -> isize {
+    unsafe {
+        tier_snap_single_i32_impl::<true>(
+            lons,
+            lats,
+            nv_in,
+            origin_x,
+            origin_y,
+            quantum,
+            flags,
+            cx,
+            cy,
+            gcell,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            out_x_i32,
+            out_y_i32,
+        )
     }
 }
 
@@ -9535,7 +9772,11 @@ pub unsafe extern "C" fn osmk_tri_fast_walk_i32(
                 st.stack.push((i << 32) | k_val);
             }
         }
-        if visited == nt { dir } else { 0 }
+        if visited == nt {
+            dir
+        } else {
+            0
+        }
     })
 }
 
@@ -9615,12 +9856,20 @@ thread_local! {
 
 #[inline(always)]
 fn half_next(h: usize) -> usize {
-    if h % 3 == 2 { h - 2 } else { h + 1 }
+    if h % 3 == 2 {
+        h - 2
+    } else {
+        h + 1
+    }
 }
 
 #[inline(always)]
 fn half_prev(h: usize) -> usize {
-    if h % 3 == 0 { h + 2 } else { h - 1 }
+    if h % 3 == 0 {
+        h + 2
+    } else {
+        h - 1
+    }
 }
 
 #[inline(always)]
@@ -10622,6 +10871,29 @@ mod tier_proj_tests {
         assert_eq!(res >> 3, 4);
         assert_eq!((res >> 2) & 1, 1);
         assert_eq!((res >> 1) & 1, 0);
+        let mut ox32 = [0i32; 4];
+        let mut oy32 = [0i32; 4];
+        let res32 = unsafe {
+            osmk_tier_snap_single_i32_to_i32(
+                r_lons.as_ptr(),
+                r_lats.as_ptr(),
+                4,
+                origin_x,
+                origin_y,
+                quantum,
+                1 | 2 | 4,
+                0,
+                0,
+                100_000,
+                ox32.as_mut_ptr(),
+                oy32.as_mut_ptr(),
+            )
+        };
+        assert_eq!(res32, res);
+        for i in 0..4 {
+            assert_eq!(ox32[i] as isize, ox[i] >> 1);
+            assert_eq!(oy32[i] as isize, oy[i] >> 1);
+        }
     }
 }
 
@@ -10837,7 +11109,11 @@ mod small_self_intersect_tests {
                     }
                 }
             }
-            if inside { 2 } else { 0 }
+            if inside {
+                2
+            } else {
+                0
+            }
         };
         for case in 0..300 {
             let n = 3 + (next_u64() as usize % 120);

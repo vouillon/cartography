@@ -2581,16 +2581,21 @@ let compile_building_bucket ~id ~keys:kc ~values:vc =
   else fun row ->
     let k0 = C.row_start kc row and k1 = C.row_end kc row in
     let v0 = C.row_start vc row in
-    let find k =
-      let rec go j =
-        if j >= k1 then None
-        else if C.code kc j = k then
-          Some (C.get_string vc (C.code vc (v0 + j - k0)))
-        else go (j + 1)
-      in
-      if k < 0 then None else go k0
+    let ch = ref (-1) and cs = ref (-1) in
+    for j = k0 to k1 - 1 do
+      let k = C.code kc j in
+      if k = k_height && k_height >= 0 && !ch < 0 then
+        ch := C.code vc (v0 + j - k0)
+      else if k = k_storeys && k_storeys >= 0 && !cs < 0 then
+        cs := C.code vc (v0 + j - k0)
+    done;
+    let level =
+      if !ch < 0 && !cs < 0 then 0
+      else
+        let height = if !ch < 0 then None else Some (C.get_string vc !ch)
+        and storeys = if !cs < 0 then None else Some (C.get_string vc !cs) in
+        Building_height.of_tags ~height ~storeys
     in
-    bucket row
-      (Building_height.of_tags ~height:(find k_height) ~storeys:(find k_storeys))
+    bucket row level
 
 let background = hex 0xf2efe9

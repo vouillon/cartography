@@ -574,6 +574,341 @@ type compiled_poi = {
 let compile_cache : compiled_poi option Domain.DLS.key =
   Domain.DLS.new_key (fun () -> None)
 
+type int_map = { im_keys : int array; im_vals : int array; im_mask : int }
+
+let empty_int_map = { im_keys = [| -1 |]; im_vals = [| -1 |]; im_mask = 0 }
+
+let make_int_map xs =
+  let n = List.length xs in
+  if n = 0 then empty_int_map
+  else
+    let cap =
+      let rec go c = if c >= max 16 (n * 4) then c else go (c lsl 1) in
+      go 16
+    in
+    let mask = cap - 1 in
+    let keys = Array.make cap (-1) and vals = Array.make cap (-1) in
+    List.iter
+      (fun (k, v) ->
+        if k >= 0 then
+          let h = (k lxor (k lsr 16) * 0x45d9f3b) lsr 12 in
+          let rec ins slot =
+            let cur = Array.unsafe_get keys slot in
+            if cur = -1 then begin
+              Array.unsafe_set keys slot k;
+              Array.unsafe_set vals slot v
+            end
+            else if cur = k then ()
+            else ins ((slot + 1) land mask)
+          in
+          ins (h land mask))
+      xs;
+    { im_keys = keys; im_vals = vals; im_mask = mask }
+
+let[@inline always] int_map_find m k =
+  let keys = m.im_keys and mask = m.im_mask in
+  let h = (k lxor (k lsr 16) * 0x45d9f3b) lsr 12 in
+  let rec go slot =
+    let cur = Array.unsafe_get keys slot in
+    if cur = k then Array.unsafe_get m.im_vals slot
+    else if cur = -1 then -1
+    else go ((slot + 1) land mask)
+  in
+  go (h land mask)
+
+type compiled_classifier = {
+  cc_k_dict : C.dict_key;
+  cc_k_size : int;
+  cc_v_dict : C.dict_key;
+  cc_v_size : int;
+  cc_key_set : int_set;
+  cc_pair_map : int_map;
+  cc_k_info : int;
+  cc_k_religion : int;
+  cc_k_station : int;
+  cc_k_access : int;
+  cc_k_shelter_type : int;
+  cc_v_office : int;
+  cc_v_visitor_centre : int;
+  cc_v_guidepost : int;
+  cc_v_board : int;
+  cc_v_map : int;
+  cc_v_christian : int;
+  cc_v_muslim : int;
+  cc_v_jewish : int;
+  cc_v_buddhist : int;
+  cc_v_subway : int;
+  cc_v_np_private : int;
+  cc_v_np_customers : int;
+  cc_v_np_no : int;
+  cc_v_np_permit : int;
+  cc_v_np_delivery : int;
+  cc_v_sh_pt : int;
+  cc_v_sh_sc : int;
+  cc_v_sh_cs : int;
+  cc_v_sh_bs : int;
+}
+
+let classifier_cache : compiled_classifier option Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> None)
+
+let compile_classifier ~keys:kc ~values:vc =
+  let d =
+    match Domain.DLS.get classifier_cache with
+    | Some d
+      when C.same_dict_key d.cc_k_dict kc
+           && d.cc_k_size = C.dict_size kc
+           && C.same_dict_key d.cc_v_dict vc
+           && d.cc_v_size = C.dict_size vc ->
+        d
+    | _ ->
+        let ks = ref [] and ps = ref [] in
+        List.iter
+          (fun (k, v, cat) ->
+            let a = C.find_code kc k and b = C.find_code vc v in
+            if a >= 0 && b >= 0 then begin
+              ks := a :: !ks;
+              ps := ((a lsl 31) lor b, cat) :: !ps
+            end)
+          table;
+        let k_shop = C.find_code kc "shop" in
+        if k_shop >= 0 then
+          List.iter
+            (fun v ->
+              let b = C.find_code vc v in
+              if b >= 0 then begin
+                ks := k_shop :: !ks;
+                ps := ((k_shop lsl 31) lor b, food_shop) :: !ps
+              end)
+            food_shops;
+        (* Preserve first-match priority of [table] before [food_shops]. *)
+        let ps = List.rev !ps in
+        let fk = C.find_code kc and fv = C.find_code vc in
+        let d =
+          {
+            cc_k_dict = C.dict_key kc;
+            cc_k_size = C.dict_size kc;
+            cc_v_dict = C.dict_key vc;
+            cc_v_size = C.dict_size vc;
+            cc_key_set = make_int_set !ks;
+            cc_pair_map = make_int_map ps;
+            cc_k_info = fk "information";
+            cc_k_religion = fk "religion";
+            cc_k_station = fk "station";
+            cc_k_access = fk "access";
+            cc_k_shelter_type = fk "shelter_type";
+            cc_v_office = fv "office";
+            cc_v_visitor_centre = fv "visitor_centre";
+            cc_v_guidepost = fv "guidepost";
+            cc_v_board = fv "board";
+            cc_v_map = fv "map";
+            cc_v_christian = fv "christian";
+            cc_v_muslim = fv "muslim";
+            cc_v_jewish = fv "jewish";
+            cc_v_buddhist = fv "buddhist";
+            cc_v_subway = fv "subway";
+            cc_v_np_private = fv "private";
+            cc_v_np_customers = fv "customers";
+            cc_v_np_no = fv "no";
+            cc_v_np_permit = fv "permit";
+            cc_v_np_delivery = fv "delivery";
+            cc_v_sh_pt = fv "public_transport";
+            cc_v_sh_sc = fv "shopping_cart";
+            cc_v_sh_cs = fv "cycle_shed";
+            cc_v_sh_bs = fv "bicycle_shelter";
+          }
+        in
+        Domain.DLS.set classifier_cache (Some d);
+        d
+  in
+  let key_set = d.cc_key_set and pair_map = d.cc_pair_map in
+  let assoc_first k0 k1 v0 key_code =
+    if key_code < 0 then -1
+    else
+      let rec go j =
+        if j >= k1 then -1
+        else if C.code kc j = key_code then C.code vc (v0 + (j - k0))
+        else go (j + 1)
+      in
+      go k0
+  in
+  let is_not_public k0 k1 v0 =
+    let v = assoc_first k0 k1 v0 d.cc_k_access in
+    v >= 0
+    && (v = d.cc_v_np_private || v = d.cc_v_np_customers || v = d.cc_v_np_no
+      || v = d.cc_v_np_permit || v = d.cc_v_np_delivery)
+  in
+  fun ~named row ->
+    let k0 = C.row_start kc row
+    and k1 = C.row_end kc row
+    and v0 = C.row_start vc row in
+    let best = ref (-1) and is_attraction = ref false in
+    let np_cache = ref (-1) in
+    let not_public () =
+      let c = !np_cache in
+      if c >= 0 then c = 1
+      else
+        let r = is_not_public k0 k1 v0 in
+        np_cache := if r then 1 else 0;
+        r
+    in
+    for j = k0 to k1 - 1 do
+      let k = C.code kc j in
+      if k >= 0 && int_set_mem key_set k then
+        let raw =
+          int_map_find pair_map ((k lsl 31) lor C.code vc (v0 + (j - k0)))
+        in
+        if raw >= 0 then begin
+          let cat =
+            if raw = information then
+              let iv = assoc_first k0 k1 v0 d.cc_k_info in
+              if iv < 0 then -1
+              else if iv = d.cc_v_office || iv = d.cc_v_visitor_centre then raw
+              else if iv = d.cc_v_guidepost then guidepost
+              else if iv = d.cc_v_board || iv = d.cc_v_map then info_board
+              else -1
+            else if raw = place_of_worship then
+              let rv = assoc_first k0 k1 v0 d.cc_k_religion in
+              if rv < 0 then raw
+              else if rv = d.cc_v_christian then worship_christian
+              else if rv = d.cc_v_muslim then worship_muslim
+              else if rv = d.cc_v_jewish then worship_jewish
+              else if rv = d.cc_v_buddhist then worship_buddhist
+              else raw
+            else if raw = rail_station then
+              let sv = assoc_first k0 k1 v0 d.cc_k_station in
+              if sv >= 0 && sv = d.cc_v_subway then subway_station else raw
+            else if raw = shelter then
+              if not_public () then -1
+              else
+                let sv = assoc_first k0 k1 v0 d.cc_k_shelter_type in
+                if
+                  sv >= 0
+                  && (sv = d.cc_v_sh_pt || sv = d.cc_v_sh_sc
+                    || sv = d.cc_v_sh_cs || sv = d.cc_v_sh_bs)
+                then -1
+                else raw
+            else if private_filtered raw then if not_public () then -1 else raw
+            else raw
+          in
+          if cat = attraction then is_attraction := true
+          else if cat >= 0 && better cat !best then best := cat
+        end
+    done;
+    let cat_named =
+      if not !is_attraction then !best
+      else if !best < 0 then attraction
+      else if !best = tree then tree
+      else if categories.(!best).group = 1 then !best
+      else if promoted.(!best) >= 0 then promoted.(!best)
+      else attraction
+    in
+    let cat =
+      if cat_named < 0 || named then cat_named
+      else if not categories.(cat_named).unnamed then -1
+      else if cat_named = parking && not_public () then -1
+      else cat_named
+    in
+    (cat, cat_named)
+
+type compiled_tree_detail = {
+  td_k_dict : C.dict_key;
+  td_k_size : int;
+  td_k_leaf_type : int;
+  td_k_genus : int;
+  td_k_species : int;
+  td_k_crown : int;
+  td_k_circ : int;
+  td_k_trunk : int;
+  td_k_height : int;
+}
+
+let tree_detail_cache : compiled_tree_detail option Domain.DLS.key =
+  Domain.DLS.new_key (fun () -> None)
+
+let default_tree_detail =
+  let kind = Trees.kind ~leaf_type:None ~genus:None ~species:None in
+  Trees.code kind
+    (Trees.crown ~crown:None ~circumference:None ~trunk:None ~height:None
+       ~conifer:false)
+
+let compile_tree_detail ~keys:kc ~values:vc =
+  let d =
+    match Domain.DLS.get tree_detail_cache with
+    | Some d when C.same_dict_key d.td_k_dict kc && d.td_k_size = C.dict_size kc
+      ->
+        d
+    | _ ->
+        let fk = C.find_code kc in
+        let d =
+          {
+            td_k_dict = C.dict_key kc;
+            td_k_size = C.dict_size kc;
+            td_k_leaf_type = fk "leaf_type";
+            td_k_genus = fk "genus";
+            td_k_species = fk "species";
+            td_k_crown = fk "diameter_crown";
+            td_k_circ = fk "circumference";
+            td_k_trunk = fk "diameter";
+            td_k_height = fk "height";
+          }
+        in
+        Domain.DLS.set tree_detail_cache (Some d);
+        d
+  in
+  fun row ->
+    let k0 = C.row_start kc row
+    and k1 = C.row_end kc row
+    and v0 = C.row_start vc row in
+    let c_lt = ref (-1)
+    and c_gen = ref (-1)
+    and c_sp = ref (-1)
+    and c_cr = ref (-1)
+    and c_ci = ref (-1)
+    and c_tr = ref (-1)
+    and c_ht = ref (-1) in
+    let any = ref false in
+    for j = k0 to k1 - 1 do
+      let k = C.code kc j in
+      if k >= 0 then
+        begin if k = d.td_k_leaf_type && !c_lt < 0 then (
+          c_lt := C.code vc (v0 + (j - k0));
+          any := true)
+        else if k = d.td_k_genus && !c_gen < 0 then (
+          c_gen := C.code vc (v0 + (j - k0));
+          any := true)
+        else if k = d.td_k_species && !c_sp < 0 then (
+          c_sp := C.code vc (v0 + (j - k0));
+          any := true)
+        else if k = d.td_k_crown && !c_cr < 0 then (
+          c_cr := C.code vc (v0 + (j - k0));
+          any := true)
+        else if k = d.td_k_circ && !c_ci < 0 then (
+          c_ci := C.code vc (v0 + (j - k0));
+          any := true)
+        else if k = d.td_k_trunk && !c_tr < 0 then (
+          c_tr := C.code vc (v0 + (j - k0));
+          any := true)
+        else if k = d.td_k_height && !c_ht < 0 then (
+          c_ht := C.code vc (v0 + (j - k0));
+          any := true)
+        end
+    done;
+    if not !any then default_tree_detail
+    else
+      let opt c = if c < 0 then None else Some (C.get_string vc c) in
+      let kind =
+        Trees.kind ~leaf_type:(opt !c_lt) ~genus:(opt !c_gen)
+          ~species:(opt !c_sp)
+      in
+      Trees.code kind
+        (Trees.crown ~crown:(opt !c_cr) ~circumference:(opt !c_ci)
+           ~trunk:(opt !c_tr) ~height:(opt !c_ht)
+           ~conifer:
+             (match kind with
+             | Conifer -> true
+             | Unknown | Broadleaved -> false))
+
 let compile ~keys:kc ~values:vc =
   let d =
     match Domain.DLS.get compile_cache with

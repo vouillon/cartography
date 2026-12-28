@@ -49,6 +49,14 @@ val materialize : ?sort:bool -> Db.t -> Build.tables -> Table.t * stats
 (** Writes [render/pois] (sorted by {!Labels.Label.hilbert}, type, id when
     [sort] is true, the default). *)
 
+val materialize_split :
+  Db.t -> Build.tables -> (Table.t * Table.t * Table.t * Table.t) * stats
+(** Single-pass split of {!materialize} ([~sort:false]) into
+    [(set0, set1, landmarks_raw, early)] tables ([render/pois_set0],
+    [render/pois_set1], [render/pois_lm_raw], [render/pois_early]) so
+    {!landmarks} and each POI label set scan only their matching rows with
+    bit-identical output. *)
+
 val landmarks_path : string
 (** ["render/landmarks"]. *)
 

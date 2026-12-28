@@ -64,14 +64,6 @@ let collect_local_counts g =
         !all_locals);
   (unnamed, !places, !labelled)
 
-(* Not a point of interest for want of a name: counted by the group it would have. *)
-let count_unnamed lc ~named tags =
-  if not named then
-    let c = Poi_style.classify ~named:true tags in
-    if c >= 0 then
-      let grp = Poi_style.categories.(c).group in
-      lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
-
 let path = "render/pois"
 
 (* One candidate: from a node or an area. *)
@@ -117,6 +109,10 @@ module Geom = struct
 end
 
 let parking = Poi_style.index "parking"
+let peak_cat = Poi_style.index "peak"
+let volcano_cat = Poi_style.index "volcano"
+let saddle_cat = Poi_style.index "saddle"
+let tree_cat = Poi_style.index "tree"
 let building_cls = Label_style.index "building"
 let landuse_cls = Label_style.index "landuse"
 
@@ -168,11 +164,9 @@ let row_cols : Exprs.t =
     Row.detail;
   ]
 
-(* The name, cleaned as a label's text ({!Label_style.text}). *)
-let name_of tags = Label_style.text ~cls:(-1) tags
-
 let nodes (t : Build.tables) =
   let module Pt = F.Points in
+  let module C = Slice.String_list_codes in
   let pts =
     match Build.point_flags t.points with
     | Some flags ->
@@ -190,167 +184,229 @@ let nodes (t : Build.tables) =
          and lat_v = Slice.Int.of_slice (Batch.column b Pt.lat) in
          let keys_c = Batch.column b Pt.tag_keys
          and vals_c = Batch.column b Pt.tag_values in
-         let kc = Slice.String_list_codes.of_slice keys_c
-         and vc = Slice.String_list_codes.of_slice vals_c in
+         let kc = C.of_slice keys_c and vc = C.of_slice vals_c in
          let maybe = Poi_style.compile ~keys:kc ~values:vc in
+         let classify_row = Poi_style.compile_classifier ~keys:kc ~values:vc in
+         let name_of_row =
+           Label_style.compile_name ~lang:None ~keys:kc ~values:vc
+         in
+         let tree_detail = Poi_style.compile_tree_detail ~keys:kc ~values:vc in
+         let k_place = C.find_code kc "place"
+         and k_natural = C.find_code kc "natural" in
          let lc = get_local_counts () in
          fun row ->
            if maybe row then begin
-             let tags =
-               Rules.zip (Slice.get keys_c row) (Slice.get vals_c row)
-             in
-             let text = name_of tags in
+             let text = name_of_row row in
              let named = Option.is_some text in
-             let cat = Poi_style.classify ~named tags in
-             if cat < 0 then count_unnamed lc ~named tags;
-             (* A place node is labelled as a place already. *)
-             let place =
-               cat >= 0 && named
-               && Option.is_some (Label_style.place_class tags)
-             in
-             if place then lc.places <- lc.places + 1;
-             (* An unnamed parking: an area large enough only (its size unknown here). *)
-             let small = cat = parking && not named in
-             if small then begin
-               let grp = Poi_style.categories.(cat).group in
-               lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
-             end;
-             if cat >= 0 && (not place) && not small then
-               let lon = Slice.Int.get lon_v row
-               and lat = Slice.Int.get lat_v row in
-               let text =
-                 Poi_style.label_text ~cat
-                   ~name:(Option.value text ~default:"")
-                   tags
+             let cat, cat_if_named = classify_row ~named row in
+             if cat < 0 then
+               begin if (not named) && cat_if_named >= 0 then
+                 let grp = Poi_style.categories.(cat_if_named).group in
+                 lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
+               end
+             else
+               let tags_opt = ref None in
+               let get_tags () =
+                 match !tags_opt with
+                 | Some t -> t
+                 | None ->
+                     let t =
+                       Rules.zip (Slice.get keys_c row) (Slice.get vals_c row)
+                     in
+                     tags_opt := Some t;
+                     t
                in
-               let tile =
-                 pack_tile (floor_div lon tile_size) (floor_div lat tile_size)
+               (* A place node is labelled as a place already. *)
+               let place =
+                 if (not named) || (k_place < 0 && k_natural < 0) then false
+                 else
+                   let k0 = C.row_start kc row and k1 = C.row_end kc row in
+                   let rec has_pn j =
+                     if j >= k1 then false
+                     else
+                       let c = C.code kc j in
+                       (k_place >= 0 && c = k_place)
+                       || (k_natural >= 0 && c = k_natural)
+                       || has_pn (j + 1)
+                   in
+                   has_pn k0
+                   && Option.is_some (Label_style.place_class (get_tags ()))
                in
-               set_row out ~cat ~tile ~is_halo:false ~named ~text ~osm_type:0
-                 ~osm_id:(Slice.Int.get osm_id_v row)
-                 ~lon ~lat ~box:(lon, lat, lon, lat) ~area:0.
-                 ~detail:(Poi_style.detail ~cat tags)
+               if place then lc.places <- lc.places + 1;
+               (* An unnamed parking: an area large enough only (its size unknown here). *)
+               let small = cat = parking && not named in
+               if small then begin
+                 let grp = Poi_style.categories.(cat).group in
+                 lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
+               end;
+               if (not place) && not small then
+                 let lon = Slice.Int.get lon_v row
+                 and lat = Slice.Int.get lat_v row in
+                 let name = Option.value text ~default:"" in
+                 let text =
+                   if cat = peak_cat || cat = volcano_cat || cat = saddle_cat
+                   then Poi_style.label_text ~cat ~name (get_tags ())
+                   else name
+                 in
+                 let detail =
+                   if cat = tree_cat then tree_detail row
+                   else if Poi_style.is_landmark cat then
+                     Poi_style.detail ~cat (get_tags ())
+                   else 0
+                 in
+                 let tile =
+                   pack_tile (floor_div lon tile_size) (floor_div lat tile_size)
+                 in
+                 set_row out ~cat ~tile ~is_halo:false ~named ~text ~osm_type:0
+                   ~osm_id:(Slice.Int.get osm_id_v row)
+                   ~lon ~lat ~box:(lon, lat, lon, lat) ~area:0. ~detail
            end)
   |> Q.select row_cols
 
 let point_buf_key = Domain.DLS.new_key (fun () -> ([| 0 |], [| 0 |]))
 
 let areas (t : Build.tables) =
-  let emit_area ~osm_type_c ~osm_id_c ~lons_v ~lats_v ~rings_v ~polygons_v
-      ~min_lon_v ~min_lat_v ~max_lon_v ~max_lat_v ~keys_c ~vals_c ~is_labelled
-      ~lc row out =
-    let tags = Rules.zip (Slice.get keys_c row) (Slice.get vals_c row) in
-    let text = name_of tags in
+  let emit_area ~osm_type_sc ~rel_code ~osm_id_v ~lons_v ~lats_v ~rings_v
+      ~polygons_v ~min_lon_v ~min_lat_v ~max_lon_v ~max_lat_v ~keys_c ~vals_c
+      ~classify_row ~name_of_row ~is_labelled ~lc row out =
+    let text = name_of_row row in
     let named = Option.is_some text in
-    let cat = Poi_style.classify ~named tags in
-    if cat < 0 then count_unnamed lc ~named tags;
-    (* A named area of water, a park or a wood has its area label. *)
-    let labelled = cat >= 0 && named && is_labelled row in
-    if labelled then lc.labelled <- lc.labelled + 1;
-    if cat >= 0 && not labelled then
-      let bx0 = Slice.Int.get min_lon_v row
-      and by0 = Slice.Int.get min_lat_v row
-      and bx1 = Slice.Int.get max_lon_v row
-      and by1 = Slice.Int.get max_lat_v row in
-      let anchor =
-        if (not named) && cat = parking then begin
-          let min_abs_lat =
-            if by0 <= 0 && by1 >= 0 then 0
-            else max 0 (min (abs by0) (abs by1) - 1)
-          in
-          let c_max =
-            Float.cos (float min_abs_lat *. 1e-7 *. Float.pi /. 180.)
-          in
-          let min_area_m2 =
-            Poi_style.unnamed_parking_m2 *. 0.999999 /. (c_max *. c_max)
-          in
-          let bbox_too_small =
-            by0 > -850_000_000 && by1 < 850_000_000
-            &&
-            let p0 = Slice.Int_list.row_start polygons_v row
-            and p1 = Slice.Int_list.row_end polygons_v row in
-            p1 - p0 >= 2
-            && Slice.Int_list.elem polygons_v (p0 + 1)
-               > Slice.Int_list.elem polygons_v p0
-            &&
-            let max_merc_area =
-              float (bx1 - bx0 + 2)
-              *. Line_merge.unit_m
-              *. (Map_format.Mercator.y_of_lat (float (by1 + 2) *. 1e-7)
-                 -. Map_format.Mercator.y_of_lat (float (by0 - 2) *. 1e-7))
+    let cat, cat_if_named = classify_row ~named row in
+    if cat < 0 then
+      begin if (not named) && cat_if_named >= 0 then
+        let grp = Poi_style.categories.(cat_if_named).group in
+        lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
+      end
+    else
+      (* A named area of water, a park or a wood has its area label. *)
+      let labelled = named && is_labelled row in
+      if labelled then lc.labelled <- lc.labelled + 1;
+      if not labelled then
+        let bx0 = Slice.Int.get min_lon_v row
+        and by0 = Slice.Int.get min_lat_v row
+        and bx1 = Slice.Int.get max_lon_v row
+        and by1 = Slice.Int.get max_lat_v row in
+        let anchor =
+          if (not named) && cat = parking then begin
+            let min_abs_lat =
+              if by0 <= 0 && by1 >= 0 then 0
+              else max 0 (min (abs by0) (abs by1) - 1)
             in
-            max_merc_area <. min_area_m2
-          in
-          if bbox_too_small then `Too_small
+            let c_max =
+              Float.cos (float min_abs_lat *. 1e-7 *. Float.pi /. 180.)
+            in
+            let min_area_m2 =
+              Poi_style.unnamed_parking_m2 *. 0.999999 /. (c_max *. c_max)
+            in
+            let bbox_too_small =
+              by0 > -850_000_000 && by1 < 850_000_000
+              &&
+              let p0 = Slice.Int_list.row_start polygons_v row
+              and p1 = Slice.Int_list.row_end polygons_v row in
+              p1 - p0 >= 2
+              && Slice.Int_list.elem polygons_v (p0 + 1)
+                 > Slice.Int_list.elem polygons_v p0
+              &&
+              let max_merc_area =
+                float (bx1 - bx0 + 2)
+                *. Line_merge.unit_m
+                *. (Map_format.Mercator.y_of_lat (float (by1 + 2) *. 1e-7)
+                   -. Map_format.Mercator.y_of_lat (float (by0 - 2) *. 1e-7))
+              in
+              max_merc_area <. min_area_m2
+            in
+            if bbox_too_small then `Too_small
+            else
+              Labels.area_anchor_views_min ~min_area_m2 lons_v lats_v rings_v
+                polygons_v row
+          end
           else
-            Labels.area_anchor_views_min ~min_area_m2 lons_v lats_v rings_v
+            Labels.area_anchor_views_min ~min_area_m2:0. lons_v lats_v rings_v
               polygons_v row
-        end
-        else
-          Labels.area_anchor_views_min ~min_area_m2:0. lons_v lats_v rings_v
-            polygons_v row
-      in
-      match anchor with
-      | `Empty -> ()
-      | `Too_small ->
-          let grp = Poi_style.categories.(cat).group in
-          lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
-      | `Anchor (_, y, area)
-        when (not named) && cat = parking
-             && not (Poi_style.large_parking ~area_m2:area ~lat:y) ->
-          let grp = Poi_style.categories.(cat).group in
-          lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
-      | `Anchor (x, y, area) ->
-          let box = (bx0, by0, bx1, by1) in
-          let osm_type =
-            match Slice.get osm_type_c row with "relation" -> 2 | _ -> 1
-          in
-          let text =
-            Poi_style.label_text ~cat ~name:(Option.value text ~default:"") tags
-          in
-          let osm_id = Slice.get osm_id_c row in
-          let osm_landmark = Poi_style.is_landmark cat in
-          let tx_h = floor_div x tile_size and ty_h = floor_div y tile_size in
-          set_row out ~cat ~tile:(pack_tile tx_h ty_h) ~is_halo:false ~named
-            ~text ~osm_type ~osm_id ~lon:x ~lat:y ~box ~area
-            ~detail:(if osm_landmark then Poi_style.detail ~cat tags else 0);
-          (* Emit halo copies into any neighboring 1-degree tile overlapped by
-             the 30 m-grown box so node-in-area dedup stays exact across edges. *)
-          let my = int_of_float (Float.ceil (30. /. 111_195. *. 1e7)) in
-          let mid_lat = (by0 + by1) / 2 in
-          let mx =
-            int_of_float
-              (Float.ceil
-                 (30.
-                 /. (111_195.
-                    *. Float.max 0.01
-                         (Float.cos (float mid_lat *. 1e-7 *. Float.pi /. 180.))
-                    )
-                 *. 1e7))
-          in
-          let gx0 = bx0 - mx
-          and gx1 = bx1 + mx
-          and gy0 = by0 - my
-          and gy1 = by1 + my in
-          let cell = 20_000 in
-          let cx0 = gx0 / cell
-          and cx1 = gx1 / cell
-          and cy0 = gy0 / cell
-          and cy1 = gy1 / cell in
-          if (cx1 - cx0 + 1) * (cy1 - cy0 + 1) <= 4096 then
-            let tx0 = floor_div gx0 tile_size
-            and tx1 = floor_div gx1 tile_size
-            and ty0 = floor_div gy0 tile_size
-            and ty1 = floor_div gy1 tile_size in
-            if tx0 <> tx_h || tx1 <> tx_h || ty0 <> ty_h || ty1 <> ty_h then
-              for tx = tx0 to tx1 do
-                for ty = ty0 to ty1 do
-                  if tx <> tx_h || ty <> ty_h then
-                    set_row out ~cat ~tile:(pack_tile tx ty) ~is_halo:true
-                      ~named ~text ~osm_type ~osm_id ~lon:x ~lat:y ~box ~area
-                      ~detail:0
+        in
+        match anchor with
+        | `Empty -> ()
+        | `Too_small ->
+            let grp = Poi_style.categories.(cat).group in
+            lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
+        | `Anchor (_, y, area)
+          when (not named) && cat = parking
+               && not (Poi_style.large_parking ~area_m2:area ~lat:y) ->
+            let grp = Poi_style.categories.(cat).group in
+            lc.unnamed.(grp) <- lc.unnamed.(grp) + 1
+        | `Anchor (x, y, area) ->
+            let box = (bx0, by0, bx1, by1) in
+            let osm_type =
+              if
+                rel_code >= 0
+                && Slice.String_codes.code osm_type_sc row = rel_code
+              then 2
+              else 1
+            in
+            let name = Option.value text ~default:"" in
+            let need_ele =
+              cat = peak_cat || cat = volcano_cat || cat = saddle_cat
+            in
+            let osm_landmark = Poi_style.is_landmark cat in
+            let tags_opt = ref None in
+            let get_tags () =
+              match !tags_opt with
+              | Some t -> t
+              | None ->
+                  let t =
+                    Rules.zip (Slice.get keys_c row) (Slice.get vals_c row)
+                  in
+                  tags_opt := Some t;
+                  t
+            in
+            let text =
+              if need_ele then Poi_style.label_text ~cat ~name (get_tags ())
+              else name
+            in
+            let osm_id = Slice.Int.get osm_id_v row in
+            let detail =
+              if osm_landmark then Poi_style.detail ~cat (get_tags ()) else 0
+            in
+            let tx_h = floor_div x tile_size and ty_h = floor_div y tile_size in
+            set_row out ~cat ~tile:(pack_tile tx_h ty_h) ~is_halo:false ~named
+              ~text ~osm_type ~osm_id ~lon:x ~lat:y ~box ~area ~detail;
+            (* Emit halo copies into any neighboring 1-degree tile overlapped by
+               the 30 m-grown box so node-in-area dedup stays exact across edges. *)
+            let my = int_of_float (Float.ceil (30. /. 111_195. *. 1e7)) in
+            let mid_lat = (by0 + by1) / 2 in
+            let mx =
+              int_of_float
+                (Float.ceil
+                   (30.
+                   /. (111_195.
+                      *. Float.max 0.01
+                           (Float.cos
+                              (float mid_lat *. 1e-7 *. Float.pi /. 180.)))
+                   *. 1e7))
+            in
+            let gx0 = bx0 - mx
+            and gx1 = bx1 + mx
+            and gy0 = by0 - my
+            and gy1 = by1 + my in
+            let cell = 20_000 in
+            let cx0 = gx0 / cell
+            and cx1 = gx1 / cell
+            and cy0 = gy0 / cell
+            and cy1 = gy1 / cell in
+            if (cx1 - cx0 + 1) * (cy1 - cy0 + 1) <= 4096 then
+              let tx0 = floor_div gx0 tile_size
+              and tx1 = floor_div gx1 tile_size
+              and ty0 = floor_div gy0 tile_size
+              and ty1 = floor_div gy1 tile_size in
+              if tx0 <> tx_h || tx1 <> tx_h || ty0 <> ty_h || ty1 <> ty_h then
+                for tx = tx0 to tx1 do
+                  for ty = ty0 to ty1 do
+                    if tx <> tx_h || ty <> ty_h then
+                      set_row out ~cat ~tile:(pack_tile tx ty) ~is_halo:true
+                        ~named ~text ~osm_type ~osm_id ~lon:x ~lat:y ~box ~area
+                        ~detail:0
+                  done
                 done
-              done
   in
   match Build.cached_polygon_flags t.polygons with
   | Some flags_ba ->
@@ -380,8 +436,13 @@ let areas (t : Build.tables) =
              P.tag_values;
            ] (fun b out ->
              let flag_v = Slice.Int.of_slice (Batch.column b flag_col) in
-             let osm_type_c = Batch.column b P.osm_type
-             and osm_id_c = Batch.column b P.osm_id in
+             let osm_type_sc =
+               Slice.String_codes.of_slice (Batch.column b P.osm_type)
+             in
+             let rel_code =
+               Slice.String_codes.find_code osm_type_sc "relation"
+             in
+             let osm_id_v = Slice.Int.of_slice (Batch.column b P.osm_id) in
              let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
              and lats_v = Slice.Int_list.of_slice (Batch.column b P.lats)
              and rings_v = Slice.Int_list.of_slice (Batch.column b P.rings)
@@ -393,12 +454,21 @@ let areas (t : Build.tables) =
              and max_lat_v = Slice.Int.of_slice (Batch.column b P.max_lat) in
              let keys_c = Batch.column b P.tag_keys
              and vals_c = Batch.column b P.tag_values in
+             let kc = Slice.String_list_codes.of_slice keys_c
+             and vc = Slice.String_list_codes.of_slice vals_c in
+             let classify_row =
+               Poi_style.compile_classifier ~keys:kc ~values:vc
+             in
+             let name_of_row =
+               Label_style.compile_name ~lang:None ~keys:kc ~values:vc
+             in
              let lc = get_local_counts () in
              let is_labelled row = Slice.Int.get flag_v row <> 0 in
              fun row ->
-               emit_area ~osm_type_c ~osm_id_c ~lons_v ~lats_v ~rings_v
-                 ~polygons_v ~min_lon_v ~min_lat_v ~max_lon_v ~max_lat_v ~keys_c
-                 ~vals_c ~is_labelled ~lc row out)
+               emit_area ~osm_type_sc ~rel_code ~osm_id_v ~lons_v ~lats_v
+                 ~rings_v ~polygons_v ~min_lon_v ~min_lat_v ~max_lon_v
+                 ~max_lat_v ~keys_c ~vals_c ~classify_row ~name_of_row
+                 ~is_labelled ~lc row out)
       |> Q.select row_cols
   | None ->
       Q.scan t.polygons
@@ -417,8 +487,13 @@ let areas (t : Build.tables) =
              P.tag_keys;
              P.tag_values;
            ] (fun b out ->
-             let osm_type_c = Batch.column b P.osm_type
-             and osm_id_c = Batch.column b P.osm_id in
+             let osm_type_sc =
+               Slice.String_codes.of_slice (Batch.column b P.osm_type)
+             in
+             let rel_code =
+               Slice.String_codes.find_code osm_type_sc "relation"
+             in
+             let osm_id_v = Slice.Int.of_slice (Batch.column b P.osm_id) in
              let lons_v = Slice.Int_list.of_slice (Batch.column b P.lons)
              and lats_v = Slice.Int_list.of_slice (Batch.column b P.lats)
              and rings_v = Slice.Int_list.of_slice (Batch.column b P.rings)
@@ -433,6 +508,12 @@ let areas (t : Build.tables) =
              let kc = Slice.String_list_codes.of_slice keys_c
              and vc = Slice.String_list_codes.of_slice vals_c in
              let maybe = Poi_style.compile ~keys:kc ~values:vc in
+             let classify_row =
+               Poi_style.compile_classifier ~keys:kc ~values:vc
+             in
+             let name_of_row =
+               Label_style.compile_name ~lang:None ~keys:kc ~values:vc
+             in
              let style_of = Style.compile_classifier Area ~keys:kc ~values:vc in
              let lc = get_local_counts () in
              let is_labelled row =
@@ -445,9 +526,10 @@ let areas (t : Build.tables) =
              in
              fun row ->
                if maybe row then
-                 emit_area ~osm_type_c ~osm_id_c ~lons_v ~lats_v ~rings_v
-                   ~polygons_v ~min_lon_v ~min_lat_v ~max_lon_v ~max_lat_v
-                   ~keys_c ~vals_c ~is_labelled ~lc row out)
+                 emit_area ~osm_type_sc ~rel_code ~osm_id_v ~lons_v ~lats_v
+                   ~rings_v ~polygons_v ~min_lon_v ~min_lat_v ~max_lon_v
+                   ~max_lat_v ~keys_c ~vals_c ~classify_row ~name_of_row
+                   ~is_labelled ~lc row out)
       |> Q.select row_cols
 
 (* ---- Duplicates ---- *)
@@ -649,19 +731,21 @@ let landmark_expr =
 
 (* The other categories a theme shows before the zooms of the last tier
    ({!Map_format.Map_theme.label_zoom}: huts, viewpoints, camp sites). *)
-let early_expr =
+let is_early_cat =
   let first = Tiers.(defaults.(Array.length defaults - 1).min_zoom) in
-  let early cat =
-    let c = Poi_style.categories.(cat) in
-    List.exists
-      (fun theme ->
-        Map_format.Map_theme.label_zoom theme ("poi_" ^ c.name)
-          (Poi_style.group_zoom c.group)
-        <. first)
-      Map_format.Map_theme.all
-  in
+  Array.init Poi_style.count (fun cat ->
+      let c = Poi_style.categories.(cat) in
+      (not (Poi_style.is_landmark cat))
+      && List.exists
+           (fun theme ->
+             Map_format.Map_theme.label_zoom theme ("poi_" ^ c.name)
+               (Poi_style.group_zoom c.group)
+             <. first)
+           Map_format.Map_theme.all)
+
+let early_expr =
   List.init Poi_style.count Fun.id
-  |> List.filter (fun cat -> early cat && not (Poi_style.is_landmark cat))
+  |> List.filter (fun cat -> is_early_cat.(cat))
   |> List.map (fun cat -> Label_style.count + cat)
   |> List.fold_left
        (fun e cls -> E.(e || Labels.Label.cls = int cls))
@@ -762,7 +846,7 @@ let landmarks db table =
    |> labels_of_kept);
   Db.table db landmarks_path ~def:L.def
 
-let materialize ?(sort = true) db (t : Build.tables) =
+let materialize_query (t : Build.tables) =
   (* Per (cat, 1-degree tile) node-in-area drop (parallel & out-of-core). *)
   let dedup_udf =
     Agg.udf_record "poi_dedup_tile" Kept.def step1_cols (fun g o ->
@@ -909,67 +993,88 @@ let materialize ?(sort = true) db (t : Build.tables) =
         let grp = Poi_style.categories.(cat_val).group in
         let cls_val = Label_style.count + cat_val in
         let mz_val = Poi_style.group_zoom grp in
-        let zooms =
-          if Poi_style.is_landmark cat_val then
-            Array.init klen (fun k ->
+        let is_lm = Poi_style.is_landmark cat_val in
+        let min_zooms, max_zooms =
+          if is_lm then begin
+            let mz = Array.create_float klen and xz = Array.create_float klen in
+            for k = 0 to klen - 1 do
+              let f, l =
                 Poi_style.landmark_zooms ~cat:cat_val
-                  ~detail:(Slice.Int.get detail_v (Array.unsafe_get kept k)))
-          else Array.make klen (mz_val, infinity)
+                  ~detail:(Slice.Int.get detail_v (Array.unsafe_get kept k))
+              in
+              Array.unsafe_set mz k f;
+              Array.unsafe_set xz k l
+            done;
+            (mz, xz)
+          end
+          else (Array.make klen mz_val, Array.make klen infinity)
         in
         Record.set_int_array o Kept.cls (Array.make klen cls_val);
-        Record.set_int_array o Kept.priority
-          (Array.init klen (fun k ->
-               let i = Array.unsafe_get kept k in
-               let a = Slice.Float.get area_v i in
-               let ground_m2 =
-                 if a <=. 0. then 0.
-                 else
-                   let c =
-                     Float.cos
-                       (float (Slice.Int.get lat_v i)
-                       *. 1e-7 *. Float.pi /. 180.)
-                   in
-                   a *. c *. c
-               in
-               Poi_style.priority ~cat:cat_val ~group:grp
-                 ~named:(Slice.Bool.get named_v i) ~ground_m2
-               + Slice.Int.get detail_v i));
-        Record.set_float_array o Kept.min_zoom (Array.map fst zooms);
-        Record.set_float_array o Kept.max_zoom (Array.map snd zooms);
-        Record.set o Kept.text
-          (List.init klen (fun k ->
-               let i = Array.unsafe_get kept k in
-               Slice.String_codes.get_string text_sc
-                 (Slice.String_codes.code text_sc i)));
-        Record.set_int_array o Kept.osm_type
-          (Array.init klen (fun k ->
-               Slice.Int.get osm_type_v (Array.unsafe_get kept k)));
-        Record.set_int_array o Kept.osm_id
-          (Array.init klen (fun k ->
-               Slice.Int.get osm_id_v (Array.unsafe_get kept k)));
-        Record.set_int_array o Kept.lon
-          (Array.init klen (fun k ->
-               Slice.Int.get lon_v (Array.unsafe_get kept k)));
-        Record.set_int_array o Kept.lat
-          (Array.init klen (fun k ->
-               Slice.Int.get lat_v (Array.unsafe_get kept k))))
+        Record.set_float_array o Kept.min_zoom min_zooms;
+        Record.set_float_array o Kept.max_zoom max_zooms;
+        if klen = n && not !has_area then begin
+          let p_named =
+            Poi_style.priority ~cat:cat_val ~group:grp ~named:true ~ground_m2:0.
+          and p_unnamed =
+            Poi_style.priority ~cat:cat_val ~group:grp ~named:false
+              ~ground_m2:0.
+          in
+          let prios = Array.make klen 0 in
+          for i = 0 to klen - 1 do
+            let base =
+              if Slice.Bool.get named_v i then p_named else p_unnamed
+            in
+            Array.unsafe_set prios i (base + Slice.Int.get detail_v i)
+          done;
+          Record.set_int_array o Kept.priority prios;
+          Record.set_slice_as_list o Kept.text (col Row.text);
+          Record.set_slice_as_list o Kept.osm_type (col Row.osm_type);
+          Record.set_slice_as_list o Kept.osm_id (col Row.osm_id);
+          Record.set_slice_as_list o Kept.lon (col Row.lon);
+          Record.set_slice_as_list o Kept.lat (col Row.lat)
+        end
+        else begin
+          Record.set_int_array o Kept.priority
+            (Array.init klen (fun k ->
+                 let i = Array.unsafe_get kept k in
+                 let a = Slice.Float.get area_v i in
+                 let ground_m2 =
+                   if a <=. 0. then 0.
+                   else
+                     let c =
+                       Float.cos
+                         (float (Slice.Int.get lat_v i)
+                         *. 1e-7 *. Float.pi /. 180.)
+                     in
+                     a *. c *. c
+                 in
+                 Poi_style.priority ~cat:cat_val ~group:grp
+                   ~named:(Slice.Bool.get named_v i) ~ground_m2
+                 + Slice.Int.get detail_v i));
+          Record.set o Kept.text
+            (List.init klen (fun k ->
+                 let i = Array.unsafe_get kept k in
+                 Slice.String_codes.get_string text_sc
+                   (Slice.String_codes.code text_sc i)));
+          Record.set_int_array o Kept.osm_type
+            (Array.init klen (fun k ->
+                 Slice.Int.get osm_type_v (Array.unsafe_get kept k)));
+          Record.set_int_array o Kept.osm_id
+            (Array.init klen (fun k ->
+                 Slice.Int.get osm_id_v (Array.unsafe_get kept k)));
+          Record.set_int_array o Kept.lon
+            (Array.init klen (fun k ->
+                 Slice.Int.get lon_v (Array.unsafe_get kept k)));
+          Record.set_int_array o Kept.lat
+            (Array.init klen (fun k ->
+                 Slice.Int.get lat_v (Array.unsafe_get kept k)))
+        end)
   in
-  let q =
-    Q.union [ nodes t; areas t ]
-    |> Q.group_by [ Row.cat; Row.tile ] [ dedup_udf ]
-    |> labels_of_kept
-  in
-  let q =
-    if sort then
-      Q.order_by
-        [ Labels.Label.hilbert; Labels.Label.osm_type; Labels.Label.osm_id ]
-        q
-    else q
-  in
-  let gen = Atomic.fetch_and_add current_gen 1 + 1 in
-  reset_counts ();
-  Db.materialize db path q;
-  let table = Db.table db path ~def:Labels.Label.def in
+  Q.union [ nodes t; areas t ]
+  |> Q.group_by [ Row.cat; Row.tile ] [ dedup_udf ]
+  |> labels_of_kept
+
+let collect_stats ~rows gen =
   let nn, na, dropped_nodes, unnamed_parkings, per_r, per_nm, per_ar =
     Mutex.protect counts_lock (fun () ->
         ( !cnt_nodes,
@@ -984,15 +1089,136 @@ let materialize ?(sort = true) db (t : Build.tables) =
   let per =
     Array.init Poi_style.count (fun c -> (per_r.(c), per_nm.(c), per_ar.(c)))
   in
-  ( table,
-    {
-      nodes = nn;
-      areas = na;
-      unnamed;
-      places;
-      labelled_areas;
-      dropped_nodes;
-      rows = Table.length table;
-      per_category = per;
-      unnamed_parkings;
-    } )
+  {
+    nodes = nn;
+    areas = na;
+    unnamed;
+    places;
+    labelled_areas;
+    dropped_nodes;
+    rows;
+    per_category = per;
+    unnamed_parkings;
+  }
+
+let materialize ?(sort = true) db (t : Build.tables) =
+  let q = materialize_query t in
+  let q =
+    if sort then
+      Q.order_by
+        [ Labels.Label.hilbert; Labels.Label.osm_type; Labels.Label.osm_id ]
+        q
+    else q
+  in
+  let gen = Atomic.fetch_and_add current_gen 1 + 1 in
+  reset_counts ();
+  Db.materialize db path q;
+  let table = Db.table db path ~def:Labels.Label.def in
+  (table, collect_stats ~rows:(Table.length table) gen)
+
+let set0_path = "render/pois_set0"
+let set1_path = "render/pois_set1"
+let lm_raw_path = "render/pois_lm_raw"
+let early_path = "render/pois_early"
+
+let materialize_split db (t : Build.tables) =
+  let q = materialize_query t in
+  let gen = Atomic.fetch_and_add current_gen 1 + 1 in
+  reset_counts ();
+  let w0 = Db.Writer.create db set0_path Labels.Label.def
+  and w1 = Db.Writer.create db set1_path Labels.Label.def
+  and wlm = Db.Writer.create db lm_raw_path Labels.Label.def
+  and we = Db.Writer.create db early_path Labels.Label.def in
+  let ok = ref false in
+  let total_rows = ref 0 in
+  let _, set0_hi = Poi_style.set_bounds 0 in
+  let n_label = Label_style.count in
+  let is_lm_cat = Array.init Poi_style.count Poi_style.is_landmark in
+  Fun.protect
+    ~finally:(fun () ->
+      if not !ok then begin
+        Db.Writer.abort w0;
+        Db.Writer.abort w1;
+        Db.Writer.abort wlm;
+        Db.Writer.abort we
+      end)
+    (fun () ->
+      let i0 = ref (Array.make 4096 0)
+      and i1 = ref (Array.make 4096 0)
+      and ilm = ref (Array.make 4096 0)
+      and ie = ref (Array.make 4096 0) in
+      let ensure r n =
+        if Array.length !r < n then
+          r := Array.make (max n (2 * Array.length !r)) 0;
+        !r
+      in
+      Q.iter_batches
+        (fun b ->
+          let n = Batch.length b in
+          if n > 0 then begin
+            total_rows := !total_rows + n;
+            let cls_v = Slice.Int.of_slice (Batch.column b Labels.Label.cls)
+            and mz_v =
+              Slice.Float.of_slice (Batch.column b Labels.Label.min_zoom)
+            in
+            let a0 = ensure i0 n
+            and a1 = ensure i1 n
+            and alm = ensure ilm n
+            and ae = ensure ie n in
+            let n0 = ref 0 and n1 = ref 0 and nlm = ref 0 and ne = ref 0 in
+            for i = 0 to n - 1 do
+              let cat = Slice.Int.get cls_v i - n_label in
+              let is_lm =
+                cat >= 0 && cat < Poi_style.count
+                && Array.unsafe_get is_lm_cat cat
+              in
+              let mz = Slice.Float.get mz_v i in
+              if is_lm then begin
+                Array.unsafe_set alm !nlm i;
+                incr nlm
+              end
+              else if mz <. set0_hi then begin
+                Array.unsafe_set a0 !n0 i;
+                incr n0
+              end;
+              if mz >=. set0_hi then begin
+                Array.unsafe_set a1 !n1 i;
+                incr n1
+              end;
+              if
+                cat >= 0 && cat < Poi_style.count
+                && Array.unsafe_get is_early_cat cat
+              then begin
+                Array.unsafe_set ae !ne i;
+                incr ne
+              end
+            done;
+            let n0 = !n0 and n1 = !n1 and nlm = !nlm and ne = !ne in
+            if n1 = n && n0 = 0 && nlm = 0 && ne = 0 then
+              Db.Writer.add_batch w1 b
+            else begin
+              if n0 = n then Db.Writer.add_batch w0 b
+              else if n0 > 0 then
+                Db.Writer.add_batch_rows w0 b (Array.sub a0 0 n0);
+              if n1 = n then Db.Writer.add_batch w1 b
+              else if n1 > 0 then
+                Db.Writer.add_batch_rows w1 b (Array.sub a1 0 n1);
+              if nlm = n then Db.Writer.add_batch wlm b
+              else if nlm > 0 then
+                Db.Writer.add_batch_rows wlm b (Array.sub alm 0 nlm);
+              if ne = n then Db.Writer.add_batch we b
+              else if ne > 0 then
+                Db.Writer.add_batch_rows we b (Array.sub ae 0 ne)
+            end
+          end)
+        q;
+      Db.Writer.commit w0;
+      Db.Writer.commit w1;
+      Db.Writer.commit wlm;
+      Db.Writer.commit we;
+      ok := true);
+  let t0 = Db.table db set0_path ~def:Labels.Label.def
+  and t1 = Db.table db set1_path ~def:Labels.Label.def
+  and tlm = Db.table db lm_raw_path ~def:Labels.Label.def
+  and te = Db.table db early_path ~def:Labels.Label.def in
+  ((t0, t1, tlm, te), collect_stats ~rows:!total_rows gen)

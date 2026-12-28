@@ -842,6 +842,39 @@ module Builder = struct
     A.unsafe_set s.offsets (n + 1) (Int64.of_int (base + len));
     b.length <- n + 1
 
+  let copy_i32 (src : B.int32s) spos (dst : B.int32s) dpos len =
+    if len <= 16 then
+      for k = 0 to len - 1 do
+        A.unsafe_set dst (dpos + k) (A.unsafe_get src (spos + k))
+      done
+    else B.unsafe_blit_i32 src spos dst dpos len
+
+  let add_int32_subarray (b : int list t) (ba : B.int32s) ~pos ~len =
+    if pos < 0 || len < 0 || pos + len > A.dim ba then
+      invalid_arg "Column.Builder.add_int32_subarray";
+    let n = b.length in
+    let (Lists s) = b.store in
+    if n + 1 >= s.ocap then ensure_offsets s (n + 2);
+    if b.has_null then reserve_valid b;
+    let (Ints vs) = s.values.store in
+    if vs.is32 then begin
+      let base = s.values.length in
+      if len > 0 then begin
+        if base + len > vs.cap32 then ensure_i32_slow vs (base + len);
+        copy_i32 ba pos vs.buf32 base len;
+        s.values.length <- base + len
+      end;
+      A.unsafe_set s.offsets (n + 1) (Int64.of_int (base + len));
+      b.length <- n + 1
+    end
+    else begin
+      for i = 0 to len - 1 do
+        add_int s.values (Int32.to_int (A.unsafe_get ba (pos + i)))
+      done;
+      A.unsafe_set s.offsets (n + 1) (Int64.of_int s.values.length);
+      b.length <- n + 1
+    end
+
   let add_int_subarray (b : int list t) (arr : int array) ~pos ~len =
     let n = b.length in
     let (Lists s) = b.store in
@@ -1055,13 +1088,6 @@ module Builder = struct
         A.unsafe_set dst (dpos + k) (A.unsafe_get src (spos + k))
       done
     else B.unsafe_blit_u8 src spos dst dpos len
-
-  let copy_i32 (src : B.int32s) spos (dst : B.int32s) dpos len =
-    if len <= 16 then
-      for k = 0 to len - 1 do
-        A.unsafe_set dst (dpos + k) (A.unsafe_get src (spos + k))
-      done
-    else B.unsafe_blit_i32 src spos dst dpos len
 
   let has_zero_u8 (v : B.uint8s) ~pos ~len =
     if len <= 16 then
@@ -1593,15 +1619,23 @@ module Builder = struct
     done
 
   let commit_int_lists (blds : int list t array) (ks : int array)
-      (tags : int array) (arr_vals : int array array) (arr_pos : int array)
-      (arr_len : int array) (fbs : (unit -> unit) array) (n_cols : int)
+      (tags : int array) (arr_vals : int array array)
+      (ba32_vals : B.int32s array) (arr_pos : int array) (arr_len : int array)
+      (fbs : (unit -> unit) array) (n_cols : int)
       (caches : int list slice_cache array) (slice_cols : any_column array)
       (slice_rows : int array) =
     for j = 0 to n_cols - 1 do
       let k = Array.unsafe_get ks j in
       let t = Array.unsafe_get tags k in
       let b = Array.unsafe_get blds j in
-      if t = 5 then begin
+      if t = 8 then begin
+        Array.unsafe_set tags k 0;
+        add_int32_subarray b
+          (Array.unsafe_get ba32_vals k)
+          ~pos:(Array.unsafe_get arr_pos k)
+          ~len:(Array.unsafe_get arr_len k)
+      end
+      else if t = 5 then begin
         Array.unsafe_set tags k 0;
         add_int_subarray b
           (Array.unsafe_get arr_vals k)

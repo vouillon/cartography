@@ -4050,76 +4050,133 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
         |> Array.of_list
       in
       let poi_sources, poi_tables, pois_tables =
-        if options.labels && options.pois then begin
-          let table, s = Pois.materialize ~sort:false db tables in
-          let landmarks = Pois.landmarks db table in
-          if not keep_caches then begin
-            Build.clear_polygon_classes ();
-            Build.clear_point_flags ()
-          end;
-          let hn_set =
-            Poi_style.set_of_zoom Label_style.classes.(housenumber_cls).min_zoom
-          in
-          let tbls =
-            Array.init Poi_style.set_count (fun set ->
-                let lo, hi = Poi_style.set_bounds set in
-                let path = Printf.sprintf "render/poi_labels%d" set in
-                let also =
-                  match hn_table_opt with
-                  | Some pair when set = hn_set -> [ pair ]
-                  | _ -> []
-                in
-                let where =
-                  E.(
-                    Labels.Label.min_zoom >= float lo
-                    && Labels.Label.min_zoom < float hi)
-                in
-                (* The landmarks (all in set 0) from their own table, with their
-                   zooms. *)
-                let table, also =
-                  if set = 0 then
-                    (landmarks, (table, E.not Pois.landmark_expr) :: also)
-                  else (table, also)
-                in
-                if options.drop_intermediate then
+        if options.labels && options.pois then
+          begin if options.drop_intermediate then begin
+            let (t_set0, t_set1, t_lm_raw, t_early), s =
+              Pois.materialize_split db tables
+            in
+            let landmarks = Pois.landmarks db t_lm_raw in
+            Table.release t_lm_raw;
+            drop_if "render/pois_lm_raw";
+            if not keep_caches then begin
+              Build.clear_polygon_classes ();
+              Build.clear_point_flags ()
+            end;
+            let hn_set =
+              Poi_style.set_of_zoom
+                Label_style.classes.(housenumber_cls).min_zoom
+            in
+            let tbls =
+              Array.init Poi_style.set_count (fun set ->
+                  let lo, hi = Poi_style.set_bounds set in
+                  let path = Printf.sprintf "render/poi_labels%d" set in
+                  let also =
+                    match hn_table_opt with
+                    | Some pair when set = hn_set -> [ pair ]
+                    | _ -> []
+                  in
+                  let where =
+                    E.(
+                      Labels.Label.min_zoom >= float lo
+                      && Labels.Label.min_zoom < float hi)
+                  in
+                  let table, also =
+                    if set = 0 then (landmarks, (t_set0, E.bool true) :: also)
+                    else (t_set1, also)
+                  in
                   ( Some (Labels.query ~where ~also table options.tiers.(last)),
                     None,
-                    path )
-                else
+                    path ))
+            in
+            let early =
+              Array.mapi
+                (fun i tier ->
+                  let tr = options.tiers.(tier) in
+                  let path =
+                    Printf.sprintf "render/poi_labels%d"
+                      (Poi_style.set_count + i)
+                  in
+                  let from = tr.Tiers.max_zoom +. Labels.margin in
+                  let early =
+                    if tier = last - 1 then
+                      [
+                        (t_early, E.bool true);
+                        (landmarks, E.(Labels.Label.min_zoom >= float from));
+                      ]
+                    else []
+                  in
+                  (Some (Labels.query ~early landmarks tr), None, path))
+                landmark_tiers
+            in
+            ( Some s,
+              Array.append tbls early,
+              [ t_set0; t_set1; t_early; landmarks ] )
+          end
+          else begin
+            let table, s = Pois.materialize ~sort:false db tables in
+            let landmarks = Pois.landmarks db table in
+            if not keep_caches then begin
+              Build.clear_polygon_classes ();
+              Build.clear_point_flags ()
+            end;
+            let hn_set =
+              Poi_style.set_of_zoom
+                Label_style.classes.(housenumber_cls).min_zoom
+            in
+            let tbls =
+              Array.init Poi_style.set_count (fun set ->
+                  let lo, hi = Poi_style.set_bounds set in
+                  let path = Printf.sprintf "render/poi_labels%d" set in
+                  let also =
+                    match hn_table_opt with
+                    | Some pair when set = hn_set -> [ pair ]
+                    | _ -> []
+                  in
+                  let where =
+                    E.(
+                      Labels.Label.min_zoom >= float lo
+                      && Labels.Label.min_zoom < float hi)
+                  in
+                  (* The landmarks (all in set 0) from their own table, with their
+                     zooms. *)
+                  let table, also =
+                    if set = 0 then
+                      (landmarks, (table, E.not Pois.landmark_expr) :: also)
+                    else (table, also)
+                  in
                   let t =
                     Labels.build ~path ~where ~also db table ~index:last
                       options.tiers.(last)
                   in
                   (Some (Q.scan t), Some t, path))
-          in
-          let early =
-            Array.mapi
-              (fun i tier ->
-                let tr = options.tiers.(tier) in
-                let path =
-                  Printf.sprintf "render/poi_labels%d" (Poi_style.set_count + i)
-                in
-                let from = tr.Tiers.max_zoom +. Labels.margin in
-                let early =
-                  (* All the passes too: in Outdoor from zoom 13. *)
-                  if tier = last - 1 then
-                    [
-                      (table, Pois.early_expr);
-                      (landmarks, E.(Labels.Label.min_zoom >= float from));
-                    ]
-                  else []
-                in
-                if options.drop_intermediate then
-                  (Some (Labels.query ~early landmarks tr), None, path)
-                else
+            in
+            let early =
+              Array.mapi
+                (fun i tier ->
+                  let tr = options.tiers.(tier) in
+                  let path =
+                    Printf.sprintf "render/poi_labels%d"
+                      (Poi_style.set_count + i)
+                  in
+                  let from = tr.Tiers.max_zoom +. Labels.margin in
+                  let early =
+                    (* All the passes too: in Outdoor from zoom 13. *)
+                    if tier = last - 1 then
+                      [
+                        (table, Pois.early_expr);
+                        (landmarks, E.(Labels.Label.min_zoom >= float from));
+                      ]
+                    else []
+                  in
                   let t =
                     Labels.build ~path ~early db landmarks ~index:tier tr
                   in
                   (Some (Q.scan t), Some t, path))
-              landmark_tiers
-          in
-          (Some s, Array.append tbls early, [ table; landmarks ])
-        end
+                landmark_tiers
+            in
+            (Some s, Array.append tbls early, [ table; landmarks ])
+          end
+          end
         else begin
           if not keep_caches then begin
             Build.clear_polygon_classes ();
@@ -4177,6 +4234,10 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
             List.iter Table.release labels_tables_to_release
           end;
           drop_if "render/pois";
+          drop_if "render/pois_set0";
+          drop_if "render/pois_set1";
+          drop_if "render/pois_lm_raw";
+          drop_if "render/pois_early";
           drop_if Pois.landmarks_path;
           drop_if "render/labels";
           drop_if "render/labels_coarse";

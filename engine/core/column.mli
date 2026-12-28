@@ -196,6 +196,10 @@ module Builder : sig
   val add_string : string t -> string -> unit
   val add_int_array : int list t -> int array -> unit
   val add_int_subarray : int list t -> int array -> pos:int -> len:int -> unit
+
+  val add_int32_subarray :
+    int list t -> Engine_buffer.int32s -> pos:int -> len:int -> unit
+
   val add_float_array : float list t -> float array -> unit
 
   type 'a slice_cache
@@ -253,6 +257,7 @@ module Builder : sig
     int array ->
     int array ->
     int array array ->
+    Engine_buffer.int32s array ->
     int array ->
     int array ->
     (unit -> unit) array ->

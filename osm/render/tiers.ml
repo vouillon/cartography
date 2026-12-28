@@ -886,7 +886,7 @@ let[@inline always] fast_y_approx_err lat =
   end
   else (Mercator.y_of_lat (float lat *. 1e-7), 0.)
 
-external rust_tier_snap_single_i32 :
+external rust_tier_snap_single_i32_ba :
   (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t ->
   (int[@untagged]) ->
   (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t ->
@@ -899,13 +899,13 @@ external rust_tier_snap_single_i32 :
   (int[@untagged]) ->
   (int[@untagged]) ->
   (int[@untagged]) ->
-  int array ->
-  int array ->
+  (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t ->
   (int[@untagged])
-  = "caml_osmg_tier_snap_single_i32_byte" "caml_osmg_tier_snap_single_i32"
+  = "caml_osmg_tier_snap_single_i32_ba_byte" "caml_osmg_tier_snap_single_i32_ba"
 [@@noalloc]
 
-external rust_tier_snap_single_i32_rel :
+external rust_tier_snap_single_i32_ba_rel :
   (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t ->
   int ->
   (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t ->
@@ -918,11 +918,11 @@ external rust_tier_snap_single_i32_rel :
   int ->
   int ->
   int ->
-  int array ->
-  int array ->
+  (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t ->
+  (int32, Bigarray.int32_elt, Bigarray.c_layout) Bigarray.Array1.t ->
   int
-  = "caml_osmg_tier_snap_single_i32_rel_byte"
-    "caml_osmg_tier_snap_single_i32_rel"
+  = "caml_osmg_tier_snap_single_i32_ba_rel_byte"
+    "caml_osmg_tier_snap_single_i32_ba_rel"
 
 external rust_project_y_tagged_n :
   int array -> int array -> (int[@untagged]) -> unit
@@ -3398,6 +3398,8 @@ type local_stats = {
   l_topo : topo_stats;
   mutable l_gx : int array;
   mutable l_gy : int array;
+  mutable l_gx32 : Engine_buffer.int32s;
+  mutable l_gy32 : Engine_buffer.int32s;
   l_part2 : int array;
 }
 
@@ -3414,6 +3416,8 @@ let new_local_stats () =
     l_topo = new_topo_stats ();
     l_gx = Array.make 64 0;
     l_gy = Array.make 64 0;
+    l_gx32 = Engine_buffer.create Engine_buffer.int32 64;
+    l_gy32 = Engine_buffer.create Engine_buffer.int32 64;
     l_part2 = [| 0; 0 |];
   }
 
@@ -3745,20 +3749,6 @@ let transformed ?grid stats tier q =
                      let frame = g.frame and quantum = g.quantum in
                      let origin_y = frame.origin_y in
                      let t0 = Slice.Int_list.row_start lats_v row in
-                     let gx, gy =
-                       if nv_in <= Array.length st.l_gx then (st.l_gx, st.l_gy)
-                       else if nv_in <= 65_536 then begin
-                         let ncap = ref (max 64 (Array.length st.l_gx)) in
-                         while !ncap < nv_in do
-                           ncap := 2 * !ncap
-                         done;
-                         let cap = min 65_536 !ncap in
-                         st.l_gx <- Array.make cap 0;
-                         st.l_gy <- Array.make cap 0;
-                         (st.l_gx, st.l_gy)
-                       end
-                       else (Array.make nv_in 0, Array.make nv_in 0)
-                     in
                      let fill = Style.has_fill cls
                      and stroke = Style.has_stroke cls in
                      let s = st.l_snap in
@@ -3766,6 +3756,28 @@ let transformed ?grid stats tier q =
                        (Slice.Int_list.elems lons_v, Slice.Int_list.elems lats_v)
                      with
                      | Slice.Int_list.I32 lons_b, Slice.Int_list.I32 lats_b ->
+                         let gx32, gy32, tmp_ba =
+                           let cur_dim = Bigarray.Array1.dim st.l_gx32 in
+                           if nv_in <= cur_dim then (st.l_gx32, st.l_gy32, false)
+                           else if nv_in <= 65_536 then begin
+                             let ncap = ref (max 64 cur_dim) in
+                             while !ncap < nv_in do
+                               ncap := 2 * !ncap
+                             done;
+                             let cap = min 65_536 !ncap in
+                             ignore (Engine_buffer.try_destroy st.l_gx32 : bool);
+                             ignore (Engine_buffer.try_destroy st.l_gy32 : bool);
+                             st.l_gx32 <-
+                               Engine_buffer.create Engine_buffer.int32 cap;
+                             st.l_gy32 <-
+                               Engine_buffer.create Engine_buffer.int32 cap;
+                             (st.l_gx32, st.l_gy32, false)
+                           end
+                           else
+                             ( Engine_buffer.create Engine_buffer.int32 nv_in,
+                               Engine_buffer.create Engine_buffer.int32 nv_in,
+                               true )
+                         in
                          let flags =
                            (if closed then 1 else 0)
                            lor (if fill then 2 else 0)
@@ -3773,61 +3785,85 @@ let transformed ?grid stats tier q =
                          in
                          let res =
                            if nv_in >= 512 then
-                             rust_tier_snap_single_i32_rel lons_b l0 lats_b t0
-                               nv_in frame.origin_x origin_y quantum flags cx cy
-                               gcell gx gy
+                             rust_tier_snap_single_i32_ba_rel lons_b l0 lats_b
+                               t0 nv_in frame.origin_x origin_y quantum flags cx
+                               cy gcell gx32 gy32
                            else
-                             rust_tier_snap_single_i32 lons_b l0 lats_b t0 nv_in
-                               frame.origin_x origin_y quantum flags cx cy gcell
-                               gx gy
+                             rust_tier_snap_single_i32_ba lons_b l0 lats_b t0
+                               nv_in frame.origin_x origin_y quantum flags cx cy
+                               gcell gx32 gy32
                          in
-                         if res land 1 = 0 then false
-                         else begin
-                           let n = res lsr 3 in
-                           let undecided = (res lsr 1) land 1 <> 0 in
-                           if not closed then begin
-                             s.line_parts.(cls) <- s.line_parts.(cls) + 1;
-                             s.vertices_removed.(cls) <-
-                               s.vertices_removed.(cls) + (nv_in - n)
-                           end
+                         let ok =
+                           if res land 1 = 0 then false
                            else begin
-                             s.rings.(cls) <- s.rings.(cls) + 1;
-                             s.vertices_removed.(cls) <-
-                               s.vertices_removed.(cls) + (nv_in - n);
-                             if undecided then
-                               s.undecided.(cls) <- s.undecided.(cls) + 1
-                           end;
-                           st.l_rows <- st.l_rows + 1;
-                           st.l_vertices_out <- st.l_vertices_out + n;
-                           st.l_class_vertices.(cls) <-
-                             st.l_class_vertices.(cls) + n;
-                           let x0 = Slice.Int.get min_lon_v row
-                           and y0 = Slice.Int.get min_lat_v row in
-                           let x1 = Slice.Int.get max_lon_v row
-                           and y1 = Slice.Int.get max_lat_v row in
-                           let h = box_key x0 y0 x1 y1 in
-                           Array.unsafe_set st.l_part2 1 n;
-                           let o = Rows.record out in
-                           Record.set_int o Piece.piece 0;
-                           Record.set_bool o Piece.closed closed;
-                           Record.set_int_subarray o Piece.lons gx 0 n;
-                           Record.set_int_subarray o Piece.lats gy 0 n;
-                           Record.set_int_subarray o Piece.parts st.l_part2 0 2;
-                           if closed then
-                             Record.set_int_subarray o Piece.polygons
-                               const_poly2 0 2
-                           else Record.copy_from o Piece.polygons polygons_c row;
-                           Record.set_int o Piece.min_lon x0;
-                           Record.set_int o Piece.min_lat y0;
-                           Record.set_int o Piece.max_lon x1;
-                           Record.set_int o Piece.max_lat y1;
-                           Record.set_int o Piece.hilbert h;
-                           Record.set_int_subarray o Piece.fallback empty_ints 0
-                             0;
-                           Rows.commit out;
-                           true
-                         end
+                             let n = res lsr 3 in
+                             let undecided = (res lsr 1) land 1 <> 0 in
+                             if not closed then begin
+                               s.line_parts.(cls) <- s.line_parts.(cls) + 1;
+                               s.vertices_removed.(cls) <-
+                                 s.vertices_removed.(cls) + (nv_in - n)
+                             end
+                             else begin
+                               s.rings.(cls) <- s.rings.(cls) + 1;
+                               s.vertices_removed.(cls) <-
+                                 s.vertices_removed.(cls) + (nv_in - n);
+                               if undecided then
+                                 s.undecided.(cls) <- s.undecided.(cls) + 1
+                             end;
+                             st.l_rows <- st.l_rows + 1;
+                             st.l_vertices_out <- st.l_vertices_out + n;
+                             st.l_class_vertices.(cls) <-
+                               st.l_class_vertices.(cls) + n;
+                             let x0 = Slice.Int.get min_lon_v row
+                             and y0 = Slice.Int.get min_lat_v row in
+                             let x1 = Slice.Int.get max_lon_v row
+                             and y1 = Slice.Int.get max_lat_v row in
+                             let h = box_key x0 y0 x1 y1 in
+                             Array.unsafe_set st.l_part2 1 n;
+                             let o = Rows.record out in
+                             Record.set_int o Piece.piece 0;
+                             Record.set_bool o Piece.closed closed;
+                             Record.set_int32_subarray o Piece.lons gx32 0 n;
+                             Record.set_int32_subarray o Piece.lats gy32 0 n;
+                             Record.set_int_subarray o Piece.parts st.l_part2 0
+                               2;
+                             if closed then
+                               Record.set_int_subarray o Piece.polygons
+                                 const_poly2 0 2
+                             else
+                               Record.copy_from o Piece.polygons polygons_c row;
+                             Record.set_int o Piece.min_lon x0;
+                             Record.set_int o Piece.min_lat y0;
+                             Record.set_int o Piece.max_lon x1;
+                             Record.set_int o Piece.max_lat y1;
+                             Record.set_int o Piece.hilbert h;
+                             Record.set_int_subarray o Piece.fallback empty_ints
+                               0 0;
+                             Rows.commit out;
+                             true
+                           end
+                         in
+                         if tmp_ba then begin
+                           ignore (Engine_buffer.try_destroy gx32 : bool);
+                           ignore (Engine_buffer.try_destroy gy32 : bool)
+                         end;
+                         ok
                      | _ ->
+                         let gx, gy =
+                           if nv_in <= Array.length st.l_gx then
+                             (st.l_gx, st.l_gy)
+                           else if nv_in <= 65_536 then begin
+                             let ncap = ref (max 64 (Array.length st.l_gx)) in
+                             while !ncap < nv_in do
+                               ncap := 2 * !ncap
+                             done;
+                             let cap = min 65_536 !ncap in
+                             st.l_gx <- Array.make cap 0;
+                             st.l_gy <- Array.make cap 0;
+                             (st.l_gx, st.l_gy)
+                           end
+                           else (Array.make nv_in 0, Array.make nv_in 0)
+                         in
                          let gx0 = ref max_int
                          and gy0 = ref max_int
                          and gx1 = ref min_int

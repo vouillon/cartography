@@ -1902,21 +1902,30 @@ let materialize_undirected_from_directed ?(drop_intermediate = false)
       in
       let dirty_joined = joined_unsorted dirty_lines dirty_places_tbl in
       if drop_intermediate then begin
-        Db.materialize db out_lines_path
-          (Q.union [ clean_lines; dirty_joined ] |> Q.bind Joined.def);
-        let table = Db.table db out_lines_path ~def:Joined.def in
         let n_lines = ref 0 and joined_ways = ref 0 and chains = ref 0 in
-        Q.scan table |> Q.select [ Joined.ways ]
-        |> Q.iter_batches (fun b ->
-            let w = Batch.column b Joined.ways in
-            for i = 0 to Batch.length b - 1 do
-              let k = Slice.list_length w i in
-              n_lines := !n_lines + k;
-              if k >= 2 then begin
-                joined_ways := !joined_ways + k;
-                incr chains
-              end
-            done);
+        let w = Db.Writer.create db out_lines_path Joined.def in
+        let ok = ref false in
+        Fun.protect
+          ~finally:(fun () -> if not !ok then Db.Writer.abort w)
+          (fun () ->
+            Q.union [ clean_lines; dirty_joined ]
+            |> Q.bind Joined.def
+            |> Q.iter_batches (fun b ->
+                if Batch.length b > 0 then begin
+                  let ws = Batch.column b Joined.ways in
+                  for i = 0 to Batch.length b - 1 do
+                    let k = Slice.list_length ws i in
+                    n_lines := !n_lines + k;
+                    if k >= 2 then begin
+                      joined_ways := !joined_ways + k;
+                      incr chains
+                    end
+                  done;
+                  Db.Writer.add_batch w b
+                end);
+            Db.Writer.commit w;
+            ok := true);
+        let table = Db.table db out_lines_path ~def:Joined.def in
         ( table,
           {
             lines = !n_lines;
@@ -2001,16 +2010,73 @@ let materialize_both ?(drop_intermediate = false) ?coarse_keep db
       Db.drop db tmp_path)
     (fun () ->
       let lines = Q.scan tmp_tbl in
-      Db.materialize ~unique:[ Place.way ] db chains_path
-        (places lines |> Q.order_by [ Place.way ]);
+      let chains_n = ref 0 and cycles_n = ref 0 in
+      let w_ch =
+        Db.Writer.create ~sorted_by:[ Place.way ] ~unique:[ Place.way ]
+          ~trusted_order:true db chains_path Place.def
+      in
+      let ch_ok = ref false in
+      Fun.protect
+        ~finally:(fun () -> if not !ch_ok then Db.Writer.abort w_ch)
+        (fun () ->
+          places lines |> Q.order_by [ Place.way ]
+          |> Q.iter_batches (fun b ->
+              let n = Batch.length b in
+              if n > 0 then begin
+                let seq_v = Slice.Int.of_slice (Batch.column b Place.seq)
+                and cy_v = Slice.Bool.of_slice (Batch.column b Place.cycle) in
+                for i = 0 to n - 1 do
+                  if Slice.Int.get seq_v i = 0 then begin
+                    incr chains_n;
+                    if Slice.Bool.get cy_v i then incr cycles_n
+                  end
+                done;
+                Db.Writer.add_batch w_ch b
+              end);
+          Db.Writer.commit w_ch;
+          ch_ok := true);
       let places_tbl = Db.table db chains_path ~def:Place.def in
       let joined_q =
         if drop_intermediate then joined_unsorted lines places_tbl
         else joined lines places_tbl
       in
-      Db.materialize db lines_path joined_q;
+      let n_lines = ref 0 in
+      let sorted_by : Exprs.t option =
+        if drop_intermediate then None
+        else Some [ Joined.hilbert; Joined.osm_id ]
+      in
+      let w_ln =
+        Db.Writer.create ?sorted_by ~trusted_order:(not drop_intermediate) db
+          lines_path Joined.def
+      in
+      let ln_ok = ref false in
+      Fun.protect
+        ~finally:(fun () -> if not !ln_ok then Db.Writer.abort w_ln)
+        (fun () ->
+          Q.iter_batches
+            (fun b ->
+              let n = Batch.length b in
+              if n > 0 then begin
+                let ws = Batch.column b Joined.ways in
+                for i = 0 to n - 1 do
+                  n_lines := !n_lines + Slice.list_length ws i
+                done;
+                Db.Writer.add_batch w_ln b
+              end)
+            joined_q;
+          Db.Writer.commit w_ln;
+          ln_ok := true);
       let dir_table = Db.table db lines_path ~def:Joined.def in
-      let dir_res = compute_stats dir_table places_tbl in
+      let dir_res =
+        ( dir_table,
+          {
+            lines = !n_lines;
+            joined = Table.length places_tbl;
+            chains = !chains_n;
+            cycles = !cycles_n;
+            rows = Table.length dir_table;
+          } )
+      in
       Atomic.set last_directed
         (Some
            {

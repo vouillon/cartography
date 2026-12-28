@@ -78,6 +78,24 @@ val compile :
 (** A filter on dictionary-coded tag slices: [false] for the rows {!classify}
     surely gives [-1] (no tag of the table), without decoding the row. *)
 
+val compile_classifier :
+  keys:Engine.Slice.String_list_codes.codes ->
+  values:Engine.Slice.String_list_codes.codes ->
+  named:bool ->
+  int ->
+  int * int
+(** Compiled {!classify} over dictionary-coded tag slices without decoding rows
+    into [(string * string) list]. Returns [(cat, cat_if_named)] where [cat] is
+    identical to [classify ~named] and [cat_if_named] is identical to
+    [classify ~named:true]. *)
+
+val compile_tree_detail :
+  keys:Engine.Slice.String_list_codes.codes ->
+  values:Engine.Slice.String_list_codes.codes ->
+  int ->
+  int
+(** Compiled {!detail} for [tree] rows over dictionary-coded tag slices. *)
+
 val unnamed_parking_m2 : float
 (** 2,500. *)
 

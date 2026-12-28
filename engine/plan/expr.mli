@@ -102,6 +102,7 @@ and record_out = {
   float_vals : float array;
   str_vals : string array;
   arr_vals : int array array;
+  ba32_vals : Engine_buffer.int32s array;
   arr_pos : int array;
   arr_len : int array;
   slice_cols : Column.any array;
@@ -191,6 +192,10 @@ val record_set_int_subarray :
   record_out -> int list t -> int array -> int -> int -> unit
 (** Sets an [int list] field directly from an [int array], avoiding intermediate
     lists. *)
+
+val record_set_int32_subarray :
+  record_out -> int list t -> Engine_buffer.int32s -> int -> int -> unit
+(** Sets an [int list] field directly from an [int32] bigarray slice. *)
 
 val record_set_float_array : record_out -> float list t -> float array -> unit
 (** Sets a [float list] field directly from a [float array], avoiding
