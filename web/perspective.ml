@@ -18,16 +18,13 @@ type t = {
 let unit_ = 8
 
 let glsl_header =
-  {|uniform mediump int u_tilted;
-uniform highp mat4 u_tilt;
+  {|uniform highp mat4 u_tilt;
 uniform highp sampler2DArray u_heights;
 uniform mediump int u_layers;
-uniform highp vec3 u_height_x[4];
-uniform highp vec3 u_height_y[4];
-uniform highp float u_above[4];
-uniform highp vec3 u_box_x[4];
-uniform highp vec3 u_box_y[4];
-uniform highp vec2 u_middle_at[4];
+uniform highp vec4 u_hx[4];      // height_x.xyz, middle_at.x
+uniform highp vec4 u_hy[4];      // height_y.xyz, middle_at.y
+uniform highp vec4 u_bx[4];      // box_x.xyz, above
+uniform highp vec3 u_by[4];      // box_y.xyz
 uniform highp vec3 u_eye;
 // Of what stands on the ground: by how much it is raised, and how much of the true
 // height of what is very high.
@@ -54,39 +51,39 @@ let glsl =
   let step i =
     Printf.sprintf
       {|  if (%d < u_layers && left > 0.0) {
-    highp vec2 uv = vec2(dot(q, u_height_x[%d]), dot(q, u_height_y[%d]));
-    vec2 e = abs(uv - u_middle_at[%d]);
-    vec2 b = abs(vec2(dot(q, u_box_x[%d]), dot(q, u_box_y[%d])) - 0.5);
+    highp vec2 uv = vec2(dot(q, u_hx[%d].xyz), dot(q, u_hy[%d].xyz));
+    vec2 e = abs(uv - vec2(u_hx[%d].w, u_hy[%d].w));
+    vec2 b = abs(vec2(dot(q, u_bx[%d].xyz), dot(q, u_by[%d])) - 0.5);
     float inside = (%d == u_layers - 1)
       ? 1.0 - smoothstep(0.45, 0.5, max(abs(uv.x - 0.5), abs(uv.y - 0.5)))
       : (1.0 - smoothstep(0.32, 0.44, max(e.x, e.y)))
         * (1.0 - smoothstep(0.38, 0.49, max(b.x, b.y)));
     if (inside > 0.0) {
       highp vec2 h = textureLod(u_heights, vec3(uv, float(%d)), 0.0).rg;
-      sum += left * inside * vec2(h.r + u_above[%d] * h.g, h.g);
+      sum += left * inside * vec2(h.r + u_bx[%d].w * h.g, h.g);
       left -= left * inside * h.g;
     }
   }
 |}
-      i i i i i i i i i
+      i i i i i i i i i i
   in
   glsl_header ^ step 0 ^ step 1 ^ step 2 ^ step 3 ^ glsl_footer
 
 let glsl_loop =
   glsl_header
   ^ {|  for (int i = 0; i < u_layers && left > 0.0; i++) {
-    highp vec2 uv = vec2(dot(q, u_height_x[i]), dot(q, u_height_y[i]));
+    highp vec2 uv = vec2(dot(q, u_hx[i].xyz), dot(q, u_hy[i].xyz));
     // The next one takes over little by little, at places that follow the view: not the
     // texture nor its tiles, that move by steps, and the far ridges with them.
-    vec2 e = abs(uv - u_middle_at[i]);
-    vec2 b = abs(vec2(dot(q, u_box_x[i]), dot(q, u_box_y[i])) - 0.5);
+    vec2 e = abs(uv - vec2(u_hx[i].w, u_hy[i].w));
+    vec2 b = abs(vec2(dot(q, u_bx[i].xyz), dot(q, u_by[i])) - 0.5);
     float inside = i == u_layers - 1
       ? 1.0 - smoothstep(0.45, 0.5, max(abs(uv.x - 0.5), abs(uv.y - 0.5)))
       : (1.0 - smoothstep(0.32, 0.44, max(e.x, e.y)))
         * (1.0 - smoothstep(0.38, 0.49, max(b.x, b.y)));
     if (inside > 0.0) {
       highp vec2 h = textureLod(u_heights, vec3(uv, float(i)), 0.0).rg;
-      sum += left * inside * vec2(h.r + u_above[i] * h.g, h.g);
+      sum += left * inside * vec2(h.r + u_bx[i].w * h.g, h.g);
       left -= left * inside * h.g;
     }
   }
@@ -95,9 +92,9 @@ let glsl_loop =
 
 (* Whether a box of the ground, by its corners in the clip space of the view from above and
    its lowest and highest heights, has a part on the screen: not all beyond one side. *)
-let sees t ~low ~high corners =
+let sees_min_w t ~low ~high corners =
   let m = t.matrix in
-  let out = ref 31 in
+  let out = ref 31 and min_w = ref Float.infinity in
   List.iter
     (fun (x, y) ->
       List.iter
@@ -106,6 +103,7 @@ let sees t ~low ~high corners =
             (m.(i) *. x) +. (m.(4 + i) *. y) +. (m.(8 + i) *. z) +. m.(12 + i)
           in
           let cx = at 0 and cy = at 1 and w = at 3 in
+          if w >. 0. && w <. !min_w then min_w := w;
           let side b v = if b then v else 0 in
           out :=
             !out
@@ -116,7 +114,10 @@ let sees t ~low ~high corners =
                  lor side (w <. 0.) 16))
         [ low; high ])
     corners;
-  !out = 0
+  if !out = 0 then Some (if !min_w <. Float.infinity then !min_w else 0.)
+  else None
+
+let sees t ~low ~high corners = Option.is_some (sees_min_w t ~low ~high corners)
 
 (* From the ground, as the screen when seen from above: CSS pixels to the right, up and
    above, from the centre. *)
@@ -151,15 +152,12 @@ let make (cam : Camera.t) ~half_width ~half_height ~y ~px_per_metre ~flat
   }
 
 type locs = {
-  tilted : int WebGL.uniformLocation Js.t;
   tilt : [ `mat4 ] WebGL.uniformLocation Js.t;
   layers : int WebGL.uniformLocation Js.t;
-  height_x : [ `vec3 ] WebGL.uniformLocation Js.t array;
-  height_y : [ `vec3 ] WebGL.uniformLocation Js.t array;
-  box_x : [ `vec3 ] WebGL.uniformLocation Js.t array;
-  box_y : [ `vec3 ] WebGL.uniformLocation Js.t array;
-  middle_at : [ `vec2 ] WebGL.uniformLocation Js.t array;
-  above : Js.number_t WebGL.uniformLocation Js.t array;
+  hx : [ `vec4 ] WebGL.uniformLocation Js.t array;
+  hy : [ `vec4 ] WebGL.uniformLocation Js.t array;
+  bx : [ `vec4 ] WebGL.uniformLocation Js.t array;
+  by : [ `vec3 ] WebGL.uniformLocation Js.t array;
   raise_ : [ `vec2 ] WebGL.uniformLocation Js.t;
   eye : [ `vec3 ] WebGL.uniformLocation Js.t;
 }
@@ -172,15 +170,12 @@ let locs (gl : Gl.ctx) p =
   in
   gl##uniform1i (u "u_heights") unit_;
   {
-    tilted = u "u_tilted";
     tilt = u "u_tilt";
     layers = u "u_layers";
-    height_x = arr "u_height_x";
-    height_y = arr "u_height_y";
-    box_x = arr "u_box_x";
-    box_y = arr "u_box_y";
-    middle_at = arr "u_middle_at";
-    above = arr "u_above";
+    hx = arr "u_hx";
+    hy = arr "u_hy";
+    bx = arr "u_bx";
+    by = arr "u_by";
     raise_ = u "u_raise";
     eye = u "u_eye";
   }
@@ -189,25 +184,24 @@ let mat4_buf = new%js Typed_array.float32Array 16
 
 let set (gl : Gl.ctx) l tilt =
   match tilt with
-  | None -> gl##uniform1i l.tilted 0
+  | None -> ()
   | Some t ->
-      gl##uniform1i l.tilted 1;
       for i = 0 to 15 do
         Typed_array.set mat4_buf i (Js.float (Array.unsafe_get t.matrix i))
       done;
       gl##uniformMatrix4fv_typed l.tilt Js._false mat4_buf;
-      let three loc (x, y, z) =
+      let four loc (x, y, z) w =
+        gl##uniform4f loc (Js.float x) (Js.float y) (Js.float z) (Js.float w)
+      and three loc (x, y, z) =
         gl##uniform3f loc (Js.float x) (Js.float y) (Js.float z)
       in
       gl##uniform1i l.layers (List.length t.layers);
       List.iteri
         (fun i { map = x, y; above; box = bx, by; middle = mx, my } ->
-          three l.height_x.(i) x;
-          three l.height_y.(i) y;
-          three l.box_x.(i) bx;
-          three l.box_y.(i) by;
-          gl##uniform2f l.middle_at.(i) (Js.float mx) (Js.float my);
-          gl##uniform1f l.above.(i) (Js.float above))
+          four l.hx.(i) x mx;
+          four l.hy.(i) y my;
+          four l.bx.(i) bx above;
+          three l.by.(i) by)
         t.layers;
       let up, truth = t.raise_ in
       gl##uniform2f l.raise_ (Js.float up) (Js.float truth);

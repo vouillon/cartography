@@ -3658,7 +3658,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                      && y1 >=. cy -. fill_hh -. near
                      && y0 <=. cy +. fill_hh +. near
                    in
-                   let range = ref (1., 0.) in
+                   let range = ref (1., 0.) and min_w = ref 0. in
                    let at x y =
                      let x, y =
                        Camera.turn cam ((x -. cx) *. ppu) ((y -. cy) *. ppu)
@@ -3667,7 +3667,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                    in
                    let on_screen () =
                      match (stage, ground) with
-                     | Raised p, Some ground ->
+                     | Raised p, Some ground -> (
                          (* The ground at a few places, and what it may do between
                             them, plus the tallest building of the chunk. Cached in
                             absolute metres per [ground_stamp]. *)
@@ -3705,13 +3705,19 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                            high_v +. more +. (r.max_height *. fst p.raise_)
                          in
                          range := (low, high);
-                         Perspective.sees p ~low ~high
-                           [
-                             at r.x0 r.y0;
-                             at r.x1 r.y0;
-                             at r.x0 r.y1;
-                             at r.x1 r.y1;
-                           ]
+                         match
+                           Perspective.sees_min_w p ~low ~high
+                             [
+                               at r.x0 r.y0;
+                               at r.x1 r.y0;
+                               at r.x0 r.y1;
+                               at r.x1 r.y1;
+                             ]
+                         with
+                         | Some mw ->
+                             min_w := mw;
+                             true
+                         | None -> false)
                      | _ -> true
                    in
                    if not (near_view r.x0 r.y0 r.x1 r.y1 && on_screen ()) then
@@ -3734,7 +3740,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                      in
                      match spans ~seen r.runs with
                      | [] -> None
-                     | sp -> Some (c, r, sp, cx, cy, !range))))
+                     | sp -> Some (c, r, sp, cx, cy, !range, !min_w))))
           passes
       in
       if List.is_empty raised then None
@@ -3763,6 +3769,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
             grain_px = (fun z -> grain_scale z /. ppu);
           }
         in
+        let edge_max_w = 2.8 *. Camera.eye_distance cam in
         let draw_raised ?(bind_elements = false) part f =
           let concerned run =
             match part with
@@ -3772,8 +3779,12 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
             | Slope_walls -> run.sloping && run.walls
           in
           List.iter
-            (fun (c, r, spans, cx, cy, range) ->
-              if List.exists (fun s -> concerned s.run) spans then begin
+            (fun (c, r, spans, cx, cy, range, min_w) ->
+              if
+                (not
+                   (raised_only && part == Extrude.Edges && min_w >=. edge_max_w))
+                && List.exists (fun s -> concerned s.run) spans
+              then begin
                 Extrude.set_chunk ex part ~points:c.texture ~rows:r.rows
                   ~corners:r.corners ~bases:r.bases cx cy;
                 if raised_only then Extrude.set_range ex part range;
@@ -5149,7 +5160,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                     if prepare || not translucent then `No
                     else
                       match Hashtbl.find_opt prepared (pass, r) with
-                      | Some (Some (i, channel)) -> `At (i, channel)
+                      | Some (Some (i, channel, box)) -> `At (i, channel, box)
                       | Some None -> `No
                       | None -> `Nothing
                   in
@@ -5164,7 +5175,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                       []
                     end
                   in
-                  let cov_ct = ref None in
+                  let cov_ct = ref None and cov_box = [| bw; bh; 0; 0 |] in
                   let begin_ahead () =
                     let i = !n_prepared / 4 and channel = !n_prepared land 3 in
                     match ensure_cov t i bw bh with
@@ -5172,7 +5183,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                     | Some ct ->
                         cov_ct := Some ct;
                         incr n_prepared;
-                        Hashtbl.replace prepared (pass, r) (Some (i, channel));
+                        Hashtbl.replace prepared (pass, r)
+                          (Some (i, channel, cov_box));
                         current := `None;
                         let on c = Js.bool (c = channel) in
                         gl##bindFramebuffer gl##._FRAMEBUFFER ct.fbo;
@@ -5222,7 +5234,37 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                   in
                   (* Conservative margin in Mercator metres for stroke width, outer
                      miter limit (2 * |offset|), and AA halo. *)
-                  let pad_m = (half +. (2. *. off_abs) +. 4.) /. ppu in
+                  let pad_px = half +. (2. *. off_abs) +. 6. in
+                  let pad_m = pad_px /. ppu in
+                  let grow_cov_box cx cy x0 y0 x1 y1 =
+                    if translucent then begin
+                      let mx = (0.5 *. (x0 +. x1)) -. cx
+                      and my = (0.5 *. (y0 +. y1)) -. cy
+                      and ex = 0.5 *. (x1 -. x0)
+                      and ey = 0.5 *. (y1 -. y0) in
+                      let tx, ty = Camera.turn cam (mx *. ppu) (my *. ppu) in
+                      let ac = Float.abs cam.cos and as_ = Float.abs cam.sin in
+                      let rx = (((ac *. ex) +. (as_ *. ey)) *. ppu) +. pad_px
+                      and ry = (((as_ *. ex) +. (ac *. ey)) *. ppu) +. pad_px in
+                      let px0 =
+                        max 0
+                          (int_of_float (Float.floor ((0.5 *. w) +. tx -. rx)))
+                      and px1 =
+                        min bw
+                          (int_of_float (Float.ceil ((0.5 *. w) +. tx +. rx)))
+                      and py0 =
+                        max 0
+                          (int_of_float (Float.floor ((0.5 *. h) +. ty -. ry)))
+                      and py1 =
+                        min bh
+                          (int_of_float (Float.ceil ((0.5 *. h) +. ty +. ry)))
+                      in
+                      if px0 < cov_box.(0) then cov_box.(0) <- px0;
+                      if py0 < cov_box.(1) then cov_box.(1) <- py0;
+                      if px1 > cov_box.(2) then cov_box.(2) <- px1;
+                      if py1 > cov_box.(3) then cov_box.(3) <- py1
+                    end
+                  in
                   let hw_pad = half_w_m +. pad_m
                   and hh_pad = half_h_m +. pad_m in
                   (* A dashed layer (Dash): its pattern at this zoom, from the
@@ -5485,7 +5527,11 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                               | Some _, Some slices ->
                                   if
                                     not (List.is_empty (kept_seg_ranges c l gr))
-                                  then draw_offset_slices c cx cy key l slices
+                                  then begin
+                                    grow_cov_box cx cy gr.min_x gr.min_y
+                                      gr.max_x gr.max_y;
+                                    draw_offset_slices c cx cy key l slices
+                                  end
                               | _ ->
                                   let seg_ranges =
                                     match gr.route_ranges with
@@ -5515,6 +5561,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                                           ranges
                                   in
                                   if not (List.is_empty seg_ranges) then begin
+                                    grow_cov_box cx cy gr.min_x gr.min_y
+                                      gr.max_x gr.max_y;
                                     begin_cov ();
                                     use stroke;
                                     Line_program.bind_points t.line
@@ -5572,9 +5620,11 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                             | Some gr
                               when gr.point_count > 1 && gr.max_x >=. vx0
                                    && gr.min_x <=. vx1 && gr.max_y >=. vy0
-                                   && gr.min_y <=. vy1 -> (
+                                   && gr.min_y <=. vy1 ->
                                 let kept = kept_seg_ranges c lj gr in
-                                if not (List.is_empty kept) then
+                                if not (List.is_empty kept) then begin
+                                  grow_cov_box cx cy gr.min_x gr.min_y gr.max_x
+                                    gr.max_y;
                                   match (offset, gr.offset_slices) with
                                   | Some _, Some slices ->
                                       draw_offset_slices c cx cy key lj slices
@@ -5585,7 +5635,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                                           | (f, n, k) :: rest when f + n = pf ->
                                               ranges := (f, n + pc, k) :: rest
                                           | rs -> ranges := (pf, pc, key) :: rs)
-                                        kept)
+                                        kept
+                                end
                             | _ -> ()
                           done;
                           if not (List.is_empty !ranges) then begin
@@ -5623,30 +5674,44 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                         end
                       end)
                     stroked;
-                  let composite ct channel =
-                    let on c = Js.float (if c = channel then 1. else 0.) in
-                    gl##useProgram t.cov.cp;
-                    gl##bindVertexArray t.vao;
-                    gl##activeTexture gl##._TEXTURE0;
-                    gl##bindTexture gl##._TEXTURE_2D_ ct.tex;
-                    gl##uniform1f t.cov.c_depth (Js.float z);
-                    Line_program.set_colour gl t.cov.c_colour colour;
-                    gl##uniform4f t.cov.c_channel (on 0) (on 1) (on 2) (on 3);
-                    gl##drawArrays gl##._TRIANGLES 0 3;
-                    gl##bindTexture_ gl##._TEXTURE_2D_ Js.null;
-                    current := `None;
-                    incr calls
+                  let composite ct channel box =
+                    let x0 = box.(0)
+                    and y0 = box.(1)
+                    and x1 = box.(2)
+                    and y1 = box.(3) in
+                    if x1 > x0 && y1 > y0 then begin
+                      let on c = Js.float (if c = channel then 1. else 0.) in
+                      let partial =
+                        not (x0 = 0 && y0 = 0 && x1 = bw && y1 = bh)
+                      in
+                      if partial then begin
+                        gl##enable gl##._SCISSOR_TEST_;
+                        gl##scissor x0 y0 (x1 - x0) (y1 - y0)
+                      end;
+                      gl##useProgram t.cov.cp;
+                      gl##bindVertexArray t.vao;
+                      gl##activeTexture gl##._TEXTURE0;
+                      gl##bindTexture gl##._TEXTURE_2D_ ct.tex;
+                      gl##uniform1f t.cov.c_depth (Js.float z);
+                      Line_program.set_colour gl t.cov.c_colour colour;
+                      gl##uniform4f t.cov.c_channel (on 0) (on 1) (on 2) (on 3);
+                      gl##drawArrays gl##._TRIANGLES 0 3;
+                      if partial then gl##disable gl##._SCISSOR_TEST_;
+                      gl##bindTexture_ gl##._TEXTURE_2D_ Js.null;
+                      current := `None;
+                      incr calls
+                    end
                   in
                   (match (ready, !cov_ct) with
-                  | `At (i, channel), _ ->
+                  | `At (i, channel, box), _ ->
                       Option.iter
-                        (fun ct -> composite ct channel)
+                        (fun ct -> composite ct channel box)
                         t.cov_targets.(i)
                   | _, Some ct when not prepare ->
                       bind_target ();
                       gl##blendEquation gl##._FUNC_ADD_;
                       if n_opaque > 0 then gl##enable gl##._DEPTH_TEST_;
-                      composite ct 0
+                      composite ct 0 cov_box
                   | _ -> ());
                   if is_tunnel_portal && not prepare then begin
                     let fade = Float.min 1. ((cam.zoom -. 15.0) /. 0.6) in

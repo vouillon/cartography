@@ -83,6 +83,7 @@ type t = {
   prog_5_cast : prog;
   prog_5_plain : prog;
   prog_flat : prog;
+  prog_5_flat : prog;
   vao : WebGL2.vertexArrayObject Js.t;
   meshes_coarse : (WebGL.buffer Js.t * block array) array;
   meshes_fine : (WebGL.buffer Js.t * block array) array;
@@ -164,12 +165,12 @@ out mediump vec3 v_view_dir;
 highp float fast_ground(highp vec2 p, out float ok) {
   highp vec3 q = vec3(p, 1.0);
   for (int i = 0; i < u_layers; i++) {
-    highp vec2 uv = vec2(dot(q, u_height_x[i]), dot(q, u_height_y[i]));
+    highp vec2 uv = vec2(dot(q, u_hx[i].xyz), dot(q, u_hy[i].xyz));
     if (uv.x > 0.03 && uv.x < 0.97 && uv.y > 0.03 && uv.y < 0.97) {
       highp vec2 h = textureLod(u_heights, vec3(uv, float(i)), 0.0).rg;
       if (h.g > 0.5) {
         ok = 1.0;
-        return h.r / h.g + u_above[i];
+        return h.r / h.g + u_bx[i].w;
       }
     }
   }
@@ -477,9 +478,9 @@ void main() {
       float level = clamp(float(u_paper_at.y) + log2(inv_away), 0.0, 7.0);
       colour += upright * shade_mask * side(back_at, use_y, kinds, level, w_max);
     }
-  } else {
+  } else if (colour.b - colour.r > 0.02) {
 |}
-     else "  if (shade_mask < 0.99) {\n")
+     else "  if (shade_mask < 0.99 && colour.b - colour.r > 0.02) {\n")
   ^ {|    // Soft grazing-angle Fresnel sky sheen with continuous, Nyquist-filtered ripples on water.
     highp vec3 at = vec3(v_at, 1.0);
     float water = 0.0;
@@ -511,7 +512,8 @@ void main() {
       vec3 nw = normalize(vec3(rip, 1.0));
       vec3 view_dir = normalize(v_view_dir);
       float ndv = clamp(dot(nw, view_dir), 0.0, 1.0);
-      float fresnel = pow(1.0 - ndv, 1.85);
+      float fx = 1.0 - ndv;
+      float fresnel = mix(fx, fx * fx, 0.85);
       bool is_dark = u_line.w > 0.0;
       vec3 base_w = is_dark
         ? colour * vec3(0.95, 0.97, 1.00)
@@ -524,7 +526,7 @@ void main() {
         : clamp(0.05 + 0.52 * fresnel, 0.0, 0.54);
       vec3 wcol = mix(base_w, sky_refl, fresnel_w);
       // Layered top-left sunlight sheen blended toward sun_col to preserve ripple contrast without clipping.
-      vec3 sun_v = normalize(vec3(-0.46, 0.56, 0.68));
+      const vec3 sun_v = vec3(-0.4628, 0.5634, 0.6841);
       vec3 half_v = normalize(sun_v + view_dir);
       float ndh = max(dot(nw, half_v), 0.0);
       float n2 = ndh * ndh;
@@ -611,6 +613,9 @@ let create (gl : Gl.ctx) =
             ~steep:true
         and prog_flat =
           make_prog ~name:"terrain view flat" ~cast_shadow:false ~far_count:4
+            ~steep:false
+        and prog_5_flat =
+          make_prog ~name:"terrain view 5 flat" ~cast_shadow:false ~far_count:5
             ~steep:false
         in
         let vao = gl##createVertexArray in
@@ -746,6 +751,7 @@ let create (gl : Gl.ctx) =
             prog_5_cast;
             prog_5_plain;
             prog_flat;
+            prog_5_flat;
             vao;
             meshes_coarse;
             meshes_fine;
@@ -1711,11 +1717,13 @@ let draw ?(fine = true) ?(steep = true) (t : t) (cam : Camera.t) (v : views)
     if fine && steep && contrast >. 0. then rise *. contrast else 0.
   in
   let n = shown t v in
+  let flat = cam.flat_ground || contrast <=. 0. || not steep in
   let pr =
-    if n <= 4 && (cam.flat_ground || contrast <=. 0. || not steep) then
-      t.prog_flat
-    else if n <= 4 then
-      if cast_shadow >. 0.01 then t.prog_4_cast else t.prog_4_plain
+    if n <= 4 then
+      if flat then t.prog_flat
+      else if cast_shadow >. 0.01 then t.prog_4_cast
+      else t.prog_4_plain
+    else if flat then t.prog_5_flat
     else if cast_shadow >. 0.01 then t.prog_5_cast
     else t.prog_5_plain
   in

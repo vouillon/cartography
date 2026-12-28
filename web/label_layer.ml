@@ -44,8 +44,7 @@ layout(location = 3) in vec4 a_misc;     // class, fade start (ms), fade directi
   ^ {|out vec2 v_uv;
 flat out vec4 v_fill;
 flat out vec4 v_halo;
-flat out float v_alpha;
-flat out float v_direct;
+flat out float v_alpha;   // negative for direct RGBA glyphs
 void main() {
   float t = clamp((u_now - a_misc.y) / (a_misc.z > 0.0 ? 200.0 : 150.0), 0.0, 1.0);
   float alpha = a_misc.z > 0.0 ? t : 1.0 - t;
@@ -55,7 +54,6 @@ void main() {
     v_fill = vec4(0.0);
     v_halo = vec4(0.0);
     v_alpha = 0.0;
-    v_direct = 0.0;
     return;
   }
   vec2 p = (a_anchor - u_centre) * u_ppu;
@@ -92,8 +90,7 @@ void main() {
   int cls = clamp(int(a_misc.x + 0.5), 0, %d);
   v_fill = u_fill[cls];
   v_halo = u_halo[cls];
-  v_alpha = alpha;
-  v_direct = a_misc.w > 1.5 ? 1.0 : 0.0;
+  v_alpha = a_misc.w > 1.5 ? -alpha : alpha;
 }
 |}
       (max_classes - 1)
@@ -106,12 +103,11 @@ in highp vec2 v_uv;
 flat in vec4 v_fill;
 flat in vec4 v_halo;
 flat in float v_alpha;
-flat in float v_direct;
 out vec4 o_colour;
 void main() {
   vec4 t = texture(u_tex, v_uv);
-  if (v_direct > 0.5) {
-    o_colour = vec4(t.rgb * t.a, t.a) * v_alpha;
+  if (v_alpha < 0.0) {
+    o_colour = vec4(t.rgb * t.a, t.a) * (-v_alpha);
   } else {
     vec4 f = v_fill * t.r;
     vec4 h = v_halo * t.g;

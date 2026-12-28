@@ -509,7 +509,12 @@ let edge_vertex ~tilted ~mask ~shift =
   ^ {|
 uniform mediump float u_half_width;
 uniform float u_bias;
-flat out mediump vec4 v_colour;
+|}
+  ^ (if tilted then
+       "uniform highp vec2 u_edge_fade;  // start and end clip w for distant \
+        fade\n"
+     else "")
+  ^ {|flat out mediump vec4 v_colour;
 out mediump float v_across;
 void main() {
   int seg = u_first + gl_VertexID / 6, corner = corners[gl_VertexID % 6];
@@ -520,6 +525,13 @@ void main() {
   ^ (if tilted then
        {|  vec2 ca = u_scale * (a - u_centre), cb = u_scale * (b - u_centre);
   if (off_screen(ca, cb)) { gl_Position = nowhere; return; }
+  // Early-cull far horizon roof outlines before fetching styles, bases, or DEM heights.
+  if (u_range.x <= u_range.y) {
+    float wa = dot(vec4(ca, u_range.x, 1.0), vec4(u_tilt[0].w, u_tilt[1].w, u_tilt[2].w, u_tilt[3].w));
+    float wb = dot(vec4(cb, u_range.x, 1.0), vec4(u_tilt[0].w, u_tilt[1].w, u_tilt[2].w, u_tilt[3].w));
+    float dw = min(0.0, u_tilt[2].w * (u_range.y - u_range.x));
+    if (min(wa, wb) + dw >= u_edge_fade.y) { gl_Position = nowhere; return; }
+  }
   vec4 style = style_of(seg);
   float lift = lift_of(style.y);
   float k = 1.0 / (1.0 - lift);
@@ -541,16 +553,21 @@ void main() {
     return;
   }
 |})
-  ^ {|  v_colour = colour_of(style);
+  ^ {|  vec4 col = colour_of(style);
   vec2 t = (pb - pa) / max(length(pb - pa), 1e-6);
   v_across = (corner & 2) == 2 ? r : -r;
   vec2 p = ((corner & 1) == 1 ? pb + t * u_half_width : pa - t * u_half_width)
          + vec2(-t.y, t.x) * v_across;
 |}
   ^ (if tilted then
-       "  gl_Position = placed_on(base_of(seg), p / (u_half_viewport * k), \
-        lift);\n"
-     else "  gl_Position = placed(p / (u_half_viewport * k), lift);\n")
+       {|  gl_Position = placed_on(base_of(seg), p / (u_half_viewport * k), lift);
+  col.a *= 1.0 - smoothstep(u_edge_fade.x, u_edge_fade.y, gl_Position.w);
+  v_colour = col;
+|}
+     else
+       {|  v_colour = col;
+  gl_Position = placed(p / (u_half_viewport * k), lift);
+|})
   ^ {|  gl_Position.z += (behind(style) - u_bias) * gl_Position.w;
 }
 |}
@@ -565,7 +582,7 @@ in mediump float v_across;
 out vec4 o_colour;
 void main() {
   float alpha = clamp(u_half_width + 0.5 - abs(v_across), 0.0, 1.0);
-  o_colour = vec4(v_colour.rgb * 0.82, v_colour.a) * (0.7 * alpha * u_opacity);
+  o_colour = vec4(v_colour.rgb * 0.82, 1.0) * (0.7 * alpha * u_opacity * v_colour.a);
 }
 |}
 
@@ -1029,7 +1046,13 @@ let use t part v =
       rate ();
       one "u_half_width" (0.5 *. dpr);
       one "u_opacity" grown;
-      one "u_bias" (Float.max 5e-6 (1e-4 *. grown))
+      one "u_bias" (Float.max 5e-6 (1e-4 *. grown));
+      if is_tilted then begin
+        let d = Camera.eye_distance v.cam in
+        gl##uniform2f (loc "u_edge_fade")
+          (Js.float (1.8 *. d))
+          (Js.float (2.8 *. d))
+      end
   | Slopes ->
       rate ();
       roof ();

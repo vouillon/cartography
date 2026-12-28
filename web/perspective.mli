@@ -30,6 +30,11 @@ val sees : t -> low:float -> high:float -> (float * float) list -> bool
     ground, from its corners in the clip space of the view from above and its
     heights, metres. *)
 
+val sees_min_w :
+  t -> low:float -> high:float -> (float * float) list -> float option
+(** Like {!sees}, returning the smallest positive clip [w] of the corners when
+    visible, or [None] when completely outside the frustum. *)
+
 val unit_ : int
 (** The texture unit of the heights; {!Terrain_view} uses the next twelve. *)
 
