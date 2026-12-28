@@ -295,8 +295,8 @@ let dark_paint cls (l : Map_manifest.layer) =
     | "wood_conifer" when is_fill -> { p with colour = hex 0x1b2c27 }
     | "pitch_marking" -> { p with colour = hex 0x55675b }
     | "crossing" -> { p with colour = hex 0x8b93a1 }
-    | "park" | "grass" | "pitch" | "cemetery" | "orchard" | "vineyard"
-    | "allotments" | "heath"
+    | "park" | "grass" | "cemetery" | "orchard" | "vineyard" | "allotments"
+    | "heath"
       when is_fill ->
         { p with colour = hex 0x223326 }
     | "wetland" when is_fill -> { p with colour = hex 0x1d2d34 }
@@ -360,7 +360,8 @@ let dark_paint cls (l : Map_manifest.layer) =
         { p with colour = hex 0x20242c }
     | ("cycleway" | "cycle_path" | "tunnel_cycleway") when is_inline ->
         { p with colour = hex 0x4c8bf5 }
-    | ("footway" | "alpine_path" | "steps" | "tunnel_footway") when is_inline ->
+    | ("footway" | "sidewalk" | "alpine_path" | "steps" | "tunnel_footway")
+      when is_inline ->
         { p with colour = hex 0x9e6052 }
     | ("path_private" | "steps_private") when is_inline ->
         { p with colour = hex 0x5f5654 }
@@ -387,7 +388,7 @@ let dark_paint cls (l : Map_manifest.layer) =
         { p with colour = { p.colour with a = 0. } }
     | "protected_area" when is_outline ->
         { p with colour = hex ~a:p.colour.a 0x3c8c49 }
-    | "admin_national" | "admin_region" | "admin_sub" ->
+    | "admin_national" | "admin_boundary" | "admin_local" ->
         { p with colour = hex ~a:p.colour.a 0x8d6bb8 }
     | "cliff" | "embankment" | "city_wall" | "wall" | "fence" | "power_line"
     | "power_minor" | "aerialway" | "dam" | "pier_line" ->

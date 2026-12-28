@@ -1193,6 +1193,72 @@ let test_classifier () =
          && colours th "poi_peak" white = (ink, white))
        [ T.General; T.Outdoor; T.Cycling ])
     "";
+  (* A name of no class is silently ignored: the borders of the regions were left dark
+     on dark so. *)
+  let unknown =
+    let source =
+      In_channel.with_open_bin "../../osm/render/format/map_theme.ml"
+        In_channel.input_all
+    in
+    let known = Hashtbl.create 256 in
+    let add n = Hashtbl.replace known n () in
+    Array.iter (fun (c : Style.style_class) -> add c.name) Style.classes;
+    Array.iter
+      (fun (c : Osm_render.Label_style.t) -> add c.style.name)
+      Osm_render.Label_style.classes;
+    Array.iter
+      (fun (s : Map_format.Map_labels.style) -> add s.name)
+      (Osm_render.Poi_style.styles ());
+    (* The themes, their other names, and what names end with. *)
+    List.iter add
+      ([ ""; "bike"; "cycle"; "default"; "hiking"; "night"; "topo" ]
+      @ [ "_lanes"; "_lane_left"; "_lane_right"; "_local"; "_route_local" ]);
+    List.iter
+      (fun t ->
+        add (T.to_string t);
+        add (T.label t))
+      T.all;
+    let lexbuf = Lexing.from_string source in
+    let rec go acc =
+      match Lexer.token lexbuf with
+      | Parser.EOF -> List.rev acc
+      | STRING (s, _, _) when not (Hashtbl.mem known s) -> go (s :: acc)
+      | _ -> go acc
+    in
+    go []
+  in
+  check "Map_theme names existing classes only" (unknown = [])
+    (String.concat ", " unknown);
+  let luminance (c : Map_format.Map_pack.colour) =
+    let f x =
+      if x <= 0.04045 then x /. 12.92 else ((x +. 0.055) /. 1.055) ** 2.4
+    in
+    (0.2126 *. f c.r) +. (0.7152 *. f c.g) +. (0.0722 *. f c.b)
+  in
+  let ground =
+    luminance { r = 26. /. 255.; g = 30. /. 255.; b = 36. /. 255.; a = 1. }
+  and dark = Array.to_list (T.apply_layers T.Dark classes layers) in
+  (* The least contrast of the opaque layers of a class, but the edges of bridges. *)
+  let contrast name =
+    List.fold_left
+      (fun m (l : Map_format.Map_manifest.layer) ->
+        if
+          classes.(l.cls) = name
+          && l.paint.colour.a = 1.
+          && l.pass <> Map_format.Map_pack.Casing
+        then Float.min m ((luminance l.paint.colour +. 0.05) /. (ground +. 0.05))
+        else m)
+      infinity dark
+  in
+  let contrasts =
+    List.map
+      (fun name -> (name, contrast name))
+      [ "admin_national"; "admin_boundary"; "admin_local"; "sidewalk" ]
+  in
+  check "Map_theme dark: borders and pavements stand out from the ground"
+    (List.for_all (fun (_, c) -> c >= 2.5 && c < infinity) contrasts)
+    (String.concat ", "
+       (List.map (fun (n, c) -> Printf.sprintf "%s %.2f" n c) contrasts));
   check "Map_theme keeps dark halos independent of label class"
     (let fg, bg = colours T.Dark "water" white in
      bg.r < fg.r && (fg, bg) = colours T.Dark "road_minor" white)
