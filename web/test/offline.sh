@@ -25,7 +25,8 @@
 #
 #   web/test/offline.sh                 (CHECKS="a b c d e f g h i bench" by default;
 #                                        REGIONS="luxembourg paris" for a and b;
-#                                        OSM_NG_GL as the other tests, OSM_NG_BUILD_DIR;
+#                                        OSM_NG_GL: the GPU if the browser has WebGL2
+#                                        with it, else software; OSM_NG_BUILD_DIR;
 #                                        OFFLINE_TIMEOUT, default 5400 s: the whole run;
 #                                        JOBS=N: as many checks at a time (default: 3/4 of the
 #                                        cores, 6 at most, fewer when memory is short; 1: one
@@ -189,7 +190,7 @@ if [ -z "${JOBS:-}" ]; then
 fi
 export JOBS
 PORT=${PORT:-$(python3 web/test/free_port.py)}
-python3 - "$WORK" "$PORT" "$ROOT" "$REGEN" "$PACKS" "${OSM_NG_GL:-swiftshader}" "$CHECKS" "$REGIONS" <<'PY'
+python3 - "$WORK" "$PORT" "$ROOT" "$REGEN" "$PACKS" "${OSM_NG_GL:-}" "$CHECKS" "$REGIONS" <<'PY'
 import json, os, sys
 work, port, root, regen, packs, gl, checks, regions = sys.argv[1:9]
 site = f'{work}/site'

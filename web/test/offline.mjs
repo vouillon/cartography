@@ -96,11 +96,19 @@ import { fileURLToPath } from 'node:url';
 import { availableParallelism, loadavg } from 'node:os';
 import vm from 'node:vm';
 import { createHash } from 'node:crypto';
-import { Cdp, evaluate, sleep, candidates, spawnBrowser } from './cdp.mjs';
+import { Cdp, evaluate, sleep, candidates, spawnBrowser, startFast, stop as stopBrowser } from './cdp.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const plan = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 vm.runInThisContext(readFileSync(join(here, '..', 'store_hash.js'), 'utf8'));
+// Unless OSM_NG_GL says: on the GPU if the browser has WebGL2 with it. In software it is
+// much slower, and only so many browsers run at the same time (cdp.mjs). The parts are told.
+if (!plan.gl) {
+  const b = await startFast(plan, []);
+  plan.gl = b?.gl ?? 'swiftshader';
+  if (b) await stopBrowser(b);
+  console.log(`GL: ${plan.gl}`);
+}
 const failures = [];
 const report = [];
 const fail = (m) => { failures.push(m); report.push(`  FAIL ${m}`); };
