@@ -667,7 +667,7 @@ let low_zoom theme cls (l : Map_manifest.layer) =
   | ("minor" | "minor_unpaved" | "living_street"), Inline ->
       edged ~until:13. 0xdad5cd
   | "rail", Inline -> Some (hex 0xa39f9b, 10.5, 12.)
-  | "admin_boundary", Outline -> Some (hex 0xc0a2c2, 10., 11.5)
+  | "admin_boundary", Outline -> Some (hex 0xb28db5, 10., 11.5)
   | ("river" | "river_200km" | "river_100km" | "river_50km"), Inline ->
       Some (hex 0x86bfd5, 10., 11.)
   | _ -> None
