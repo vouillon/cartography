@@ -125,6 +125,10 @@ type chunk = {
   labels : Map_labels.t;  (** The chunk decoded from (physically). *)
   ranked : P.ranked_chunk;  (** Its candidates and their order. *)
   chunk_zooms : (float * float) array;
+  high : P.ranked_chunk;
+      (** Of the chunk of a label set: its high summits ({!Summits}), apart:
+          placed in the first pass. *)
+  high_zooms : (float * float) array;
 }
 
 (* The candidates of one pass of a set, its chunks' in the set's order. *)
@@ -136,7 +140,9 @@ type pass = { ranking : P.ranking; zooms : (float * float) array }
    first leaves. *)
 type job = {
   key : int list;  (** The set's label chunks. *)
-  base_key : int list;  (** Those of the tier's own label chunks. *)
+  base_key : int list;
+      (** Those of the first pass: the tier's own label chunks, then those of
+          the label sets with high summits. *)
   own : pass;  (** Of the tier's own label chunks. *)
   pois : pass;  (** Of the label sets' chunks (the second pass). *)
   base : float;  (** The least zoom of the set's tier, less 0.5. *)
@@ -156,6 +162,8 @@ type prep = {
   set_key : int list;
   own_chunks : (int * Map_labels.t) list;
   set_chunks : (int * Map_labels.t) list;
+  high_chunks : (int * Map_labels.t) list;
+      (** Those of [set_chunks] with high summits. *)
   prep_base : float;
   kept : (pass * P.chain) option;
       (** The current job's labels and chain, kept (the same own chunks). *)
@@ -880,6 +888,11 @@ let set_text_scale t k =
 
 (* ---- Candidates ---- *)
 
+(* A high summit, placed in the first pass ({!Summits}). *)
+let is_high t (l : Map_labels.label) =
+  Summits.is_high t.styles ~cls:l.cls ~priority:l.priority ~text:l.text
+  && Map_theme.shows_label t.routes t.styles.(l.cls).name
+
 (* The candidates of a chunk of the classes of a pass (the second: points of interest),
    each with its icon's size if it has one, in the chunk's order; then their order
    ({!Label_place.sorted}). Kept while the chunk is in the set: a set taken decodes only
@@ -887,7 +900,7 @@ let set_text_scale t k =
    order. *)
 let decode t ~pass i (ch : Map_labels.t) =
   let m = t.manifest in
-  let out = ref [] in
+  let out = ref [] and high_out = ref [] in
   Array.iter
     (fun (l : Map_labels.label) ->
       if
@@ -898,6 +911,7 @@ let decode t ~pass i (ch : Map_labels.t) =
         && not (Trees.is_plain t.styles l)
       then begin
         let s = t.styles.(l.cls) in
+        let high = pass = 1 && is_high t l in
         let line = s.placement == Line && l.point_count >= 2 in
         let n = if line then l.point_count else 1 in
         let xs =
@@ -928,7 +942,9 @@ let decode t ~pass i (ch : Map_labels.t) =
         in
         let c =
           {
-            P.priority = Trees.label_priority t.styles l;
+            P.priority =
+              (if high then Summits.priority l.priority
+               else Trees.label_priority t.styles l);
             osm_type = l.osm_type;
             id = l.id;
             piece = l.piece;
@@ -951,20 +967,20 @@ let decode t ~pass i (ch : Map_labels.t) =
           }
         in
         let min_zoom = Map_theme.label_zoom t.theme s.name l.min_zoom in
+        let out = if high then high_out else out in
         out := (c, (min_zoom, l.max_zoom)) :: !out
       end)
     ch.labels;
-  let a = Array.of_list (List.rev !out) in
-  let cands = Array.map fst a in
   let t0 = now () in
-  let order = P.sorted cands in
+  let ranked out =
+    let a = Array.of_list (List.rev out) in
+    let cands = Array.map fst a in
+    ({ P.chunk = i; cands; order = P.sorted cands }, Array.map snd a)
+  in
+  let ranked, chunk_zooms = ranked !out
+  and high, high_zooms = ranked !high_out in
   let sort_ms = now () -. t0 in
-  ( {
-      labels = ch;
-      ranked = { P.chunk = i; cands; order };
-      chunk_zooms = Array.map snd a;
-    },
-    sort_ms )
+  ({ labels = ch; ranked; chunk_zooms; high; high_zooms }, sort_ms)
 
 (* ---- Placement ---- *)
 
@@ -1521,9 +1537,9 @@ let min_size t _ (c : P.candidate) =
   else (0., 0.)
 
 (* A chain over the candidates of a pass, in their order (merged, not sorted again). *)
-let make_chain ?under t ~base (pass : pass) =
+let make_chain ?under ?one_band t ~base (pass : pass) =
   t.chains <- t.chains + 1;
-  P.chain ?under
+  P.chain ?under ?one_band
     ~rotation:(Camera.rotation t.chain_bearing)
     ~measure:(measure t) ~min_size:(min_size t)
     ~order:(P.ranking_order pass.ranking)
@@ -1571,7 +1587,15 @@ let start_prep t (s : (int * Map_labels.t) list) key =
       (fun (i, _) -> Map_manifest.label_tier_of_chunk m i >= ntiers)
       s
   in
-  let base_key = List.map fst own_chunks in
+  let high_chunks =
+    List.filter
+      (fun (i, (ch : Map_labels.t)) ->
+        match lookup t i ch with
+        | Some c -> Array.length c.high.cands > 0
+        | None -> Array.exists (is_high t) ch.labels)
+      set_chunks
+  in
+  let base_key = List.map fst own_chunks @ List.map fst high_chunks in
   let kept =
     match t.job with
     | Some j when List.equal Int.equal j.base_key base_key && j.base =. base ->
@@ -1595,6 +1619,7 @@ let start_prep t (s : (int * Map_labels.t) list) key =
     set_key = key;
     own_chunks;
     set_chunks;
+    high_chunks;
     prep_base = base;
     kept;
     todo =
@@ -1608,20 +1633,30 @@ let start_prep t (s : (int * Map_labels.t) list) key =
   }
 
 let make_job t (p : prep) =
-  let pass_of w chunks =
+  let pass_of w chunks ~high =
     let ranking = P.ranked w in
-    let cs = List.map (fun (i, l) -> Option.get (lookup t i l)) chunks in
-    { ranking; zooms = Array.concat (List.map (fun c -> c.chunk_zooms) cs) }
+    let zooms part =
+      List.map (fun (i, l) -> part (Option.get (lookup t i l)))
+    in
+    {
+      ranking;
+      zooms =
+        Array.concat
+          (zooms (fun c -> c.chunk_zooms) chunks
+          @ zooms (fun c -> c.high_zooms) high);
+    }
   in
   let base = p.prep_base in
   let own, chain =
     match p.kept with
     | Some k -> k
     | None ->
-        let own = pass_of (Option.get p.own_work) p.own_chunks in
-        (own, make_chain t ~base own)
+        let own =
+          pass_of (Option.get p.own_work) p.own_chunks ~high:p.high_chunks
+        in
+        (own, make_chain ~one_band:true t ~base own)
   in
-  let pois = pass_of (Option.get p.poi_work) p.set_chunks in
+  let pois = pass_of (Option.get p.poi_work) p.set_chunks ~high:[] in
   let poi_chain =
     if Array.length pois.zooms = 0 then None
     else Some (make_chain ~under:chain t ~base pois)
@@ -1635,7 +1670,7 @@ let make_job t (p : prep) =
     t.chunks;
   {
     key = p.set_key;
-    base_key = List.map fst p.own_chunks;
+    base_key = List.map fst p.own_chunks @ List.map fst p.high_chunks;
     own;
     pois;
     base;
@@ -1678,9 +1713,13 @@ let prepare t (p : prep) ~deadline =
     let tr = now () in
     let ranked l =
       List.map (fun (i, ch) -> (Option.get (lookup t i ch)).ranked) l
+    and high l =
+      List.map (fun (i, ch) -> (Option.get (lookup t i ch)).high) l
     in
     if Option.is_none p.kept && Option.is_none p.own_work && go () then begin
-      p.own_work <- Some (P.rank ?prev:t.last_own (ranked p.own_chunks));
+      p.own_work <-
+        Some
+          (P.rank ?prev:t.last_own (ranked p.own_chunks @ high p.high_chunks));
       incr units
     end;
     if Option.is_none p.poi_work && go () then begin

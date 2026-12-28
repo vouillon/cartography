@@ -40,6 +40,10 @@
        the same group, of another group; point labels in the first chain, against point
        labels kept): they would fit if tried before the labels kept.
 
+     test_label_kept.exe summits MAP.map WIDTH HEIGHT VIEWS
+       Over the views, by class: the labels lost and gained by placing the high summits
+       in the first pass (Summits); NAMES=1 lists them.
+
      test_label_kept.exe zoomin MAP.map WIDTH HEIGHT VIEWS
        For each view and step: the points of interest placed, and those placed at the
        step below, still eligible and not placed (dropped while zooming in), with a
@@ -58,7 +62,9 @@ let read_file f = In_channel.with_open_bin f In_channel.input_all
 
 type map = {
   m : Map_manifest.t;
-  data : Container.source Lazy.t;  (** Read when a chunk is first decoded. *)
+  data : (string * int) list;
+      (** The file of the chunks, or its parts as published (NAME.chunks,
+          NAME.001.chunks, ...), and their sizes. *)
   hn_cls : int;
   cache : (int, (P.candidate * (float * float)) array) Hashtbl.t;
 }
@@ -71,7 +77,17 @@ let load file =
       (Container.source_of_string
          (read_file (Filename.concat dir m.paging.index)));
   let data =
-    lazy (Container.source_of_string (read_file (Filename.concat dir m.data)))
+    let first = Filename.concat dir m.data in
+    let size f = In_channel.with_open_bin f In_channel.length |> Int64.to_int in
+    let rec parts k =
+      let f =
+        Printf.sprintf "%s.%03d%s"
+          (Filename.remove_extension first)
+          k (Filename.extension first)
+      in
+      if Sys.file_exists f then (f, size f) :: parts (k + 1) else []
+    in
+    (first, size first) :: parts 1
   in
   let hn_cls = ref (-1) in
   Array.iteri
@@ -79,6 +95,19 @@ let load file =
       if String.equal s.name "housenumber" then hn_cls := i)
     m.label_classes;
   { m; data; hn_cls = !hn_cls; cache = Hashtbl.create 1024 }
+
+(* The bytes of a chunk, whole in one part. *)
+let read_chunk t ~pos ~len =
+  let rec go pos = function
+    | [] -> failwith "chunk out of the file"
+    | (f, size) :: rest ->
+        if pos >= size then go (pos - size) rest
+        else
+          In_channel.with_open_bin f (fun ic ->
+              In_channel.seek ic (Int64.of_int pos);
+              Option.get (In_channel.really_input_string ic len))
+  in
+  Container.source_of_string (go pos t.data)
 
 (* WIDTHS_FILE=FILE: the texts' widths and heights as the browser measures them (lines
    [class, width, height, text]: [widths] of dumps of the client, [__map.labelDump()]);
@@ -245,8 +274,7 @@ let chunk_cands t i =
         Map_labels.read_any
           ?icons:(Map_manifest.icons_of_classes m)
           ~inflate:Osm_render.Deflate.inflate_raw
-          (Container.sub_source (Lazy.force t.data) ~pos:(int_of_float c.offset)
-             ~len:c.length)
+          (read_chunk t ~pos:(int_of_float c.offset) ~len:c.length)
       in
       let a =
         Array.map
@@ -311,6 +339,9 @@ type view = {
       (** The house numbers of the second pass. *)
 }
 
+(* Whether the high summits are placed in the first pass, as by the client. *)
+let summits = ref true
+
 (* The loader's label chunks at a view (fresh: no hysteresis), and the candidates of the
    two passes. *)
 let view t ~lon ~lat ~zoom ~width ~height =
@@ -364,12 +395,28 @@ let view t ~lon ~lat ~zoom ~width ~height =
     | i :: _ -> m.tiers.(Map_manifest.tier_of_chunk m i).min_zoom -. 0.5
     | [] -> 0.
   in
+  let high (c : P.candidate) =
+    !summits
+    && Summits.is_high m.label_classes ~cls:c.cls ~priority:c.priority
+         ~text:c.text
+  in
+  let first, first_zooms =
+    pick (fun pass c ->
+        (pass = 0 && Map_manifest.class_pass m c.cls = 0) || (pass = 1 && high c))
+  in
   {
     chunks;
     base;
-    first = pick (fun pass c -> pass = 0 && Map_manifest.class_pass m c.cls = 0);
+    first =
+      ( Array.map
+          (fun (c : P.candidate) ->
+            if high c then { c with priority = Summits.priority c.priority }
+            else c)
+          first,
+        first_zooms );
     second =
-      pick (fun pass c -> pass = 1 && Map_manifest.class_pass m c.cls = 1);
+      pick (fun pass c ->
+          pass = 1 && Map_manifest.class_pass m c.cls = 1 && not (high c));
     hn = pick (fun pass c -> pass = 1 && c.cls = t.hn_cls);
   }
 
@@ -498,7 +545,7 @@ let trace t ~lon ~lat ~width ~height ~zooms ~from ~ids =
       let c0, z0 = v.first and c1, z1 = v.second in
       Printf.printf "first chain %d candidates, second %d; base %g\n"
         (Array.length c0) (Array.length c1) v.base;
-      let ch0 = P.chain ~base:v.base c0 z0 in
+      let ch0 = P.chain ~one_band:true ~base:v.base c0 z0 in
       let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
       let rank1 = ranks c1 in
       let prev1 = ref [||] in
@@ -700,7 +747,7 @@ let replay ?map ?view_at file =
           r.(n / 2)
           r.(n * 9 / 10)
   | _ -> ());
-  let ch0 = P.chain ~base:!base c0 z0 in
+  let ch0 = P.chain ~one_band:true ~base:!base c0 z0 in
   let ch1 = P.chain ~under:ch0 ~base:!base c1 z1 in
   compare_steps
     (if native then "replay, widths here" else "replay")
@@ -777,7 +824,7 @@ let dump t ~width ~height views =
     (fun n (lon, lat, zoom) ->
       let v = view t ~lon ~lat ~zoom ~width ~height in
       let c0, z0 = v.first and c1, z1 = v.second and h, hz = v.hn in
-      let ch0 = P.chain ~base:v.base c0 z0 in
+      let ch0 = P.chain ~one_band:true ~base:v.base c0 z0 in
       let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
       let cb = Array.append c0 h in
       let chb = P.chain ~base:v.base cb (Array.append z0 hz) in
@@ -836,7 +883,7 @@ let count t ~width ~height views =
     (fun (lon, lat, zoom) ->
       let v = view t ~lon ~lat ~zoom ~width ~height in
       let c0, z0 = v.first and c1, z1 = v.second in
-      let ch0 = P.chain ~base:v.base c0 z0 in
+      let ch0 = P.chain ~one_band:true ~base:v.base c0 z0 in
       let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
       let rank0 = ranks c0 and rank1 = ranks c1 in
       let prev0 = ref [||] and prev1 = ref [||] in
@@ -985,7 +1032,7 @@ let zoomin t ~width ~height views =
     (fun n (lon, lat, zoom) ->
       let v = view t ~lon ~lat ~zoom ~width ~height in
       let c0, z0 = v.first and c1, z1 = v.second in
-      let ch0 = P.chain ~base:v.base c0 z0 in
+      let ch0 = P.chain ~one_band:true ~base:v.base c0 z0 in
       let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
       let prev = ref [||] in
       for k = 0 to P.level ~base:v.base zoom do
@@ -1062,7 +1109,7 @@ let vanish t ~width ~height ~zooms ~grp centres =
         (fun zi zoom ->
           let v = view t ~lon ~lat ~zoom ~width ~height in
           let c0, z0 = v.first and c1, z1 = v.second in
-          let ch0 = P.chain ~base:v.base c0 z0 in
+          let ch0 = P.chain ~one_band:true ~base:v.base c0 z0 in
           let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
           let k = P.level ~base:v.base zoom in
           let z = P.step_zoom ~base:v.base k in
@@ -1202,6 +1249,87 @@ let vanish t ~width ~height ~zooms ~grp centres =
        (Hashtbl.fold (fun k n l -> Printf.sprintf "%s %d" k n :: l) by_cause []));
   ignore gone_first
 
+(* ---- summits ---- *)
+
+(* The labels of both passes in view at the view's step, with the high summits placed as
+   points of interest (before December 28, 2026) and in the first pass: those lost and
+   gained, by class; a point of interest with its icon alone counts as "(icon)". *)
+let count_summits t ~width ~height views =
+  let tally = Hashtbl.create 64 in
+  let add name k =
+    let a =
+      match Hashtbl.find_opt tally name with
+      | Some a -> a
+      | None ->
+          let a = Array.make 3 0 in
+          Hashtbl.add tally name a;
+          a
+    in
+    a.(k) <- a.(k) + 1
+  in
+  let placed (lon, lat, zoom) with_summits =
+    summits := with_summits;
+    let v = view t ~lon ~lat ~zoom ~width ~height in
+    let c0, z0 = v.first and c1, z1 = v.second in
+    let ch0 = P.chain ~one_band:true ~base:v.base c0 z0 in
+    let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
+    let k = P.level ~base:v.base zoom in
+    let s = Mercator.pixels_per_unit ~zoom in
+    let cx = Mercator.x_of_lon lon -. t.m.frame.origin_x
+    and cy = Mercator.y_of_lat lat -. t.m.frame.origin_y in
+    let h = Hashtbl.create 1024 in
+    let take cands =
+      Array.iter (fun (p : P.placed) ->
+          let c : P.candidate = cands.(p.cand) in
+          if
+            Float.abs (p.x -. cx) *. s < width /. 2.
+            && Float.abs (p.y -. cy) *. s < height /. 2.
+          then
+            Hashtbl.replace h
+              ( c.osm_type,
+                c.id,
+                c.piece,
+                c.cls,
+                P.instance p,
+                p.icon_only && c.text <> "" )
+              c)
+    in
+    let pl1 = go ch1 k in
+    take c0 (go ch0 k);
+    take c1 pl1;
+    h
+  in
+  List.iter
+    (fun ((lon, lat, zoom) as at) ->
+      let before = placed at false in
+      let after = placed at true in
+      let diff a b k sign =
+        Hashtbl.iter
+          (fun ((_, _, _, cls, _, icon_only) as key) (c : P.candidate) ->
+            let name =
+              t.m.label_classes.(cls).name ^ if icon_only then " (icon)" else ""
+            in
+            if k = 1 then add name 0;
+            if not (Hashtbl.mem b key) then begin
+              add name k;
+              if Option.is_some (Sys.getenv_opt "NAMES") then
+                Printf.printf "%g:%g:%g %s %s %S\n" lon lat zoom sign name
+                  c.text
+            end)
+          a
+      in
+      diff before after 1 "-";
+      diff after before 2 "+")
+    views;
+  Printf.printf "%-26s %7s %6s %6s\n" "class" "before" "lost" "gained";
+  Hashtbl.fold (fun n a l -> (n, a) :: l) tally []
+  |> List.sort compare
+  |> List.iter (fun (n, a) ->
+      if a.(1) + a.(2) > 0 then
+        Printf.printf "%-26s %7d %6d %6d\n" n a.(0) a.(1) a.(2));
+  Printf.printf "in all, before: %d\n"
+    (Hashtbl.fold (fun _ a n -> n + a.(0)) tally 0)
+
 (* ---- time ---- *)
 
 (* CPU time of the chains up to the view's step, each view [repeat] times (fresh chains,
@@ -1215,7 +1343,7 @@ let time t ~width ~height ~repeat views =
       let top = P.level ~base:v.base zoom in
       let best0 = ref infinity and best1 = ref infinity and n1 = ref 0 in
       for _ = 1 to repeat do
-        let ch0 = P.chain ~base:v.base c0 z0 in
+        let ch0 = P.chain ~one_band:true ~base:v.base c0 z0 in
         let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
         let t0 = Sys.time () in
         ignore (go ch0 top : P.placed array);
@@ -1309,10 +1437,11 @@ let test_map file =
               let v = view t ~lon ~lat ~zoom ~width:1280. ~height:800. in
               let c0, z0 = v.first and c1, z1 = v.second in
               Array.iter
-                (fun (c : P.candidate) -> if c.icon > 0. then incr first_icons)
+                (fun (c : P.candidate) ->
+                  if c.icon > 0. && c.priority >= 450_000 then incr first_icons)
                 c0;
-              let alone = P.chain ~base:v.base c0 z0 in
-              let ch0 = P.chain ~base:v.base c0 z0 in
+              let alone = P.chain ~one_band:true ~base:v.base c0 z0 in
+              let ch0 = P.chain ~one_band:true ~base:v.base c0 z0 in
               let ch1 = P.chain ~under:ch0 ~base:v.base c1 z1 in
               let prev = ref [||] in
               for k = 0 to P.level ~base:v.base zoom do
@@ -1507,6 +1636,12 @@ let () =
   | "count" ->
       let t = load a.(2) in
       count t
+        ~width:(float_of_string a.(3))
+        ~height:(float_of_string a.(4))
+        (views a.(5))
+  | "summits" ->
+      let t = load a.(2) in
+      count_summits t
         ~width:(float_of_string a.(3))
         ~height:(float_of_string a.(4))
         (views a.(5))

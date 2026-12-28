@@ -2709,6 +2709,19 @@ interest of the categories that a theme shows below 14 (`Pois.early_expr`, from
 zoom: the other themes do not show it. Without these, on an extract of France with its places and
 landmarks only, the two sets take 0.78 MB (37,060 labels).
 
+**High summits** (`Summits`, December 28, 2026): the points of interest being placed in
+the room the other labels leave (below), a summit lost its name to that of the park or
+reserve around it, centred next to it: Teide (3,715 m) had none below zoom 16. The named
+peaks and volcanoes from 980 m up are now placed in the first pass, in one band with the
+other labels (`Label_place.chain ~one_band`), the highest first: after the towns,
+villages, suburbs and roads, before the parks, waters, landforms, hamlets and localities.
+These have one place each: what a summit covers is not shown at that zoom. The elevation
+is read from the priority: a map built before the landmarks is drawn as before. Over 12
+places in the mountains of France (`test_label_kept summits`, 1280 by 800, zooms 12 to 16,
+texts measured approximately): Mont Blanc, the Barre des Écrins, the Pic Long, the Puy de
+Sancy, the Puy de Dôme and the Mont Ventoux gain their names; no name of a road, town or
+village is lost, nor anything in Paris (zooms 13 and 16).
+
 **House numbers** (December 15, 2026): with points of interest, the house numbers (class
 `housenumber`, from zoom 17, priority 100,000, below every point of interest's) are in
 the label set of zoom 16.5 with group 3, out of the last tier's own label chunks, and are

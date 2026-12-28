@@ -281,6 +281,7 @@ val chain :
   ?measure:(int -> candidate -> candidate) ->
   ?min_size:(int -> candidate -> float * float) ->
   ?order:int array ->
+  ?one_band:bool ->
   base:float ->
   candidate array ->
   (float * float) array ->
@@ -303,6 +304,10 @@ val chain :
 
     [order]: [sorted cands], computed by the caller (e.g. merged from orders
     kept per chunk); not checked, and kept by the chain (not copied).
+
+    [one_band] (default: no): the labels with an icon are tried with those
+    without, in the order of these, not in a band of their own before them: the
+    high summits ({!Summits}) among the names of the places.
 
     [under] (a second pass, the points of interest, December 12, 2026): another
     chain of the same base, placed first. Step [k] of this chain begins with the

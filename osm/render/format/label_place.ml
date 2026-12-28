@@ -1520,6 +1520,7 @@ type chain = {
   min_size : (int -> candidate -> float * float) option;
   measured : bool array;
   has_lines : bool;
+  one_band : bool;
   min_step : int;  (** Earliest step with at least one eligible candidate. *)
   before_buf : int array;
       (** Per candidate: 0 not placed at step [k-1], 1 placed with its full
@@ -1554,8 +1555,8 @@ let compute_min_step ~base zooms =
   done;
   !best
 
-let chain ?under ?(rotation = (1., 0.)) ?measure ?min_size ?order ~base cands
-    zooms =
+let chain ?under ?(rotation = (1., 0.)) ?measure ?min_size ?order
+    ?(one_band = false) ~base cands zooms =
   if Array.length zooms <> Array.length cands then
     invalid_arg "Label_place.chain";
   (match order with
@@ -1576,7 +1577,9 @@ let chain ?under ?(rotation = (1., 0.)) ?measure ?min_size ?order ~base cands
     Array.exists (fun (c : candidate) -> c.line && Array.length c.xs >= 2) cands
   in
   let class_of, classes =
-    if Array.exists (fun (c : candidate) -> c.icon >. 0.) cands then begin
+    if
+      (not one_band) && Array.exists (fun (c : candidate) -> c.icon >. 0.) cands
+    then begin
       let ids = Int_tbl.create 64 in
       let class_of =
         Array.map
@@ -1612,6 +1615,7 @@ let chain ?under ?(rotation = (1., 0.)) ?measure ?min_size ?order ~base cands
     min_size;
     measured = (if Option.is_some measure then Array.make n false else [||]);
     has_lines;
+    one_band;
     min_step = compute_min_step ~base zooms;
     before_buf = Array.make n 0;
     order_buf = Array.make n 0;
@@ -1744,7 +1748,7 @@ let step_order c k =
     let i = by_rank.(idx) in
     let lo, hi = zooms.(i) in
     if lo <. z_hi && hi >. z then
-      begin if all.(i).icon >. 0. then begin
+      begin if all.(i).icon >. 0. && not c.one_band then begin
         order_buf.(!ni) <- i;
         incr ni;
         if kept_point i then incr nk

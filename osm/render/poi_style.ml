@@ -1045,7 +1045,7 @@ let known tags = min 99 (2 * List.length tags)
 let has k tags = Option.is_some (assoc k tags)
 
 (* Metres a unit of the detail: 9,000 metres and 5,900 fit. *)
-let summit_step = 18.1
+let summit_step = Map_format.Summits.step
 let pass_step = 24.
 
 let landmark_detail ~cat tags =

@@ -1544,6 +1544,68 @@ let test_kept_band () =
      the step below (one chain)"
     one ""
 
+(* A high summit goes after a village and before a park, each at its place in one band;
+   below 980 m, without a name or without an elevation, it is a point of interest. *)
+let test_summits () =
+  let module S = Osm_render.Poi_style in
+  let styles = Osm_render.Label_style.styles () in
+  let peak = { styles.(0) with name = "poi_peak" }
+  and other = { styles.(0) with name = "poi_saddle" } in
+  let styles = [| peak; { peak with name = "poi_volcano" }; other |] in
+  let priority ?(named = true) name ele =
+    let cat = S.index name in
+    S.priority ~cat ~group:1 ~named ~ground_m2:0.
+    + S.detail ~cat
+        (match ele with None -> [] | Some e -> [ ("ele", string_of_float e) ])
+  in
+  let high ?named ?(text = "a") cls name ele =
+    Map_format.Summits.is_high styles ~cls ~priority:(priority ?named name ele)
+      ~text
+  in
+  check "high summits: named peaks and volcanoes from 980 m"
+    (high 0 "peak" (Some 1000.)
+    && high 1 "volcano" (Some 3715.)
+    && high 0 "peak" (Some 8848.)
+    && (not (high 0 "peak" (Some 960.)))
+    && (not (high 0 "peak" None))
+    && (not (high ~named:false 0 "peak" (Some 3000.)))
+    && (not (high ~text:"" 0 "peak" (Some 3000.)))
+    && not (high 2 "saddle" (Some 3000.)))
+    "";
+  let base = 13. in
+  let m px = px /. Mercator.pixels_per_unit ~zoom:base in
+  let at id priority x =
+    cand ~id ~cls:0 ~priority ~width:60. ~height:14. ~padding:1.
+      ~text:(string_of_int id)
+      [ m x ]
+      [ 0. ]
+  in
+  let summit =
+    let priority =
+      Map_format.Summits.priority (priority "volcano" (Some 3715.))
+    in
+    { (at 1 priority 0.) with P.icon = 16. }
+  in
+  let shown one_band other =
+    let c =
+      P.chain ~one_band ~base [| summit; other |]
+        [| (base, infinity); (base, infinity) |]
+    in
+    let s = Option.get (P.advance c 0 ~continue:(fun () -> true)) in
+    let has id =
+      Array.exists
+        (fun (p : P.placed) -> (P.candidates c).(p.cand).P.id = float id)
+        s
+    in
+    (has 1, has 2)
+  in
+  let park = at 2 406_000 10. and suburb = at 2 450_000 10. in
+  check "a high summit: before a park, after a suburb"
+    (shown true park = (true, false)
+    && shown true suburb = (false, true)
+    && shown false suburb = (true, false))
+    ""
+
 let test_trees () =
   let points l =
     Bigarray.Array1.of_array Bigarray.float32 Bigarray.c_layout
@@ -2733,6 +2795,7 @@ let () =
   test_instances ();
   test_two_pass ();
   test_kept_band ();
+  test_summits ();
   test_rotation ();
   test_trees ();
   test_kept_class ();
