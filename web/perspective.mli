@@ -40,8 +40,13 @@ val locs : Gl.ctx -> WebGL.program Js.t -> locs
     [u_heights] to {!unit_}. *)
 
 val glsl : string
-(** For a vertex shader: [int u_tilted] and [vec4 tilted(vec2 p, float metres)].
-*)
+(** For a vertex shader: [int u_tilted] and [vec4 tilted(vec2 p, float metres)],
+    with the 4-layer [ground] lookup unrolled so Mali keeps uniform arrays in
+    uniform registers instead of spilling to Load/Store. *)
+
+val glsl_loop : string
+(** Compact looped variant of {!glsl} for uniform-heavy vertex shaders (e.g.
+    {!Extrude}) where unrolling would exceed Mali's 128 uniform registers. *)
 
 val make :
   Camera.t ->

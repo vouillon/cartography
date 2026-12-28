@@ -17,7 +17,7 @@ type t = {
 
 let unit_ = 8
 
-let glsl =
+let glsl_header =
   {|uniform mediump int u_tilted;
 uniform highp mat4 u_tilt;
 uniform highp sampler2DArray u_heights;
@@ -37,7 +37,44 @@ highp float ground(highp vec2 p) {
   // The finest that has the place; each has 1 as its second value where it is known.
   highp vec2 sum = vec2(0.0);
   float left = 1.0;
-  for (int i = 0; i < u_layers && left > 0.0; i++) {
+|}
+
+let glsl_footer =
+  {|  return sum.y > 0.0 ? sum.x / sum.y : 0.0;
+}
+// From the clip space of the view from above, and metres over the ground
+highp vec4 tilted(highp vec2 p, highp float metres) {
+  return u_tilt * vec4(p, ground(p) + metres, 1.0);
+}
+|}
+
+(* Unrolled 4-layer lookup: avoids dynamic indexing of uniform arrays, which
+   spills to Load/Store cycles on Mali GPUs. *)
+let glsl =
+  let step i =
+    Printf.sprintf
+      {|  if (%d < u_layers && left > 0.0) {
+    highp vec2 uv = vec2(dot(q, u_height_x[%d]), dot(q, u_height_y[%d]));
+    vec2 e = abs(uv - u_middle_at[%d]);
+    vec2 b = abs(vec2(dot(q, u_box_x[%d]), dot(q, u_box_y[%d])) - 0.5);
+    float inside = (%d == u_layers - 1)
+      ? 1.0 - smoothstep(0.45, 0.5, max(abs(uv.x - 0.5), abs(uv.y - 0.5)))
+      : (1.0 - smoothstep(0.32, 0.44, max(e.x, e.y)))
+        * (1.0 - smoothstep(0.38, 0.49, max(b.x, b.y)));
+    if (inside > 0.0) {
+      highp vec2 h = textureLod(u_heights, vec3(uv, float(%d)), 0.0).rg;
+      sum += left * inside * vec2(h.r + u_above[%d] * h.g, h.g);
+      left -= left * inside * h.g;
+    }
+  }
+|}
+      i i i i i i i i i
+  in
+  glsl_header ^ step 0 ^ step 1 ^ step 2 ^ step 3 ^ glsl_footer
+
+let glsl_loop =
+  glsl_header
+  ^ {|  for (int i = 0; i < u_layers && left > 0.0; i++) {
     highp vec2 uv = vec2(dot(q, u_height_x[i]), dot(q, u_height_y[i]));
     // The next one takes over little by little, at places that follow the view: not the
     // texture nor its tiles, that move by steps, and the far ridges with them.
@@ -53,13 +90,8 @@ highp float ground(highp vec2 p) {
       left -= left * inside * h.g;
     }
   }
-  return sum.y > 0.0 ? sum.x / sum.y : 0.0;
-}
-// From the clip space of the view from above, and metres over the ground
-highp vec4 tilted(highp vec2 p, highp float metres) {
-  return u_tilt * vec4(p, ground(p) + metres, 1.0);
-}
 |}
+  ^ glsl_footer
 
 (* Whether a box of the ground, by its corners in the clip space of the view from above and
    its lowest and highest heights, has a part on the screen: not all beyond one side. *)

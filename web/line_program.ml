@@ -13,8 +13,11 @@ open Js_of_ocaml
      offset 0 — ~80-85% of strokes). Minimal VS (2 texelFetches, no u_last), 3 varying
      floats, mediump FP16 distance/alpha, and NO discard (keeps Mali Early-Z / FPK
      enabled).
-   - [vertex]/[fragment]: full stroke shader for bridges (butt), dashed lines, offset
-     strokes, and one-way arrows. *)
+   - [dashed_vertex]/[dashed_fragment]: butt-ended, offset, wrapped, and dashed strokes
+     (modes 0 and 2). No arrow/crossing/portal/shadow/hedge/ramp branches, mediump FS.
+   - [deco_vertex]/[deco_fragment]: decorative strokes (arrows, chevrons, tunnel portals,
+     bridge drop shadows, hedges, pedestrian crossings, gradient ramps). No offset_join
+     or dash branches, mediump FS. *)
 let solid_vertex =
   {|#version 300 es
 uniform highp sampler2D u_points;
@@ -87,7 +90,7 @@ void main() {
 }
 |}
 
-let vertex =
+let dashed_vertex =
   {|#version 300 es
 uniform highp sampler2D u_points;
 uniform int u_width_mask;
@@ -96,27 +99,25 @@ uniform int u_first;
 uniform int u_last;
 uniform vec2 u_centre;         // view centre, in the coordinates of the points
 uniform float u_ppu;           // device pixels per Mercator metre
-uniform vec2 u_rot;             // cosine and sine of the bearing
+uniform vec2 u_rot;            // cosine and sine of the bearing
 vec2 turned(vec2 v) { return vec2(v.x * u_rot.x - v.y * u_rot.y, v.x * u_rot.y + v.y * u_rot.x); }
 uniform vec2 u_half_viewport;  // half the drawing buffer, device pixels
-uniform float u_half_width;    // device pixels
+uniform mediump float u_half_width;  // device pixels
 uniform int u_butt;            // 1: butt caps at polyline ends; 2: wrapped closed ring (ghosts at u_first-1, u_last+1)
-uniform highp int u_mode;      // 0: capsule, 1: one-way arrows, 2: dashed capsule, 3: double-headed arrows, 4: tunnel portals, 5: soft bridge shadow, 6: hedge, 7/8: single/double arrows by arc length, 9: route chevrons, -2: pedestrian crossing
-uniform vec2 u_arrow;          // (spacing, device pixels per CSS pixel); mode 9: the spacing in Mercator metres
-uniform highp sampler2D u_dist; // mode 2: (distance along the polyline, its length) per point
-uniform int u_dist_shift;      // mode 2: the texel of point i is i + u_dist_shift
-uniform int u_dist_mask;       // mode 2: the distances texture's width - 1
-uniform int u_dist_wshift;     // mode 2: and its log2
-uniform vec4 u_dash;           // mode 2: (period in device pixels, dash fraction, round, fit); mode 9: (opacity of the odd chevrons, -, -, -)
-uniform float u_offset;        // modes 0 and 2: device pixels to the left of the line (0: on it)
+uniform mediump int u_dashed;  // 0: butt/offset capsule, 1: dashed capsule
+uniform highp sampler2D u_dist; // (distance along the polyline, its length) per point
+uniform int u_dist_shift;      // the texel of point i is i + u_dist_shift
+uniform int u_dist_mask;       // the distances texture's width - 1
+uniform int u_dist_wshift;     // and its log2
+uniform highp vec4 u_dash;     // (period in device pixels, dash fraction, round, fit)
+uniform highp float u_offset;  // device pixels to the left of the line (0: on it)
 uniform float u_depth;         // NDC z for depth testing against opaque fills (0.0 when depth off)
-out vec2 v_pos;                // position in the segment frame: along, across (pixels)
-flat out float v_len;          // segment length (mode 0) or arrow period (mode 1)
-flat out vec2 v_butt;          // butt flags (mode 0) or (tip, shaft half-width) (mode 1)
-flat out vec4 v_arrow;         // join bisectors (mode 0) or (u0, hh, hl, 1 / hypot(hh, hl)) (mode 1)
-flat out vec2 v_dash;          // mode 2: (pattern phase at the segment's start, period), pixels; modes 1, 3, 7 to 9: (rank of the first arrow modulo 2, opacity of the odd ones)
-flat out float v_scale;        // mode 2: the segment's length on the line over its drawn length
-out vec2 v_ground;             // mode 6: metres, as the points
+out highp vec2 v_pos;          // position in the segment frame: along, across (pixels)
+flat out highp float v_len;    // segment length (pixels)
+flat out mediump vec2 v_butt;  // butt flags
+flat out mediump vec4 v_clip;  // join bisectors (clip_a, clip_b)
+flat out highp vec2 v_dash;    // (pattern phase at the segment's start, period), pixels
+flat out highp float v_scale;  // the segment's length on the line over its drawn length
 const int corners[6] = int[6](0, 1, 2, 2, 1, 3);
 vec2 point(int i) { return texelFetch(u_points, ivec2(i & u_width_mask, i >> u_width_shift), 0).xy; }
 // The point at distance o to the left of the polyline at q (pixels), between the
@@ -153,18 +154,220 @@ void main() {
     v_pos = vec2(0.0);
     v_len = 0.0;
     v_butt = vec2(0.0);
-    v_arrow = vec4(0.0);
+    v_clip = vec4(0.0);
     v_dash = vec2(0.0, 1.0);
     v_scale = 1.0;
+    return;
+  }
+  vec2 pa = turned(a - u_centre) * u_ppu;
+  vec2 pb = turned(b - u_centre) * u_ppu;
+  float hw = float(u_half_width);
+  float rc = max(hw, 0.5) + 2.0 * abs(u_offset) + 2.5;
+  if (max(pa.x, pb.x) < -u_half_viewport.x - rc || min(pa.x, pb.x) > u_half_viewport.x + rc ||
+      max(pa.y, pb.y) < -u_half_viewport.y - rc || min(pa.y, pb.y) > u_half_viewport.y + rc) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    v_pos = vec2(0.0);
+    v_len = 0.0;
+    v_butt = vec2(0.0);
+    v_clip = vec4(0.0);
+    v_dash = vec2(0.0, 1.0);
+    v_scale = 1.0;
+    return;
+  }
+  vec2 d = pb - pa;
+  float len = length(d);
+  vec2 t = len > 1e-6 ? d / len : vec2(1.0, 0.0);
+  vec2 n = vec2(-t.y, t.x);
+  vec2 t0 = t;  // the segment's direction on the line (the joins' bisectors)
+  bool at_b = (corner & 1) == 1;
+  float side = (corner & 2) == 2 ? 1.0 : -1.0;
+  bool beside = u_offset != 0.0 && len > 1e-6;
+  bool wrapped = u_butt == 2;
+  bool clip = u_butt == 1 || beside;
+  // Fetch neighbour points once and reuse for both offset_join and join bisectors.
+  vec2 prev_pt = (clip && (wrapped || seg > u_first)) ? point(seg - 1) : vec2(1e30);
+  vec2 next_pt = (clip && (wrapped || seg + 1 < u_last)) ? point(seg + 2) : vec2(1e30);
+  bool has_prev = abs(prev_pt.x) < 1e29;
+  bool has_next = abs(next_pt.x) < 1e29;
+  bool butt_a = u_butt == 1 && !has_prev;
+  bool butt_b = u_butt == 1 && !has_next;
+  float lp = 0.0, ln = 0.0;
+  vec2 tin = vec2(0.0), tout = vec2(0.0);
+  if (has_prev) {
+    vec2 dp = pa - turned(prev_pt - u_centre) * u_ppu;
+    lp = length(dp);
+    if (lp > 1e-6) tin = dp / lp;
+  }
+  if (has_next) {
+    vec2 dn = turned(next_pt - u_centre) * u_ppu - pb;
+    ln = length(dn);
+    if (ln > 1e-6) tout = dn / ln;
+  }
+  float scale = 1.0;
+  if (beside) {
+    // Beside the line: the segment moved to the left by u_offset, its ends on the
+    // joins with its neighbours in the same polyline (none at a break point).
+    vec2 qa = lp > 1e-6 ? offset_join(pa, tin, lp, t0, len, u_offset) : pa + u_offset * n;
+    vec2 qb = ln > 1e-6 ? offset_join(pb, t0, len, tout, ln, u_offset) : pb + u_offset * n;
+    float l2 = length(qb - qa);
+    if (l2 <= 1e-6) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      v_pos = vec2(0.0);
+      v_len = 0.0;
+      v_butt = vec2(0.0);
+      v_clip = vec4(0.0);
+      v_dash = vec2(0.0, 1.0);
+      v_scale = 1.0;
+      return;
+    }
+    scale = len / l2;
+    pa = qa;
+    pb = qb;
+    d = pb - pa;
+    len = l2;
+    t = d / len;
+    n = vec2(-t.y, t.x);
+  }
+  // At interior joins of butt-ended polylines (bridges) and offset strokes, clip at the
+  // miter bisector so joins never protrude past a square bridge end or double-blend on
+  // translucent offset bands.
+  vec2 clip_a = vec2(0.0);
+  if (lp > 1e-6 && len > 1e-6) {
+    vec2 bi = tin + t0;
+    float lb = length(bi);
+    if (lb > 1e-3) {
+      bi /= lb;
+      clip_a = vec2(dot(bi, t), dot(bi, n));
+    }
+  }
+  vec2 clip_b = vec2(0.0);
+  if (ln > 1e-6 && len > 1e-6) {
+    vec2 bi = t0 + tout;
+    float lb = length(bi);
+    if (lb > 1e-3) {
+      bi /= lb;
+      clip_b = vec2(dot(bi, t), dot(bi, n));
+    }
+  }
+  float r = max(hw, 0.5) + 1.0;
+  float ea = butt_a ? 0.0 : r, eb = butt_b ? 0.0 : r;
+  vec2 p = (at_b ? pb + t * eb : pa - t * ea) + n * (side * r);
+  v_pos = vec2(at_b ? len + eb : -ea, side * r);
+  v_len = len;
+  v_butt = vec2(butt_a ? 1.0 : 0.0, butt_b ? 1.0 : 0.0);
+  v_clip = vec4(clip_a, clip_b);
+  v_scale = scale;
+  v_dash = vec2(0.0, 1.0);
+  if (u_dashed != 0) {
+    // The pattern's phase at a, reduced modulo the period here (small numbers for the
+    // fragments); with fitting, a whole number of periods along the polyline.
+    int j = seg + u_dist_shift;
+    vec2 sl = texelFetch(u_dist, ivec2(j & u_dist_mask, j >> u_dist_wshift), 0).xy;
+    float period = u_dash.x;
+    float lpx = sl.y * u_ppu;
+    if (u_dash.w > 0.5 && lpx > 1e-3) period = lpx / max(1.0, floor(lpx / period + 0.5));
+    float ph = sl.x * u_ppu / period;
+    v_dash = vec2((ph - floor(ph)) * period, period);
+  }
+  gl_Position = vec4(p / u_half_viewport, u_depth, 1.0);
+}
+|}
+
+let dashed_fragment =
+  {|#version 300 es
+precision mediump float;
+in highp vec2 v_pos;
+flat in highp float v_len;
+flat in mediump vec2 v_butt;
+flat in mediump vec4 v_clip;
+flat in highp vec2 v_dash;
+flat in highp float v_scale;
+uniform mediump vec4 u_colour;  // premultiplied
+uniform mediump float u_half_width;
+uniform mediump int u_dashed;
+uniform highp vec4 u_dash;
+uniform highp float u_offset;
+out mediump vec4 o_colour;
+void main() {
+  bool full_clip = u_offset != 0.0;
+  if ((full_clip || v_pos.x < 0.0) && dot(vec2(v_pos), v_clip.xy) < -1e-3) discard;
+  if ((full_clip || v_pos.x > v_len) && dot(vec2(v_pos.x - v_len, v_pos.y), v_clip.zw) > 1e-3) discard;
+  highp float ax = 0.0;
+  if (v_butt.x < 0.5 && v_pos.x < 0.0) ax = v_pos.x;
+  else if (v_butt.y < 0.5 && v_pos.x > v_len) ax = v_pos.x - v_len;
+  float d = length(vec2(ax, v_pos.y));
+  float cover = 1.0;
+  if (u_dashed != 0) {
+    // The pattern at the along coordinate clamped to the segment: in the caps (joins)
+    // that of the end point, so both capsules at a vertex agree.
+    highp float u = v_dash.x + clamp(v_pos.x, 0.0, v_len) * v_scale;
+    highp float k = abs(u - v_dash.y * floor(u / v_dash.y + 0.5));
+    highp float hd = 0.5 * u_dash.y * v_dash.y;
+    highp float inv_s = 1.0 / v_scale;
+    if (u_dash.z > 0.5) d = length(vec2(float(max(k - hd, 0.0) * inv_s), d));
+    else {
+      float h = float(hd * inv_s), dk = float(k * inv_s);
+      cover = clamp(h + 0.5 - dk, 0.0, 1.0) - clamp(0.5 - h - dk, 0.0, 1.0);
+    }
+  }
+  float alpha = (clamp(u_half_width + 0.5 - d, 0.0, 1.0)
+              - clamp(0.5 - u_half_width - d, 0.0, 1.0)) * cover;
+  if (alpha <= 0.0) discard;
+  o_colour = u_colour * alpha;
+}
+|}
+
+let deco_vertex =
+  {|#version 300 es
+uniform highp sampler2D u_points;
+uniform int u_width_mask;
+uniform int u_width_shift;
+uniform int u_first;
+uniform int u_last;
+uniform vec2 u_centre;         // view centre, in the coordinates of the points
+uniform float u_ppu;           // device pixels per Mercator metre
+uniform vec2 u_rot;            // cosine and sine of the bearing
+vec2 turned(vec2 v) { return vec2(v.x * u_rot.x - v.y * u_rot.y, v.x * u_rot.y + v.y * u_rot.x); }
+uniform vec2 u_half_viewport;  // half the drawing buffer, device pixels
+uniform mediump float u_half_width;  // device pixels
+uniform int u_butt;            // 1: butt caps at polyline ends (bridge drop shadows)
+uniform mediump int u_mode;    // 1: one-way arrows, 3: double-headed arrows, 4: tunnel portals, 5: soft bridge shadow, 6: hedge, 7/8: single/double arrows by arc length, 9: route chevrons, -2: pedestrian crossing, -3: ramp
+uniform vec2 u_arrow;          // (spacing, device pixels per CSS pixel); mode 9: the spacing in Mercator metres
+uniform highp sampler2D u_dist; // (distance along the polyline, its length) per point
+uniform int u_dist_shift;      // the texel of point i is i + u_dist_shift
+uniform int u_dist_mask;       // the distances texture's width - 1
+uniform int u_dist_wshift;     // and its log2
+uniform vec4 u_dash;           // mode 9: (opacity of the odd chevrons, -, -, -)
+uniform float u_depth;         // NDC z for depth testing against opaque fills (0.0 when depth off)
+out highp vec2 v_pos;          // position in the segment frame: along, across (pixels)
+flat out highp float v_len;    // segment length or arrow period
+flat out mediump vec2 v_butt;  // butt flags or (tip, shaft half-width)
+flat out mediump vec4 v_arrow; // join bisectors or (u0, hh, hl, 1 / hypot(hh, hl))
+flat out mediump vec2 v_dash;  // modes 1, 3, 7 to 9: (rank of first arrow mod 2, odd opacity); mode 5: (spread, dir_bias); mode 6: (light, 0)
+out highp vec2 v_ground;       // mode 6: metres; mode -3: (start, end) ramp fraction
+const int corners[6] = int[6](0, 1, 2, 2, 1, 3);
+vec2 point(int i) { return texelFetch(u_points, ivec2(i & u_width_mask, i >> u_width_shift), 0).xy; }
+void main() {
+  int seg = u_first + gl_VertexID / 6;
+  int corner = corners[gl_VertexID % 6];  // bit 0: end (a or b), bit 1: side
+  vec2 a = point(seg);
+  vec2 b = point(seg + 1);
+  if (abs(a.x) > 1e29 || abs(b.x) > 1e29) {  // a break point: no segment
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    v_pos = vec2(0.0);
+    v_len = 0.0;
+    v_butt = vec2(0.0);
+    v_arrow = vec4(0.0);
+    v_dash = vec2(0.0, 1.0);
     v_ground = vec2(0.0);
     return;
   }
   v_dash = vec2(0.0, 1.0);
-  v_scale = 1.0;
   v_ground = vec2(0.0);
   vec2 pa = turned(a - u_centre) * u_ppu;
   vec2 pb = turned(b - u_centre) * u_ppu;
-  float rc = max(u_half_width, 0.5) + 2.0 * abs(u_offset) + (u_mode == 4 ? 6.0 * u_arrow.y : (u_mode == 5 ? 1.5 * u_arrow.y + 2.5 : 2.5));
+  float hw_f = float(u_half_width);
+  float rc = max(hw_f, 0.5) + (u_mode == 4 ? 6.0 * u_arrow.y : (u_mode == 5 ? 1.5 * u_arrow.y + 2.5 : 2.5));
   if (u_mode >= 7) rc += 12.0 * u_arrow.y;
   if (max(pa.x, pb.x) < -u_half_viewport.x - rc || min(pa.x, pb.x) > u_half_viewport.x + rc ||
       max(pa.y, pb.y) < -u_half_viewport.y - rc || min(pa.y, pb.y) > u_half_viewport.y + rc) {
@@ -182,23 +385,22 @@ void main() {
   if (u_mode == -2) {
     // A crossing: a rectangle over the width of the road, no longer along it than
     // it is wide.
-    float hl = min(0.5 * len, 0.8 * u_half_width);
-    float s = (corners[gl_VertexID % 6] & 1) == 1 ? 1.0 : -1.0;
-    float side = (corners[gl_VertexID % 6] & 2) == 2 ? 1.0 : -1.0;
-    v_pos = vec2(s * (hl + 1.0), side * (u_half_width + 1.0));
+    float hl = min(0.5 * len, 0.8 * hw_f);
+    float s = (corner & 1) == 1 ? 1.0 : -1.0;
+    float side = (corner & 2) == 2 ? 1.0 : -1.0;
+    v_pos = vec2(s * (hl + 1.0), side * (hw_f + 1.0));
     v_len = hl;
     v_butt = vec2(u_arrow.y, 0.0);
     v_arrow = vec4(0.0);
     gl_Position = vec4((0.5 * (pa + pb) + t * v_pos.x + n * v_pos.y) / u_half_viewport, u_depth, 1.0);
     return;
   }
-  vec2 t0 = t;  // the segment's direction on the line (the joins' bisectors)
   bool at_b = (corner & 1) == 1;
   float side = (corner & 2) == 2 ? 1.0 : -1.0;
   if (u_mode == 1 || u_mode == 3 || u_mode >= 7) {
     bool chevron = u_mode == 9;
     bool dbl = u_mode == 3 || u_mode == 8;
-    float hw = u_half_width;
+    float hw = hw_f;
     float k = u_arrow.y;
     float baseL = clamp(10.0 + 0.25 * (2.0 * hw / k - 4.0), 10.0, 15.0) * k;
     float L = dbl ? 1.35 * baseL : baseL;
@@ -291,7 +493,7 @@ void main() {
     float k = u_arrow.y;
     float wing = 2.1 * k;
     float thick = 0.65 * k;
-    float ry = u_half_width + wing + thick + 1.5;
+    float ry = hw_f + wing + thick + 1.5;
     float ea = end_a ? (wing + thick + 1.5) : 0.0;
     float eb = end_b ? (wing + thick + 1.5) : 0.0;
     vec2 p = (at_b ? pb + t * eb : pa - t * ea) + n * (side * ry);
@@ -302,80 +504,37 @@ void main() {
     gl_Position = vec4(p / u_half_viewport, u_depth, 1.0);
     return;
   }
-  bool beside = u_offset != 0.0 && len > 1e-6;
-  bool wrapped = u_butt == 2;
-  bool clip = u_butt == 1 || beside;
-  // Fetch neighbour points once and reuse for both offset_join and join bisectors.
-  vec2 prev_pt = (clip && (wrapped || seg > u_first)) ? point(seg - 1) : vec2(1e30);
-  vec2 next_pt = (clip && (wrapped || seg + 1 < u_last)) ? point(seg + 2) : vec2(1e30);
+  bool clip = u_butt == 1;
+  vec2 prev_pt = (clip && seg > u_first) ? point(seg - 1) : vec2(1e30);
+  vec2 next_pt = (clip && seg + 1 < u_last) ? point(seg + 2) : vec2(1e30);
   bool has_prev = abs(prev_pt.x) < 1e29;
   bool has_next = abs(next_pt.x) < 1e29;
-  bool butt_a = u_butt == 1 && !has_prev;
-  bool butt_b = u_butt == 1 && !has_next;
-  float lp = 0.0, ln = 0.0;
-  vec2 tin = vec2(0.0), tout = vec2(0.0);
-  if (has_prev) {
-    vec2 dp = turned(a - prev_pt) * u_ppu;
-    lp = length(dp);
-    if (lp > 1e-6) tin = dp / lp;
-  }
-  if (has_next) {
-    vec2 dn = turned(next_pt - b) * u_ppu;
-    ln = length(dn);
-    if (ln > 1e-6) tout = dn / ln;
-  }
-  if (beside) {
-    // Beside the line: the segment moved to the left by u_offset, its ends on the
-    // joins with its neighbours in the same polyline (none at a break point).
-    vec2 qa = lp > 1e-6 ? offset_join(pa, tin, lp, t0, len, u_offset) : pa + u_offset * n;
-    vec2 qb = ln > 1e-6 ? offset_join(pb, t0, len, tout, ln, u_offset) : pb + u_offset * n;
-    float l2 = length(qb - qa);
-    if (l2 <= 1e-6) {
-      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-      v_pos = vec2(0.0);
-      v_len = 0.0;
-      v_butt = vec2(0.0);
-      v_arrow = vec4(0.0);
-      return;
-    }
-    v_scale = len / l2;
-    pa = qa;
-    pb = qb;
-    d = pb - pa;
-    len = l2;
-    t = d / len;
-    n = vec2(-t.y, t.x);
-  }
-  if (u_mode == 2) {
-    // The pattern's phase at a, reduced modulo the period here (small numbers for the
-    // fragments); with fitting, a whole number of periods along the polyline.
-    int j = seg + u_dist_shift;
-    vec2 sl = texelFetch(u_dist, ivec2(j & u_dist_mask, j >> u_dist_wshift), 0).xy;
-    float period = u_dash.x;
-    float lpx = sl.y * u_ppu;
-    if (u_dash.w > 0.5 && lpx > 1e-3) period = lpx / max(1.0, floor(lpx / period + 0.5));
-    float ph = sl.x * u_ppu / period;
-    v_dash = vec2((ph - floor(ph)) * period, period);
-  }
-  // At interior joins of butt-ended polylines (bridges) and offset strokes, clip at the
-  // miter bisector so joins never protrude past a square bridge end or double-blend on
-  // translucent offset bands.
+  bool butt_a = clip && !has_prev;
+  bool butt_b = clip && !has_next;
   vec2 clip_a = vec2(0.0);
-  if (lp > 1e-6 && len > 1e-6) {
-    vec2 bi = tin + t0;
-    float lb = length(bi);
-    if (lb > 1e-3) {
-      bi /= lb;
-      clip_a = vec2(dot(bi, t), dot(bi, n));
+  if (has_prev && len > 1e-6) {
+    vec2 dp = pa - turned(prev_pt - u_centre) * u_ppu;
+    float lp = length(dp);
+    if (lp > 1e-6) {
+      vec2 bi = dp / lp + t;
+      float lb = length(bi);
+      if (lb > 1e-3) {
+        bi /= lb;
+        clip_a = vec2(dot(bi, t), dot(bi, n));
+      }
     }
   }
   vec2 clip_b = vec2(0.0);
-  if (ln > 1e-6 && len > 1e-6) {
-    vec2 bi = t0 + tout;
-    float lb = length(bi);
-    if (lb > 1e-3) {
-      bi /= lb;
-      clip_b = vec2(dot(bi, t), dot(bi, n));
+  if (has_next && len > 1e-6) {
+    vec2 dn = turned(next_pt - u_centre) * u_ppu - pb;
+    float ln = length(dn);
+    if (ln > 1e-6) {
+      vec2 bi = t + dn / ln;
+      float lb = length(bi);
+      if (lb > 1e-3) {
+        bi /= lb;
+        clip_b = vec2(dot(bi, t), dot(bi, n));
+      }
     }
   }
   if (u_mode == 5) {
@@ -388,7 +547,7 @@ void main() {
     // The side of the hedge in the light, from the top left of the screen.
     v_dash = vec2(dot(n, vec2(-0.64, 0.77)), 0.0);
   }
-  float r = (u_mode == 6) ? 1.25 * u_half_width + 1.0 : (u_mode == 5) ? (u_half_width + 1.35 * u_arrow.y + 1.0) : (max(u_half_width, 0.5) + 1.0);
+  float r = (u_mode == 6) ? 1.25 * hw_f + 1.0 : (u_mode == 5) ? (hw_f + 1.35 * u_arrow.y + 1.0) : (max(hw_f, 0.5) + 1.0);
   float ea = butt_a ? 0.0 : r, eb = butt_b ? 0.0 : r;
   vec2 p = (at_b ? pb + t * eb : pa - t * ea) + n * (side * r);
   v_pos = vec2(at_b ? len + eb : -ea, side * r);
@@ -408,44 +567,26 @@ void main() {
 }
 |}
 
-(* Mode 0: the capsule, with 1-pixel box-filter antialiasing (also for subpixel strokes).
-   Butt ends are cut by the quad's geometry (ea/eb = 0) with no fragment alpha ramp or
-   discard: MSAA antialiases the cut, and a bridge inline's 1.0 alpha overwrites its
-   casing cleanly without a half-alpha casing seam across the road. Mode 1: one-way
-   arrows along the segment, pointing from its first point to its second: a shaft and a
-   head, antialiased by their distance. In CSS pixels, for a road [w] wide: 10 to 15 long
-   (10 + (w - 4) / 4: they grow slowly with the road, wide roads with big arrows looked
-   clumsy), a head 0.42 of that long and 0.64 of it wide but at most 1 narrower than the
-   road, half a pixel of road on each side (December 17, 2026: before, at most 1.5 wider,
-   it overflowed the narrowest roads drawn, 3.5 to 5 pixels, by 0.75 on each side; drawn
-   from 5 pixels, 4 at dpr 2 or more, [Chunk_renderer], the head is at least 4 wide, 3), a shaft of 1.6 to 2.2
-   (0.16 of the length: thick enough for its core to be
-   drawn in full colour at dpr 1, where a thinner one faded to a pale line and the arrow
-   read as a dot of 3 or 4 pixels). At the middle of the line, then its quarters, its
-   eighths...: from 0.6 to 1.2 times [u_arrow.x] (at least 8 lengths) apart, those of the
-   last halving fading in, so that zooming never moves an arrow. The quad is the arrow's
-   height, not the road's. Short segments are culled and arrow dimensions precomputed in
-   the vertex shader. [u_arrow] is (spacing, device pixels per CSS pixel). *)
-let fragment =
+(* Decorative modes: arrows (1, 3, 7, 8), chevrons (9), tunnel portals (4), bridge drop
+   shadows (5), hedges (6), pedestrian crossings (-2), and gradient ramps (-3). *)
+let deco_fragment =
   {|#version 300 es
-precision highp float;
-in vec2 v_pos;
-flat in float v_len;
-flat in vec2 v_butt;
-flat in vec4 v_arrow;
-flat in vec2 v_dash;
-flat in float v_scale;
-in vec2 v_ground;
-uniform vec4 u_colour;  // premultiplied
-uniform float u_half_width;
-uniform highp int u_mode;
-uniform vec4 u_dash;
-uniform float u_offset;
+precision mediump float;
+in highp vec2 v_pos;
+flat in highp float v_len;
+flat in mediump vec2 v_butt;
+flat in mediump vec4 v_arrow;
+flat in mediump vec2 v_dash;
+in highp vec2 v_ground;
+uniform mediump vec4 u_colour;  // premultiplied
+uniform mediump float u_half_width;
+uniform mediump int u_mode;
 uniform mediump sampler2D u_ramp;  // mode -3: colours along the line
 uniform mediump sampler2D u_noise; // mode 6: 256x256 lattice noise LUT on unit 2
-out vec4 o_colour;
-float noise(vec2 p) {
-  vec2 i = floor(p), f = p - i;
+out mediump vec4 o_colour;
+float noise(highp vec2 p) {
+  highp vec2 i = floor(p);
+  vec2 f = vec2(p - i);
   f = f * f * (3.0 - 2.0 * f);
   vec4 h = texelFetch(u_noise, ivec2(i) & 255, 0);
   return mix(mix(h.r, h.g, f.x), mix(h.b, h.a, f.x), f.y);
@@ -457,19 +598,19 @@ void main() {
     float w = 2.0 * u_half_width;
     float n = max(2.0, round(w / (4.4 * v_butt.x) - 0.5)) + 0.5;  // a stripe at each edge
     float period = w / n;
-    float x = mod(v_pos.y + u_half_width + 0.25 * period, period) - 0.5 * period;
+    float x = mod(float(v_pos.y) + u_half_width + 0.25 * period, period) - 0.5 * period;
     float stripe = clamp(0.5 + 0.25 * period - abs(x), 0.0, 1.0);
-    float inside = clamp(v_len + 0.5 - abs(v_pos.x), 0.0, 1.0)
-                 * clamp(u_half_width + 0.5 - abs(v_pos.y), 0.0, 1.0);
+    float inside = clamp(float(v_len) + 0.5 - abs(float(v_pos.x)), 0.0, 1.0)
+                 * clamp(u_half_width + 0.5 - abs(float(v_pos.y)), 0.0, 1.0);
     if (inside <= 0.0) discard;
     o_colour = mix(vec4(0.0, 0.0, 0.0, 0.30 * u_colour.a), u_colour, stripe) * inside;
     return;
   }
   if (u_mode == 1 || u_mode == 3 || u_mode == 7 || u_mode == 8) {
-    float period = v_len;
-    float i = floor(v_pos.x / period);
-    float u = v_pos.x - (i + 0.5) * period;
-    float v = abs(v_pos.y);
+    highp float period = v_len;
+    highp float i = floor(v_pos.x / period);
+    float u = float(v_pos.x - (i + 0.5) * period);
+    float v = abs(float(v_pos.y));
     float tip = v_butt.x, sh = v_butt.y;
     float u0 = v_arrow.x, hh = v_arrow.y, hl = v_arrow.z, inv_hyp = v_arrow.w;
     bool dbl = u_mode == 3 || u_mode == 8;
@@ -479,7 +620,8 @@ void main() {
       ? max(v - sh, ua - u0 - 0.5)
       : max(v - sh, max(-tip - u, u - u0 - 0.5));
     float alpha = clamp(0.5 - min(d_tri, d_shaft), 0.0, 1.0);
-    if (mod(v_dash.x + i, 2.0) > 0.5) alpha *= v_dash.y;
+    highp float parity = mod(float(v_dash.x) + i, 2.0);
+    if (parity > 0.5) alpha *= v_dash.y;
     if (alpha <= 0.0) discard;
     vec4 col = u_colour;
     if (dbl) {
@@ -492,9 +634,9 @@ void main() {
     return;
   }
   if (u_mode == 9) {
-    float i = floor(v_pos.x / v_len);
-    float u = v_pos.x - (i + 0.5) * v_len;
-    float v = abs(v_pos.y);
+    highp float i = floor(v_pos.x / v_len);
+    float u = float(v_pos.x - (i + 0.5) * v_len);
+    float v = abs(float(v_pos.y));
     float cl = v_arrow.x, cw = v_arrow.y, ct = v_arrow.z;
     vec2 a_pt = vec2(-0.30 * cl, cw);
     vec2 b_pt = vec2(0.70 * cl, 0.0);
@@ -503,28 +645,29 @@ void main() {
     float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
     float d = length(pa - ba * h);
     float alpha = clamp(ct + 0.5 - d, 0.0, 1.0);
-    if (mod(v_dash.x + i, 2.0) > 0.5) alpha *= v_dash.y;
+    highp float parity = mod(float(v_dash.x) + i, 2.0);
+    if (parity > 0.5) alpha *= v_dash.y;
     if (alpha <= 0.0) discard;
     o_colour = u_colour * alpha;
     return;
   }
   if (u_mode == 4) {
     float wing = v_arrow.x, thick = v_arrow.y;
-    float v = abs(v_pos.y) - u_half_width;
+    float v = abs(float(v_pos.y)) - u_half_width;
     float d = 1e6;
     if (v_butt.x > 0.5) {
-      float u = -v_pos.x;
+      float u = float(-v_pos.x);
       float p1 = clamp(0.5 * (u + v), 0.0, wing);
       float d1 = length(vec2(u - p1, v - p1));
-      float p2 = clamp(v_pos.x, 0.0, wing * 0.65);
-      float d2 = length(vec2(v_pos.x - p2, v));
+      float p2 = clamp(float(v_pos.x), 0.0, wing * 0.65);
+      float d2 = length(vec2(float(v_pos.x) - p2, v));
       d = min(d, min(d1, d2));
     }
     if (v_butt.y > 0.5) {
-      float u = v_pos.x - v_len;
+      float u = float(v_pos.x - v_len);
       float p1 = clamp(0.5 * (u + v), 0.0, wing);
       float d1 = length(vec2(u - p1, v - p1));
-      float x_in = v_len - v_pos.x;
+      float x_in = float(v_len - v_pos.x);
       float p2 = clamp(x_in, 0.0, wing * 0.65);
       float d2 = length(vec2(x_in - p2, v));
       d = min(d, min(d1, d2));
@@ -534,10 +677,9 @@ void main() {
     o_colour = u_colour * alpha;
     return;
   }
-  bool full_clip = u_offset != 0.0;
-  if ((full_clip || v_pos.x < 0.0) && dot(v_pos, v_arrow.xy) < -1e-3) discard;
-  if ((full_clip || v_pos.x > v_len) && dot(vec2(v_pos.x - v_len, v_pos.y), v_arrow.zw) > 1e-3) discard;
-  float ax = 0.0;
+  if (v_pos.x < 0.0 && dot(vec2(v_pos), v_arrow.xy) < -1e-3) discard;
+  if (v_pos.x > v_len && dot(vec2(v_pos.x - v_len, v_pos.y), v_arrow.zw) > 1e-3) discard;
+  highp float ax = 0.0;
   if (v_butt.x < 0.5 && v_pos.x < 0.0) ax = v_pos.x;
   else if (v_butt.y < 0.5 && v_pos.x > v_len) ax = v_pos.x - v_len;
   float d = length(vec2(ax, v_pos.y));
@@ -558,35 +700,17 @@ void main() {
     float w = u_half_width * (1.0 + detail * 0.45 * (noise(v_ground * 0.9) - 0.5));
     float alpha = clamp(w + 0.5 - d, 0.0, 1.0);
     if (alpha <= 0.0) discard;
-    float light = v_pos.y / w * v_dash.x;
+    float light = float(v_pos.y) / w * v_dash.x;
     float leaves = 0.6 * noise(v_ground * 1.3 + 17.0) + 0.4 * noise(v_ground * 3.1) - 0.5;
     o_colour = vec4(min(u_colour.rgb * (1.0 + detail * (0.18 * light + 0.30 * leaves)), 1.0), 1.0) * alpha;
     return;
   }
-  float cover = 1.0;
-  if (u_mode == 2) {
-    // The pattern at the along coordinate clamped to the segment: in the caps (joins)
-    // that of the end point, so both capsules at a vertex agree.
-    float u = v_dash.x + clamp(v_pos.x, 0.0, v_len) * v_scale;
-    float k = abs(u - v_dash.y * floor(u / v_dash.y + 0.5));
-    float hd = 0.5 * u_dash.y * v_dash.y;
-    float inv_s = 1.0 / v_scale;
-    if (u_dash.z > 0.5) d = length(vec2(max(k - hd, 0.0) * inv_s, d));
-    else {
-      float h = hd * inv_s, dk = k * inv_s;
-      cover = clamp(h + 0.5 - dk, 0.0, 1.0) - clamp(0.5 - h - dk, 0.0, 1.0);
-    }
-  }
-  float alpha = (clamp(u_half_width + 0.5 - d, 0.0, 1.0)
-              - clamp(0.5 - u_half_width - d, 0.0, 1.0)) * cover;
+  float alpha = clamp(u_half_width + 0.5 - d, 0.0, 1.0)
+              - clamp(0.5 - u_half_width - d, 0.0, 1.0);
   if (alpha <= 0.0) discard;
-  if (u_mode == -3) {
-    float n = float(textureSize(u_ramp, 0).x);
-    float s = mix(v_ground.x, v_ground.y, clamp(v_pos.x / max(v_len, 1e-3), 0.0, 1.0));
-    o_colour = textureLod(u_ramp, vec2((s * (n - 1.0) + 0.5) / n, 0.5), 0.0) * alpha;
-    return;
-  }
-  o_colour = u_colour * alpha;
+  float n = float(textureSize(u_ramp, 0).x);
+  float s = float(mix(v_ground.x, v_ground.y, clamp(v_pos.x / max(v_len, 1e-3), 0.0, 1.0)));
+  o_colour = textureLod(u_ramp, vec2((s * (n - 1.0) + 0.5) / n, 0.5), 0.0) * alpha;
 }
 |}
 
@@ -618,10 +742,56 @@ type solid_prog = {
   mutable s_last_half_width : float;
 }
 
+type dashed_prog = {
+  d_program : WebGL.program Js.t;
+  d_width_mask : int WebGL.uniformLocation Js.t;
+  d_width_shift : int WebGL.uniformLocation Js.t;
+  d_first : int WebGL.uniformLocation Js.t;
+  d_last : int WebGL.uniformLocation Js.t;
+  d_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
+  d_ppu : Js.number_t WebGL.uniformLocation Js.t;
+  d_rot : [ `vec2 ] WebGL.uniformLocation Js.t;
+  d_half_viewport : [ `vec2 ] WebGL.uniformLocation Js.t;
+  d_half_width : Js.number_t WebGL.uniformLocation Js.t;
+  d_butt : int WebGL.uniformLocation Js.t;
+  d_dashed : int WebGL.uniformLocation Js.t;
+  d_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
+  d_dist_shift : int WebGL.uniformLocation Js.t;
+  d_dist_mask : int WebGL.uniformLocation Js.t;
+  d_dist_wshift : int WebGL.uniformLocation Js.t;
+  d_dash : [ `vec4 ] WebGL.uniformLocation Js.t;
+  d_offset : Js.number_t WebGL.uniformLocation Js.t;
+  d_depth : Js.number_t WebGL.uniformLocation Js.t;
+  mutable d_last_width : int;
+  mutable d_last_dist_width : int;
+  mutable d_last_ppu : float;
+  mutable d_last_cos : float;
+  mutable d_last_sin : float;
+  mutable d_last_w : float;
+  mutable d_last_h : float;
+  mutable d_last_cx : float;
+  mutable d_last_cy : float;
+  mutable d_last_depth : float;
+  mutable d_last_r : float;
+  mutable d_last_g : float;
+  mutable d_last_b : float;
+  mutable d_last_a : float;
+  mutable d_last_offset : float;
+  mutable d_last_butt : int;
+  mutable d_last_dashed : int;
+  mutable d_last_half_width : float;
+  mutable d_last_dist_shift : int;
+  mutable d_last_dash_p : float;
+  mutable d_last_dash_f : float;
+  mutable d_last_dash_r : float;
+  mutable d_last_dash_fit : float;
+}
+
 type t = {
   gl : Gl.ctx;
   default_solid : solid_prog;
   mutable solid : solid_prog;
+  dashed : dashed_prog;
   program : WebGL.program Js.t;
   width_mask : int WebGL.uniformLocation Js.t;
   width_shift : int WebGL.uniformLocation Js.t;
@@ -639,8 +809,6 @@ type t = {
   dist_mask : int WebGL.uniformLocation Js.t;
   dist_wshift : int WebGL.uniformLocation Js.t;
   dash : [ `vec4 ] WebGL.uniformLocation Js.t;
-  offset : Js.number_t WebGL.uniformLocation Js.t;
-  mutable last_offset : float;
   depth : Js.number_t WebGL.uniformLocation Js.t;
   mutable last_depth : float;
   empty : WebGL.texture Js.t;
@@ -650,7 +818,7 @@ type t = {
   mutable bound_dist : WebGL.texture Js.t option;
   vao : WebGL2.vertexArrayObject Js.t;
   quads : Quads.t;
-  mutable active_prog : [ `None | `Solid | `Full ];
+  mutable active_prog : [ `None | `Solid | `Dashed | `Deco ];
   mutable cur_ppu : float;
   mutable cur_w : float;
   mutable cur_h : float;
@@ -681,9 +849,6 @@ type t = {
   mutable last_arrow_d : float;
   mutable last_dist_shift : int;
   mutable last_dash_p : float;
-  mutable last_dash_f : float;
-  mutable last_dash_r : float;
-  mutable last_dash_fit : float;
 }
 
 let storage (gl : Gl.ctx) ~width ~capacity =
@@ -741,7 +906,62 @@ let create (gl : Gl.ctx) =
     create_solid gl ~name:"line solid"
       ~shade:"vec4 stroke_colour(vec4 c) { return c; }"
   in
-  let p = Gl.program gl ~name:"line" ~vertex ~fragment in
+  let dp =
+    Gl.program gl ~name:"line dashed" ~vertex:dashed_vertex
+      ~fragment:dashed_fragment
+  in
+  gl##useProgram dp;
+  gl##uniform1i (Gl.uniform gl dp "u_points") 0;
+  gl##uniform1i (Gl.uniform gl dp "u_dist") 1;
+  let dashed =
+    {
+      d_program = dp;
+      d_width_mask = Gl.uniform gl dp "u_width_mask";
+      d_width_shift = Gl.uniform gl dp "u_width_shift";
+      d_first = Gl.uniform gl dp "u_first";
+      d_last = Gl.uniform gl dp "u_last";
+      d_centre = Gl.uniform gl dp "u_centre";
+      d_ppu = Gl.uniform gl dp "u_ppu";
+      d_rot = Gl.uniform gl dp "u_rot";
+      d_half_viewport = Gl.uniform gl dp "u_half_viewport";
+      d_half_width = Gl.uniform gl dp "u_half_width";
+      d_butt = Gl.uniform gl dp "u_butt";
+      d_dashed = Gl.uniform gl dp "u_dashed";
+      d_colour = Gl.uniform gl dp "u_colour";
+      d_dist_shift = Gl.uniform gl dp "u_dist_shift";
+      d_dist_mask = Gl.uniform gl dp "u_dist_mask";
+      d_dist_wshift = Gl.uniform gl dp "u_dist_wshift";
+      d_dash = Gl.uniform gl dp "u_dash";
+      d_offset = Gl.uniform gl dp "u_offset";
+      d_depth = Gl.uniform gl dp "u_depth";
+      d_last_width = 0;
+      d_last_dist_width = 0;
+      d_last_ppu = nan;
+      d_last_cos = nan;
+      d_last_sin = nan;
+      d_last_w = nan;
+      d_last_h = nan;
+      d_last_cx = nan;
+      d_last_cy = nan;
+      d_last_depth = 0.;
+      d_last_r = nan;
+      d_last_g = nan;
+      d_last_b = nan;
+      d_last_a = nan;
+      d_last_offset = 0.;
+      d_last_butt = -1;
+      d_last_dashed = -1;
+      d_last_half_width = nan;
+      d_last_dist_shift = min_int;
+      d_last_dash_p = nan;
+      d_last_dash_f = nan;
+      d_last_dash_r = nan;
+      d_last_dash_fit = nan;
+    }
+  in
+  let p =
+    Gl.program gl ~name:"line deco" ~vertex:deco_vertex ~fragment:deco_fragment
+  in
   let points = Gl.uniform gl p "u_points" in
   gl##useProgram p;
   gl##uniform1i points 0;
@@ -761,6 +981,7 @@ let create (gl : Gl.ctx) =
     gl;
     default_solid = solid;
     solid;
+    dashed;
     program = p;
     width_mask = Gl.uniform gl p "u_width_mask";
     width_shift = Gl.uniform gl p "u_width_shift";
@@ -778,8 +999,6 @@ let create (gl : Gl.ctx) =
     dist_mask = Gl.uniform gl p "u_dist_mask";
     dist_wshift = Gl.uniform gl p "u_dist_wshift";
     dash = Gl.uniform gl p "u_dash";
-    offset = Gl.uniform gl p "u_offset";
-    last_offset = 0.;
     depth = Gl.uniform gl p "u_depth";
     last_depth = 0.;
     empty;
@@ -819,9 +1038,6 @@ let create (gl : Gl.ctx) =
     last_arrow_d = nan;
     last_dist_shift = min_int;
     last_dash_p = nan;
-    last_dash_f = nan;
-    last_dash_r = nan;
-    last_dash_fit = nan;
   }
 
 let premultiplied (c : Map_format.Map_pack.colour) =
@@ -980,10 +1196,112 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
       gl##uniform1i s.s_first first;
       Quads.draw t.quads (count - 1)
     end
+    else if
+      Option.is_none arrows && Option.is_none chevrons && Option.is_none portals
+      && Option.is_none bridge_shadow
+      && (not hedge) && (not ramp) && Option.is_none crossing
+    then begin
+      let dp = t.dashed in
+      if t.active_prog != `Dashed then begin
+        gl##useProgram dp.d_program;
+        t.active_prog <- `Dashed
+      end;
+      if t.cur_ppu <>. dp.d_last_ppu then begin
+        gl##uniform1f dp.d_ppu (Js.float t.cur_ppu);
+        dp.d_last_ppu <- t.cur_ppu
+      end;
+      if t.cur_cos <>. dp.d_last_cos || t.cur_sin <>. dp.d_last_sin then begin
+        gl##uniform2f dp.d_rot (Js.float t.cur_cos) (Js.float t.cur_sin);
+        dp.d_last_cos <- t.cur_cos;
+        dp.d_last_sin <- t.cur_sin
+      end;
+      if t.cur_w <>. dp.d_last_w || t.cur_h <>. dp.d_last_h then begin
+        gl##uniform2f dp.d_half_viewport
+          (Js.float (t.cur_w /. 2.))
+          (Js.float (t.cur_h /. 2.));
+        dp.d_last_w <- t.cur_w;
+        dp.d_last_h <- t.cur_h
+      end;
+      if t.cur_width <> dp.d_last_width then begin
+        gl##uniform1i dp.d_width_mask (t.cur_width - 1);
+        gl##uniform1i dp.d_width_shift (width_shift t.cur_width);
+        dp.d_last_width <- t.cur_width
+      end;
+      if t.cur_cx <>. dp.d_last_cx || t.cur_cy <>. dp.d_last_cy then begin
+        gl##uniform2f dp.d_centre (Js.float t.cur_cx) (Js.float t.cur_cy);
+        dp.d_last_cx <- t.cur_cx;
+        dp.d_last_cy <- t.cur_cy
+      end;
+      if depth <>. dp.d_last_depth then begin
+        gl##uniform1f dp.d_depth (Js.float depth);
+        dp.d_last_depth <- depth
+      end;
+      if
+        colour.Map_format.Map_pack.r <>. dp.d_last_r
+        || colour.g <>. dp.d_last_g || colour.b <>. dp.d_last_b
+        || colour.a <>. dp.d_last_a
+      then begin
+        set_colour gl dp.d_colour colour;
+        dp.d_last_r <- colour.r;
+        dp.d_last_g <- colour.g;
+        dp.d_last_b <- colour.b;
+        dp.d_last_a <- colour.a
+      end;
+      if offset <>. dp.d_last_offset then begin
+        gl##uniform1f dp.d_offset (Js.float offset);
+        dp.d_last_offset <- offset
+      end;
+      let butt_i = if wrapped then 2 else if butt then 1 else 0 in
+      if butt_i <> dp.d_last_butt then begin
+        gl##uniform1i dp.d_butt butt_i;
+        dp.d_last_butt <- butt_i
+      end;
+      (match dash with
+      | None ->
+          if dp.d_last_dashed <> 0 then begin
+            gl##uniform1i dp.d_dashed 0;
+            dp.d_last_dashed <- 0
+          end
+      | Some (d, shift) ->
+          if t.cur_dist_width <> dp.d_last_dist_width then begin
+            gl##uniform1i dp.d_dist_mask (t.cur_dist_width - 1);
+            gl##uniform1i dp.d_dist_wshift (width_shift t.cur_dist_width);
+            dp.d_last_dist_width <- t.cur_dist_width
+          end;
+          if shift <> dp.d_last_dist_shift then begin
+            gl##uniform1i dp.d_dist_shift shift;
+            dp.d_last_dist_shift <- shift
+          end;
+          if dp.d_last_dashed <> 1 then begin
+            gl##uniform1i dp.d_dashed 1;
+            dp.d_last_dashed <- 1
+          end;
+          let dr = if d.round then 1. else 0.
+          and df = if d.fit then 1. else 0. in
+          if
+            d.period <>. dp.d_last_dash_p
+            || d.fraction <>. dp.d_last_dash_f
+            || dr <>. dp.d_last_dash_r || df <>. dp.d_last_dash_fit
+          then begin
+            gl##uniform4f dp.d_dash (Js.float d.period) (Js.float d.fraction)
+              (Js.float dr) (Js.float df);
+            dp.d_last_dash_p <- d.period;
+            dp.d_last_dash_f <- d.fraction;
+            dp.d_last_dash_r <- dr;
+            dp.d_last_dash_fit <- df
+          end);
+      if half_width <>. dp.d_last_half_width then begin
+        gl##uniform1f dp.d_half_width (Js.float half_width);
+        dp.d_last_half_width <- half_width
+      end;
+      gl##uniform1i dp.d_first first;
+      gl##uniform1i dp.d_last (first + count - 1);
+      Quads.draw t.quads (count - 1)
+    end
     else begin
-      if t.active_prog != `Full then begin
+      if t.active_prog != `Deco then begin
         gl##useProgram t.program;
-        t.active_prog <- `Full
+        t.active_prog <- `Deco
       end;
       if t.cur_ppu <>. t.last_ppu then begin
         gl##uniform1f t.ppu (Js.float t.cur_ppu);
@@ -1026,11 +1344,7 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
         t.last_b <- colour.b;
         t.last_a <- colour.a
       end;
-      if offset <>. t.last_offset then begin
-        gl##uniform1f t.offset (Js.float offset);
-        t.last_offset <- offset
-      end;
-      let butt_i = if wrapped then 2 else if butt then 1 else 0 in
+      let butt_i = if butt then 1 else 0 in
       if butt_i <> t.last_butt then begin
         gl##uniform1i t.butt butt_i;
         t.last_butt <- butt_i
@@ -1046,8 +1360,8 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
           t.last_dist_shift <- shift
         end
       in
-      (match (chevrons, bridge_shadow, portals, arrows, dash) with
-      | Some (spacing, dpr), _, _, _, _ ->
+      (match (chevrons, bridge_shadow, portals, arrows) with
+      | Some (spacing, dpr), _, _, _ ->
           set_distances (Option.value ~default:0 arrow_shift);
           if t.last_mode <> 9 then begin
             gl##uniform1i t.mode 9;
@@ -1057,17 +1371,14 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
           if odd <>. t.last_dash_p then begin
             gl##uniform4f t.dash (Js.float odd) (Js.float 0.) (Js.float 0.)
               (Js.float 0.);
-            t.last_dash_p <- odd;
-            t.last_dash_f <- 0.;
-            t.last_dash_r <- 0.;
-            t.last_dash_fit <- 0.
+            t.last_dash_p <- odd
           end;
           if spacing <>. t.last_arrow_s || dpr <>. t.last_arrow_d then begin
             gl##uniform2f t.arrow (Js.float spacing) (Js.float dpr);
             t.last_arrow_s <- spacing;
             t.last_arrow_d <- dpr
           end
-      | None, Some spread, _, _, _ ->
+      | None, Some spread, _, _ ->
           if t.last_mode <> 5 then begin
             gl##uniform1i t.mode 5;
             t.last_mode <- 5
@@ -1077,7 +1388,7 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
             t.last_arrow_s <- 0.;
             t.last_arrow_d <- spread
           end
-      | None, None, Some dpr, _, _ ->
+      | None, None, Some dpr, _ ->
           if t.last_mode <> 4 then begin
             gl##uniform1i t.mode 4;
             t.last_mode <- 4
@@ -1087,7 +1398,7 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
             t.last_arrow_s <- 0.;
             t.last_arrow_d <- dpr
           end
-      | None, None, None, Some (spacing, dpr), _ ->
+      | None, None, None, Some (spacing, dpr) ->
           let mode =
             match arrow_shift with
             | None -> if double_arrows then 3 else 1
@@ -1104,27 +1415,7 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
             t.last_arrow_s <- spacing;
             t.last_arrow_d <- dpr
           end
-      | None, None, None, None, Some (d, shift) ->
-          set_distances shift;
-          if t.last_mode <> 2 then begin
-            gl##uniform1i t.mode 2;
-            t.last_mode <- 2
-          end;
-          let dr = if d.round then 1. else 0.
-          and df = if d.fit then 1. else 0. in
-          if
-            d.period <>. t.last_dash_p
-            || d.fraction <>. t.last_dash_f
-            || dr <>. t.last_dash_r || df <>. t.last_dash_fit
-          then begin
-            gl##uniform4f t.dash (Js.float d.period) (Js.float d.fraction)
-              (Js.float dr) (Js.float df);
-            t.last_dash_p <- d.period;
-            t.last_dash_f <- d.fraction;
-            t.last_dash_r <- dr;
-            t.last_dash_fit <- df
-          end
-      | None, None, None, None, None ->
+      | None, None, None, None ->
           let mode =
             match crossing with
             | Some dpr ->
@@ -1136,8 +1427,7 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
                   set_distances 0;
                   -3
                 end
-                else if hedge then 6
-                else 0
+                else 6
           in
           if t.last_mode <> mode then begin
             gl##uniform1i t.mode mode;

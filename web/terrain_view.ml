@@ -71,10 +71,12 @@ type split_job = {
   step : unit -> bool option;
 }
 
+type prog = { program : WebGL.program Js.t; locs : locs }
+
 type t = {
   gl : Gl.ctx;
-  program : WebGL.program Js.t;
-  locs : locs;
+  prog_full : prog;
+  prog_no_cast : prog;
   vao : WebGL2.vertexArrayObject Js.t;
   meshes_coarse : (WebGL.buffer Js.t * block array) array;
   meshes_fine : (WebGL.buffer Js.t * block array) array;
@@ -169,7 +171,7 @@ void main() {
    where the least error of place is a large one of height. There, the lines are those of
    the heights of the mesh itself. Not where the ground is less steep: the heights are
    too coarse for it. *)
-let fragment =
+let fragment ~cast_shadow =
   {|#version 300 es
 precision mediump float;
 uniform sampler2D u_near;
@@ -186,14 +188,18 @@ uniform highp vec4 u_haze;      // colour, distance it takes
 uniform vec3 u_ground;    // the colour of what is not drawn yet
 uniform highp vec4 u_lines[3];   // of the first pictures: interval, phases, pixels of the view for one
 uniform highp vec4 u_line;       // CSS pixels for a metre, their device pixels, distance of the eye, dark
-uniform highp sampler2DArray u_heights;
+|}
+  ^ (if cast_shadow then
+       {|uniform highp sampler2DArray u_heights;
 uniform mediump int u_layers;
 uniform highp vec3 u_height_x[4];
 uniform highp vec3 u_height_y[4];
 uniform highp float u_above[4];
 uniform highp vec4 u_far;
 uniform mediump float u_cast_shadow; // > 0: cast mountain shadow strength (0 in dense cities)
-uniform highp vec4 u_view_eye;       // (0, -d*sin, d*cos, px_per_metre * rise)
+|}
+     else "")
+  ^ {|uniform highp vec4 u_view_eye;       // (0, -d*sin, d*cos, px_per_metre * rise)
 in highp vec2 v_at;
 in highp vec2 v_p;
 in highp float v_away;
@@ -207,7 +213,8 @@ uniform highp vec4 u_paper_at;    // units for a metre up; levels above the coar
 |}
   ^ Relief.light_glsl ^ Relief.shade_glsl ^ Relief.cliffs_glsl
   ^ Chunk_renderer.noise_glsl
-  ^ {|
+  ^ (if cast_shadow then
+       {|
 // Single-layer elevation sample for soft cast mountain shadows.
 highp float fast_ground(highp vec2 p, out float ok) {
   highp vec3 q = vec3(p, 1.0);
@@ -224,7 +231,9 @@ highp float fast_ground(highp vec2 p, out float ok) {
   ok = 0.0;
   return 0.0;
 }
-// The grain of the paper laid on a steep side: along it, and up.
+|}
+     else "")
+  ^ {|// The grain of the paper laid on a steep side: along it, and up.
 float paper(highp vec2 q, float level, vec3 kinds) {
   float n = floor(level), t = level - n;
   q *= exp2(n);
@@ -322,8 +331,9 @@ void main() {
   highp vec2 slope = abs(det) < 1e-9 ? vec2(0.0)
     : vec2(dh.x * ay.y - dh.y * ax.y, dh.y * ax.x - dh.x * ay.x)
       * (u_line.x / det);
-  float steep = cliffs(float(length(slope)));
-  float upright = sides(float(length(slope))) * max(max(a, b), c);
+  float slope_len = float(length(slope));
+  float steep = cliffs(slope_len);
+  float upright = sides(slope_len) * max(max(a, b), c);
   vec4 k1 = vec4(0.0);
   vec4 k2 = vec4(0.0);
   if ((upright > 0.0 && shade_mask > 0.01) || shade_mask < 0.99) {
@@ -339,7 +349,9 @@ void main() {
   if (upright > 0.0 && shade_mask > 0.01) {
     grain = upright * shade_mask * side(slope, mix(c * k2.rgb, k1.rgb, b));
   }
-  // Real cast mountain shadows marched along the sun vector in u_heights.
+|}
+  ^ (if cast_shadow then
+       {|  // Real cast mountain shadows marched along the sun vector in u_heights.
   float cast_shadow = 0.0;
   if (u_cast_shadow > 0.01 && shade_mask > 0.01) {
     highp vec2 sun_p = vec2(-0.65, 0.76) / u_far.xy;
@@ -359,22 +371,32 @@ void main() {
     }
     cast_shadow *= u_cast_shadow;
   }
-  // The light stays at the top left of the screen, however old the pictures.
+|}
+     else "")
+  ^ {|  // The light stays at the top left of the screen, however old the pictures.
   down /= seen;
   down = vec2(down.x * u_turn.x - down.y * u_turn.y, down.x * u_turn.y + down.y * u_turn.x);
   float light;
   vec4 lit = shade(normalize(vec3(down, 1.0)), elev, float(u_shade.y), light);
-  if (cast_shadow > 0.0 && light > 0.0) {
+|}
+  ^ (if cast_shadow then
+       {|  if (cast_shadow > 0.0 && light > 0.0) {
     lit *= 1.0 - 0.65 * cast_shadow;
   }
-  lit *= shade_mask;
+|}
+     else "")
+  ^ {|  lit *= shade_mask;
   colour = lit.rgb + (1.0 - lit.a) * colour + grain;
-  if (cast_shadow > 0.0) {
+|}
+  ^ (if cast_shadow then
+       {|  if (cast_shadow > 0.0) {
     vec3 cast_tint = u_line.w > 0.0 ? vec3(0.06, 0.08, 0.14) : vec3(0.14, 0.21, 0.36);
     float sun_fac = clamp(0.65 + 0.55 * light, 0.35, 1.0);
     colour = mix(colour, cast_tint, cast_shadow * shade_mask * 0.25 * sun_fac);
   }
-  // Soft grazing-angle Fresnel sky sheen with continuous, Nyquist-filtered ripples on water.
+|}
+     else "")
+  ^ {|  // Soft grazing-angle Fresnel sky sheen with continuous, Nyquist-filtered ripples on water.
   if (shade_mask < 0.99) {
     float water = mix(c * k2.a, k1.a, clamp(a + b, 0.0, 1.0));
     water *= (1.0 - shade_mask) * smoothstep(0.02, 0.08, colour.b - colour.r);
@@ -385,12 +407,13 @@ void main() {
       // Crossfade two world-locked octaves across zoom and distance to avoid shimmer/pops.
       float wlvl = clamp(float(u_paper_at.y) + log2(float(u_line.z / max(v_away, 1.0))) - 0.6, 0.0, 6.0);
       float wn = floor(wlvl), wt = wlvl - wn;
+      highp float wscale = exp2(wn);
       highp vec2 wq = 0.5 * (back * v_at * u_paper.w + u_paper.xy);
-      highp vec2 wq0 = wq * exp2(wn);
+      highp vec2 wq0 = wq * wscale;
       highp vec2 wq1 = wq0 * 2.0;
-      float w_base = float(0.5 * max(length(ax), length(ay)) * u_paper.w);
-      float aa0 = 1.0 - smoothstep(0.25, 0.65, w_base * exp2(wn));
-      float aa1 = 1.0 - smoothstep(0.25, 0.65, w_base * exp2(wn + 1.0));
+      float w_base = float(0.5 * max(length(ax), length(ay)) * u_paper.w * wscale);
+      float aa0 = 1.0 - smoothstep(0.25, 0.65, w_base);
+      float aa1 = 1.0 - smoothstep(0.25, 0.65, w_base * 2.0);
       vec2 r0 = vec2(noiseGrid(wq0, 1, false) - 0.5,
                      noiseGrid(wq0 + vec2(37.0, 91.0), 1, false) - 0.5) * aa0;
       vec2 r1 = vec2(noiseGrid(wq1, 1, false) - 0.5,
@@ -416,7 +439,13 @@ void main() {
       vec3 sun_v = normalize(vec3(-0.46, 0.56, 0.68));
       vec3 half_v = normalize(sun_v + view_dir);
       float ndh = max(dot(nw, half_v), 0.0);
-      float spec = clamp(0.24 * pow(ndh, 13.0) + 0.34 * pow(ndh, 36.0), 0.0, 0.52);
+      float n2 = ndh * ndh;
+      float n4 = n2 * n2;
+      float n8 = n4 * n4;
+      float n13 = n8 * n4 * ndh;
+      float n16 = n8 * n8;
+      float n36 = n16 * n16 * n4;
+      float spec = clamp(0.24 * n13 + 0.34 * n36, 0.0, 0.52);
       if (is_dark) spec *= 0.38;
       vec3 sun_col = is_dark ? vec3(0.30, 0.40, 0.54) : vec3(1.0, 0.99, 0.95);
       wcol = mix(wcol, sun_col, spec);
@@ -444,42 +473,52 @@ let create (gl : Gl.ctx) =
   | None -> None
   | Some _ -> (
       try
-        let program = Gl.program gl ~name:"terrain view" ~vertex ~fragment in
-        let persp = Perspective.locs gl program in
-        gl##useProgram program;
-        let u name = Gl.uniform_if_used gl program name in
-        List.iteri
-          (fun i name -> gl##uniform1i (u name) (first_unit + i))
-          [ "u_near"; "u_middle"; "u_afar"; "u_far1"; "u_far2" ];
-        gl##uniform1i (u "u_kinds1") (first_unit + 5);
-        gl##uniform1i (u "u_kinds2") (first_unit + 6);
-        (* Units above 16: a shader may read 16 textures, of at least 32 units. *)
-        gl##uniform1iv (u "u_slopes")
-          (Js.array (Array.init 5 (fun i -> slopes_unit + i)));
-        gl##uniform1i (u "u_noise") 2;
-        let locs =
-          {
-            persp;
-            u_far = u "u_far";
-            u_count = u "u_count";
-            u_views =
-              Array.init 10 (fun i -> u (Printf.sprintf "u_views[%d]" i));
-            u_lines = Array.init 3 (fun i -> u (Printf.sprintf "u_lines[%d]" i));
-            u_shade = u "u_shade";
-            u_turn = u "u_turn";
-            u_haze = u "u_haze";
-            u_ground = u "u_ground";
-            u_textures = u "u_textures";
-            u_paper = u "u_paper";
-            u_paper_at = u "u_paper_at";
-            u_line = u "u_line";
-            u_rot = u "u_rot";
-            u_square = u "u_square";
-            u_cell = u "u_cell";
-            u_cells = u "u_cells";
-            u_cast_shadow = u "u_cast_shadow";
-            u_view_eye = u "u_view_eye";
-          }
+        let make_prog ~name ~cast_shadow =
+          let program =
+            Gl.program gl ~name ~vertex ~fragment:(fragment ~cast_shadow)
+          in
+          let persp = Perspective.locs gl program in
+          gl##useProgram program;
+          let u name = Gl.uniform_if_used gl program name in
+          List.iteri
+            (fun i name -> gl##uniform1i (u name) (first_unit + i))
+            [ "u_near"; "u_middle"; "u_afar"; "u_far1"; "u_far2" ];
+          gl##uniform1i (u "u_kinds1") (first_unit + 5);
+          gl##uniform1i (u "u_kinds2") (first_unit + 6);
+          (* Units above 16: a shader may read 16 textures, of at least 32 units. *)
+          gl##uniform1iv (u "u_slopes")
+            (Js.array (Array.init 5 (fun i -> slopes_unit + i)));
+          gl##uniform1i (u "u_noise") 2;
+          let locs =
+            {
+              persp;
+              u_far = u "u_far";
+              u_count = u "u_count";
+              u_views =
+                Array.init 10 (fun i -> u (Printf.sprintf "u_views[%d]" i));
+              u_lines =
+                Array.init 3 (fun i -> u (Printf.sprintf "u_lines[%d]" i));
+              u_shade = u "u_shade";
+              u_turn = u "u_turn";
+              u_haze = u "u_haze";
+              u_ground = u "u_ground";
+              u_textures = u "u_textures";
+              u_paper = u "u_paper";
+              u_paper_at = u "u_paper_at";
+              u_line = u "u_line";
+              u_rot = u "u_rot";
+              u_square = u "u_square";
+              u_cell = u "u_cell";
+              u_cells = u "u_cells";
+              u_cast_shadow = u "u_cast_shadow";
+              u_view_eye = u "u_view_eye";
+            }
+          in
+          { program; locs }
+        in
+        let prog_full = make_prog ~name:"terrain view" ~cast_shadow:true
+        and prog_no_cast =
+          make_prog ~name:"terrain view plain" ~cast_shadow:false
         in
         let vao = gl##createVertexArray in
         gl##bindVertexArray vao;
@@ -609,8 +648,8 @@ let create (gl : Gl.ctx) =
         Some
           {
             gl;
-            program;
-            locs;
+            prog_full;
+            prog_no_cast;
             vao;
             meshes_coarse;
             meshes_fine;
@@ -1512,7 +1551,11 @@ let moving (t : t) = Js.to_float Performance.performance##now -. t.moved <. 80.
 let draw ?(fine = true) (t : t) (cam : Camera.t) (v : views) tilt ~h0
     ~px_per_metre ~contrast ~dark ~(background : Map_format.Map_pack.colour)
     ~haze:(r, g, b) =
-  let gl = t.gl and locs = t.locs in
+  let gl = t.gl in
+  let rise = Camera.rise cam in
+  let cast_shadow = if fine && contrast >. 0. then rise *. contrast else 0. in
+  let pr = if cast_shadow >. 0.01 then t.prog_full else t.prog_no_cast in
+  let locs = pr.locs in
   gl##viewport 0 0 gl##.drawingBufferWidth gl##.drawingBufferHeight;
   gl##disable gl##._BLEND;
   gl##enable gl##._DEPTH_TEST_;
@@ -1524,7 +1567,7 @@ let draw ?(fine = true) (t : t) (cam : Camera.t) (v : views) tilt ~h0
     (Js.float background.b) (Js.float 1.);
   gl##clearDepth (Js.float 1.);
   gl##clear (gl##._COLOR_BUFFER_BIT_ lor gl##._DEPTH_BUFFER_BIT_);
-  gl##useProgram t.program;
+  gl##useProgram pr.program;
   Perspective.set gl locs.persp (Some tilt);
   let four loc x y z w =
     gl##uniform4f loc (Js.float x) (Js.float y) (Js.float z) (Js.float w)
@@ -1598,9 +1641,8 @@ let draw ?(fine = true) (t : t) (cam : Camera.t) (v : views) tilt ~h0
      (units /. Camera.pixels_per_unit cam);
    four locs.u_paper_at up (cam.zoom -. from) cam.cos cam.sin);
   four locs.u_line px_per_metre cam.dpr d (if dark then 1. else 0.);
-  let rise = Camera.rise cam in
-  gl##uniform1f locs.u_cast_shadow
-    (Js.float (if fine && contrast >. 0. then rise *. contrast else 0.));
+  if cast_shadow >. 0.01 then
+    gl##uniform1f locs.u_cast_shadow (Js.float cast_shadow);
   four locs.u_view_eye 0. (-.d *. cam.tsin) (d *. cam.tcos)
     (px_per_metre *. rise);
   gl##bindVertexArray t.vao;

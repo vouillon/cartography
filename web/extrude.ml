@@ -14,7 +14,7 @@ let from_zoom = 15.5
 let styles_width = 64
 
 let common ~mask ~shift =
-  "#version 300 es\n" ^ Perspective.glsl
+  "#version 300 es\n" ^ Perspective.glsl_loop
   ^ Printf.sprintf
       {|
 uniform highp sampler2D u_points;
@@ -77,24 +77,33 @@ vec4 placed_on(vec2 base, vec2 p, float lift) {
     Bases.unit_ mask shift
 
 (* The grain of a roof stays on it as it leans, that of the zoom it is seen at: as
-   [Chunk_renderer]'s for the map, but from the lift. *)
+   [Chunk_renderer]'s for the map, but from the lift. In the tilted 3D view, world-locked
+   paper coordinates are passed to the fragment shader instead. *)
 let roof_grain has =
   if has then
     {|
 uniform vec4 u_seen;  // the zoom, its whole part, grain units per pixel there
 uniform vec2 u_phases[5];
+uniform highp vec4 u_paper3d;  // tilted: phase x, phase y, units/Mercator m, units/vertical m
 flat out highp vec4 v_grain0;
 flat out highp vec4 v_grain1;
-void grain(float lift) {
+out highp vec2 v_paper_uv;
+void grain(float lift, vec2 pt) {
+  if (u_tilted == 1) {
+    v_grain0 = vec4(0.0);
+    v_grain1 = vec4(0.0);
+    v_paper_uv = (pt - u_centre) * u_paper3d.z + u_paper3d.xy;
+    return;
+  }
   float zoom = u_seen.x - log2(1.0 - lift), z = floor(zoom);
   int k = clamp(int(z - u_seen.y), 0, 3);
   float unit = u_seen.z * exp2(z - u_seen.y) * (1.0 - lift);
   v_grain0 = vec4(u_phases[k], unit, 1.0 - (zoom - z));
   v_grain1 = vec4(u_phases[k + 1], 2.0 * unit, zoom - z);
-  if (u_tilted == 1) v_grain0.w = v_grain1.w = 0.0;
+  v_paper_uv = vec2(0.0);
 }
 |}
-  else "\nvoid grain(float lift) {}\n"
+  else "\nvoid grain(float lift, vec2 pt) {}\n"
 
 let roof_vertex ~has_grain ~mask ~shift =
   common ~mask ~shift ^ based ~mask ~shift ^ roof_grain has_grain
@@ -106,8 +115,9 @@ void main() {
   vec4 style = style_of(gl_VertexID);
   float lift = lift_of(style.y);
   v_colour = u_over.a < 0.0 ? colour_of(style) : u_over;
-  grain(lift);
-  gl_Position = placed_on(base_of(gl_VertexID), u_scale * (point(gl_VertexID) - u_centre), lift);
+  vec2 pt = point(gl_VertexID);
+  gl_Position = placed_on(base_of(gl_VertexID), u_scale * (pt - u_centre), lift);
+  grain(lift, pt);
   gl_Position.xy += u_bevel * gl_Position.w;
   gl_Position.z += behind(style) * gl_Position.w;
 }
@@ -167,10 +177,11 @@ void main() {
   vec4 style = style_of(gl_VertexID);
   float foot = lift_of(style.x), lift = lift_of(style.y);
   v_colour = colour_of(style);
-  grain(0.5 * (foot + lift));
+  vec2 pt = point(gl_VertexID);
   vec3 n = normal_of(c);
   v_shade = max(0.66, 1.0 + u_diffuse * (dot(n, u_light) - u_light.z));
-  gl_Position = placed_on(base_of(gl_VertexID), u_scale * (point(gl_VertexID) - u_centre), mix(foot, lift, c.x));
+  gl_Position = placed_on(base_of(gl_VertexID), u_scale * (pt - u_centre), mix(foot, lift, c.x));
+  grain(0.5 * (foot + lift), pt);
   gl_Position.z += behind(style) * gl_Position.w;
 }
 |}
@@ -250,7 +261,7 @@ void main() { o_colour = paper_fill(vec4(min(vec3(1.0), v_colour.rgb * v_shade),
 
 (* Only the walls facing the centre are seen: the others are under their roof. So a
    wall is lit as if it faced the centre, whatever the direction of its ring. *)
-let wall_vertex ~slopes ~mask ~shift =
+let wall_vertex ~has_grain ~slopes ~mask ~shift =
   common ~mask ~shift ^ based ~mask ~shift ^ segment
   ^ (if slopes then
        corners ~mask ~shift
@@ -278,6 +289,12 @@ const float at_foot = 1.0;
 bool of_dome(int seg) { return false; }
 float shade_at(int i) { return 1.0; }
 |})
+  ^ (if has_grain then
+       {|
+uniform highp vec4 u_paper3d;
+out highp vec2 v_paper_uv;
+|}
+     else "")
   ^ {|
 // Of the walls in the shade and in the light, more at the foot: of a low one, a high one.
 uniform vec3 u_low;
@@ -290,8 +307,19 @@ void main() {
   int seg = u_first + gl_VertexID / 6, corner = corners[gl_VertexID % 6];
   vec2 a = point(seg), b = point(seg + 1);
   v_light = vec2(0.0);
-  if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { gl_Position = nowhere; return; }
-  a = u_scale * (a - u_centre);
+|}
+  ^ (if has_grain then "  v_paper_uv = vec2(0.0);\n" else "")
+  ^ {|  if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { gl_Position = nowhere; return; }
+|}
+  ^ (if has_grain then
+       {|  vec2 dm = b - a;
+  vec2 pt_m = (corner & 1) == 1 ? b : a;
+  float u_w = abs(dm.x) >= abs(dm.y)
+    ? (pt_m.x - u_centre.x) * u_paper3d.z + u_paper3d.x
+    : (pt_m.y - u_centre.y) * u_paper3d.z + u_paper3d.y;
+|}
+     else "")
+  ^ {|  a = u_scale * (a - u_centre);
   b = u_scale * (b - u_centre);
   // Lift only moves points further from the origin, so segments outside a side stay outside.
   // Not in the view tilted, that sees further than the picture from above.
@@ -318,7 +346,17 @@ void main() {
     v_light.x = shade_at((corner & 1) == 1 ? seg + 1 : seg);
   }
   vec2 p = (corner & 1) == 1 ? b : a;
-  gl_Position = placed_on(up || style.x > 0.0 ? base_of(seg) : p, p, up ? top((corner & 1) == 1 ? seg + 1 : seg, foot, roof) : foot);
+  float lift = up ? top((corner & 1) == 1 ? seg + 1 : seg, foot, roof) : foot;
+|}
+  ^ (if has_grain then
+       {|  if (u_tilted == 1) {
+    float metres = 1000.0 * lift;
+    float high = metres > 60.0 ? 60.0 + (metres - 60.0) / 0.4 : metres;
+    v_paper_uv = vec2(u_w, mix(metres, high, u_raise.y) * u_paper3d.w);
+  }
+|}
+     else "")
+  ^ {|  gl_Position = placed_on(up || style.x > 0.0 ? base_of(seg) : p, p, lift);
   // Behind the roofs they carry; of two walls at the same place, a tower on the front of
   // its building, the higher one is seen.
   gl_Position.z += u_bias * (1.5 - style.y / 330.0) * gl_Position.w + behind(style) * gl_Position.w;
@@ -606,10 +644,13 @@ let create gl ~quads ~width ~grain =
         prog Shadow_ends "shadows of roofs" shadow_end_vertex plain_fragment;
         prog Roofs "roofs" (roof_vertex ~has_grain) (roof_fragment grain);
         prog Bevel "roof bevel" (roof_vertex ~has_grain:false) bevel_fragment;
-        prog Walls "walls" (wall_vertex ~slopes:false) (wall_fragment grain);
+        prog Walls "walls"
+          (wall_vertex ~has_grain ~slopes:false)
+          (wall_fragment grain);
         prog Edges "roof edges" edge_vertex edge_fragment;
         prog Slopes "slopes" (slope_vertex ~has_grain) (slope_fragment grain);
-        prog Slope_walls "walls of slopes" (wall_vertex ~slopes:true)
+        prog Slope_walls "walls of slopes"
+          (wall_vertex ~has_grain ~slopes:true)
           (wall_fragment grain);
       ];
     shade;
@@ -748,6 +789,23 @@ let use t part v =
     p.half_viewport;
   let grown = grown ~zoom in
   Perspective.set gl p.persp v.tilt;
+  let paper3d () =
+    if t.has_grain then
+      match v.tilt with
+      | None -> one "u_paper_k" 0.
+      | Some _ ->
+          let from = Float.floor zoom -. 4. in
+          let units = 0.32 *. Mercator.pixels_per_unit ~zoom:from in
+          let place x =
+            let r = Float.rem x 256. in
+            if r <. 0. then r +. 256. else r
+          in
+          let up = units *. (v.px_per_metre /. v.ppu) in
+          four "u_paper3d"
+            (place (v.cam.cx *. units), place (v.cam.cy *. units), units, up);
+          one "u_paper_k"
+            (Float.pow 2. (zoom -. from) *. Camera.eye_distance v.cam)
+  in
   let rate () =
     if Option.is_some v.tilt then one "u_rate" (0.001 *. grown)
     else one "u_rate" (grown *. v.px_per_metre *. flat_rate ~zoom /. dpr)
@@ -756,6 +814,7 @@ let use t part v =
     four "u_shadow" (x, y, 0.6 *. v.px_per_metre, 36. *. dpr)
   and roof () =
     one "u_opacity" grown;
+    paper3d ();
     if t.has_grain && Option.is_none v.tilt then begin
       let z0 = Float.floor zoom in
       four "u_seen" (zoom, z0, v.grain_px z0, 0.);
@@ -770,6 +829,7 @@ let use t part v =
           : Js.Unsafe.any)
     end
   and walls () =
+    paper3d ();
     let low, high = walls_shades ~dark:v.dark in
     three "u_low" low;
     three "u_high" high;

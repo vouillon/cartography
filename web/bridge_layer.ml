@@ -25,8 +25,9 @@ type style = {
 }
 
 let vertex =
-  "#version 300 es\nprecision highp float;\n" ^ Perspective.glsl
-  ^ {|
+  {|#version 300 es
+precision highp float;
+uniform highp mat4 u_tilt;
 layout(location = 0) in vec3 a_pos;   // dx_merc, dy_merc, h_abs (metres)
 layout(location = 1) in vec3 a_norm;  // world-space outward normal
 layout(location = 2) in vec3 a_col;   // rgb

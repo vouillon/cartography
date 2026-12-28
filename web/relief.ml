@@ -40,7 +40,7 @@ let light_glsl =
 (* The light and the shade over the ground, premultiplied. Without [contrast], the original
    one. *)
 let shade_glsl =
-  {|vec4 shade(vec3 n, float elevation, float contrast, out float lightDelta) {
+  {|vec4 shade(vec3 n, highp float elevation, float contrast, out float lightDelta) {
   const float alt = 0.65;
   lightDelta = light_delta(n);
   float lit = 0.34 * max(0., lightDelta/(1.-sin(alt)));
@@ -50,7 +50,7 @@ let shade_glsl =
   if (contrast > 0.) {
     // Absolute heights keep the same tint across tiles and DEM levels.
     // Modulate only the existing slope lighting, leaving flats transparent.
-    float high = smoothstep(300., 2600., elevation);
+    float high = float(smoothstep(300., 2600., elevation));
     shadow = mix(vec3(0.16, 0.24, 0.40), vec3(0.14, 0.18, 0.27), high);
     sun = mix(sun, vec3(1., 0.96, 0.82), high);
     lit *= 1. + 0.20 * high;
@@ -87,22 +87,24 @@ let surface_glsl =
   dw = 0.5 * vec4(-s*s, 3.*t2 - 4.*t, -3.*t2 + 2.*t + 1., t2);
 }
 
-// Evaluate the cubic B-spline relative to a local anchor h0 (in raw texels)
-// to prevent catastrophic cancellation in the derivatives.
+// Evaluate the cubic B-spline relative to the center anchor h0 (subtracted in
+// highp int before float conversion) to prevent catastrophic cancellation and
+// keep deltas compact for mediump arithmetic.
 // At p=258 the last cell has t=1, so even the zero-weight tap stays in bounds.
-vec3 surface(vec2 p, int slot, float stepM, out float h0) {
+highp vec3 surface(highp vec2 p, int slot, highp float stepM, out highp float h0) {
   ivec2 i = clamp(ivec2(floor(p)), ivec2(2), ivec2(257));
-  vec2 f = p - vec2(i);
+  vec2 f = vec2(p - vec2(i));
   vec4 wx, dx, wy, dy, rows, slopes;
   weights(f.x, wx, dx);
   weights(f.y, wy, dy);
-  h0 = float(texelFetch(u_grid, ivec3(i + ivec2(-1, -1), slot), 0).r);
+  highp int h0i = int(texelFetch(u_grid, ivec3(i, slot), 0).r);
+  h0 = float(h0i);
   for (int j = 0; j < 4; j++) {
     vec4 h;
     for (int k = 0; k < 4; k++) {
-      h[k] = (j == 0 && k == 0)
+      h[k] = (j == 1 && k == 1)
         ? 0.
-        : float(texelFetch(u_grid, ivec3(i + ivec2(k-1, j-1), slot), 0).r) - h0;
+        : float(int(texelFetch(u_grid, ivec3(i + ivec2(k-1, j-1), slot), 0).r) - h0i);
     }
     rows[j] = dot(h, wx);
     slopes[j] = dot(h, dx);
@@ -112,41 +114,46 @@ vec3 surface(vec2 p, int slot, float stepM, out float h0) {
 
 |}
 
-let fragment =
+let fragment ~blended =
   {|#version 300 es
-precision highp float;
+precision mediump float;
 precision highp int;
 uniform highp usampler2DArray u_grid;
 uniform highp sampler2D u_gaps; // one label per 32 CSS pixel cell
 uniform int u_slot;
-uniform int u_edges;            // W E N S NW NE SW SE
-uniform float u_blendWidth;     // native detail texels
+|}
+  ^ (if blended then
+       {|uniform int u_edges;            // W E N S NW NE SW SE
+uniform highp float u_blendWidth; // native detail texels
 uniform int u_parentSlot;
-uniform vec3 u_parentUV;
-uniform vec2 u_parentHeight;    // base relative to detail base, step
-uniform vec2 u_height;          // tile base and height step, metres
-uniform vec4 u_style;           // exaggeration, minor interval, DPR, contrast (0: original shading)
-uniform float u_texelsPerPx;    // texels per device pixel
+uniform highp vec3 u_parentUV;
+uniform highp vec2 u_parentHeight; // base relative to detail base, step
+|}
+     else "")
+  ^ {|uniform highp vec2 u_height;    // tile base and height step, metres
+uniform highp vec4 u_style;     // exaggeration, minor interval, DPR, contrast (0: original shading)
+uniform highp float u_texelsPerPx; // texels per device pixel
 uniform int u_dark;             // dark map
-uniform vec2 u_phase;           // CPU float64: fract(base / vec2(minor, major))
-uniform vec4 u_stepSplit;       // CPU float64: (minorHi, minorLo, majorHi, majorLo)
+uniform highp vec2 u_phase;     // CPU float64: fract(base / vec2(minor, major))
+uniform highp vec4 u_stepSplit; // CPU float64: (minorHi, minorLo, majorHi, majorLo)
 uniform int u_hasGaps;
 uniform int u_cliffs;           // 1: without lines on the steep sides; 2: without shade; 4: the slopes
 uniform vec2 u_rot;             // cosine and sine of the bearing
-in vec2 uv;
-in float v_invMetres;
+in highp vec2 uv;
+in highp float v_invMetres;
 out vec4 colour;
 
 |}
   ^ surface_glsl ^ light_glsl ^ shade_glsl ^ cliffs_glsl
-  ^ {|// Detail weight and its derivatives in native texels. Only the nearest
+  ^ (if blended then
+       {|// Detail weight and its derivatives in native texels. Only the nearest
 // corner can contribute. Two exposed sides multiply their smoothsteps,
 // while a diagonal-only contact must match each adjoining side's ramp.
-vec3 edgeWeight(vec2 pos, int mask, float width) {
+vec3 edgeWeight(highp vec2 pos, int mask, highp float width) {
   int east = int(pos.x > 128.), south = int(pos.y > 128.);
-  vec2 t = clamp(min(pos, 256.-pos) / width, 0., 1.);
+  vec2 t = clamp(vec2(min(pos, 256.-pos) / width), 0., 1.);
   vec2 s = t*t*(3.-2.*t);
-  vec2 ds = 6.*t*(1.-t)*sign(128.-pos) / width;
+  vec2 ds = 6.*t*(1.-t)*vec2(sign(128.-pos) / width);
   bool x = (mask & (1 << east)) != 0;
   bool y = (mask & (4 << south)) != 0;
   if (x && y) return vec3(s.x*s.y, ds*s.yx);
@@ -157,72 +164,78 @@ vec3 edgeWeight(vec2 pos, int mask, float width) {
   return vec3(1., 0., 0.);
 }
 
-vec3 detailWeight(vec2 pos) {
+vec3 detailWeight(highp vec2 pos) {
   vec3 outer = edgeWeight(pos, u_edges & 255, u_blendWidth);
   if (u_edges < 256) return outer;
   vec3 gap = edgeWeight(pos, u_edges >> 8, 2.);
   return vec3(outer.x*gap.x, outer.yz*gap.x + gap.yz*outer.x);
 }
 
-float line(float h0, float relH, float grad, float worldSlope,
-           float interval, float phaseBase, vec2 stepSplit,
+|}
+     else "")
+  ^ {|float line(highp float h0, highp float relH, highp float grad, float worldSlope,
+           highp float interval, highp float phaseBase, highp vec2 stepSplit,
            float width, vec2 cliff) {
   // Reciprocal line spacing in CSS pixels. Keep antialiasing in device pixels.
-  float density = grad * u_style.z / interval;
+  float density = float(grad * u_style.z / interval);
   // Fade out on truly flat terrain (0.5% to 2% grade) regardless of zoom,
   // and fade out when lines crowd together on steep cliffs.
   float flatFade = smoothstep(0.005, 0.02, worldSlope);
   float fade = flatFade * (1.-smoothstep(cliff.x, cliff.y, density));
   if (fade <= 0.) return 0.;
   // Phase-reduced contour distance to avoid float32 mantissa loss at high elevation.
-  float h0Phase = fract(fract(h0 * stepSplit.x) + fract(h0 * stepSplit.y));
-  float phase = fract(phaseBase + h0Phase + (relH / interval) + 0.5) - 0.5;
-  float dist = abs(phase) * interval / max(grad, 1e-7);
-  float radius = 0.5 * width * u_style.z;
+  highp float h0Phase = fract(fract(h0 * stepSplit.x) + fract(h0 * stepSplit.y));
+  highp float phase = fract(phaseBase + h0Phase + (relH / interval) + 0.5) - 0.5;
+  float dist = float(abs(phase) * interval / max(grad, 1e-7));
+  float radius = 0.5 * width * float(u_style.z);
   return fade * (1.-smoothstep(radius-0.5, radius+0.5, dist));
 }
 
 // Soft ends on a capsule aligned with the actual text quad. The mask
 // only affects ink, leaving relief, landcover and vector overlays intact.
 float inkMask() {
-  vec2 p = gl_FragCoord.xy / u_style.z;
+  highp vec2 p = gl_FragCoord.xy / u_style.z;
   ivec2 cell = clamp(ivec2(p / 32.), ivec2(0), textureSize(u_gaps, 0) - 1);
-  vec4 gap = texelFetch(u_gaps, cell, 0);
-  float len2 = dot(gap.zw, gap.zw);
+  highp vec4 gap = texelFetch(u_gaps, cell, 0);
+  highp float len2 = dot(gap.zw, gap.zw);
   if (len2 == 0.) return 1.;
-  vec2 d = p - gap.xy;
+  highp vec2 d = p - gap.xy;
   d -= gap.zw * clamp(dot(d, gap.zw)/len2, -1., 1.);
-  return smoothstep(5.5, 7., length(d));
+  return smoothstep(5.5, 7., float(length(d)));
 }
 
 void main() {
-  vec2 p = 2. + 256.*uv;
-  float h0;
-  vec3 h = surface(p, u_slot, u_height.y, h0);
-  if (u_edges != 0) {
+  highp vec2 p = 2. + 256.*uv;
+  highp float h0;
+  highp vec3 h = surface(p, u_slot, u_height.y, h0);
+|}
+  ^ (if blended then
+       {|  if (u_edges != 0) {
     vec3 w = detailWeight(256.*uv);
     if (w.x < 1.) {
-      float anchor;
-      vec2 parent = u_parentUV.xy + u_parentUV.z * uv;
-      vec3 coarse = surface(2. + 256.*parent, u_parentSlot, u_parentHeight.y, anchor);
-      float delta = u_parentHeight.x + (anchor*u_parentHeight.y - h0*u_height.y)
-                    + (coarse.x - h.x);
+      highp float anchor;
+      highp vec2 parent = u_parentUV.xy + u_parentUV.z * uv;
+      highp vec3 coarse = surface(2. + 256.*parent, u_parentSlot, u_parentHeight.y, anchor);
+      highp float delta = u_parentHeight.x + (anchor*u_parentHeight.y - h0*u_height.y)
+                        + (coarse.x - h.x);
       // Differentiate the blended elevation, including the changing weight.
       // Retain the fine anchor for phase-reduced contour calculations.
       h.x += (1.-w.x)*delta;
       h.yz = mix(coarse.yz*u_parentUV.z, h.yz, w.x) - delta*w.yz;
     }
   }
-  vec2 rawSlope = h.yz * v_invMetres;
-  vec2 slope = rawSlope * u_style.x;
+|}
+     else "")
+  ^ {|  vec2 rawSlope = vec2(h.yz * v_invMetres);
+  vec2 slope = rawSlope * float(u_style.x);
   // Only shading needs absolute elevation. Keep the relative height for contours.
   if (u_cliffs == 4) { colour = vec4(-slope.x, slope.y, 0., 1.); return; }
-  float elevation = u_height.x + h0*u_height.y + h.x;
+  highp float elevation = u_height.x + h0*u_height.y + h.x;
   float lightDelta;
   // The light stays at the top left of the screen: from below, hills look hollow.
   vec2 facing = vec2(-slope.x, slope.y);
   facing = vec2(facing.x*u_rot.x - facing.y*u_rot.y, facing.x*u_rot.y + facing.y*u_rot.x);
-  vec4 relief = shade(normalize(vec3(facing, 1.)), elevation, u_style.w, lightDelta);
+  vec4 relief = shade(normalize(vec3(facing, 1.)), elevation, float(u_style.w), lightDelta);
   if ((u_cliffs & 2) != 0) {
     colour = vec4(0.);
     lightDelta = 0.;
@@ -230,7 +243,7 @@ void main() {
   if (u_style.y > 0.) {
     float worldSlope = length(rawSlope);
     if (worldSlope > 0.005) {
-      float grad = length(h.yz) * u_texelsPerPx;
+      highp float grad = length(h.yz) * u_texelsPerPx;
       // Thin out minor strokes as spacing falls from 8 to 4 CSS px.
       // The heavier fifth line survives until it too is crowded (6 to 3 px).
       float major = line(h0, h.x, grad, worldSlope, 5.*u_style.y, u_phase.y, u_stepSplit.zw, 1.25, vec2(1./6., 1./3.));
@@ -322,24 +335,8 @@ let places_side = 32
 (* The tile that gives the heights of a cell of the finest level. *)
 type place = Unknown | Nowhere | At of resident * int
 
-type layer = {
-  source : Dem_stack.t;
-  place_keys : int array;
-  places : place array;
-      (** Those looked up last ({!elevation_level_at}), forgotten when a tile
-          comes or goes: the names of a tilted view ask for thousands of heights
-          a frame. *)
-  mutable places_at : int;  (** [Dem_stack.changes] then. *)
-  mutable max_h : float;
-  mutable max_z : int;
-  mutable max_h_dirty : bool;
-  program : WebGL.program Js.t;
-  texture : WebGL.texture Js.t;
-  mask : WebGL.texture Js.t;
-  mutable gaps : (contour * float) list;
-  mutable mask_view : (Camera.t * float * float) option;
-  mutable last_view : (Camera.t * bool * int) option;
-  mutable retry_timer : bool;
+type prog = {
+  p : WebGL.program Js.t;
   bounds : [ `vec4 ] WebGL.uniformLocation Js.t;
   view : [ `mat2 ] WebGL.uniformLocation Js.t;
   depth : Js.number_t WebGL.uniformLocation Js.t;
@@ -358,6 +355,29 @@ type layer = {
   parent_uv : [ `vec3 ] WebGL.uniformLocation Js.t;
   width : Js.number_t WebGL.uniformLocation Js.t;
   parent_height : [ `vec2 ] WebGL.uniformLocation Js.t;
+  has_gaps : int WebGL.uniformLocation Js.t;
+  cliffs : int WebGL.uniformLocation Js.t;
+}
+
+type layer = {
+  source : Dem_stack.t;
+  place_keys : int array;
+  places : place array;
+      (** Those looked up last ({!elevation_level_at}), forgotten when a tile
+          comes or goes: the names of a tilted view ask for thousands of heights
+          a frame. *)
+  mutable places_at : int;  (** [Dem_stack.changes] then. *)
+  mutable max_h : float;
+  mutable max_z : int;
+  mutable max_h_dirty : bool;
+  interior : prog;
+  blended_prog : prog;
+  texture : WebGL.texture Js.t;
+  mask : WebGL.texture Js.t;
+  mutable gaps : (contour * float) list;
+  mutable mask_view : (Camera.t * float * float) option;
+  mutable last_view : (Camera.t * bool * int) option;
+  mutable retry_timer : bool;
   mutable blended : int;
   variants : job Blend_tbl.t;
   mutable generation : int;
@@ -377,8 +397,6 @@ type layer = {
   mutable fallbacks : int;
   mutable cached : (Camera.t * contour list) option;
   mutable tile_cached : (float * Dem_stack.tile list * contour list) option;
-  has_gaps : int WebGL.uniformLocation Js.t;
-  cliffs : int WebGL.uniformLocation Js.t;
   mutable mask_cols : int;
   mutable mask_rows : int;
   mutable mask_buf : Typed_array.float32Array Js.t;
@@ -411,16 +429,44 @@ let split_step step interval =
   let hi = Float.floor (s *. 256.) /. 256. in
   (hi, s -. hi)
 
+let make_prog (gl : Gl.ctx) ~name ~blended =
+  let p = Gl.program gl ~name ~vertex ~fragment:(fragment ~blended) in
+  let uniform name = Gl.uniform gl p name in
+  let opt name = Gl.uniform_if_used gl p name in
+  gl##useProgram p;
+  gl##uniform1i (uniform "u_grid") 0;
+  gl##uniform1i (uniform "u_gaps") 1;
+  {
+    p;
+    bounds = uniform "u_bounds";
+    view = uniform "u_view";
+    depth = uniform "u_depth";
+    rot = uniform "u_rot";
+    uv = uniform "u_uv";
+    height = uniform "u_height";
+    scale = uniform "u_scale";
+    style = uniform "u_style";
+    texels_per_px = uniform "u_texelsPerPx";
+    dark = uniform "u_dark";
+    phase = uniform "u_phase";
+    step_split = uniform "u_stepSplit";
+    slot = uniform "u_slot";
+    edges = opt "u_edges";
+    parent_slot = opt "u_parentSlot";
+    parent_uv = opt "u_parentUV";
+    width = opt "u_blendWidth";
+    parent_height = opt "u_parentHeight";
+    has_gaps = uniform "u_hasGaps";
+    cliffs = uniform "u_cliffs";
+  }
+
 let make_layer (gl : Gl.ctx) source capacity =
   let count = Dem_stack.count source in
   let max_layers = gl##getParameter gl##._MAX_ARRAY_TEXTURE_LAYERS_ in
   let capacity = min count (min capacity max_layers) in
   if capacity <= 0 then failwith "insufficient array texture layers";
-  let program = Gl.program gl ~name:"relief" ~vertex ~fragment in
-  let uniform name = Gl.uniform gl program name in
-  gl##useProgram program;
-  gl##uniform1i (uniform "u_grid") 0;
-  gl##uniform1i (uniform "u_gaps") 1;
+  let interior = make_prog gl ~name:"relief interior" ~blended:false
+  and blended_prog = make_prog gl ~name:"relief" ~blended:true in
   let mask = gl##createTexture in
   gl##activeTexture gl##._TEXTURE1;
   gl##bindTexture gl##._TEXTURE_2D_ mask;
@@ -446,7 +492,8 @@ let make_layer (gl : Gl.ctx) source capacity =
     (fun p -> gl##texParameteri target p gl##._CLAMP_TO_EDGE_)
     [ gl##._TEXTURE_WRAP_S_; gl##._TEXTURE_WRAP_T_ ];
   {
-    program;
+    interior;
+    blended_prog;
     mask;
     gaps = [];
     mask_view = None;
@@ -454,24 +501,6 @@ let make_layer (gl : Gl.ctx) source capacity =
     retry_timer = false;
     texture;
     source;
-    bounds = uniform "u_bounds";
-    view = uniform "u_view";
-    depth = uniform "u_depth";
-    rot = uniform "u_rot";
-    uv = uniform "u_uv";
-    height = uniform "u_height";
-    scale = uniform "u_scale";
-    style = uniform "u_style";
-    texels_per_px = uniform "u_texelsPerPx";
-    dark = uniform "u_dark";
-    phase = uniform "u_phase";
-    step_split = uniform "u_stepSplit";
-    slot = uniform "u_slot";
-    edges = uniform "u_edges";
-    parent_slot = uniform "u_parentSlot";
-    parent_uv = uniform "u_parentUV";
-    width = uniform "u_blendWidth";
-    parent_height = uniform "u_parentHeight";
     blended = 0;
     variants = Blend_tbl.create 16;
     generation = 0;
@@ -497,8 +526,6 @@ let make_layer (gl : Gl.ctx) source capacity =
     fallbacks = 0;
     cached = None;
     tile_cached = None;
-    has_gaps = uniform "u_hasGaps";
-    cliffs = uniform "u_cliffs";
     mask_cols = 1;
     mask_rows = 1;
     mask_buf;
@@ -1191,14 +1218,14 @@ let draw ?(cliffs = true) ?(shade = true) ?(slopes = false) t frame ~dark
           if t.atmosphere then strength t ~zoom:cam.zoom else (ex, 0.)
         in
         let dev_ppu = Camera.pixels_per_unit cam *. cam.dpr in
-        gl##useProgram l.program;
-        gl##bindVertexArray_ Js.null;
-        gl##uniform1f l.depth (Js.float depth);
         let has_gaps = not (List.is_empty l.gaps) in
-        gl##uniform1i l.has_gaps (if has_gaps then 1 else 0);
-        gl##uniform1i l.cliffs
-          (if slopes then 4
-           else (if cliffs then 0 else 1) + if shade then 0 else 2);
+        let cliffs_mode =
+          if slopes then 4
+          else (if cliffs then 0 else 1) + if shade then 0 else 2
+        in
+        let sx = 2. /. Float.round (cam.width *. cam.dpr)
+        and sy = 2. /. Float.round (cam.height *. cam.dpr) in
+        gl##bindVertexArray_ Js.null;
         if has_gaps then bind_mask gl l cam
         else begin
           gl##activeTexture gl##._TEXTURE1;
@@ -1206,71 +1233,93 @@ let draw ?(cliffs = true) ?(shade = true) ?(slopes = false) t frame ~dark
         end;
         gl##activeTexture gl##._TEXTURE0;
         gl##bindTexture gl##._TEXTURE_2D_ARRAY_ l.texture;
-        gl##uniform4f l.style (Js.float ex) (Js.float interval)
-          (Js.float cam.dpr) (Js.float contrast);
-        gl##uniform1i l.dark (if dark then 1 else 0);
-        gl##uniform2f l.rot (Js.float cam.cos) (Js.float cam.sin);
-        Gl.turned_scale gl l.view ~cos:cam.cos ~sin:cam.sin
-          ~sx:(2. /. Float.round (cam.width *. cam.dpr))
-          ~sy:(2. /. Float.round (cam.height *. cam.dpr));
+        let active = ref None
+        and int_ready = ref false
+        and bld_ready = ref false
+        and int_tpp_z = ref (-1)
+        and bld_tpp_z = ref (-1) in
+        let use_prog is_blended =
+          let pr = if is_blended then l.blended_prog else l.interior
+          and ready = if is_blended then bld_ready else int_ready in
+          let switch = match !active with Some a -> a != pr | None -> true in
+          if switch then begin
+            gl##useProgram pr.p;
+            active := Some pr;
+            if not !ready then begin
+              ready := true;
+              gl##uniform1f pr.depth (Js.float depth);
+              gl##uniform1i pr.has_gaps (if has_gaps then 1 else 0);
+              gl##uniform1i pr.cliffs cliffs_mode;
+              gl##uniform4f pr.style (Js.float ex) (Js.float interval)
+                (Js.float cam.dpr) (Js.float contrast);
+              gl##uniform1i pr.dark (if dark then 1 else 0);
+              gl##uniform2f pr.rot (Js.float cam.cos) (Js.float cam.sin);
+              Gl.turned_scale gl pr.view ~cos:cam.cos ~sin:cam.sin ~sx ~sy
+            end
+          end;
+          (pr, if is_blended then bld_tpp_z else int_tpp_z)
+        in
         l.fallbacks <- 0;
         l.blended <- 0;
-        let calls = ref 0 and last_tpp_z = ref (-1) in
+        let calls = ref 0 in
         List.iter
           (fun (tile : Dem_stack.tile) ->
             match resolve l tile with
             | None -> ()
             | Some (r, z, ax, ay) ->
+                let blend_info =
+                  match tile.blend with
+                  | Some b when z = tile.level && b.mask <> 0 -> (
+                      match status l b.parent with
+                      | Resident parent -> Some (b, parent)
+                      | _ -> None)
+                  | _ -> None
+                in
+                let pr, last_tpp_z = use_prog (Option.is_some blend_info) in
                 let span = 2. *. Float.pi /. float (1 lsl z) in
                 let dz = tile.z - z in
                 if z < tile.level then l.fallbacks <- l.fallbacks + 1;
                 let scale = 1. /. float (1 lsl dz) in
                 let offset v a = Js.float (float (v - (a lsl dz)) *. scale) in
                 let texels_per_m = 256. /. (Mercator.radius *. span) in
-                gl##uniform3f l.uv (offset tile.x ax) (offset tile.y ay)
+                gl##uniform3f pr.uv (offset tile.x ax) (offset tile.y ay)
                   (Js.float scale);
-                gl##uniform4f l.bounds
+                gl##uniform4f pr.bounds
                   (Js.float (x tile.x))
                   (Js.float (y tile.y))
                   (Js.float (x (tile.x + 1)))
                   (Js.float (y (tile.y + 1)));
-                gl##uniform2f l.height (Js.float r.base) (Js.float r.step);
-                gl##uniform3f l.scale
+                gl##uniform2f pr.height (Js.float r.base) (Js.float r.step);
+                gl##uniform3f pr.scale
                   (Js.float (Float.pi -. (float ay *. span)))
                   (Js.float span) (Js.float texels_per_m);
                 if z <> !last_tpp_z then (
                   last_tpp_z := z;
-                  gl##uniform1f l.texels_per_px
+                  gl##uniform1f pr.texels_per_px
                     (Js.float (texels_per_m /. dev_ppu)));
                 if interval >. 0. then (
                   let major = 5. *. interval in
                   let min_hi, min_lo = split_step r.step interval in
                   let maj_hi, maj_lo = split_step r.step major in
-                  gl##uniform2f l.phase
+                  gl##uniform2f pr.phase
                     (Js.float (fract (r.base /. interval)))
                     (Js.float (fract (r.base /. major)));
-                  gl##uniform4f l.step_split (Js.float min_hi) (Js.float min_lo)
-                    (Js.float maj_hi) (Js.float maj_lo));
-                gl##uniform1i l.slot r.slot;
-                let edges =
-                  match tile.blend with
-                  | Some b when z = tile.level -> (
-                      match status l b.parent with
-                      | Resident parent ->
-                          gl##uniform1f l.width (Js.float (blend_width b));
-                          gl##uniform3f l.parent_uv (Js.float b.u)
-                            (Js.float b.v) (Js.float b.scale);
-                          gl##uniform1i l.parent_slot parent.slot;
-                          gl##uniform2f l.parent_height
-                            (Js.float (parent.base -. r.base))
-                            (Js.float parent.step);
-                          Lru.touch l.lru b.parent;
-                          l.blended <- l.blended + 1;
-                          b.mask
-                      | _ -> 0)
-                  | _ -> 0
-                in
-                gl##uniform1i l.edges edges;
+                  gl##uniform4f pr.step_split (Js.float min_hi)
+                    (Js.float min_lo) (Js.float maj_hi) (Js.float maj_lo));
+                gl##uniform1i pr.slot r.slot;
+                (match blend_info with
+                | Some (b, parent) ->
+                    gl##uniform1f pr.width (Js.float (blend_width b));
+                    gl##uniform3f pr.parent_uv (Js.float b.u) (Js.float b.v)
+                      (Js.float b.scale);
+                    gl##uniform1i pr.parent_slot parent.slot;
+                    gl##uniform2f pr.parent_height
+                      (Js.float (parent.base -. r.base))
+                      (Js.float parent.step);
+                    Lru.touch l.lru b.parent;
+                    l.blended <- l.blended + 1;
+                    gl##uniform1i pr.edges b.mask
+                | None -> ());
                 gl##drawArrays gl##._TRIANGLE_STRIP_ 0 4;
                 incr calls)
           l.visible;

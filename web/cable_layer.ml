@@ -8,8 +8,9 @@ let aerialway_from_zoom = 12.0
 let power_from_zoom = 14.0
 
 let vertex =
-  "#version 300 es\nprecision highp float;\n" ^ Perspective.glsl
-  ^ {|
+  {|#version 300 es
+precision highp float;
+uniform highp mat4 u_tilt;
 layout(location = 0) in vec3 a_pos;    // dx_merc, dy_merc, h_abs (metres)
 layout(location = 1) in vec3 a_other;  // other endpoint of segment
 layout(location = 2) in vec4 a_side;   // (side {-1,+1}, core_hw_css, along_m (<0 pylon), signed seg_len_m)
