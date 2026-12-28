@@ -15,8 +15,10 @@
     - a node lying in the box of an area of the same category, grown by 30 m, is
       dropped when their names are equal or one of them has none.
 
-    Row fields: [priority] {!Poi_style.priority}, [min_zoom] the group's zoom
-    ({!Poi_style.group_zoom}), [max_zoom] none, [text] the name or [""] (an icon
+    Row fields: [priority] {!Poi_style.priority} plus {!Poi_style.detail},
+    [min_zoom] the group's zoom ({!Poi_style.group_zoom}), [max_zoom] none (for
+    a landmark, the zooms of {!Poi_style.landmark_zooms} instead: its row of
+    {!landmarks} is the one of the map), [text] the name or [""] (an icon
     alone). *)
 
 open Engine
@@ -46,6 +48,31 @@ val path : string
 val materialize : ?sort:bool -> Db.t -> Build.tables -> Table.t * stats
 (** Writes [render/pois] (sorted by {!Labels.Label.hilbert}, type, id when
     [sort] is true, the default). *)
+
+val landmarks_path : string
+(** ["render/landmarks"]. *)
+
+val landmark_expr : bool Engine.E.t
+(** The rows of {!Labels.Label} of a landmark ({!Poi_style.is_landmark}). *)
+
+val landmarks : Db.t -> Table.t -> Table.t
+(** [render/landmarks], from the table of {!materialize}: its landmarks, each
+    with the [min_zoom] from which it stands clear ({!Labels.isolate}, twice as
+    far apart as the names of places) of those of its kind of higher priority:
+    the highest summits and passes, the best known stations and airports first.
+*)
+
+val landmark_zooms :
+  cls:int array ->
+  priority:int array ->
+  earliest:float array ->
+  latest:float array ->
+  osm_type:int array ->
+  osm_id:int array ->
+  lon:int array ->
+  lat:int array ->
+  float array
+(** The pure core of {!landmarks}, for tests. *)
 
 val dedup :
   cat:int array ->

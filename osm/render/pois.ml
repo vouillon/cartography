@@ -99,6 +99,9 @@ module Kept = struct
   let cls = Table.list def Type.int "cls"
   let priority = Table.list def Type.int "priority"
   let min_zoom = Table.list def Type.float "min_zoom"
+
+  (* Of a landmark, the latest zoom it shows from ({!landmarks}). *)
+  let max_zoom = Table.list def Type.float "max_zoom"
   let text = Table.list def Type.string "text"
   let osm_type = Table.list def Type.int "osm_type"
   let osm_id = Table.list def Type.int "osm_id"
@@ -306,9 +309,11 @@ let areas (t : Build.tables) =
             Poi_style.label_text ~cat ~name:(Option.value text ~default:"") tags
           in
           let osm_id = Slice.get osm_id_c row in
+          let osm_landmark = Poi_style.is_landmark cat in
           let tx_h = floor_div x tile_size and ty_h = floor_div y tile_size in
           set_row out ~cat ~tile:(pack_tile tx_h ty_h) ~is_halo:false ~named
-            ~text ~osm_type ~osm_id ~lon:x ~lat:y ~box ~area ~detail:0;
+            ~text ~osm_type ~osm_id ~lon:x ~lat:y ~box ~area
+            ~detail:(if osm_landmark then Poi_style.detail ~cat tags else 0);
           (* Emit halo copies into any neighboring 1-degree tile overlapped by
              the 30 m-grown box so node-in-area dedup stays exact across edges. *)
           let my = int_of_float (Float.ceil (30. /. 111_195. *. 1e7)) in
@@ -578,6 +583,165 @@ let step1_cols : Exprs.t =
     Row.detail;
   ]
 
+(* The rows of groups of points ({!Kept}) as labels. *)
+let labels_of_kept q =
+  let u_lon = col ~ty:Type.int "lon" and u_lat = col ~ty:Type.int "lat" in
+  q
+  |> Q.unnest
+       [
+         Kept.cls;
+         Kept.priority;
+         Kept.min_zoom;
+         Kept.max_zoom;
+         Kept.text;
+         Kept.osm_type;
+         Kept.osm_id;
+         Kept.lon;
+         Kept.lat;
+       ]
+  |> Q.flat_map_batch ~at_most_one:true "poi_geom" Geom.def [ u_lon; u_lat ]
+       (fun b out ->
+         let lon_v = Slice.Int.of_slice (Batch.column b u_lon)
+         and lat_v = Slice.Int.of_slice (Batch.column b u_lat) in
+         let lons_buf, lats_buf = Domain.DLS.get point_buf_key in
+         fun row ->
+           let lon = Slice.Int.get lon_v row
+           and lat = Slice.Int.get lat_v row in
+           Array.unsafe_set lons_buf 0 lon;
+           Array.unsafe_set lats_buf 0 lat;
+           let o = Rows.record out in
+           Record.set_int_subarray o Geom.lons lons_buf 0 1;
+           Record.set_int_subarray o Geom.lats lats_buf 0 1;
+           Record.set_int o Geom.hilbert (Spatial.Hilbert.of_lon_lat lon lat);
+           Rows.commit out)
+  |> Q.select
+       [
+         col ~ty:Type.int "cls";
+         col ~ty:Type.int "priority";
+         col ~ty:Type.float "min_zoom";
+         col ~ty:Type.float "max_zoom";
+         col ~ty:Type.string "text";
+         col ~ty:Type.int "osm_type";
+         col ~ty:Type.int "osm_id";
+         Geom.lons;
+         Geom.lats;
+         Geom.hilbert;
+       ]
+  |> Q.bind Labels.Label.def
+
+(* ---- Landmarks ---- *)
+
+let is_landmark_cls cls =
+  cls >= Label_style.count && Poi_style.is_landmark (cls - Label_style.count)
+
+let landmark_classes =
+  List.init Poi_style.count (fun cat -> Label_style.count + cat)
+  |> List.filter is_landmark_cls
+
+let landmark_expr =
+  match landmark_classes with
+  | [] -> invalid_arg "Pois.landmark_expr"
+  | c :: rest ->
+      List.fold_left
+        (fun e c -> E.(e || Labels.Label.cls = int c))
+        E.(Labels.Label.cls = int c)
+        rest
+
+let landmarks_path = "render/landmarks"
+
+(* The landmarks of one kind compete for the room, the others do not: summits
+   (volcanoes among them), passes, stations, airports. *)
+let landmark_kind cls =
+  let cat = cls - Label_style.count in
+  if cat = Poi_style.index "peak" || cat = Poi_style.index "volcano" then 0
+  else if cat = Poi_style.index "saddle" then 1
+  else if cat = Poi_style.index "rail_station" then 2
+  else 3
+
+(* Twice as far apart as the names of places ({!Labels.isolate}). *)
+let landmark_spacing = 2.
+
+let landmark_zooms ~cls ~priority ~earliest ~latest ~osm_type ~osm_id ~lon ~lat
+    =
+  Labels.isolate
+    (Array.init (Array.length cls) (fun i ->
+         let kind = landmark_kind cls.(i) in
+         let rank =
+           (* A volcano among the peaks: by elevation alone. *)
+           if kind = 0 then
+             priority.(i)
+             - Poi_style.priority
+                 ~cat:(cls.(i) - Label_style.count)
+                 ~group:1 ~named:true ~ground_m2:0.
+           else priority.(i)
+         in
+         {
+           Labels.id = (osm_id.(i) * 4) + osm_type.(i);
+           priority = rank;
+           floor = earliest.(i);
+           latest = latest.(i);
+           until = infinity;
+           x =
+             (float lon.(i) *. Line_merge.unit_m /. landmark_spacing)
+             +. (1e8 *. float kind);
+           y =
+             Map_format.Mercator.y_of_lat (float lat.(i) *. 1e-7)
+             /. landmark_spacing;
+         }))
+
+let landmarks db table =
+  let module L = Labels.Label in
+  let udf =
+    Agg.udf_record "landmark_zooms" Kept.def
+      [
+        L.cls;
+        L.priority;
+        L.min_zoom;
+        L.max_zoom;
+        L.text;
+        L.osm_type;
+        L.osm_id;
+        L.lons;
+        L.lats;
+      ] (fun g o ->
+        let n = Group.length g in
+        let c x = Group.column g x in
+        let ints x =
+          let v = Slice.Int.of_slice (c x) in
+          Array.init n (Slice.Int.get v)
+        and floats x =
+          let v = Slice.Float.of_slice (c x) in
+          Array.init n (Slice.Float.get v)
+        and points x =
+          let v = Slice.Int_list.of_slice (c x) in
+          Array.init n (fun i ->
+              Slice.Int_list.elem v (Slice.Int_list.row_start v i))
+        in
+        let cls = ints L.cls
+        and priority = ints L.priority
+        and osm_type = ints L.osm_type
+        and osm_id = ints L.osm_id
+        and lon = points L.lons
+        and lat = points L.lats in
+        let zooms =
+          landmark_zooms ~cls ~priority ~earliest:(floats L.min_zoom)
+            ~latest:(floats L.max_zoom) ~osm_type ~osm_id ~lon ~lat
+        in
+        Record.set_int_array o Kept.cls cls;
+        Record.set_int_array o Kept.priority priority;
+        Record.set_float_array o Kept.min_zoom zooms;
+        Record.set_float_array o Kept.max_zoom (Array.make n infinity);
+        Record.set_slice_as_list o Kept.text (c L.text);
+        Record.set_int_array o Kept.osm_type osm_type;
+        Record.set_int_array o Kept.osm_id osm_id;
+        Record.set_int_array o Kept.lon lon;
+        Record.set_int_array o Kept.lat lat)
+  in
+  Db.materialize db landmarks_path
+    (Q.scan table |> Q.filter landmark_expr |> Q.group_by [] [ udf ]
+   |> labels_of_kept);
+  Db.table db landmarks_path ~def:L.def
+
 let materialize ?(sort = true) db (t : Build.tables) =
   (* Per (cat, 1-degree tile) node-in-area drop (parallel & out-of-core). *)
   let dedup_udf =
@@ -725,6 +889,13 @@ let materialize ?(sort = true) db (t : Build.tables) =
         let grp = Poi_style.categories.(cat_val).group in
         let cls_val = Label_style.count + cat_val in
         let mz_val = Poi_style.group_zoom grp in
+        let zooms =
+          if Poi_style.is_landmark cat_val then
+            Array.init klen (fun k ->
+                Poi_style.landmark_zooms ~cat:cat_val
+                  ~detail:(Slice.Int.get detail_v (Array.unsafe_get kept k)))
+          else Array.make klen (mz_val, infinity)
+        in
         Record.set_int_array o Kept.cls (Array.make klen cls_val);
         Record.set_int_array o Kept.priority
           (Array.init klen (fun k ->
@@ -743,7 +914,8 @@ let materialize ?(sort = true) db (t : Build.tables) =
                Poi_style.priority ~cat:cat_val ~group:grp
                  ~named:(Slice.Bool.get named_v i) ~ground_m2
                + Slice.Int.get detail_v i));
-        Record.set_float_array o Kept.min_zoom (Array.make klen mz_val);
+        Record.set_float_array o Kept.min_zoom (Array.map fst zooms);
+        Record.set_float_array o Kept.max_zoom (Array.map snd zooms);
         Record.set o Kept.text
           (List.init klen (fun k ->
                let i = Array.unsafe_get kept k in
@@ -762,50 +934,10 @@ let materialize ?(sort = true) db (t : Build.tables) =
           (Array.init klen (fun k ->
                Slice.Int.get lat_v (Array.unsafe_get kept k))))
   in
-  let u_lon = col ~ty:Type.int "lon" and u_lat = col ~ty:Type.int "lat" in
   let q =
     Q.union [ nodes t; areas t ]
     |> Q.group_by [ Row.cat; Row.tile ] [ dedup_udf ]
-    |> Q.unnest
-         [
-           Kept.cls;
-           Kept.priority;
-           Kept.min_zoom;
-           Kept.text;
-           Kept.osm_type;
-           Kept.osm_id;
-           Kept.lon;
-           Kept.lat;
-         ]
-    |> Q.flat_map_batch ~at_most_one:true "poi_geom" Geom.def [ u_lon; u_lat ]
-         (fun b out ->
-           let lon_v = Slice.Int.of_slice (Batch.column b u_lon)
-           and lat_v = Slice.Int.of_slice (Batch.column b u_lat) in
-           let lons_buf, lats_buf = Domain.DLS.get point_buf_key in
-           fun row ->
-             let lon = Slice.Int.get lon_v row
-             and lat = Slice.Int.get lat_v row in
-             Array.unsafe_set lons_buf 0 lon;
-             Array.unsafe_set lats_buf 0 lat;
-             let o = Rows.record out in
-             Record.set_int_subarray o Geom.lons lons_buf 0 1;
-             Record.set_int_subarray o Geom.lats lats_buf 0 1;
-             Record.set_int o Geom.hilbert (Spatial.Hilbert.of_lon_lat lon lat);
-             Rows.commit out)
-    |> Q.select
-         [
-           col ~ty:Type.int "cls";
-           col ~ty:Type.int "priority";
-           col ~ty:Type.float "min_zoom";
-           E.float infinity |> as_ "max_zoom";
-           col ~ty:Type.string "text";
-           col ~ty:Type.int "osm_type";
-           col ~ty:Type.int "osm_id";
-           Geom.lons;
-           Geom.lats;
-           Geom.hilbert;
-         ]
-    |> Q.bind Labels.Label.def
+    |> labels_of_kept
   in
   let q =
     if sort then

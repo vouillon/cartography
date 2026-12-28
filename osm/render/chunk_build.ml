@@ -4042,9 +4042,17 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
           (None, Array.map (fun _ -> (None, None, "")) options.tiers, [], None)
       in
       Build.clear_routes ();
-      let poi_sources, poi_tables, pois_table =
+      (* The tiers before the last at whose zooms landmarks show. *)
+      let landmark_tiers =
+        List.init last Fun.id
+        |> List.filter (fun k ->
+            options.tiers.(k).Tiers.max_zoom >. Poi_style.first_landmark_zoom)
+        |> Array.of_list
+      in
+      let poi_sources, poi_tables, pois_tables =
         if options.labels && options.pois then begin
           let table, s = Pois.materialize ~sort:false db tables in
+          let landmarks = Pois.landmarks db table in
           if not keep_caches then begin
             Build.clear_polygon_classes ();
             Build.clear_point_flags ()
@@ -4066,6 +4074,13 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
                     Labels.Label.min_zoom >= float lo
                     && Labels.Label.min_zoom < float hi)
                 in
+                (* The landmarks (all in set 0) from their own table, with their
+                   zooms. *)
+                let table, also =
+                  if set = 0 then
+                    (landmarks, (table, E.not Pois.landmark_expr) :: also)
+                  else (table, also)
+                in
                 if options.drop_intermediate then
                   ( Some (Labels.query ~where ~also table options.tiers.(last)),
                     None,
@@ -4077,14 +4092,28 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
                   in
                   (Some (Q.scan t), Some t, path))
           in
-          (Some s, tbls, Some table)
+          let early =
+            Array.mapi
+              (fun i tier ->
+                let tr = options.tiers.(tier) in
+                let path =
+                  Printf.sprintf "render/poi_labels%d" (Poi_style.set_count + i)
+                in
+                if options.drop_intermediate then
+                  (Some (Labels.query landmarks tr), None, path)
+                else
+                  let t = Labels.build ~path db landmarks ~index:tier tr in
+                  (Some (Q.scan t), Some t, path))
+              landmark_tiers
+          in
+          (Some s, Array.append tbls early, [ table; landmarks ])
         end
         else begin
           if not keep_caches then begin
             Build.clear_polygon_classes ();
             Build.clear_point_flags ()
           end;
-          (None, [||], None)
+          (None, [||], [])
         end
       in
       let label_classes =
@@ -4102,9 +4131,13 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
           let icons, poi_class_icons = Poi_style.manifest_icons () in
           {
             Map_manifest.sets =
-              Array.init Poi_style.set_count (fun set ->
+              Array.init
+                (Poi_style.set_count + Array.length landmark_tiers)
+                (fun set ->
                   {
-                    Map_manifest.set_tier = last;
+                    Map_manifest.set_tier =
+                      (if set < Poi_style.set_count then last
+                       else landmark_tiers.(set - Poi_style.set_count));
                     set_min_zoom = Poi_style.set_load_zoom set;
                     set_chunk_bytes = options.poi_label_bytes;
                   });
@@ -4128,10 +4161,11 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
       Fun.protect
         ~finally:(fun () ->
           if options.drop_intermediate then begin
-            Option.iter Table.release pois_table;
+            List.iter Table.release pois_tables;
             List.iter Table.release labels_tables_to_release
           end;
           drop_if "render/pois";
+          drop_if Pois.landmarks_path;
           drop_if "render/labels";
           drop_if "render/labels_coarse";
           drop_if "render/labels_main";
@@ -4156,9 +4190,10 @@ let build ?(options = default_options) ?(keep_caches = false) db tables
                  (fun index (q, table, path) ->
                    (index, q, table, options.label_bytes, None, path))
                  label_tables)
-              (Array.map
-                 (fun (q, table, path) ->
-                   ( last,
+              (Array.mapi
+                 (fun set (q, table, path) ->
+                   ( (if set < Poi_style.set_count then last
+                      else landmark_tiers.(set - Poi_style.set_count)),
                      q,
                      table,
                      options.poi_label_bytes,

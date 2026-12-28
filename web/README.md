@@ -2668,6 +2668,21 @@ an icon or none and a pass (`label_icons`: the points of interest and the house 
 are the second pass, only in label sets); a label of a class with an icon may have an
 empty text (`Map_labels.check`).
 
+**Landmarks** (December 28, 2026): until then no point of interest showed below zoom 14,
+the last tier's first zoom, whatever a theme asked. The summits, passes, railway stations
+and airports are now also in two more label sets, of the tiers of zooms 10 to 12 and 12 to
+14 (`Pois.landmarks`, table `render/landmarks`; no change of format: a set names its tier).
+Each shows from the zoom where it stands 220 pixels clear of those of its kind that go
+before it (`Labels.isolate`, as the names of places at 110): the highest summits and
+passes (a `mountain_pass` before the other saddles), the stations and airports with a
+Wikidata item, an IATA or an ICAO code and the most tags. At the earliest
+(`Poi_style.landmark_zooms`): a summit from 10.5 (11.5 under about 1,000 m, 12.5 under
+500), a pass half a zoom later, an airport with an IATA code from 10, others from 12 or
+13, a station from 12 or 13; without an elevation, or for a halt or a terminal, 14 as
+before. The elevation is part of the priority too, by steps of 18 m (24 for the passes):
+the highest first where not all fit. On an extract of France with its places and
+landmarks only, the two sets take 0.78 MB (37,060 labels).
+
 **House numbers** (December 15, 2026): with points of interest, the house numbers (class
 `housenumber`, from zoom 17, priority 100,000, below every point of interest's) are in
 the label set of zoom 16.5 with group 3, out of the last tier's own label chunks, and are

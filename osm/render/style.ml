@@ -1341,6 +1341,8 @@ let class_defs =
         stroke ~min_zoom:8. ~z:232 ~dash:(dashes 7. 4.) (hex ~a:0. 0xd9381e)
           (pixels 2.6);
       ];
+    (* From zoom 14: mostly short culverts, and hydroelectric galleries kilometres long
+       that were as visible as rivers in the mountains. *)
     line "tunnel_water"
       (all
          [
@@ -1352,10 +1354,10 @@ let class_defs =
            not_ (is "abandoned" [ "yes" ]);
          ])
       [
-        stroke ~pass:Casing ~min_zoom:10. ~extra_px:2. ~z:21
+        stroke ~pass:Casing ~min_zoom:14. ~extra_px:2. ~z:21
           ~dash:(dashes 4. 3.) (hex 0x8ec3d6)
           (metres 10. ~min_px:1.2 ~max_px:24.);
-        stroke ~min_zoom:10. ~z:22 (hex 0xf0f7fa)
+        stroke ~min_zoom:14. ~z:22 (hex 0xf0f7fa)
           (metres 10. ~min_px:1.2 ~max_px:24.);
       ];
     line "tunnel_cycleway"

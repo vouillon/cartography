@@ -267,8 +267,9 @@ let line_class cls =
       Some (index "road_path")
   (* Pavements ("sidewalk") are drawn from zoom 18 only, beside a street carrying the
      name: no label. *)
-  | "river" | "river_intermittent" | "tunnel_water" -> Some (index "river")
-  | "stream" | "stream_intermittent" -> Some (index "stream")
+  | "river" | "river_intermittent" -> Some (index "river")
+  (* An underground river or canal: named late, as a stream. *)
+  | "stream" | "stream_intermittent" | "tunnel_water" -> Some (index "stream")
   | _ -> None
 
 let line_label_of_style =

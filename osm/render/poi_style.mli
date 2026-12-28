@@ -103,8 +103,27 @@ val priority : cat:int -> group:int -> named:bool -> ground_m2:float -> int
 
 val detail : cat:int -> (string * string) list -> int
 (** Added to the priority of a point of interest: the kind and size of a tree
-    ({!Map_format.Trees.code}, below 500: it stays within its category's), 0 for
-    any other. *)
+    ({!Map_format.Trees.code}, below 500: it stays within its category's); the
+    rank of a landmark ({!is_landmark}) in its category, below 500 too: the
+    elevation of a summit or a pass (a [mountain_pass] before the other
+    saddles), what is known of a station or an airport (Wikidata, IATA and ICAO
+    codes, number of tags); 0 for any other. *)
+
+(** {1 Landmarks}
+
+    The summits, passes, railway stations and airports show before the other
+    points of interest of their group: each from the zoom where it stands clear
+    of those of its kind of higher priority ({!Pois.landmarks}). *)
+
+val is_landmark : int -> bool
+
+val first_landmark_zoom : float
+(** The least of the zooms of {!landmark_zooms}. *)
+
+val landmark_zooms : cat:int -> detail:int -> float * float
+(** Of a landmark of that {!detail}: the least zoom it may show from, however
+    isolated, and the zoom it shows from in any case (equal when nothing is
+    known of it: the group's). *)
 
 (** {1 Sets of label chunks}
 
@@ -116,7 +135,9 @@ val detail : cat:int -> (string * string) list -> int
     100,000, is below every point of interest's), so a house number never takes
     the room of a point of interest. The other label chunks are those of a map
     without points of interest, but the last tier's, which lack the house
-    numbers. *)
+    numbers. After these two, one set per earlier tier reaching past
+    {!first_landmark_zoom} holds again the landmarks that show at the zooms of
+    that tier. *)
 
 val set_count : int
 

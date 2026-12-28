@@ -4485,7 +4485,9 @@ let check_set_merge name db (m : Map_manifest.t) src (stats : Chunk_build.stats)
            "%s: label set %d: every row of its table in exactly one chunk, in \
             order (%d rows, %d chunks)"
            name s n_rows lt.label_count)
-        (n_rows > 0 && !chunk_rows = !table_rows)
+        ((* A small country may have no landmark. *)
+         (n_rows > 0 || set.set_tier < Array.length m.tiers - 1)
+        && !chunk_rows = !table_rows)
         (Printf.sprintf "%d rows in the chunks" (List.length !chunk_rows));
       let cuts = st.label_cuts in
       let len i = m.chunks.(lt.label_first + i).length in
@@ -4762,7 +4764,12 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
   let range (lt : Map_manifest.label_tier) =
     List.init lt.label_count (fun q -> lt.label_first + q)
   in
-  let sets = List.init (Array.length m.extras.sets) (fun s -> last + 1 + s) in
+  let all_sets =
+    List.init (Array.length m.extras.sets) (fun s -> last + 1 + s)
+  in
+  let sets, early =
+    List.partition (fun j -> Map_manifest.label_tier_tier m j = last) all_sets
+  in
   let hn_tier =
     List.find
       (fun j ->
@@ -4773,6 +4780,53 @@ let check_pois name db ~tables ~work ~(m3 : Map_manifest.t) ~data3 ~manifest3 =
       sets
   in
   let is_hn c = c = housenumber_cls in
+  (* The landmarks: in the set of each earlier tier, those of the last tier's sets that
+     show at its zooms, with the same zooms; none before the zoom of its group is
+     another point of interest. *)
+  let pois_of js =
+    List.concat_map
+      (fun j ->
+        List.map
+          (fun (row, id, _) -> (row, id))
+          (rows_of m src (fun c -> not (is_hn c)) (range m.label_tiers.(j))))
+      js
+  in
+  let shown = pois_of sets in
+  let is_landmark ((c, _, _, _, _), _) =
+    Poi_style.is_landmark (c - Label_style.count)
+  in
+  let landmarks = List.filter is_landmark shown in
+  check
+    (Printf.sprintf
+       "%s: the landmarks (%d) again in the label sets of the earlier tiers \
+        whose zooms they show at (%s)"
+       name (List.length landmarks)
+       (String.concat ", "
+          (List.map
+             (fun j ->
+               Printf.sprintf "tier %d: %d"
+                 (Map_manifest.label_tier_tier m j)
+                 (List.length (pois_of [ j ])))
+             early)))
+    (List.map (Map_manifest.label_tier_tier m) early = [ 2; 3 ]
+    && List.for_all
+         (fun j ->
+           let tr = m.tiers.(Map_manifest.label_tier_tier m j) in
+           List.sort compare (pois_of [ j ])
+           = List.sort compare
+               (List.filter
+                  (fun ((_, _, z, _, _), _) ->
+                    z < tr.max_zoom +. Osm_render.Labels.margin)
+                  landmarks))
+         early
+    && List.for_all
+         (fun (((c, _, z, _, _), _) as r) ->
+           is_landmark r
+           || z
+              = Poi_style.group_zoom
+                  Poi_style.categories.(c - Label_style.count).group)
+         shown)
+    "rows differ";
   let before_rows =
     rows_of m3
       (Container.source_of_string data3)

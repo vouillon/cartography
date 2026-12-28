@@ -683,8 +683,98 @@ let priority ~cat ~group ~named ~ground_m2 =
   + (if named then 500 else 0)
   + size
 
+(* ---- Landmarks ---- *)
+
+let airport = index "airport"
+
+let is_landmark cat =
+  cat = peak || cat = volcano || cat = saddle || cat = rail_station
+  || cat = airport
+
+let elevation tags =
+  match
+    Option.bind (assoc "ele" tags) (fun s ->
+        float_of_string_opt (String.trim s))
+  with
+  | Some e when e >. 0. && e <. 9000. -> Some e
+  | _ -> None
+
+(* Of a pass and of a main station, above any other of their category. *)
+let pass_detail = 250
+let main_station = 300
+let iata_airport = 300
+let icao_airport = 100
+
+(* How much is known of an element: few tags, a small place. *)
+let known tags = min 99 (2 * List.length tags)
+let has k tags = Option.is_some (assoc k tags)
+
+(* Metres a unit of the detail: 9,000 metres and 5,900 fit. *)
+let summit_step = 18.1
+let pass_step = 24.
+
+let landmark_detail ~cat tags =
+  if cat = peak || cat = volcano then
+    match elevation tags with
+    | None -> 0
+    | Some e -> 1 + int_of_float (e /. summit_step)
+  else if cat = saddle then
+    let height =
+      match elevation tags with
+      | None -> 0
+      | Some e -> 1 + min 247 (int_of_float (e /. pass_step))
+    in
+    match assoc "mountain_pass" tags with
+    | Some "yes" when height > 0 -> pass_detail + height
+    | _ -> height
+  else if cat = rail_station then
+    match (assoc "railway" tags, assoc "station" tags) with
+    | Some "station", (None | Some "train") ->
+        known tags + if has "wikidata" tags then main_station else 100
+    | _ -> 0
+  else if
+    not (Option.equal String.equal (assoc "aeroway" tags) (Some "aerodrome"))
+  then 0
+  else
+    known tags
+    +
+    if has "iata" tags then iata_airport
+    else if has "icao" tags then icao_airport
+    else 0
+
+let first_landmark_zoom = 10.
+
+let landmark_zooms ~cat ~detail =
+  let latest = group_zoom categories.(cat).group in
+  (* However isolated, a low hill is no landmark of a whole region. *)
+  let by_height z step height =
+    let e = float (height - 1) *. step in
+    if e >=. 980. then z else if e >=. 480. then z +. 1. else z +. 2.
+  in
+  let floor =
+    if cat = peak || cat = volcano then
+      if detail > 0 then by_height 10.5 summit_step detail else latest
+    else if cat = saddle then
+      if detail > pass_detail then by_height 11. pass_step (detail - pass_detail)
+      else if detail > 0 then 13.
+      else latest
+    else if cat = rail_station then
+      if detail >= main_station then 12. else if detail > 0 then 13. else latest
+    else if detail >= iata_airport then first_landmark_zoom
+    else if detail >= icao_airport then 12.
+    else if detail > 0 then 13.
+    else latest
+  in
+  let latest =
+    if cat = saddle && detail > pass_detail then 14.
+    else if cat = airport && detail >= iata_airport then 12.
+    else latest
+  in
+  (floor, latest)
+
 let detail ~cat tags =
-  if cat = tree then
+  if is_landmark cat then landmark_detail ~cat tags
+  else if cat = tree then
     let v key = Poly.List.assoc_opt key tags in
     let leaf_type = v "leaf_type"
     and genus = v "genus"
@@ -701,7 +791,7 @@ let detail ~cat tags =
 let set_count = 2
 let set_of_zoom z = if z >=. 17. then 1 else 0
 let set_bounds = function 0 -> (neg_infinity, 17.) | _ -> (17., infinity)
-let set_load_zoom = function 0 -> 0. | _ -> 16.5
+let set_load_zoom = function 1 -> 16.5 | _ -> 0.
 let icons = Poi_icons.icons
 
 let icon_index name =

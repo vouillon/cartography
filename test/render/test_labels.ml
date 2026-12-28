@@ -778,7 +778,7 @@ let test_style () =
     && road [ ("highway", "primary") ] = Some (Label_style.index "road_primary")
     && road [ ("waterway", "river") ] = Some (Label_style.index "river")
     && road [ ("tunnel", "yes"); ("waterway", "canal") ]
-       = Some (Label_style.index "river")
+       = Some (Label_style.index "stream")
     && road [ ("man_made", "tunnel"); ("tunnel", "yes"); ("waterway", "canal") ]
        = None)
     "";
@@ -2625,7 +2625,103 @@ let test_route_sign () =
     && Map_theme.shows_label (false, false) "city")
     ""
 
+(* The summits, passes, stations and airports shown before the other points of interest
+   ({!Pois.landmarks}). *)
+let test_landmarks () =
+  let module S = Osm_render.Poi_style in
+  let summit ele = [ ("natural", "peak"); ("name", "x"); ("ele", ele) ]
+  and pass ele = [ ("mountain_pass", "yes"); ("name", "x"); ("ele", ele) ]
+  and saddle = [ ("natural", "saddle"); ("name", "x"); ("ele", "3000") ]
+  and halt = [ ("railway", "halt"); ("name", "x"); ("wikidata", "Q1") ]
+  and station = [ ("railway", "station"); ("name", "x"); ("wikidata", "Q1") ]
+  and metro =
+    [ ("railway", "station"); ("station", "light_rail"); ("name", "x") ]
+  and airfield = [ ("aeroway", "aerodrome"); ("name", "x") ]
+  and airport = [ ("aeroway", "aerodrome"); ("name", "x"); ("iata", "XXX") ]
+  and terminal = [ ("aeroway", "terminal"); ("name", "x"); ("iata", "XXX") ] in
+  let cat tags = S.classify ~named:true tags in
+  let detail tags = S.detail ~cat:(cat tags) tags in
+  let zooms tags = S.landmark_zooms ~cat:(cat tags) ~detail:(detail tags) in
+  let all =
+    [
+      summit "4806";
+      summit "8849";
+      summit "120";
+      summit "x";
+      pass "5800";
+      pass "x";
+      saddle;
+      halt;
+      station;
+      metro;
+      airfield;
+      airport;
+      terminal;
+    ]
+  in
+  check "landmarks: below 500, no later than their group, from zoom 10"
+    (List.for_all
+       (fun tags ->
+         let c = cat tags in
+         let earliest, latest = zooms tags in
+         S.is_landmark c
+         && detail tags >= 0
+         && detail tags < 500
+         && earliest <= latest
+         && earliest >= S.first_landmark_zoom
+         && latest <= S.group_zoom S.categories.(c).group)
+       all)
+    (String.concat " " (List.map (fun t -> string_of_int (detail t)) all));
+  check "landmarks: by elevation, a pass before a saddle; the known ones first"
+    (detail (summit "4806") > detail (summit "4748")
+    && detail (summit "120") > detail (summit "x")
+    && detail (pass "2642") > detail (pass "1000")
+    && detail (pass "1000") > detail saddle
+    && fst (zooms (summit "x")) = 14.
+    && fst (zooms (summit "120")) = 12.5
+    && fst (zooms (summit "700")) = 11.5
+    && fst (zooms (summit "1000")) = 10.5
+    && fst (zooms (pass "300")) = 13.
+    && fst (zooms saddle) > fst (zooms (pass "1000"))
+    && fst (zooms station) < fst (zooms halt)
+    && fst (zooms station) < fst (zooms metro)
+    && fst (zooms airport) < fst (zooms airfield)
+    && fst (zooms terminal) = 14.)
+    "";
+  (* Along the equator, metres: a summit of 3,000 m, one of 2,900 m 1 km away, a
+     volcano of 3,500 m 60 km away, a pass beside the first. *)
+  let rows =
+    [|
+      (summit "3000", 0.);
+      (summit "2900", 1_000.);
+      ([ ("natural", "volcano"); ("name", "x"); ("ele", "3500") ], 60_000.);
+      (pass "2000", 10.);
+      (summit "2000", 60_100.);
+    |]
+  in
+  let get f = Array.map f rows in
+  let priority (tags, _) =
+    S.priority ~cat:(cat tags) ~group:S.categories.(cat tags).group ~named:true
+      ~ground_m2:0.
+    + detail tags
+  in
+  let z =
+    Osm_render.Pois.landmark_zooms
+      ~cls:(get (fun (t, _) -> Osm_render.Label_style.count + cat t))
+      ~priority:(get priority)
+      ~earliest:(get (fun (t, _) -> fst (zooms t)))
+      ~latest:(get (fun (t, _) -> snd (zooms t)))
+      ~osm_type:(get (fun _ -> 0))
+      ~osm_id:(Array.init (Array.length rows) succ)
+      ~lon:(get (fun (_, x) -> int_of_float (x /. 111_319.5 *. 1e7)))
+      ~lat:(get (fun _ -> 0))
+  in
+  check "landmarks: the highest of the neighbours first, each kind on its own"
+    (z.(0) = 10.5 && z.(1) = 14. && z.(2) = 10.5 && z.(3) = 11. && z.(4) = 14.)
+    (String.concat " " (Array.to_list (Array.map string_of_float z)))
+
 let () =
+  test_landmarks ();
   test_smooth ();
   test_route_sign ();
   test_tier_paths ();
