@@ -9,5 +9,8 @@
   - places.json, transit.json and regions.json are read whole: page them
 - map data updates
 
-- search: streets and addresses
+- search:
+  - streets and addresses
+  - common items (with display on the map):
+    drinking water, toilets, banking machines
 
