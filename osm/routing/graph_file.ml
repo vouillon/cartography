@@ -599,13 +599,15 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map
                            (A.unsafe_get first_out u))
                     in
                     let u_bytes = (d_u * bytes_per_arc) + 12 in
-                    if !cur_arcs > 0 && !cur_bytes + u_bytes > stripe_budget
+                    if u > !cur_lo && !cur_bytes + u_bytes > stripe_budget
                     then begin
-                      let base =
-                        Int64.to_int (A.unsafe_get first_out !cur_lo)
-                      in
-                      stripes_rev :=
-                        (!cur_lo, u, base, !cur_arcs) :: !stripes_rev;
+                      if !cur_arcs > 0 then begin
+                        let base =
+                          Int64.to_int (A.unsafe_get first_out !cur_lo)
+                        in
+                        stripes_rev :=
+                          (!cur_lo, u, base, !cur_arcs) :: !stripes_rev
+                      end;
                       cur_lo := u;
                       cur_arcs := 0;
                       cur_bytes := 0

@@ -14,9 +14,14 @@
 val tag_keys : string array
 (** The keys read. *)
 
-val kind_of_tags : (string -> string option) -> bool option
+type kind = {
+  only : bool;  (** [true] for [only_...], [false] for [no_...]. *)
+  u_turn : bool;  (** [true] for [no_u_turn] / [only_u_turn]. *)
+}
+
+val kind_of_tags : (string -> string option) -> kind option
 (** From the tags of a relation (a function of the key), whether it restricts
-    the turns of cars: [Some only], [only] telling [only_...] from [no_...]. *)
+    the turns of cars. *)
 
 type role = From | To | Via_node | Via_way
 
@@ -35,15 +40,18 @@ type edge = {
 type step = { edge : edge; reversed : bool }
 (** An edge followed from its source, or [reversed]. *)
 
-val sequences : members:(role * int) list -> edges:edge list -> step list list
+val sequences :
+  u_turn:bool -> members:(role * int) list -> edges:edge list -> step list list
 (** The turns of a restriction, each as the edges followed: one of [from], those
     between, one of [to]; all of them open. [members] in the order of the
     relation; [edges]: those of its ways (each once).
 
     Via a node: every edge of [from] that arrives there with every edge of [to]
     that leaves it; when both are one way that goes on past the node, only with
-    itself, turning round. A node inside an edge is no junction of the graph:
-    nothing. Via ways: from an end of an edge of [from] that is one of the first
-    [via] to an end of [to] that is one of the last, by the shortest path of
-    their edges (the fewest edges, then the least ways, pieces and directions,
-    in the order of the path). *)
+    itself if [u_turn] is true (turning round), otherwise only continuing past
+    the node. A node inside an edge is no junction of the graph: nothing.
+    Via ways: from an end of an edge of [from] touching the first [via] (or any
+    [via] when unordered) to an end of [to] touching the last (or any [via]),
+    by the shortest path of their edges. Relations with multiple via nodes,
+    mixed via nodes and ways, or exceeding internal BFS/sequence bounds are
+    dropped in full. *)

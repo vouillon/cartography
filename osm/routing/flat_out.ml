@@ -29,9 +29,14 @@ let plan ~magic ~version specs =
   if String.length magic <> 8 then
     invalid_arg "Flat_out.write: magic must be 8 bytes";
   List.iter
-    (fun (name, _, _) ->
-      if String.length name = 0 || String.length name > 24 then
-        invalid_arg ("Flat_out.write: bad section name " ^ name))
+    (fun (name, _, count) ->
+      if
+        String.length name = 0
+        || String.length name > 24
+        || String.contains name '\000'
+      then invalid_arg ("Flat_out.write: bad section name " ^ name);
+      if count < 0 then
+        invalid_arg ("Flat_out.write: negative count for " ^ name))
     specs;
   let names = List.map (fun (name, _, _) -> name) specs in
   if List.length (List.sort_uniq String.compare names) <> List.length names then

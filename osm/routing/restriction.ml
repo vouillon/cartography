@@ -5,6 +5,8 @@ let kind_keys =
 
 let tag_keys = Array.of_list ("type" :: "except" :: kind_keys)
 
+type kind = { only : bool; u_turn : bool }
+
 let kind_of_tags tag =
   let excepted v =
     String.split_on_char ';' v
@@ -14,8 +16,10 @@ let kind_of_tags tag =
   match (tag "type", List.find_map tag kind_keys) with
   | Some "restriction", Some kind
     when not (Option.fold ~none:false ~some:excepted (tag "except")) ->
-      if String.starts_with ~prefix:"no_" kind then Some false
-      else if String.starts_with ~prefix:"only_" kind then Some true
+      let u_turn = String.ends_with ~suffix:"_u_turn" kind in
+      if String.starts_with ~prefix:"no_" kind then Some { only = false; u_turn }
+      else if String.starts_with ~prefix:"only_" kind then
+        Some { only = true; u_turn }
       else None
   | _ -> None
 
@@ -73,7 +77,7 @@ let max_role_members = 64
 let max_bfs_nodes = 256
 let max_sequences = 256
 
-let sequences ~members ~edges =
+let sequences ~u_turn ~members ~edges =
   let in_order role =
     List.filter_map
       (fun (r, id) -> if same_role r role then Some id else None)
@@ -114,36 +118,41 @@ let sequences ~members ~edges =
         && List.for_all known via_ways)
     then []
     else
-      let acc = ref [] and emitted = ref 0 in
+      let acc = ref [] and emitted = ref 0 and overflow = ref false in
       let emit seq =
-        if !emitted < max_sequences && List.for_all is_open seq then begin
-          acc := seq :: !acc;
-          incr emitted
-        end
+        if List.for_all is_open seq then
+          if !emitted < max_sequences then begin
+            acc := seq :: !acc;
+            incr emitted
+          end
+          else overflow := true
       in
       (match (via_ways, via_nodes) with
-      | [], [] -> ()
-      | [], node :: _ ->
+      | [], [ node ] ->
           List.iter
             (fun f ->
               let before = leaving f node in
               List.iter
                 (fun t ->
                   let after = leaving t node in
-                  let turns_round =
+                  let same_way_through =
                     f = t && List.compare_length_with before 1 > 0
                   in
                   List.iter
                     (fun a ->
                       List.iter
                         (fun c ->
-                          if (not turns_round) || same a c then
-                            emit [ back a; c ])
+                          let keep =
+                            if not same_way_through then true
+                            else if u_turn then same a c
+                            else not (same a c)
+                          in
+                          if keep then emit [ back a; c ])
                         after)
                     before)
                 to_)
             from
-      | first :: _, _ ->
+      | first :: _, [] ->
           let last = List.nth via_ways (List.length via_ways - 1) in
           let vias = List.sort_uniq Int.compare via_ways in
           (* Pre-index open via-way outgoing steps by start node, preserving the
@@ -182,17 +191,18 @@ let sequences ~members ~edges =
                           (fun (found, visited, reached) (node, path) ->
                             List.fold_left
                               (fun (found, visited, reached) s ->
-                                if visited >= max_bfs_nodes then
+                                let node = finish s in
+                                if Int_map.mem node found then
                                   (found, visited, reached)
+                                else if visited >= max_bfs_nodes then begin
+                                  overflow := true;
+                                  (found, visited, reached)
+                                end
                                 else
-                                  let node = finish s in
-                                  if Int_map.mem node found then
-                                    (found, visited, reached)
-                                  else
-                                    let path = s :: path in
-                                    ( Int_map.add node path found,
-                                      visited + 1,
-                                      (node, path) :: reached ))
+                                  let path = s :: path in
+                                  ( Int_map.add node path found,
+                                    visited + 1,
+                                    (node, path) :: reached ))
                               (found, visited, reached) (via_leaving node))
                           (found, visited, []) nodes
                       in
@@ -203,15 +213,29 @@ let sequences ~members ~edges =
                 p
           in
           let first_ends = ends first and last_ends = ends last in
+          let via_ends =
+            List.fold_left
+              (fun s w -> Int_set.union s (ends w))
+              Int_set.empty vias
+          in
           List.iter
             (fun f ->
+              let ef = ends f in
+              let ordered_start = Int_set.inter ef first_ends in
               let start_nodes =
-                Int_set.inter (ends f) first_ends |> Int_set.elements
+                (if Int_set.is_empty ordered_start then Int_set.inter ef via_ends
+                 else ordered_start)
+                |> Int_set.elements
               in
               List.iter
                 (fun t ->
+                  let et = ends t in
+                  let ordered_goal = Int_set.inter et last_ends in
                   let goal_nodes =
-                    Int_set.inter (ends t) last_ends |> Int_set.elements
+                    (if Int_set.is_empty ordered_goal then
+                       Int_set.inter et via_ends
+                     else ordered_goal)
+                    |> Int_set.elements
                   in
                   List.iter
                     (fun s ->
@@ -233,6 +257,7 @@ let sequences ~members ~edges =
                         goal_nodes)
                     start_nodes)
                 to_)
-            from);
-      List.rev !acc
+            from
+      | _ -> ());
+      if !overflow then [] else List.rev !acc
   end

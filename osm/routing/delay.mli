@@ -39,6 +39,12 @@ type t = {
           the edge within 30 m. A crossing with signals counts if it is not at
           the very end. *)
   lit_target : bool;
+  lit_forward : bool;
+      (** A light facing forward travel is at or within 30 m of the target end
+          (or a signalized crossing before the end). *)
+  lit_backward : bool;
+      (** A light facing backward travel is at or within 30 m of the source end
+          (or a signalized crossing after the start). *)
 }
 
 val of_edge :

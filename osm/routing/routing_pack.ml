@@ -277,6 +277,17 @@ let read_exact ic buf pos len =
   in
   go pos len
 
+let open_bins n path_of =
+  let opened = ref [] in
+  try
+    Array.init n (fun i ->
+        let oc = Out_channel.open_bin (path_of i) in
+        opened := oc :: !opened;
+        oc)
+  with exn ->
+    List.iter Out_channel.close_noerr !opened;
+    raise exn
+
 (* Out-of-core top-bit Hilbert partitioned sort of snapping segments.
    Reads [shape_xy_file] (i32 0.1 m grid pairs) in bounded stripes, partitions
    12-byte (u32 key, u64 seg) records into [1 lsl pbits] strictly ordered
@@ -312,9 +323,7 @@ let write_snap_segments_streaming
   Fun.protect ~finally:cleanup_parts (fun () ->
       (* Phase A: stream shape_xy_file in bounded edge stripes, compute Hilbert
          keys in parallel, and scatter (u32 key, u64 seg) to top-bit partitions. *)
-      let part_ocs =
-        Array.init n_parts (fun p -> Out_channel.open_bin (part_path p))
-      in
+      let part_ocs = open_bins n_parts part_path in
       let buf_cap = 32_760 in
       (* multiple of 12 *)
       let part_bufs = Array.init n_parts (fun _ -> Bytes.create buf_cap) in
@@ -461,7 +470,29 @@ let write_snap_segments_streaming
          [target_part_mem]. *)
       let rec sort_partition ~io_buf ~path ~m ~bits_left ~tag oc =
         if m <= 0 then try Sys.remove path with Sys_error _ -> ()
-        else if m * 32 <= target_part_mem || bits_left <= 0 then begin
+        else if bits_left <= 0 then begin
+          (* All records in this partition share the exact same 32-bit Hilbert key:
+             stream their u64 segment indices directly in arrival order (O(1) RAM). *)
+          In_channel.with_open_bin path (fun ic ->
+              let out_buf = Bytes.create 1_048_576 in
+              let rem = ref m in
+              while !rem > 0 do
+                let batch =
+                  min
+                    (min (Bytes.length io_buf / 12) (Bytes.length out_buf / 8))
+                    !rem
+                in
+                read_exact ic io_buf 0 (batch * 12);
+                for j = 0 to batch - 1 do
+                  let s64 = Bytes.get_int64_le io_buf ((j * 12) + 4) in
+                  Bytes.set_int64_le out_buf (j * 8) s64
+                done;
+                Out_channel.output oc out_buf 0 (batch * 8);
+                rem := !rem - batch
+              done);
+          try Sys.remove path with Sys_error _ -> ()
+        end
+        else if m <= 0xFFFF_FFFF && m * 32 <= target_part_mem then begin
           let keys = Engine_buffer.create Engine_buffer.int64 m in
           let segs = Engine_buffer.create Engine_buffer.int64 m in
           let order = Engine_buffer.create Engine_buffer.int32 m in
@@ -527,9 +558,7 @@ let write_snap_segments_streaming
             done
           in
           Fun.protect ~finally:cleanup_sub (fun () ->
-              let sub_ocs =
-                Array.init n_sub (fun s -> Out_channel.open_bin (sub_path s))
-              in
+              let sub_ocs = open_bins n_sub sub_path in
               let sub_cap = 32_760 in
               let sub_bufs = Array.init n_sub (fun _ -> Bytes.create sub_cap) in
               let sub_pos = Array.make n_sub 0 in
@@ -1084,10 +1113,11 @@ let write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp out =
          (fun g -> cch_file g :: List.map snd (copy_files g))
          (List.init ng Fun.id)
   in
-  Fun.protect
-    ~finally:(fun () ->
-      List.iter (fun f -> try Sys.remove f with Sys_error _ -> ()) temporary)
-    (fun () ->
+  let remove_temp () =
+    List.iter (fun f -> try Sys.remove f with Sys_error _ -> ()) temporary
+  in
+  remove_temp ();
+  Fun.protect ~finally:remove_temp (fun () ->
       (* Stream the graph and arc_edge to disk (out-of-core in vertex stripes when above
          budget) so CCH builders and shape extraction never compete with CSR RAM. *)
       let gstats, edge_rows, n_arcs =
@@ -1095,13 +1125,14 @@ let write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp out =
           graph_file
       in
       let n_edges = Array1.dim edge_rows in
-      Option.iter
-        (fun r -> write_restrictions ~edges ~edge_rows r restrictions_file)
-        restrictions;
       let restrictions =
-        if Sys.file_exists restrictions_file then
-          Flat_out.file_length restrictions_file
-        else 0
+        match restrictions with
+        | None -> 0
+        | Some r ->
+            write_restrictions ~edges ~edge_rows r restrictions_file;
+            if Sys.file_exists restrictions_file then
+              Flat_out.file_length restrictions_file
+            else 0
       in
       (* For large graphs (e.g. Planet, >256 MiB edge_rows), spill edge_rows to
          disk across the CCH subprocesses so it does not compete for RAM. *)
@@ -1230,7 +1261,10 @@ let write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp out =
         | None -> 4 lsl 30
       in
       let est_in_mem = ((n_edges + 1) * 8) + (points * 8) + (n_segments * 32) in
-      let use_streaming = n_segments > 0 && est_in_mem > mem_limit in
+      let use_streaming =
+        n_segments > 0
+        && (n_segments > 0xFFFF_FFFF || est_in_mem > mem_limit)
+      in
       Fun.protect
         ~finally:(fun () ->
           ignore (Engine_buffer.try_destroy edge_rows);
@@ -1268,12 +1302,15 @@ let write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp out =
               @ List.concat
                   (List.init ng (fun g ->
                        file (Printf.sprintf "cch:%d" g) (cch_file g)
-                       :: List.filter_map
+                       ::
+                       (if group_has_turns g then
+                          List.filter_map
                             (fun (kind, f) ->
                               if Sys.file_exists f then
                                 Some (words (Printf.sprintf "%s:%d" kind g) f)
                               else None)
-                            (copy_files g)))
+                            (copy_files g)
+                        else [])))
               @ (if restrictions > 0 then
                    [ words "restrictions" restrictions_file ]
                  else [])

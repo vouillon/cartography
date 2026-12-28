@@ -1085,14 +1085,15 @@ let way_vocabulary =
     ("foot", [ "no"; "yes" ]);
     ("maxspeed", [ "50"; "30 mph"; "none"; "walk"; "fast"; "20 km/h"; "0" ]);
     ("oneway:bicycle", [ "no"; "yes" ]);
-    ("cycleway", [ "opposite"; "lane"; "opposite_lane"; "opposite_track" ]);
+    ("cycleway", [ "opposite"; "lane"; "opposite_lane"; "opposite_track"; "opposite_share_busway" ]);
     ("area", [ "yes"; "no" ]);
+    ("motorroad", [ "yes"; "no" ]);
     ("route", [ "ferry"; "bus" ]);
     ("highway", [ "primary"; "secondary"; "trunk"; "path"; "living_street" ]);
     ("maxspeed", [ "90"; "80"; "30" ]);
     ("maxspeed:forward", [ "90"; "20"; "x" ]);
     ("maxspeed:backward", [ "70" ]);
-    ("lanes", [ "1"; "2"; "3"; "4"; "6"; "1.5" ]);
+    ("lanes", [ "0"; "01"; "02"; "1"; "2"; "3"; "4"; "6"; "1.5" ]);
     ( "surface",
       [
         "asphalt";
@@ -1662,6 +1663,50 @@ let bridge_tests () =
     (heights ~on_ground:[ 1; 4 ] two valley);
   (* A loop, and a bridge with no end on the ground. *)
   check "loop" [] (heights ~on_ground:[ 1 ] [ bridge 7 1 1 1000 ] valley);
+  (* Mixed-length 150-node viaduct chain: exact series-parallel elimination
+     solves to machine precision despite 20,000x edge-length ratios. *)
+  let chain_n = 150 in
+  let seg_dm i = if i mod 2 = 0 then 1 else 20_000 in
+  let chain_bridges =
+    List.init chain_n (fun i -> bridge 99 (i + 1) (i + 2) (seg_dm i))
+  in
+  let total_dm =
+    List.fold_left (fun acc (b : Slope.bridge) -> acc + b.length_dm) 0
+      chain_bridges
+  in
+  let chain_h =
+    heights ~on_ground:[ 1; chain_n + 1 ] chain_bridges
+      [ (1, 100.); (chain_n + 1, 200.) ]
+  in
+  expect "viaduct chain length" (List.length chain_h = chain_n - 1);
+  let dist_dm = ref 0 in
+  List.iteri
+    (fun idx (node, h) ->
+      dist_dm := !dist_dm + seg_dm idx;
+      let expected_h = 100. +. (100. *. float !dist_dm /. float total_dm) in
+      expect
+        (Printf.sprintf "viaduct node %d height %.6f vs %.6f" node h expected_h)
+        (near ~within:1e-6 h expected_h))
+    chain_h;
+  (* Degree->=3 bridge core (dense LDLT solver) + degree-2 bypass creating a
+     parallel edge during Elim2. Exact harmonic solution:
+     h(2)=3.3, h(3)=3.0, h(4)=5.7, h(5)=4.5 for anchors h(1)=0, h(6)=12. *)
+  let interchange =
+    [
+      bridge 10 1 2 100;
+      bridge 11 1 3 100;
+      bridge 12 2 3 100;
+      bridge 13 2 4 100;
+      bridge 14 3 4 100;
+      bridge 15 2 5 100;
+      bridge 16 5 4 100;
+      bridge 17 4 6 100;
+    ]
+  in
+  let ih = heights ~on_ground:[ 1; 6 ] interchange [ (1, 0.); (6, 12.) ] in
+  check "degree-3 core with Elim2 parallel-edge merge"
+    [ (2, 3.3); (3, 3.0); (4, 5.7); (5, 4.5) ]
+    ih;
   match heights two (List.map (fun (n, _) -> (n, nan)) valley) with
   | [ (1, a); (2, b); (4, c) ] ->
       expect "no end" (Float.is_nan a && Float.is_nan b && Float.is_nan c)
@@ -1793,7 +1838,179 @@ let dem_tests () =
         })
   in
   expect "malformed huge restriction returns empty"
-    (Restriction.sequences ~members:huge_members ~edges:huge_edges = [])
+    (Restriction.sequences ~u_turn:false ~members:huge_members ~edges:huge_edges
+    = []);
+  (* Turn restriction regression tests:
+     1) from = to on a oneway way passing through via with only_straight_on
+        must emit the straight-on pair (not 0 sequences).
+     2) from = to on a two-way way passing through via with only_straight_on
+        must emit straight-on pairs (NOT U-turns), while no_u_turn emits U-turns.
+     3) unordered/reversed multi-via-way [v2; v1] must still emit the path.
+     4) multiple via nodes or mixed via node + via way must be dropped. *)
+  let mk_edge way piece source target forward backward =
+    { Restriction.way; piece; source; target; forward; backward }
+  in
+  let oneway_edges =
+    [ mk_edge 10 0 1 2 true false; mk_edge 10 1 2 3 true false ]
+  in
+  let m_self =
+    [
+      (Restriction.From, 10);
+      (Restriction.Via_node, 2);
+      (Restriction.To, 10);
+    ]
+  in
+  let seq_ow_straight =
+    Restriction.sequences ~u_turn:false ~members:m_self ~edges:oneway_edges
+  in
+  expect "oneway from=to only_straight_on emits straight sequence"
+    (List.length seq_ow_straight = 1
+    &&
+    match List.hd seq_ow_straight with
+    | [ a; b ] ->
+        a.edge.piece = 0 && (not a.reversed) && b.edge.piece = 1
+        && not b.reversed
+    | _ -> false);
+  let twoway_edges =
+    [ mk_edge 10 0 1 2 true true; mk_edge 10 1 2 3 true true ]
+  in
+  let seq_tw_straight =
+    Restriction.sequences ~u_turn:false ~members:m_self ~edges:twoway_edges
+  in
+  expect "twoway from=to only_straight_on emits straight pairs, not U-turns"
+    (List.length seq_tw_straight = 2
+    && List.for_all
+         (function
+           | [ (a : Restriction.step); b ] -> a.edge.piece <> b.edge.piece
+           | _ -> false)
+         seq_tw_straight);
+  let seq_tw_uturn =
+    Restriction.sequences ~u_turn:true ~members:m_self ~edges:twoway_edges
+  in
+  expect "twoway from=to no_u_turn emits U-turn pairs"
+    (List.length seq_tw_uturn = 2
+    && List.for_all
+         (function
+           | [ (a : Restriction.step); b ] ->
+               a.edge.piece = b.edge.piece && a.reversed <> b.reversed
+           | _ -> false)
+         seq_tw_uturn);
+  (* Unordered via_ways [22; 21] connecting from=20 (1->2) via 21 (2->3) and 22 (3->4) to=23 (4->5). *)
+  let via_edges =
+    [
+      mk_edge 20 0 1 2 true true;
+      mk_edge 21 0 2 3 true true;
+      mk_edge 22 0 3 4 true true;
+      mk_edge 23 0 4 5 true true;
+    ]
+  in
+  let seq_unordered =
+    Restriction.sequences ~u_turn:false
+      ~members:
+        [
+          (Restriction.From, 20);
+          (Restriction.Via_way, 22);
+          (Restriction.Via_way, 21);
+          (Restriction.To, 23);
+        ]
+      ~edges:via_edges
+  in
+  expect "unordered multi-via-way emits 4-edge sequence"
+    (List.length seq_unordered = 1 && List.length (List.hd seq_unordered) = 4);
+  expect "multiple via nodes rejected"
+    (Restriction.sequences ~u_turn:false
+       ~members:
+         [
+           (Restriction.From, 20);
+           (Restriction.Via_node, 2);
+           (Restriction.Via_node, 3);
+           (Restriction.To, 21);
+         ]
+       ~edges:via_edges
+    = []);
+  expect "mixed via_way and via_node rejected"
+    (Restriction.sequences ~u_turn:false
+       ~members:
+         [
+           (Restriction.From, 20);
+           (Restriction.Via_way, 21);
+           (Restriction.Via_node, 2);
+           (Restriction.To, 22);
+         ]
+       ~edges:via_edges
+    = []);
+  (* Profile regressions: motorroad=yes, contraflow cycleways, directional on_track, lanes=02. *)
+  let way_of tags =
+    let s =
+      Array.map
+        (fun k ->
+          List.fold_left
+            (fun acc (k', v) ->
+              if not (String.equal k k') then acc
+              else
+                match acc with
+                | Some v0 when String.compare v0 v <= 0 -> acc
+                | _ -> Some v)
+            None tags)
+        Profile.way_keys
+    in
+    Profile.way_of_slots s
+  in
+  let mr = way_of [ ("highway", "trunk"); ("motorroad", "yes") ] in
+  expect "motorroad=yes blocks default bike and foot, allows car"
+    (Option.is_some mr.car.forward
+    && Option.is_none mr.bicycle.forward
+    && Option.is_none mr.foot.forward);
+  let mr_bike =
+    way_of [ ("highway", "trunk"); ("motorroad", "yes"); ("bicycle", "yes") ]
+  in
+  expect "motorroad=yes with explicit bicycle=yes allows bike"
+    (Option.is_some mr_bike.bicycle.forward && Option.is_none mr_bike.foot.forward);
+  let opp_bus =
+    way_of
+      [
+        ("highway", "residential");
+        ("oneway", "yes");
+        ("cycleway", "opposite_share_busway");
+      ]
+  in
+  expect "opposite_share_busway opens contraflow bicycle"
+    (Option.is_some opp_bus.bicycle.forward
+    && Option.is_some opp_bus.bicycle.backward);
+  let modern_contra =
+    way_of
+      [
+        ("highway", "residential");
+        ("oneway", "yes");
+        ("cycleway:left", "lane");
+        ("cycleway:left:oneway", "-1");
+      ]
+  in
+  expect "cycleway:left=lane + cycleway:left:oneway=-1 opens contraflow bicycle"
+    (Option.is_some modern_contra.bicycle.forward
+    && Option.is_some modern_contra.bicycle.backward);
+  let one_side_track =
+    way_of
+      [
+        ("highway", "residential");
+        ("surface", "cobblestone");
+        ("cycleway:right", "track");
+      ]
+  in
+  expect "single-sided cycleway:right=track only exempts forward direction from cobblestone"
+    (one_side_track.bicycle.forward = Some 180
+    && one_side_track.bicycle.backward = Some 80);
+  let pad_lanes = way_of [ ("highway", "primary"); ("lanes", "02") ] in
+  let plain_lanes = way_of [ ("highway", "primary"); ("lanes", "2") ] in
+  expect "zero-padded lanes=02 equals lanes=2 (not wide)"
+    (pad_lanes.traffic = plain_lanes.traffic
+    && pad_lanes.stress = plain_lanes.stress);
+  (* Geo.length_dm_sub bounds check. *)
+  expect "Geo.length_dm_sub rejects out-of-bounds len"
+    (try
+       ignore (Geo.length_dm_sub [| 0; 1 |] [| 0; 1 |] ~len:3);
+       false
+     with Invalid_argument _ -> true)
 
 (* A pack whose tiles are all flat, which needs no decoder. *)
 let dem_pack_tests () =

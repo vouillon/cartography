@@ -357,6 +357,7 @@ let default_tool () =
       if Sys.file_exists local then local else "dem"
 
 let open_packs ?tool files =
+  Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
   let packs =
     let opened = ref [] in
     try
@@ -443,8 +444,11 @@ let close t = t.close ()
 let decoded t = Atomic.get t.decoded
 
 let bilinear (g : grid) ~row ~x ~y =
-  let i = Float.to_int (Float.floor x) and j = Float.to_int (Float.floor y) in
-  let u = x -. float i and v = y -. float j in
+  let hi = row - 2 in
+  let i = max 0 (min hi (Float.to_int (Float.floor x)))
+  and j = max 0 (min hi (Float.to_int (Float.floor y))) in
+  let u = Float.max 0. (Float.min 1. (x -. float i))
+  and v = Float.max 0. (Float.min 1. (y -. float j)) in
   let at i j = A1.get g ((j * row) + i) in
   let mix q a b = a +. (q *. (b -. a)) in
   mix v

@@ -148,11 +148,12 @@ let slot_reader keys =
             if String.compare v v' < 0 then Array.unsafe_set slots idx (Some v)
       end
     done;
-    let r = f slots in
-    for i = 0 to !nt - 1 do
-      Array.unsafe_set slots (Array.unsafe_get touched i) None
-    done;
-    r
+    Fun.protect
+      ~finally:(fun () ->
+        for i = 0 to !nt - 1 do
+          Array.unsafe_set slots (Array.unsafe_get touched i) None
+        done)
+      (fun () -> f slots)
 
 (* The speeds of all profiles, computed together once per way. *)
 let way_speeds =
@@ -369,6 +370,8 @@ struct
   let approach_target = Table.bool T.def "approach_target"
   let lit_source = Table.bool T.def "lit_source"
   let lit_target = Table.bool T.def "lit_target"
+  let lit_forward = Table.bool T.def "lit_forward"
+  let lit_backward = Table.bool T.def "lit_backward"
   let lons = Table.list T.def Type.int "lons"
   let lats = Table.list T.def Type.int "lats"
 
@@ -396,6 +399,8 @@ struct
       E.Any approach_target;
       E.Any lit_source;
       E.Any lit_target;
+      E.Any lit_forward;
+      E.Any lit_backward;
       E.Any lons;
       E.Any lats;
     ]
@@ -426,6 +431,8 @@ struct
     Record.set_bool o approach_target d.approach_target;
     Record.set_bool o lit_source d.lit_source;
     Record.set_bool o lit_target d.lit_target;
+    Record.set_bool o lit_forward d.lit_forward;
+    Record.set_bool o lit_backward d.lit_backward;
     Record.set_int_subarray o lons xs 0 len;
     Record.set_int_subarray o lats ys 0 len
 end
@@ -1230,8 +1237,7 @@ let with_slopes ~(heights : heights) ~inside q =
                List.iter
                  (fun (_, _, time, _, out) ->
                    if not (Slice.Int.is_null time row) then
-                     let t = Slice.Int.get time row in
-                     Record.set_int o out (max (min 1 t) t))
+                     Record.set_int o out (Slice.Int.get time row))
                  columns
              else begin
                let lons = Slice.get_int_array lons row
@@ -1308,8 +1314,8 @@ let edges_of_raw ?heights ?shapes ~ways ~vertices raw_edges =
   let bicycle_crossing d =
     let lit =
       match d with
-      | Profile.Forward -> Raw_edges.lit_target
-      | Profile.Backward -> Raw_edges.lit_source
+      | Profile.Forward -> Raw_edges.lit_forward
+      | Profile.Backward -> Raw_edges.lit_backward
     in
     E.(if_ lit ~then_:(int 0) ~else_:(crossing d))
   in
@@ -1497,7 +1503,12 @@ let edges_of_raw ?heights ?shapes ~ways ~vertices raw_edges =
 let vertices ~ways ~points = vertices_of_raw (raw_edges_of_points ~ways ~points)
 
 let edges ?heights ~ways ~points ~vertices () =
-  edges_of_raw ?heights ~ways ~vertices (raw_edges_of_points ~ways ~points)
+  let raw = raw_edges_of_points ~ways ~points in
+  match heights with
+  | None -> edges_of_raw ~ways ~vertices raw
+  | Some _ ->
+      let tbl = Q.to_table ~def:Raw_edges.def raw in
+      edges_of_raw ?heights ~ways ~vertices (Q.scan tbl)
 
 (* ---- Turn restrictions ---- *)
 
@@ -1508,9 +1519,10 @@ module Restriction_out = struct
   let reversed = Table.list def Type.int "reversed"
 end
 
+(* Packed restriction kind: bit 0 = only, bit 1 = u_turn. *)
 let restriction_kind =
   let read = slot_reader Restriction.tag_keys in
-  Agg.udf "only" Type.bool [ Rel_tags.key; Rel_tags.value ] (fun g out ->
+  Agg.udf "kind" Type.int [ Rel_tags.key; Rel_tags.value ] (fun g out ->
       let kind =
         read ~keys:(Group.column g Rel_tags.key)
           ~values:(Group.column g Rel_tags.value) (fun slots ->
@@ -1520,7 +1532,8 @@ let restriction_kind =
                   (Array.get slots)))
       in
       match kind with
-      | Some only -> Builder.add out only
+      | Some { only; u_turn } ->
+          Builder.add out (Bool.to_int only + (2 * Bool.to_int u_turn))
       | None -> Builder.add_null out)
 
 (* The members of the restrictions, whose edges only are held in memory. *)
@@ -1545,13 +1558,13 @@ let restriction_members base =
                (is_one_of Restriction.tag_keys)
                Rel_tags.key)
        |> Q.group_by [ Rel_tags.rel ] [ restriction_kind ]
-       |> Q.filter E.(not (is_null (col ~ty:Type.bool "only"))))
+       |> Q.filter E.(not (is_null (col ~ty:Type.int "kind"))))
   |> Q.select
        [
          Rel_members.rel;
          Rel_members.seq;
          Rel_members.member;
-         col "only";
+         col ~ty:Type.int "kind";
          role |> as_ "code";
        ]
   |> Q.filter E.(col "code" >= int 0)
@@ -1595,12 +1608,12 @@ let restrictions base ~edges =
            Agg.list (col_int "backward") |> as_ "open_backward";
          ]
   in
-  let only = col ~ty:Type.bool "only" in
+  let kind = col ~ty:Type.int "kind" in
   members
   |> Q.order_by [ Rel_members.rel; Rel_members.seq ]
   |> Q.group_by [ Rel_members.rel ]
        [
-         Agg.first only |> as_ "only";
+         Agg.first kind |> as_ "kind";
          Agg.list (col_int "code") |> as_ "codes";
          Agg.list Rel_members.member |> as_ "members";
        ]
@@ -1609,6 +1622,7 @@ let restrictions base ~edges =
        (edges_of |> Q.alias "edges")
   |> Q.flat_map ~ordinal:"number" "restriction_sequences" Restriction_out.def
        [
+         kind;
          ints "codes";
          ints "members";
          ints "way";
@@ -1620,6 +1634,7 @@ let restrictions base ~edges =
        ]
        (fun row out ->
          let get name = Row.get_int_array row (ints name) in
+         let u_turn = Row.get row kind >= 2 in
          let role = function
            | 0 -> Restriction.From
            | 1 -> To
@@ -1649,7 +1664,7 @@ let restrictions base ~edges =
                  backward = backward.(i) = 1;
                })
          in
-         Restriction.sequences ~members ~edges
+         Restriction.sequences ~u_turn ~members ~edges
          |> List.iter (fun steps ->
              Rows.add out (fun r ->
                  let set column f =
@@ -1663,7 +1678,7 @@ let restrictions base ~edges =
        [
          Rel_members.rel |> as_ "relation";
          col "number";
-         col "only";
+         E.(kind mod int 2 <> int 0) |> as_ "only";
          Restriction_out.ways;
          Restriction_out.pieces;
          Restriction_out.reversed;

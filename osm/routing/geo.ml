@@ -18,6 +18,8 @@ let length_dm lons lats =
   Float.to_int (Float.round (go 0. (List.combine lons lats) *. 10.))
 
 let length_dm_sub lons lats ~len =
+  if len < 0 || len > Array.length lons || len > Array.length lats then
+    invalid_arg "Geo.length_dm_sub";
   if len < 2 then 0
   else begin
     let r = 6371008.8 in

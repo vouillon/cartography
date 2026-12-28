@@ -291,13 +291,30 @@ let bicycle_direction tags cls =
   | Some o when List.mem o closed_set -> (false, false)
   | Some o when List.mem o both_set -> (true, true)
   | _ ->
-      let opposite = [ "opposite"; "opposite_lane"; "opposite_track" ] in
+      let opposite =
+        [ "opposite"; "opposite_lane"; "opposite_track"; "opposite_share_busway" ]
+      in
       if
         List.exists
           (fun k -> tag_in tags k opposite)
           [ "cycleway"; "cycleway:left"; "cycleway:right"; "cycleway:both" ]
       then (true, true)
-      else car_direction tags cls
+      else
+        let cf, cb = car_direction tags cls in
+        let side_dir k =
+          if
+            tag_in tags k [ "track"; "lane"; "share_busway"; "shared_lane" ]
+          then
+            match tag tags (k ^ ":oneway") with
+            | Some o when List.mem o fwd_set -> (true, false)
+            | Some o when List.mem o bwd_set -> (false, true)
+            | Some o when List.mem o both_set -> (true, true)
+            | _ -> (false, false)
+          else (false, false)
+        in
+        let lf, lb = side_dir "cycleway:left"
+        and rf, rb = side_dir "cycleway:right" in
+        (cf || lf || rf, cb || lb || rb)
 
 let foot_direction tags =
   match tag tags "oneway:foot" with
@@ -317,7 +334,8 @@ let car_speed tags cls limit =
   in
   slowed Car tags s
 
-let bicycle_speed tags cls limit =
+let bicycle_speed tags cls ~car_dirs:(car_f, car_b) ~bike_dirs:(bike_f, bike_b)
+    ~forward limit =
   let table = List.assoc cls (speed_table Bicycle) in
   let known k = tag tags k <> None in
   let s =
@@ -338,9 +356,30 @@ let bicycle_speed tags cls limit =
         then 18
         else table
       in
+      let serves key v =
+        if v = "opposite_track" then not (if forward then car_f else car_b)
+        else
+          let own_way =
+            match tag tags (key ^ ":oneway") with
+            | Some o when List.mem o fwd_set -> Some forward
+            | Some o when List.mem o bwd_set -> Some (not forward)
+            | Some o when List.mem o closed_set -> Some false
+            | Some o when List.mem o both_set -> Some true
+            | _ -> None
+          in
+          let only_one = (not bike_f) || not bike_b in
+          match (key, own_way) with
+          | ("cycleway:left" | "cycleway:right"), Some s -> s
+          | "cycleway:left", None -> only_one || not forward
+          | "cycleway:right", None -> only_one || forward
+          | _ -> true
+      in
       let own_track =
         List.exists
-          (fun k -> tag_in tags k [ "track"; "opposite_track" ])
+          (fun k ->
+            match tag tags k with
+            | Some (("track" | "opposite_track") as v) -> serves k v
+            | _ -> false)
           [ "cycleway"; "cycleway:left"; "cycleway:right"; "cycleway:both" ]
       in
       if own_track then wish
@@ -361,15 +400,32 @@ let bicycle_speed tags cls limit =
 let way_class tags =
   if tag tags "route" = Some "ferry" then Some "ferry" else tag tags "highway"
 
-let profile_speed tags p =
+let rec profile_speed tags p =
   let closed = (None, None) in
   match way_class tags with
   | None -> closed
   | Some _ when tag tags "area" = Some "yes" -> closed
   | Some cls when not (List.mem_assoc cls (speed_table p)) -> closed
-  | Some _ when decision p tags = Denied -> closed
+  | Some _
+    when match decision p tags with
+         | Denied -> true
+         | Allowed -> false
+         | Undecided -> p <> Car && tag_in tags "motorroad" yes ->
+      closed
   | Some cls ->
-      let speed own =
+      let f, b =
+        match p with
+        | Car -> car_direction tags cls
+        | Bicycle -> bicycle_direction tags cls
+        | Foot -> foot_direction tags
+      in
+      let car_dirs =
+        if p = Bicycle then
+          let cf, cb = profile_speed tags Car in
+          (Option.is_some cf, Option.is_some cb)
+        else (false, false)
+      in
+      let speed ~forward own =
         if cls = "ferry" then 100
         else
           let limit =
@@ -379,17 +435,14 @@ let profile_speed tags p =
           in
           match p with
           | Car -> 10 * car_speed tags cls limit
-          | Bicycle -> 10 * bicycle_speed tags cls limit
+          | Bicycle ->
+              10
+              * bicycle_speed tags cls ~car_dirs ~bike_dirs:(f, b) ~forward
+                  limit
           | Foot -> slowed Foot tags (List.assoc cls (speed_table Foot))
       in
-      let f, b =
-        match p with
-        | Car -> car_direction tags cls
-        | Bicycle -> bicycle_direction tags cls
-        | Foot -> foot_direction tags
-      in
-      ( (if f then Some (speed "maxspeed:forward") else None),
-        if b then Some (speed "maxspeed:backward") else None )
+      ( (if f then Some (speed ~forward:true "maxspeed:forward") else None),
+        if b then Some (speed ~forward:false "maxspeed:backward") else None )
 
 let profile_speeds tags = Array.map (profile_speed tags) profiles
 
@@ -464,8 +517,8 @@ let traffic tags =
       let lanes =
         match tag tags "lanes" with
         | Some l when l <> "" && String.for_all is_digit l ->
-            (* "0" or "05" is no usual number of lanes: many *)
-            if l = "1" || l = "2" then 2 else if l = "3" then 3 else 4
+            let n = digits_value l in
+            if n <= 2 then 2 else if n = 3 then 3 else 4
         | _ -> 2
       in
       let limit = Option.bind (tag tags "maxspeed") parse_maxspeed in
@@ -593,15 +646,13 @@ let way_stress ~signed tags ~forward =
             else if limit <= 30 then stress * 3 / 5
             else stress
           in
-          let few =
-            if car_f = None || car_b = None then [ "1"; "2" ]
-            else [ "1"; "2"; "3" ]
-          in
           let wide =
             match tag tags "lanes" with
-            | Some l ->
-                l <> "" && String.for_all is_digit l && not (List.mem l few)
-            | None -> false
+            | Some l when l <> "" && String.for_all is_digit l ->
+                let n = digits_value l in
+                let lanes = if n <= 2 then 2 else if n = 3 then 3 else 4 in
+                lanes >= if car_f = None || car_b = None then 3 else 4
+            | _ -> false
           in
           min 300 (if wide then stress * 5 / 4 else stress)
       in
@@ -1074,6 +1125,19 @@ let of_elements ?height ~nodes ~ways () =
     let arrival = if forward then n else 0 in
     let vertex = nodes.(arrival) in
     let around = Hashtbl.find_all ends vertex in
+    let lit_for_dir =
+      List.exists
+        (fun (k, at, _) ->
+          is_light (tags_of nodes.(k))
+          && Float.abs (along nodes arrival -. at) <= 30.)
+        held
+      || Array.exists
+           (fun k ->
+             k <> arrival
+             && has_signals (tags_of nodes.(k))
+             && Float.abs (along nodes arrival -. along nodes k) <= 30.)
+           (Array.init (n + 1) Fun.id)
+    in
     (* The busiest road with two ends here at least as busy: it passes through. *)
     let busiest =
       match
@@ -1085,7 +1149,7 @@ let of_elements ?height ~nodes ~ways () =
     in
     let to_cross =
       if p = Car || fst busiest <= fst (traffic wtags) then 0
-      else if p = Bicycle && lit nodes arrival then 0
+      else if p = Bicycle && lit_for_dir then 0
       else
         let t = tags_of vertex in
         let d = snd busiest in
@@ -1307,10 +1371,11 @@ let car_restriction tags =
     String.length value >= String.length prefix
     && String.sub value 0 (String.length prefix) = prefix
   in
+  let u_turn = String.ends_with ~suffix:"_u_turn" value in
   if tag tags "type" <> Some "restriction" then None
   else if List.exists (fun v -> List.mem v except) vehicles then None
-  else if has "no_" then Some false
-  else if has "only_" then Some true
+  else if has "no_" then Some (false, u_turn)
+  else if has "only_" then Some (true, u_turn)
   else None
 
 let turn_restrictions ~relations (g : graph) =
@@ -1373,7 +1438,7 @@ let turn_restrictions ~relations (g : graph) =
   let of_relation r =
     match car_restriction r.rtags with
     | None -> []
-    | Some only ->
+    | Some (only, u_turn) ->
         let ids kind role =
           List.filter_map
             (fun (k, id, ro) -> if k = kind && ro = role then Some id else None)
@@ -1381,6 +1446,7 @@ let turn_restrictions ~relations (g : graph) =
         in
         let from = List.sort_uniq compare (ids "way" "from")
         and into = List.sort_uniq compare (ids "way" "to")
+        and via_nodes = ids "node" "via"
         and via = ids "way" "via" in
         let in_graph w = directed w <> [] in
         if not (List.for_all in_graph (from @ into @ via)) then []
@@ -1388,45 +1454,57 @@ let turn_restrictions ~relations (g : graph) =
           let turns f t =
             let arriving = List.filter is_open (directed f)
             and leaving = List.filter is_open (directed t) in
-            if via = [] then
-              match ids "node" "via" with
-              | [] -> []
-              | v :: _ ->
-                  let passes =
-                    List.length
-                      (List.filter (fun s -> from_ s = v) (directed f))
-                  in
-                  List.concat_map
-                    (fun a ->
-                      List.filter_map
-                        (fun c ->
-                          let i, r, _, _, _, _ = a and j, r', _, _, _, _ = c in
-                          let round = i = j && r <> r' in
-                          if
-                            to_ a = v
-                            && from_ c = v
-                            && (f <> t || passes < 2 || round)
-                          then Some [ a; c ]
-                          else None)
-                        leaving)
-                    arriving
-            else
-              let nodes w = List.map from_ (directed w) in
-              let last = List.nth via (List.length via - 1) in
-              List.concat_map
-                (fun a ->
-                  List.concat_map
-                    (fun c ->
-                      if
-                        List.mem (to_ a) (nodes (List.hd via))
-                        && List.mem (from_ c) (nodes last)
-                      then
-                        match path via (to_ a) (from_ c) with
-                        | None -> []
-                        | Some p -> [ (a :: p) @ [ c ] ]
-                      else [])
-                    leaving)
-                arriving
+            match (via, via_nodes) with
+            | [], [ v ] ->
+                let passes =
+                  List.length
+                    (List.filter (fun s -> from_ s = v) (directed f))
+                in
+                List.concat_map
+                  (fun a ->
+                    List.filter_map
+                      (fun c ->
+                        let i, r, _, _, _, _ = a and j, r', _, _, _, _ = c in
+                        let round = i = j && r <> r' in
+                        let keep =
+                          if f <> t || passes < 2 then true
+                          else if u_turn then round
+                          else not round
+                        in
+                        if to_ a = v && from_ c = v && keep then Some [ a; c ]
+                        else None)
+                      leaving)
+                  arriving
+            | first :: _, [] ->
+                let nodes w = List.map from_ (directed w) in
+                let last = List.nth via (List.length via - 1) in
+                let via_nodes_all = List.concat_map nodes via in
+                let f_nodes = nodes f and t_nodes = nodes t in
+                let starts_on_first =
+                  List.exists (fun n -> List.mem n (nodes first)) f_nodes
+                and ends_on_last =
+                  List.exists (fun n -> List.mem n (nodes last)) t_nodes
+                in
+                let start_pool =
+                  if starts_on_first then nodes first else via_nodes_all
+                and goal_pool =
+                  if ends_on_last then nodes last else via_nodes_all
+                in
+                List.concat_map
+                  (fun a ->
+                    List.concat_map
+                      (fun c ->
+                        if
+                          List.mem (to_ a) start_pool
+                          && List.mem (from_ c) goal_pool
+                        then
+                          match path via (to_ a) (from_ c) with
+                          | None -> []
+                          | Some p -> [ (a :: p) @ [ c ] ]
+                        else [])
+                      leaving)
+                  arriving
+            | _ -> []
           in
           List.concat_map (fun f -> List.concat_map (turns f) into) from
           |> List.map (fun p ->

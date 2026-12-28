@@ -24,11 +24,19 @@ let digits s =
   String.length s > 0
   && String.for_all (function '0' .. '9' -> true | _ -> false) s
 
+let digits_value s =
+  let cap = 1_000_000_000 in
+  let n = ref 0 in
+  String.iter
+    (fun c ->
+      let d = Char.code c - Char.code '0' in
+      if !n < cap then n := min cap ((!n * 10) + d))
+    s;
+  !n
+
 let parse_maxspeed s =
   let in_range n = if n >= 1 && n <= 300 then Some n else None in
-  let number s =
-    if digits s && String.length s <= 9 then Some (int_of_string s) else None
-  in
+  let number s = if digits s then Some (digits_value s) else None in
   let with_unit unit =
     let n = String.length s and u = String.length unit in
     if n > u && String.equal (String.sub s (n - u) u) unit then
@@ -100,6 +108,7 @@ let way_keys =
     "tunnel";
     "cycleway:left:oneway";
     "cycleway:right:oneway";
+    "motorroad";
   |]
 
 let s_route = 0
@@ -132,6 +141,7 @@ let s_bridge = 27
 let s_tunnel = 28
 let s_cycleway_left_oneway = 29
 let s_cycleway_right_oneway = 30
+let s_motorroad = 31
 let car_access = [ 6; 7; 8; 9 ]
 let bike_access = [ 10; 8; 9 ]
 let foot_access = [ 16; 9 ]
@@ -162,7 +172,12 @@ let car_directions s cls =
 
 let is_opposite s i =
   match slot s i with
-  | Some ("opposite" | "opposite_lane" | "opposite_track") -> true
+  | Some ("opposite" | "opposite_lane" | "opposite_track" | "opposite_share_busway") ->
+      true
+  | _ -> false
+
+let is_bike_facility = function
+  | Some ("track" | "lane" | "share_busway" | "shared_lane") -> true
   | _ -> false
 
 let bike_directions s cls =
@@ -170,7 +185,16 @@ let bike_directions s cls =
   | Some d -> d
   | None ->
       if List.exists (is_opposite s) s_cycleways then (true, true)
-      else car_directions s cls
+      else
+        let cf, cb = car_directions s cls in
+        let side_dir tag oneway_tag =
+          if is_bike_facility (slot s tag) then
+            Option.value (oneway_rule (slot s oneway_tag)) ~default:(false, false)
+          else (false, false)
+        in
+        let lf, lb = side_dir s_cycleway_left s_cycleway_left_oneway
+        and rf, rb = side_dir s_cycleway_right s_cycleway_right_oneway in
+        (cf || lf || rf, cb || lb || rb)
 
 let foot_directions s =
   match slot s s_oneway_foot with
@@ -286,7 +310,25 @@ let bike_smoothness_percent = function
 (* Pushing the bicycle. *)
 let bike_min_speed = 4
 
-let bike_speed s cls class_speed =
+let cycleway_directions_dir s i v ~(car : speeds) ~(bike_dirs : directions) :
+    directions =
+  match v with
+  | "opposite_track" | "opposite_lane" | "opposite_share_busway" ->
+      (Option.is_none car.forward, Option.is_none car.backward)
+  | _ -> (
+      let side own ~right =
+        match oneway_rule (slot s own) with
+        | Some d -> d
+        | None ->
+            if (not (fst bike_dirs)) || not (snd bike_dirs) then (true, true)
+            else (right, not right)
+      in
+      match i with
+      | i when i = s_cycleway_left -> side s_cycleway_left_oneway ~right:false
+      | i when i = s_cycleway_right -> side s_cycleway_right_oneway ~right:true
+      | _ -> (true, true))
+
+let bike_speed s cls class_speed ~car ~bike_dirs ~dir =
   match slot s s_bicycle with
   | Some "dismount" -> min class_speed bike_min_speed
   | bicycle ->
@@ -310,10 +352,13 @@ let bike_speed s cls class_speed =
               18
           | _ -> class_speed
       in
-      (* The surface is the carriageway's, not that of a separated cycle track. *)
+      (* The surface is the carriageway's, not that of a separated cycle track
+         serving this travel direction. *)
+      let pick = match dir with Forward -> fst | Backward -> snd in
       let on_track i =
         match slot s i with
-        | Some ("track" | "opposite_track") -> true
+        | Some (("track" | "opposite_track") as v) ->
+            pick (cycleway_directions_dir s i v ~car ~bike_dirs)
         | _ -> false
       in
       if List.exists on_track s_cycleways then base
@@ -392,22 +437,8 @@ let cycleway_percent = function
 (* The directions of travel for which there is a cycleway, given the tag [i] and its value:
    the side of the road where one drives on the right. *)
 let cycleway_directions s i v ~(car : speeds) ~(bicycle : speeds) : directions =
-  match v with
-  | "opposite_track" | "opposite_lane" | "opposite_share_busway" ->
-      (Option.is_none car.forward, Option.is_none car.backward)
-  | _ -> (
-      let side own ~right =
-        match oneway_rule (slot s own) with
-        | Some d -> d
-        | None ->
-            if Option.is_none bicycle.forward || Option.is_none bicycle.backward
-            then (true, true)
-            else (right, not right)
-      in
-      match i with
-      | i when i = s_cycleway_left -> side s_cycleway_left_oneway ~right:false
-      | i when i = s_cycleway_right -> side s_cycleway_right_oneway ~right:true
-      | _ -> (true, true))
+  cycleway_directions_dir s i v ~car
+    ~bike_dirs:(Option.is_some bicycle.forward, Option.is_some bicycle.backward)
 
 let is_rough s =
   cap bike_surface_cap (slot s s_surface) <= 10
@@ -490,10 +521,10 @@ let is_one_way (car : speeds) =
 let is_wide s car =
   let lanes =
     match slot s s_lanes with
-    | Some ("0" | "1" | "2") | None -> 2
-    | Some "3" -> 3
-    | Some v when digits v -> 4
-    | Some _ -> 2
+    | Some v when digits v ->
+        let n = digits_value v in
+        if n <= 2 then 2 else if n = 3 then 3 else 4
+    | _ -> 2
   in
   lanes >= if is_one_way car then 3 else 4
 
@@ -585,25 +616,32 @@ let way_of_slots s =
       in
       let maxspeed = limit s_maxspeed in
       let either i = match limit i with None -> maxspeed | Some _ as m -> m in
-      let speeds access class_speed directions speed =
+      let motorroad = is_yes (slot s s_motorroad) in
+      let speeds ?(default_deny = false) access class_speed directions speed =
         let denied =
-          match decision s access with Some false -> true | _ -> false
+          match decision s access with
+          | Some false -> true
+          | Some true -> false
+          | None -> default_deny
         in
         if class_speed = 0 || denied then closed
         else
           let f, b = directions () in
           {
             forward =
-              (if f then Some (speed (either s_maxspeed_forward)) else None);
+              (if f then Some (speed Forward (f, b) (either s_maxspeed_forward))
+               else None);
             backward =
-              (if b then Some (speed (either s_maxspeed_backward)) else None);
+              (if b then
+                 Some (speed Backward (f, b) (either s_maxspeed_backward))
+               else None);
           }
       in
       let car_base = car_class_speed cls in
       let car =
         speeds car_access car_base
           (fun () -> car_directions s cls)
-          (fun limit ->
+          (fun _ _ limit ->
             if is_ferry then car_base
             else
               (match limit with
@@ -615,20 +653,20 @@ let way_of_slots s =
       in
       let bike_base = bike_class_speed cls in
       let bicycle =
-        speeds bike_access bike_base
+        speeds ~default_deny:motorroad bike_access bike_base
           (fun () -> bike_directions s cls)
-          (fun limit ->
+          (fun dir bike_dirs limit ->
             if is_ferry then bike_base
             else
               min
-                (bike_speed s cls bike_base)
+                (bike_speed s cls bike_base ~car ~bike_dirs ~dir)
                 (Option.value limit ~default:no_cap))
       in
       let foot_base = foot_class_speed cls in
       let foot =
-        speeds foot_access foot_base
+        speeds ~default_deny:motorroad foot_access foot_base
           (fun () -> foot_directions s)
-          (fun _ ->
+          (fun _ _ _ ->
             if is_ferry then foot_base
             else
               foot_base

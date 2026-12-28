@@ -249,7 +249,7 @@ let bicycle_paces =
           else 1. /. bicycle_speed (float kmh /. 3.6) (float (i - 40) /. 100.)))
 
 let bicycle_pace ~speed slope =
-  let paces = bicycle_paces.(min 30 (speed / 10)) in
+  let paces = bicycle_paces.(max 1 (min 30 (speed / 10))) in
   let x = (100. *. slope) +. 40. in
   let i = max 0 (min 79 (Float.to_int x)) in
   let q = x -. float i in
@@ -291,33 +291,97 @@ type bridge = { way : int; source : int; target : int; length_dm : int }
 
 module Int_tbl = Hashtbl.Make (Int)
 
-(* Solves [a x = b] by conjugate gradients, [a] symmetric and positive definite, given as
-   the function that multiplies by it. *)
-let solve a b =
+(* Dense LDL^T solver for a small symmetric positive-definite core system. *)
+let solve_dense_spd m (a : float array array) (b : float array) =
+  let l = Array.init m (fun _ -> Array.make m 0.) in
+  let d = Array.make m 0. in
+  for j = 0 to m - 1 do
+    let s = ref a.(j).(j) in
+    for k = 0 to j - 1 do
+      let ljk = l.(j).(k) in
+      s := !s -. (ljk *. ljk *. d.(k))
+    done;
+    d.(j) <- !s;
+    l.(j).(j) <- 1.;
+    if !s >. 0. then
+      for i = j + 1 to m - 1 do
+        let s = ref a.(i).(j) in
+        for k = 0 to j - 1 do
+          s := !s -. (l.(i).(k) *. l.(j).(k) *. d.(k))
+        done;
+        l.(i).(j) <- !s /. d.(j)
+      done
+  done;
+  (* Forward solve L y = b *)
+  let y = Array.copy b in
+  for i = 0 to m - 1 do
+    let s = ref y.(i) in
+    for k = 0 to i - 1 do
+      s := !s -. (l.(i).(k) *. y.(k))
+    done;
+    y.(i) <- !s
+  done;
+  (* Diagonal solve D z = y *)
+  for i = 0 to m - 1 do
+    y.(i) <- if d.(i) >. 0. then y.(i) /. d.(i) else 0.
+  done;
+  (* Backward solve L^T x = z *)
+  for i = m - 1 downto 0 do
+    let s = ref y.(i) in
+    for k = i + 1 to m - 1 do
+      s := !s -. (l.(k).(i) *. y.(k))
+    done;
+    y.(i) <- !s
+  done;
+  y
+
+(* Jacobi-preconditioned conjugate gradients for a very large (>256) degree>=3
+   bridge core, initialized at [x0] (weighted mean anchor height). *)
+let solve_pcg a diag b x0 =
   let n = Array.length b in
   let dot u v =
     let s = ref 0. in
-    Array.iteri (fun i x -> s := !s +. (x *. v.(i))) u;
+    for i = 0 to n - 1 do
+      s := !s +. (u.(i) *. v.(i))
+    done;
     !s
   in
-  let x = Array.make n 0. and r = Array.copy b and p = Array.copy b in
-  let rec go k rr =
-    if k > 0 && rr >. 1e-18 then begin
+  let inv_d = Array.init n (fun i -> if diag.(i) >. 0. then 1. /. diag.(i) else 0.) in
+  let x = Array.make n x0 in
+  let ax0 = a x in
+  let r = Array.init n (fun i -> b.(i) -. ax0.(i)) in
+  let z = Array.init n (fun i -> inv_d.(i) *. r.(i)) in
+  let p = Array.copy z in
+  let tol = 1e-18 *. Float.max 1. (dot b b) in
+  let rec go k rz =
+    if k > 0 && dot r r >. tol then begin
       let ap = a p in
-      let alpha = rr /. dot p ap in
-      for i = 0 to n - 1 do
-        x.(i) <- x.(i) +. (alpha *. p.(i));
-        r.(i) <- r.(i) -. (alpha *. ap.(i))
-      done;
-      let rr' = dot r r in
-      for i = 0 to n - 1 do
-        p.(i) <- r.(i) +. (rr' /. rr *. p.(i))
-      done;
-      go (k - 1) rr'
+      let pap = dot p ap in
+      if pap >. 0. then begin
+        let alpha = rz /. pap in
+        for i = 0 to n - 1 do
+          x.(i) <- x.(i) +. (alpha *. p.(i));
+          r.(i) <- r.(i) -. (alpha *. ap.(i));
+          z.(i) <- inv_d.(i) *. r.(i)
+        done;
+        let rz' = dot r z in
+        if rz >. 0. then begin
+          let beta = rz' /. rz in
+          for i = 0 to n - 1 do
+            p.(i) <- z.(i) +. (beta *. p.(i))
+          done;
+          go (k - 1) rz'
+        end
+      end
     end
   in
-  go ((3 * n) + 10) (dot r r);
+  go ((4 * n) + 20) (dot r z);
   x
+
+type elim =
+  | Elim0 of int * float * float
+  | Elim1 of int * int * float * float * float
+  | Elim2 of int * int * float * int * float * float * float
 
 let between_ends bridges ~on_ground ~ground =
   let around = Int_tbl.create 64 in
@@ -354,46 +418,173 @@ let between_ends bridges ~on_ground ~ground =
         let next = List.map (fun (_, other, _) -> other) (edges node) in
         visit (node :: acc) (List.rev_append next rest)
   in
-  (* The vertices inside one bridge: each is at the mean of its neighbours, the nearer the
-     heavier. Between two ends, that is the straight line. *)
+  (* Exact series-parallel elimination of degree <= 2 interior bridge vertices
+     (solving all 1D viaduct chains and trees in O(n) to machine precision
+     regardless of edge-length ratios), followed by direct LDL^T (or Jacobi PCG
+     for >256 core nodes) on the reduced degree >= 3 core. *)
   let heights first =
     let nodes = visit [] [ first ] |> List.sort Int.compare |> Array.of_list in
     let index = Int_tbl.create 16 in
     Array.iteri (fun i node -> Int_tbl.replace index node i) nodes;
     let n = Array.length nodes in
-    let total = Array.make n 0. and b = Array.make n 0. in
+    let anchor_w = Array.make n 0. and rhs = Array.make n 0. in
     let anchored = ref false in
-    let links =
-      Array.mapi
-        (fun i node ->
-          List.filter_map
-            (fun (_, other, near) ->
-              match Int_tbl.find_opt index other with
-              | Some j ->
-                  total.(i) <- total.(i) +. near;
-                  Some (j, near)
-              | None ->
-                  let h = ground other in
-                  if not (Float.is_nan h) then begin
-                    anchored := true;
-                    total.(i) <- total.(i) +. near;
-                    b.(i) <- b.(i) +. (near *. h)
-                  end;
-                  None)
-            (edges node))
-        nodes
+    let adj = Array.make n [] in
+    let add_edge u v w =
+      let rec upd = function
+        | [] -> [ (v, w) ]
+        | (x, old) :: rest when x = v -> (x, old +. w) :: rest
+        | e :: rest -> e :: upd rest
+      in
+      adj.(u) <- upd adj.(u)
     in
-    let multiply x =
-      Array.mapi
-        (fun i links ->
-          List.fold_left
-            (fun acc (j, near) -> acc -. (near *. x.(j)))
-            (total.(i) *. x.(i))
-            links)
-        links
+    let remove_edge u v =
+      adj.(u) <- List.filter (fun (x, _) -> x <> v) adj.(u)
     in
-    let x = if !anchored then solve multiply b else Array.make n nan in
-    List.combine (Array.to_list nodes) (Array.to_list x)
+    Array.iteri
+      (fun i node ->
+        List.iter
+          (fun (_, other, near) ->
+            match Int_tbl.find_opt index other with
+            | Some j -> if j <> i then add_edge i j near
+            | None ->
+                let h = ground other in
+                if not (Float.is_nan h) then begin
+                  anchored := true;
+                  anchor_w.(i) <- anchor_w.(i) +. near;
+                  rhs.(i) <- rhs.(i) +. (near *. h)
+                end)
+          (edges node))
+      nodes;
+    if not !anchored then
+      List.init n (fun i -> (nodes.(i), nan))
+    else begin
+      let active = Array.make n true in
+      let q = Queue.create () in
+      let in_q = Array.make n false in
+      let maybe_push i =
+        if active.(i) && (not in_q.(i)) && List.compare_length_with adj.(i) 2 <= 0
+        then begin
+          in_q.(i) <- true;
+          Queue.push i q
+        end
+      in
+      for i = 0 to n - 1 do
+        maybe_push i
+      done;
+      let stack = ref [] in
+      while not (Queue.is_empty q) do
+        let i = Queue.pop q in
+        in_q.(i) <- false;
+        if active.(i) then
+          match adj.(i) with
+          | [] ->
+              active.(i) <- false;
+              stack := Elim0 (i, rhs.(i), anchor_w.(i)) :: !stack
+          | [ (j, w) ] ->
+              active.(i) <- false;
+              adj.(i) <- [];
+              remove_edge j i;
+              let total = anchor_w.(i) +. w in
+              if total >. 0. then begin
+                let q = w /. total in
+                anchor_w.(j) <- anchor_w.(j) +. (q *. anchor_w.(i));
+                rhs.(j) <- rhs.(j) +. (q *. rhs.(i))
+              end;
+              stack := Elim1 (i, j, w, rhs.(i), total) :: !stack;
+              maybe_push j
+          | [ (j, wj); (k, wk) ] ->
+              active.(i) <- false;
+              adj.(i) <- [];
+              remove_edge j i;
+              remove_edge k i;
+              let total = anchor_w.(i) +. wj +. wk in
+              if total >. 0. then begin
+                let wjk = wj *. wk /. total in
+                add_edge j k wjk;
+                add_edge k j wjk;
+                let qj = wj /. total and qk = wk /. total in
+                anchor_w.(j) <- anchor_w.(j) +. (qj *. anchor_w.(i));
+                rhs.(j) <- rhs.(j) +. (qj *. rhs.(i));
+                anchor_w.(k) <- anchor_w.(k) +. (qk *. anchor_w.(i));
+                rhs.(k) <- rhs.(k) +. (qk *. rhs.(i))
+              end;
+              stack := Elim2 (i, j, wj, k, wk, rhs.(i), total) :: !stack;
+              maybe_push j;
+              maybe_push k
+          | _ -> ()
+      done;
+      let x = Array.make n 0. in
+      let core = ref [] in
+      for i = n - 1 downto 0 do
+        if active.(i) then core := i :: !core
+      done;
+      let core = Array.of_list !core in
+      let m = Array.length core in
+      if m > 0 then begin
+        let core_idx = Array.make n (-1) in
+        Array.iteri (fun ci i -> core_idx.(i) <- ci) core;
+        let diag = Array.make m 0. and b = Array.make m 0. in
+        let sum_aw = ref 0. and sum_rhs = ref 0. in
+        for ci = 0 to m - 1 do
+          let i = core.(ci) in
+          let t =
+            List.fold_left (fun acc (_, w) -> acc +. w) anchor_w.(i) adj.(i)
+          in
+          diag.(ci) <- t;
+          b.(ci) <- rhs.(i);
+          sum_aw := !sum_aw +. anchor_w.(i);
+          sum_rhs := !sum_rhs +. rhs.(i)
+        done;
+        let sol =
+          if m <= 256 then begin
+            let mat = Array.init m (fun _ -> Array.make m 0.) in
+            for ci = 0 to m - 1 do
+              mat.(ci).(ci) <- diag.(ci);
+              List.iter
+                (fun (j, w) ->
+                  let cj = core_idx.(j) in
+                  if cj >= 0 then mat.(ci).(cj) <- mat.(ci).(cj) -. w)
+                adj.(core.(ci))
+            done;
+            solve_dense_spd m mat b
+          end
+          else
+            let links =
+              Array.init m (fun ci ->
+                  List.filter_map
+                    (fun (j, w) ->
+                      let cj = core_idx.(j) in
+                      if cj >= 0 then Some (cj, w) else None)
+                    adj.(core.(ci)))
+            in
+            let multiply v =
+              Array.init m (fun ci ->
+                  List.fold_left
+                    (fun acc (cj, w) -> acc -. (w *. v.(cj)))
+                    (diag.(ci) *. v.(ci))
+                    links.(ci))
+            in
+            let x0 = if !sum_aw >. 0. then !sum_rhs /. !sum_aw else 0. in
+            solve_pcg multiply diag b x0
+        in
+        for ci = 0 to m - 1 do
+          x.(core.(ci)) <- sol.(ci)
+        done
+      end;
+      List.iter
+        (function
+          | Elim0 (i, r, aw) -> x.(i) <- if aw >. 0. then r /. aw else 0.
+          | Elim1 (i, j, w, r, total) ->
+              x.(i) <- if total >. 0. then (r +. (w *. x.(j))) /. total else 0.
+          | Elim2 (i, j, wj, k, wk, r, total) ->
+              x.(i) <-
+                if total >. 0. then
+                  (r +. (wj *. x.(j)) +. (wk *. x.(k))) /. total
+                else 0.)
+        !stack;
+      List.combine (Array.to_list nodes) (Array.to_list x)
+    end
   in
   Int_tbl.fold (fun node () acc -> node :: acc) inside []
   |> List.sort Int.compare

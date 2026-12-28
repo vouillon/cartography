@@ -220,6 +220,26 @@ let routing_pack memory domains dir out map cch cells groups reuse partition_out
           failwith ("--previous " ^ f ^ ": no such file")
       | _ -> ());
       let db = Db.open_ dir in
+      (* Validate --groups and --map upfront before running a long extraction. *)
+      let profiles =
+        List.map (fun (m : Profile.metric) -> m.metric) Profile.metrics
+      in
+      let parsed_groups =
+        Route_pack.parse_groups groups (Array.of_list profiles)
+      in
+      List.iteri
+        (fun k (m : Profile.metric) ->
+          let tm = (Profile.time_metric m).metric in
+          Array.iteri
+            (fun t p ->
+              if String.equal p tm && parsed_groups.(t) <> parsed_groups.(k)
+              then
+                failwith
+                  (Printf.sprintf "--groups: %s and %s in two groups"
+                     m.metric tm))
+            (Array.of_list profiles))
+        Profile.metrics;
+      let frame = frame_of db map in
       let work_db = match work with Some w -> Db.create w | None -> db in
       let c0 = Sys.time () and t0 = Unix.gettimeofday () in
       let vertices, edges, restrictions =
@@ -242,8 +262,7 @@ let routing_pack memory domains dir out map cch cells groups reuse partition_out
           in
           (r.vertices, r.edges, r.restrictions)
       in
-      let frame = frame_of db map in
-      let tmp = out ^ ".tmp" in
+      let tmp = Printf.sprintf "%s.tmp.%d" out (Unix.getpid ()) in
       let nodes = Option.map (fun _ -> tmp ^ ".nodes") partition_out in
       let partitions = ref [] and lock = Mutex.create () in
       let build_cch ~threads ~graph ~open_ ~turns file =
@@ -269,10 +288,7 @@ let routing_pack memory domains dir out map cch cells groups reuse partition_out
         (Unix.gettimeofday () -. t0);
       Printf.printf "  graph: %d nodes, %d arcs (%d bytes)\n" s.graph.nodes
         s.graph.arcs sizes.graph_bytes;
-      let profiles =
-        List.map (fun (m : Profile.metric) -> m.metric) Profile.metrics
-      in
-      let groups = Route_pack.parse_groups groups (Array.of_list profiles) in
+      let groups = parsed_groups in
       List.iteri
         (fun g c ->
           let names =
@@ -294,9 +310,28 @@ let routing_pack memory domains dir out map cch cells groups reuse partition_out
         | Some f -> "from " ^ f
         | None -> "computed from the geometry tables");
       Gc.full_major ();
+      let partition_key f =
+        (* tmp.<g>.cch.partition -> sort numerically by <g> *)
+        let base =
+          Filename.remove_extension (Filename.remove_extension f)
+        in
+        match String.rindex_opt base '.' with
+        | Some i -> (
+            match
+              int_of_string_opt
+                (String.sub base (i + 1) (String.length base - i - 1))
+            with
+            | Some g -> (0, g, f)
+            | None -> (1, 0, f))
+        | None -> (1, 0, f)
+      in
       let partition =
         Option.map
-          (fun f -> (List.sort String.compare !partitions, f))
+          (fun f ->
+            ( List.sort
+                (fun a b -> compare (partition_key a) (partition_key b))
+                !partitions,
+              f ))
           partition_out
       in
       Option.iter
@@ -415,7 +450,7 @@ let routing_pack_cmd =
   Cmd.v
     (Cmd.info "routing-pack"
        ~doc:
-         "Build the routing pack of the browser client (format 4, M7/M8): \
+         "Build the routing pack of the browser client (format 5): \
           graph, one CCH topology per profile group, edge shapes in the map's \
           frame, snapping segments, in one file. Extracts the routing graph \
           first (unless $(b,--reuse)). The graph and each topology pass \

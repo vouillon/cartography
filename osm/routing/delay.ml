@@ -9,6 +9,8 @@ type t = {
   approach_target : bool;
   lit_source : bool;
   lit_target : bool;
+  lit_forward : bool;
+  lit_backward : bool;
 }
 
 let no_delay = { all = 0; near_start = 0 }
@@ -23,6 +25,8 @@ let none =
     approach_target = false;
     lit_source = false;
     lit_target = false;
+    lit_forward = false;
+    lit_backward = false;
   }
 
 (* An approach light without a direction is at most this far from its junction. *)
@@ -121,16 +125,25 @@ let of_edge ~flow ~flags ~lons ~lats ~len =
     done;
     let length = at.(len - 1) in
     let events = ref [] in
-    let lit_source = ref false and lit_target = ref false in
+    let lit_source = ref false
+    and lit_target = ref false
+    and sig_source = ref false
+    and sig_target = ref false in
     for i = len - 1 downto 0 do
       let f = flags.(i) in
       let c = control f in
       if c <> 0 then
         events := event ~flow ~length ~len ~index:i ~at:at.(i) f :: !events;
-      if (is_light c || (has_signals f && i > 0)) && near at.(i) 0. then
+      if is_light c && near at.(i) 0. then lit_source := true;
+      if has_signals f && i > 0 && near at.(i) 0. then begin
         lit_source := true;
-      if (is_light c || (has_signals f && i < len - 1)) && near at.(i) length
-      then lit_target := true
+        sig_source := true
+      end;
+      if is_light c && near at.(i) length then lit_target := true;
+      if has_signals f && i < len - 1 && near at.(i) length then begin
+        lit_target := true;
+        sig_target := true
+      end
     done;
     let forward = List.filter (fun e -> e.forward) !events
     and backward = List.rev (List.filter (fun e -> e.backward) !events) in
@@ -139,6 +152,10 @@ let of_edge ~flow ~flags ~lons ~lats ~len =
       List.exists
         (fun e -> e.index <> index && is_light e.control && near e.at at)
         events
+    in
+    let lit_dir events ~at sig_near =
+      sig_near
+      || List.exists (fun e -> is_light e.control && near e.at at) events
     in
     let last = len - 1 in
     {
@@ -150,6 +167,8 @@ let of_edge ~flow ~flags ~lons ~lats ~len =
       approach_target = flow <> 2 && approach forward ~index:last ~at:length;
       lit_source = !lit_source;
       lit_target = !lit_target;
+      lit_forward = lit_dir forward ~at:length !sig_target;
+      lit_backward = lit_dir backward ~at:0. !sig_source;
     }
   end
 
