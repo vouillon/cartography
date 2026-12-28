@@ -6077,6 +6077,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
             segments := 0
           end;
           let t0 = now () in
+          let tight = budget_calls < 1000 in
           let done_ = ref false and yield = ref false in
           let reset_target () =
             bind_target ();
@@ -6103,7 +6104,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
           | `Shore ->
               run_shore ();
               phase := `Tall_shade;
-              if Option.is_some !shore then yield := true
+              if Option.is_some !shore && (tight || now () -. t0 >=. budget_ms)
+              then yield := true
           | _ -> ());
           (match !phase with
           | `Tall_shade when not !yield ->
@@ -6117,7 +6119,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                     shade)
                 raised_buildings;
               phase := after_shade ();
-              if !did_shade then yield := true
+              if !did_shade && (tight || now () -. t0 >=. budget_ms) then
+                yield := true
           | _ -> ());
           if not !yield then begin
             reset_target ();
@@ -6131,7 +6134,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                   !r < n_runs
                   && (!calls = calls0
                      || !calls - calls0 < budget_calls
-                        && !n_prepared - prep0 < 4
+                        && ((not tight) || !n_prepared - prep0 < 4)
                         && now () -. t0 <. budget_ms)
                 do
                   prep_one !r;
@@ -6147,17 +6150,29 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                   phase := `Base
                 end
             | _ -> ());
-            (* If Prep finished without drawing anything (common when no layers are
-               fading), run Base immediately in the same slice. *)
-            match !phase with
-            | `Base when !calls = 0 -> (
+            (* Run Base in the same slice when Prep drew nothing, or while idle
+               with budget remaining. *)
+            let ran_base = ref false in
+            (match !phase with
+            | `Base
+              when !calls = 0
+                   || (not tight) && !calls < budget_calls
+                      && now () -. t0 <. budget_ms -> (
+                ran_base := true;
                 begin_frame ();
                 draw_layers ~defer:true (fun _ -> true);
                 match !deferred_runs with
                 | Some (n_opaque, run_one, finish_chunks) ->
                     phase := `Runs (0, n_opaque, run_one, finish_chunks)
                 | None -> done_ := true)
-            | `Runs (r0, n_opaque, run_one, finish_chunks) ->
+            | _ -> ());
+            (* When idle with budget remaining, continue directly from Base into
+               Runs so settled pictures complete in 1 frame instead of 2+. *)
+            match !phase with
+            | `Runs (r0, n_opaque, run_one, finish_chunks)
+              when (not !ran_base)
+                   || (not tight) && !calls < budget_calls
+                      && now () -. t0 <. budget_ms ->
                 if n_opaque > 0 then begin
                   gl##enable gl##._DEPTH_TEST_;
                   gl##depthMask Js._false;
@@ -6184,7 +6199,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                   end;
                   phase := `Runs (!r, n_opaque, run_one, finish_chunks)
                 end
-                else if !calls > 30 then begin
+                else if tight && !calls > 80 then begin
                   if n_opaque > 0 then begin
                     gl##disable gl##._DEPTH_TEST_;
                     gl##depthMask Js._true
@@ -6203,7 +6218,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                 end;
                 finish_chunks ();
                 done_ := true
-            | `Shore | `Tall_shade | `Prep _ | `Base -> ()
+            | `Shore | `Tall_shade | `Prep _ | `Base | `Runs _ -> ()
           end;
           if !done_ then (finish_tail (), true)
           else begin

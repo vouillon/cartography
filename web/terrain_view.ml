@@ -1539,40 +1539,75 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
     let snap_cam = { c with cx = c.cx } in
     let snap_contents = contents i c in
     let sc = chunk_stamp i and st = stamp i in
-    (* Frame 0 already rendered heights, slopes, and (for i=1,2) kinds;
-       defer starting Chunk_renderer until the next frame so FBO passes
-       do not pile up on one frame. *)
-    let inner : (unit -> bool option) option ref = ref None in
-    let rec job =
-      {
-        idx = i;
-        cam = snap_cam;
-        version;
-        src_chunks = sc;
-        src_tiles = st;
-        src_trees = tree_stamp;
-        contents = snap_contents;
-        fbo;
-        tex = stex;
-        interval = 0.;
-        step =
-          (fun () ->
-            match !inner with
-            | Some s -> s ()
-            | None -> (
-                let iv, step_opt =
-                  start_picture i ?sides ~fbo ~size:(p.tw, p.th) draw_cam
-                in
-                job.interval <- iv;
-                match step_opt with
-                | None -> Some true
-                | Some s ->
-                    inner := Some s;
-                    Some false));
-        ready_to_commit = false;
-      }
-    in
-    t.job <- Some job
+    if moving then begin
+      (* While moving, Frame 0 already rendered slopes and (for i=1,2) kinds;
+         defer starting Chunk_renderer until the next frame so FBO passes
+         do not pile up on one frame. *)
+      let inner : (unit -> bool option) option ref = ref None in
+      let rec job =
+        {
+          idx = i;
+          cam = snap_cam;
+          version;
+          src_chunks = sc;
+          src_tiles = st;
+          src_trees = tree_stamp;
+          contents = snap_contents;
+          fbo;
+          tex = stex;
+          interval = 0.;
+          step =
+            (fun () ->
+              match !inner with
+              | Some s -> s ()
+              | None -> (
+                  let iv, step_opt =
+                    start_picture i ?sides ~fbo ~size:(p.tw, p.th) draw_cam
+                  in
+                  job.interval <- iv;
+                  match step_opt with
+                  | None -> Some true
+                  | Some s ->
+                      inner := Some s;
+                      Some false));
+          ready_to_commit = false;
+        }
+      in
+      t.job <- Some job
+    end
+    else begin
+      (* When idle, start immediately so pictures settle without multi-frame lag. *)
+      let gl = t.gl in
+      gl##bindFramebuffer gl##._FRAMEBUFFER fbo;
+      gl##framebufferTexture2D gl##._FRAMEBUFFER gl##._COLOR_ATTACHMENT0_
+        gl##._TEXTURE_2D_ stex 0;
+      let interval, step_opt =
+        start_picture i ?sides ~fbo ~size:(p.tw, p.th) draw_cam
+      in
+      detach_colour gl fbo;
+      match step_opt with
+      | None ->
+          commit_stage ~idx:i ~cam:snap_cam ~version ~src_chunks:sc
+            ~src_tiles:st ~src_trees:tree_stamp ~contents:snap_contents
+            ~tex:stex ~interval
+      | Some step ->
+          t.job <-
+            Some
+              {
+                idx = i;
+                cam = snap_cam;
+                version;
+                src_chunks = sc;
+                src_tiles = st;
+                src_trees = tree_stamp;
+                contents = snap_contents;
+                fbo;
+                tex = stex;
+                interval;
+                step;
+                ready_to_commit = false;
+              }
+    end
   in
   let all = List.filter can (List.init n (fun i -> n - 1 - i)) in
   (* Keep height layers synced with the camera independently of picture redraw
@@ -1591,9 +1626,9 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
       t.job <- None;
       List.iter draw_sync missing;
       stepped := true
-  | [], _ when !heights_drawn ->
-      (* DEM height layers already consumed this frame's offscreen budget;
-         avoid stacking slopes or ground-picture draws on the same frame. *)
+  | [], _ when moving && !heights_drawn ->
+      (* During motion, DEM height layers already consumed this frame's offscreen
+         budget; avoid stacking slopes or ground-picture draws on the same frame. *)
       stepped := true
   | [], Some job ->
       if
@@ -1620,7 +1655,15 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
         match res with
         | None -> t.job <- None
         | Some false -> ()
-        | Some true -> job.ready_to_commit <- true
+        | Some true ->
+            if moving then job.ready_to_commit <- true
+            else begin
+              commit_stage ~idx:job.idx ~cam:job.cam ~version:job.version
+                ~src_chunks:job.src_chunks ~src_tiles:job.src_tiles
+                ~src_trees:job.src_trees ~contents:job.contents ~tex:job.tex
+                ~interval:job.interval;
+              t.job <- None
+            end
       end
   | [], None -> ());
   if not !stepped then
