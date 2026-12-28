@@ -282,7 +282,8 @@ let dark_paint cls (l : Map_manifest.layer) =
           | None -> ( match strip "_lane_left" with Some s -> s | None -> cls))
     in
     match base_cls with
-    | "sea" | "water" | "river" | "stream" | "swimming_pool" ->
+    | "sea" | "water" | "river" | "stream" | "swimming_pool" | "river_200km"
+    | "river_100km" | "river_50km" ->
         { p with colour = hex 0x172b42 }
     | "water_intermittent" | "river_intermittent" | "stream_intermittent" ->
         { p with colour = hex 0x1e3652 }

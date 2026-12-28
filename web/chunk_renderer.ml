@@ -646,6 +646,11 @@ let level (m : Map_manifest.t) (l : Map_manifest.layer) =
       Map_manifest.level l.bucket
   | _ -> 0
 
+(* Not those that are dry at times, dashed. *)
+let is_river = function
+  | "river" | "river_200km" | "river_100km" | "river_50km" -> true
+  | _ -> false
+
 type t = {
   id : int;
   gl : Gl.ctx;
@@ -1198,7 +1203,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       sea_class = Array.map (String.equal "sea") m.classes;
       pool_class = Array.map (String.equal "swimming_pool") m.classes;
       coastline_class = Array.map (String.equal "coastline") m.classes;
-      river_class = Array.map (String.equal "river") m.classes;
+      river_class = Array.map is_river m.classes;
       admin_local_class =
         Array.map
           (function "admin_local" | "admin_boundary" -> true | _ -> false)
@@ -4876,7 +4881,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                   let stroke =
                     if
                       cover >. 0. && Option.is_some t.river && colour.a >=. 1.
-                      && String.equal m.classes.(l.cls) "river"
+                      && is_river m.classes.(l.cls)
                     then `River
                     else `Line
                   in

@@ -67,6 +67,19 @@ val compile_track_class :
   int
 (** {!track_class} of a row and its class, over dictionary-coded tag slices. *)
 
+val long_river : int -> int
+(** The class of the line of a river of this length in metres ({!River_length}),
+    below {!river_zoom}: a second line of its ways
+    ({!Line_merge.long_river_id}). [-1]: too short. *)
+
+val is_long_river : int -> bool
+
+val least_long_river : int
+(** The least length with a class. *)
+
+val river_zoom : float
+(** The least zoom of all the rivers. *)
+
 val route_class : cycle:bool -> int -> int
 (** The class of the lines of the marked routes of a network
     ({!Map_format.Route_sign.rank}). *)

@@ -82,8 +82,10 @@ type route_sign = { cycle : bool; rank : int; sign : string; name : string }
 type route_cache = {
   tbl : Table.t;
   db : Db.t;
-  data : (int Int_tbl.t * (route_sign array * int list Int_tbl.t)) once Atomic.t;
+  data :
+    (int Int_tbl.t * (route_sign array * int list Int_tbl.t)) once Atomic.t;
       (** Fused route flags and route signs from a single [Rel_members] scan. *)
+  rivers : int Int_tbl.t once Atomic.t;  (** {!River_length.compute}. *)
 }
 
 let last_routes : route_cache option Atomic.t = Atomic.make None
@@ -445,7 +447,10 @@ let compute_routes db =
 
 let clear_routes () =
   match Atomic.get last_routes with
-  | Some c -> Atomic.set c.data (once (fun () -> compute_routes c.db))
+  | Some c ->
+      Atomic.set c.data (once (fun () -> compute_routes c.db));
+      Atomic.set c.rivers
+        (once (fun () -> River_length.compute c.db ~lines:c.tbl))
   | None -> ()
 
 let route_signs (t : tables) =
@@ -485,6 +490,16 @@ let route_networks (t : tables) =
         fun w -> Flat_int_map.find flat w
   | _ -> fun _ -> 0
 
+let long_river_class (t : tables) =
+  match Atomic.get last_routes with
+  | Some c when c.tbl == t.lines ->
+      let tbl = force (Atomic.get c.rivers) in
+      if Int_tbl.length tbl = 0 then fun _ -> -1
+      else
+        let flat = Flat_int_map.of_tbl tbl ~default:0 in
+        fun w -> Style.long_river (Flat_int_map.find flat w)
+  | _ -> fun _ -> -1
+
 let route_class flags ~cycle =
   match network_rank flags ~cycle with
   | Some rank -> Style.route_class ~cycle rank
@@ -507,6 +522,7 @@ let tables_of_db db =
          tbl = lines;
          db;
          data = Atomic.make (once (fun () -> compute_routes db));
+         rivers = Atomic.make (once (fun () -> River_length.compute db ~lines));
        });
   {
     points = F.Points.table db;

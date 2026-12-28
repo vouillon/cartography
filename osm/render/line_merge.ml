@@ -478,10 +478,13 @@ let rev_in_place a =
 
 (* The routes' lines have the ids of their ways plus 2^48 and 2^49. *)
 let track_id way = way + (3 lsl 48)
+let long_river_id way = way + (4 lsl 48)
 
 let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
   let route_flags =
     if only_directed_classes then fun _ -> 0 else Build.route_networks t
+  and long_river =
+    if only_directed_classes then fun _ -> -1 else Build.long_river_class t
   in
   let source ~with_routes (module M : F.LINES) table =
     Q.scan table
@@ -576,12 +579,12 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
                     Rows.commit out
                   end);
                if with_routes then
-                 let rf = route_flags oid in
-                 if rf <> 0 then begin
-                   let emit_route rc id_offset =
+                 let rf = route_flags oid and river = long_river oid in
+                 if rf <> 0 || river >= 0 then begin
+                   let emit rc id =
                      if rc >= 0 then begin
                        let o = Rows.record out in
-                       Record.set_int o Line.osm_id (oid + id_offset);
+                       Record.set_int o Line.osm_id id;
                        Record.set_int o Line.cls rc;
                        Record.set_int o Line.bucket 0;
                        Record.set_int o Line.state 0;
@@ -593,8 +596,9 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
                        Rows.commit out
                      end
                    in
-                   emit_route (Build.route_class rf ~cycle:true) (1 lsl 48);
-                   emit_route (Build.route_class rf ~cycle:false) (2 lsl 48)
+                   emit (Build.route_class rf ~cycle:true) (oid + (1 lsl 48));
+                   emit (Build.route_class rf ~cycle:false) (oid + (2 lsl 48));
+                   emit river (long_river_id oid)
                  end
              end)
     |> Q.select

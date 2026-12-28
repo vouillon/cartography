@@ -2335,6 +2335,16 @@ track is stored as a second line, of the class it would have without the road
 (`Style.track_class`, id `Line_merge.track_id`): it is drawn over the road and joined to
 the track beyond it. Not in the packs of `render-pack`.
 
+**Long rivers** (for maps built since December 28, 2026): far too many ways have
+`waterway=river` to draw them all below zoom 10 (14,600 rivers in France, 83,000 km). The
+rivers of 200 km or more are drawn from zoom 6, of 100 km from zoom 8, of 50 km from
+zoom 9 (42, 127 and 362 rivers). `River_length` adds up the ways of a river: the members
+of its relation `type=waterway`, canalised stretches included, but for the side channels
+and the relations of canals; without a relation, the ways of one name that meet end to
+end. The lines are second lines of the ways, of the classes `river_200km`, `river_100km`
+and `river_50km` (`Style.long_river`, id `Line_merge.long_river_id`), only in the tiers
+below zoom 10: from there on, nothing changes. Only the length within the extract counts.
+
 **Private ways** (for maps built since December 26, 2026): paths, footways and cycleways
 (`path_private`), tracks (`track_private`) and steps (`steps_private`) are grey with longer
 gaps, a zoom level later, when the routing refuses them both on foot and by bicycle: the two

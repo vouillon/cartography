@@ -487,6 +487,143 @@ let test_route_signs db =
   check "route signs: cycle routes, not as hiking ones"
     (of_way 29 = [ (true, 0, "#i:=EV3", "EV3 · Pilgrims") ])
 
+(* ---- The long rivers ---- *)
+
+(* Along the equator, where 0.1 degree is 11.12 km. (id, tags sorted by key, first node,
+   last node, length in tenths of a degree) *)
+let test_rivers db =
+  let module LM = Osm_render.Line_merge in
+  let module Style = Osm_render.Style in
+  let module Int_tbl = Hashtbl.Make (Int) in
+  let river ?name () =
+    (match name with Some n -> [ ("name", n) ] | None -> [])
+    @ [ ("waterway", "river") ]
+  and canal = [ ("waterway", "canal") ] in
+  let ways =
+    [
+      (* Relation 1: 120 km, a canalised stretch included, not the side channel. *)
+      (1, river (), 1, 2, 6);
+      (2, canal, 2, 3, 5);
+      (3, river (), 2, 3, 9);
+      (* Relation 2, a canal of 222 km, that follows a river of its own (3). *)
+      (4, canal, 10, 11, 15);
+      (5, river ~name:"Oust" (), 11, 12, 5);
+      (* By name: 67 km in two ways, but not with the other river of this name. *)
+      (6, river ~name:"Long" (), 20, 21, 3);
+      (7, river ~name:"Long" (), 22, 21, 3);
+      (8, river ~name:"Long" (), 30, 31, 4);
+      (9, river ~name:"Other" (), 21, 32, 4);
+      (* Alone, 211 km; without a name. *)
+      (10, river ~name:"Great" (), 40, 41, 19);
+      (11, river (), 50, 51, 4);
+      (12, [ ("name", "Great"); ("waterway", "stream") ], 41, 42, 19);
+    ]
+  in
+  let rels =
+    [
+      ( 1,
+        [ ("type", "waterway"); ("waterway", "river") ],
+        [ (1, "main_stream"); (2, ""); (3, "side_stream"); (99, "") ] );
+      (2, [ ("type", "waterway"); ("waterway", "canal") ], [ (4, ""); (5, "") ]);
+      (3, [ ("type", "waterway") ], [ (5, "main_stream") ]);
+      (4, [ ("type", "route"); ("route", "canoe") ], [ (1, ""); (11, "") ]);
+    ]
+  in
+  let tags =
+    List.concat_map (fun (r, t, _) -> List.map (fun kv -> (r, kv)) t) rels
+  and members =
+    List.concat_map
+      (fun (r, _, m) -> List.mapi (fun i (w, role) -> (r, i, w, role)) m)
+      rels
+  in
+  Db.materialize db RT.path
+    (Q.scan
+       (build RT.def tags
+          [
+            col RT.rel fst;
+            col RT.key (fun (_, (k, _)) -> k);
+            col RT.value (fun (_, (_, v)) -> v);
+          ]));
+  Db.materialize db RM.path
+    (Q.scan
+       (build RM.def members
+          [
+            col RM.rel (fun (r, _, _, _) -> r);
+            col RM.seq (fun (_, i, _, _) -> i);
+            col RM.member_type (fun _ -> "way");
+            col RM.member (fun (_, _, w, _) -> w);
+            col RM.role (fun (_, _, _, role) -> role);
+          ]));
+  let t =
+    let module L = F.Lines in
+    let last (_, _, _, _, l) = l * 1_000_000 in
+    build L.def ways
+      [
+        col L.osm_id (fun (i, _, _, _, _) -> i);
+        col L.lons (fun w -> [ 0; last w ]);
+        col L.lats (fun _ -> [ 0; 0 ]);
+        col L.first_node (fun (_, _, n, _, _) -> n);
+        col L.last_node (fun (_, _, _, n, _) -> n);
+        col L.complete (fun _ -> true);
+        col L.tag_keys (fun (_, t, _, _, _) -> List.map fst t);
+        col L.tag_values (fun (_, t, _, _, _) -> List.map snd t);
+        col L.min_lon (fun _ -> 0);
+        col L.min_lat (fun _ -> 0);
+        col L.max_lon last;
+        col L.max_lat (fun _ -> 0);
+        col L.hilbert (fun _ -> 0);
+      ]
+  in
+  Db.materialize db F.Lines.path (Q.scan t);
+  let long =
+    Osm_render.River_length.compute db ~lines:(F.Lines.table db)
+    |> Int_tbl.to_seq
+    |> Seq.map (fun (w, m) -> (w, m / 1000))
+    |> List.of_seq |> List.sort compare
+  in
+  check
+    (Printf.sprintf "rivers: whole lengths (%s)"
+       (String.concat ", "
+          (List.map (fun (w, l) -> Printf.sprintf "%d: %d" w l) long)))
+    (long = [ (1, 122); (2, 122); (5, 55); (6, 66); (7, 66); (10, 211) ]);
+  let other = tables () in
+  List.iter
+    (fun (path, table) -> Db.materialize db path (Q.scan table))
+    [
+      (F.Points.path, other.points);
+      (F.Polygons.path, other.polygons);
+      (F.Coastlines.path, other.coastlines);
+    ];
+  let rows = ref [] in
+  LM.classified (Build.tables_of_db db)
+  |> Q.iter_rows (fun r ->
+      let id = Row.get r LM.Line.osm_id
+      and name = Style.name (Row.get r LM.Line.cls) in
+      if id > 1 lsl 48 || id = 1 then rows := (id, name) :: !rows);
+  let l w name = (LM.long_river_id w, name) in
+  check "rivers: a second line for the long ones"
+    (List.sort compare !rows
+    = [
+        (1, "river");
+        l 1 "river_100km";
+        l 2 "river_100km";
+        l 5 "river_50km";
+        l 6 "river_50km";
+        l 7 "river_50km";
+        l 10 "river_200km";
+      ]);
+  let module T = Osm_render.Tiers in
+  let tiers name =
+    Array.to_list T.defaults
+    |> List.filter (fun t -> T.in_tier t (Style.index name))
+    |> List.map (fun (t : T.tier) -> t.min_zoom)
+  in
+  check "rivers: in the tiers below zoom 10 only"
+    (tiers "river_200km" = [ 0.; 7. ]
+    && tiers "river_100km" = [ 7. ]
+    && tiers "river_50km" = [ 7. ]
+    && tiers "river" = [ 10.; 12.; 14. ])
+
 let () =
   test_places ();
   let dir = Filename.temp_dir "osm-ng-sidecars-" "" in
@@ -500,5 +637,6 @@ let () =
       check "transit: file written"
         (Transit.write_json db (tables ()) path = 0
         && not (Sys.file_exists path));
-      test_route_signs (Db.create (Filename.concat dir "routes")));
+      test_route_signs (Db.create (Filename.concat dir "routes"));
+      test_rivers (Db.create (Filename.concat dir "rivers")));
   if !failures > 0 then exit 1

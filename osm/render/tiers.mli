@@ -128,6 +128,8 @@ val class_min_zoom : int -> float
 (** The smallest [min_zoom] of the layers of a class. *)
 
 val in_tier : tier -> int -> bool
+(** The class is drawn at the zooms of the tier. The lines of the long rivers
+    ({!Style.long_river}) are only in the tiers below {!Style.river_zoom}. *)
 
 (** The tier tables: one row per feature or piece. *)
 module Feature : sig

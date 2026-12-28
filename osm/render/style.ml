@@ -340,6 +340,13 @@ let undashed layers =
 let metres ?(max_px = 64.) m ~min_px = { metres = m; min_px; max_px }
 let pixels px = { metres = 0.; min_px = px; max_px = px }
 
+(* As "river" at its first zoom, where that one takes over. *)
+let river_zoom = 10.
+let river_colour = hex 0xaad3df
+
+let long_river_layers min_zoom =
+  [ stroke ~min_zoom ~z:22 river_colour (pixels 1.2) ]
+
 let area name pred layers =
   (pred, { name; geometry = Area; select = eval_pred pred; layers })
 
@@ -1095,7 +1102,7 @@ let class_defs =
     line "river"
       (all [ is "waterway" [ "river"; "canal" ]; not_ in_tunnel ])
       [
-        stroke ~min_zoom:10. ~z:22 (hex 0xaad3df)
+        stroke ~min_zoom:river_zoom ~z:22 river_colour
           (metres 12. ~min_px:1.2 ~max_px:40.);
       ];
     line "stream_intermittent"
@@ -1515,6 +1522,11 @@ let class_defs =
              pattern ~min_zoom:12. ~z:21 (hex ~a:0.7 0x4d8fb8)
                (grid Bars ~stagger:true ~thickness:1. ~spacing:12. ~row:6. 6.);
            ];
+         (* The long rivers below the zoom of "river" ({!long_river}): no tags select
+            them, and no tier from that zoom has them. Longest first. *)
+         line "river_200km" (any []) (long_river_layers 6.);
+         line "river_100km" (any []) (long_river_layers 8.);
+         line "river_50km" (any []) (long_river_layers 9.);
        |]
 
 let classes = Array.map snd class_defs
@@ -2363,6 +2375,23 @@ let compile_track_class ~keys:kc ~values:vc =
                C.get_string vc (C.code vc (v0 + j)) )))
         cls
     else -1
+
+let long_rivers =
+  [|
+    (200_000, class_named "river_200km");
+    (100_000, class_named "river_100km");
+    (50_000, class_named "river_50km");
+  |]
+
+let least_long_river =
+  Array.fold_left (fun m (l, _) -> Int.min m l) max_int long_rivers
+
+let long_river metres =
+  match Array.find_opt (fun (least, _) -> metres >= least) long_rivers with
+  | Some (_, c) -> c
+  | None -> -1
+
+let is_long_river c = Array.exists (fun (_, r) -> r = c) long_rivers
 
 let route_class =
   let classes cycle =

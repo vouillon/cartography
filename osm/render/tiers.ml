@@ -124,7 +124,9 @@ let class_min_zoom c =
     (fun m (l : Style.layer) -> Float.min m l.paint.min_zoom)
     infinity Style.classes.(c).layers
 
-let in_tier t c = class_min_zoom c <. t.max_zoom
+let in_tier t c =
+  class_min_zoom c <. t.max_zoom
+  && not (Style.is_long_river c && t.max_zoom >. Style.river_zoom)
 
 (* Classes whose features tile an area (the sea, cut on a grid): a small piece is not
    dropped, or the tiling would have holes. *)
@@ -253,7 +255,7 @@ end
 
 (* A table of lines with the columns of Feature_tables.LINES, classified by its tags;
    one-way roads mapped against their direction ([oneway=-1]) reversed (Line_merge). *)
-let raw_lines ?route_flags ?tier (module M : F.LINES) table =
+let raw_lines ?route_flags ?long_river ?tier (module M : F.LINES) table =
   let max_zoom = max_zoom_of tier in
   let bucket =
     E.func "bucket" Type.int
@@ -293,6 +295,14 @@ let raw_lines ?route_flags ?tier (module M : F.LINES) table =
                Record.set_int o Raw_line_out.cls tc;
                Record.set_int o Raw_line_out.out_osm_id
                  (Line_merge.track_id oid);
+               Rows.commit out
+             end;
+             let river = match long_river with Some f -> f oid | None -> -1 in
+             if river >= 0 then begin
+               let o = Rows.record out in
+               Record.set_int o Raw_line_out.cls river;
+               Record.set_int o Raw_line_out.out_osm_id
+                 (Line_merge.long_river_id oid);
                Rows.commit out
              end;
              match route_flags with
@@ -685,7 +695,7 @@ let sources_with ?(shared_routes = false) ~filter_tier ?coarse_polygons ?lines
          [
            raw_lines
              ?route_flags:(if shared_routes then None else Some networks)
-             ?tier
+             ~long_river:(Build.long_river_class t) ?tier
              (module F.Lines)
              t.lines;
            raw_lines ?tier (module F.Coastlines) t.coastlines;

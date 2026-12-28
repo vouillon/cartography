@@ -51,6 +51,10 @@ val route_class : int -> cycle:bool -> int
 (** The {!Style} class of its line, from {!route_networks}; -1: no such route.
 *)
 
+val long_river_class : tables -> int -> int
+(** The class of the line of the long river a way is part of
+    ({!Style.long_river}, {!River_length}); -1: none. *)
+
 type route_sign = {
   cycle : bool;  (** A cycle route, else a hiking route. *)
   rank : int;  (** Of its network ({!Map_format.Route_sign.rank}). *)
