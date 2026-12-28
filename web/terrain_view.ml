@@ -425,8 +425,8 @@ void main() {
     if (a < 1.0 && b > 0.0) l += (1.0 - a) * b * lines(u_lines[1], grad);
     if ((1.0 - a) * (1.0 - b) * c > 0.0) l += (1.0 - a) * (1.0 - b) * c * lines(u_lines[2], grad);
     l *= steep * shade_mask;
-    if (u_line.w > 0.0) light = abs(light);
-    colour = mix(colour, line_ink * (1.0 + 0.7 * light), l);
+    vec4 ink = line_ink(lit, light, u_line.w > 0.0);
+    colour = mix(colour, ink.rgb, l * ink.a);
   }
   o_colour = vec4(mix(mix(u_ground, colour, seen), u_haze.rgb, haze), 1.0);
 }

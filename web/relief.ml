@@ -69,7 +69,15 @@ let shade_glsl =
    these two slopes. *)
 let cliffs_glsl =
   {|float cliffs(float slope) { return smoothstep(0.6, 1.0, slope); }
-const vec3 line_ink = vec3(0.54, 0.34, 0.18);
+// The ink of the contour lines (rgb), and how much of it (a), over a [relief].
+vec4 line_ink(vec4 relief, float light, bool dark) {
+  const vec3 brown = vec3(0.54, 0.34, 0.18);
+  if (!dark) return vec4(brown * (1. + 0.7 * light), 1.);
+  // Always lighter than the ground: the light on a slope makes the ground of the dark
+  // map as bright as the brown.
+  float lit = smoothstep(0., 0.32, relief.r);
+  return vec4(mix(brown, vec3(0.95, 0.83, 0.66), lit), mix(0.65, 0.95, lit));
+}
 |}
 
 let surface_glsl =
@@ -214,10 +222,11 @@ void main() {
   // The light stays at the top left of the screen: from below, hills look hollow.
   vec2 facing = vec2(-slope.x, slope.y);
   facing = vec2(facing.x*u_rot.x - facing.y*u_rot.y, facing.x*u_rot.y + facing.y*u_rot.x);
+  vec4 relief = shade(normalize(vec3(facing, 1.)), elevation, u_style.w, lightDelta);
   if ((u_cliffs & 2) != 0) {
     colour = vec4(0.);
     lightDelta = 0.;
-  } else colour = shade(normalize(vec3(facing, 1.)), elevation, u_style.w, lightDelta);
+  } else colour = relief;
   if (u_style.y > 0.) {
     float worldSlope = length(rawSlope);
     if (worldSlope > 0.005) {
@@ -230,10 +239,9 @@ void main() {
       if ((u_cliffs & 1) != 0) a *= 1. - cliffs(worldSlope);
       if (u_hasGaps != 0 && a > 0.) a *= inkMask();
       // Follow the hillshade's light without changing line coverage or gaps.
-      // On a dark map brighten both sides: darker ink sinks into the ground.
-      float tint = u_dark != 0 ? abs(lightDelta) : lightDelta;
-      vec3 ink = line_ink * (1. + 0.7 * tint);
-      colour = vec4(ink*a, a) + (1.-a)*colour;
+      vec4 ink = line_ink(relief, lightDelta, u_dark != 0);
+      a *= ink.a;
+      colour = vec4(ink.rgb*a, a) + (1.-a)*colour;
     }
   }
 }
