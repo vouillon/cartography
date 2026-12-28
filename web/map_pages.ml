@@ -118,11 +118,7 @@ let fetch_range t (r : int Chunk_policy.range) =
           if not (List.is_empty !ok) then installed t (List.rev !ok);
           match !err with None -> Promise.resolve () | Some msg -> fail msg)
   | None ->
-      let init : Fetch.requestInit Js.t = Js.Unsafe.obj [||] in
-      init##.headers :=
-        Fetch.headers_of_list
-          [ ("Range", Printf.sprintf "bytes=%.0f-%.0f" r.first r.last) ];
-      Fetch.fetch_with_init (Js.string t.url) init
+      Range_request.fetch t.url ~first:r.first ~last:r.last
       |> Promise.then_ (fun (resp : Fetch.response Js.t) ->
           let status = resp##.status in
           if status <> 206 && status <> 200 then

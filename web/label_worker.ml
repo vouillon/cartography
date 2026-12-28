@@ -753,13 +753,9 @@ and fetch_net st (range : int Chunk_policy.range) =
         }
       in
       st.live <- r :: st.live;
-      let init : Fetch.requestInit Js.t = Js.Unsafe.obj [||] in
-      init##.headers :=
-        Fetch.headers_of_list
-          [ ("Range", Printf.sprintf "bytes=%.0f-%.0f" local_first local_last) ];
-      init##.signal := controller##.signal;
       ignore
-        (Fetch.fetch_with_init (Js.string url) init
+        (Range_request.fetch url ~first:local_first ~last:local_last
+           ~signal:(Js.Unsafe.inject controller##.signal)
         |> Promise.then_ (fun (resp : Fetch.response Js.t) ->
             let status = resp##.status in
             if status <> 206 && status <> 200 then

@@ -59,11 +59,8 @@ let max_range = ref (512 * 1024)
 
 (* [None]: an HTTP error; a promise rejected for lack of network. *)
 let fetch_range url ~first ~length =
-  let init : Fetch.requestInit Js.t = Js.Unsafe.obj [||] in
-  init##.headers :=
-    Fetch.headers_of_list
-      [ ("Range", Printf.sprintf "bytes=%d-%d" first (first + length - 1)) ];
-  Fetch.fetch_with_init (Js.string url) init
+  Range_request.fetch url ~first:(float first)
+    ~last:(float (first + length - 1))
   |> Promise.then_ (fun (r : Fetch.response Js.t) ->
       match r##.status with
       | (200 | 206) as status ->

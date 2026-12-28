@@ -2999,7 +2999,9 @@ of the start (epoch ms): the page's `create`… `ready`, `inited`, `view`, `resu
 **Offline.** The worker gets a `MessagePort` to the store worker (`Store.port`, the
 store worker's `port` operation): it reads stored chunks there (16 at a time) and fetches
 the others through it (`store: true`), so they are written to the store as the page's
-loader would. Without the store (`store=0`), plain range requests.
+loader would. Without the store (`store=0`), plain range requests. Neither kind
+goes through the browser's own cache (`range_request.ml`): Chrome would send the ranges
+of a file one at a time, each a round trip after the one before.
 
 **Hysteresis.** The chains live in the worker, so does their state: kept from one step
 to the next as on the main thread, and the first chain kept when only the sets change.

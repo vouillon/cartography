@@ -964,7 +964,9 @@ async function fetchRange(m) {
   const ak = abortKey(m, m.id);
   aborts.set(ak, controller);
   try {
-    const resp = await fetch(m.url, { headers: { Range: `bytes=${m.first}-${m.last}` }, signal: controller.signal });
+    // Not through the browser's cache, as in range_request.ml: it would send the ranges of
+    // a file one at a time.
+    const resp = await fetch(m.url, { headers: { Range: `bytes=${m.first}-${m.last}` }, cache: 'no-store', signal: controller.signal });
     if (resp.status !== 206 && resp.status !== 200) throw new Error(`${m.url}: HTTP ${resp.status}`);
     const buf = await resp.arrayBuffer();
     if (controller.signal.aborted) throw new DOMException('Aborted', 'AbortError');

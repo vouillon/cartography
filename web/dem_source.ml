@@ -126,14 +126,10 @@ let limited ?(abort = ignore) ~bytes p =
          settled ();
          Promise.resolve v)
 
-let range url first last =
+let range ?browser_cache url first last =
   let controller = Js.Unsafe.new_obj Js.Unsafe.global##._AbortController [||] in
-  let init : Fetch.requestInit Js.t = Js.Unsafe.obj [||] in
-  Js.Unsafe.set init (Js.string "signal") (field controller "signal");
-  init##.headers :=
-    Fetch.headers_of_list
-      [ ("Range", Printf.sprintf "bytes=%.0f-%.0f" first last) ];
-  Fetch.fetch_with_init (Js.string url) init
+  Range_request.fetch ?browser_cache url ~first ~last
+    ~signal:(field controller "signal")
   |> Promise.then_ (fun (r : Fetch.response Js.t) ->
       if r##.status <> 200 && r##.status <> 206 then
         reject_msg "DEM range request failed"
@@ -149,8 +145,9 @@ let u32_le s i =
   Int64.to_float
     (Int64.logand (Int64.of_int32 (String.get_int32_le s i)) 0xffffffffL)
 
+(* Asked for at every visit, before anything else: the browser may keep it. *)
 let load url =
-  range url 0. (initial_probe -. 1.)
+  range ~browser_cache:true url 0. (initial_probe -. 1.)
   |> Promise.then_ (fun ((buf : Typed_array.arrayBuffer Js.t), whole) ->
       let got = float buf##.byteLength in
       if got <. 64. then reject_msg "invalid DEM header"
@@ -191,7 +188,7 @@ let load url =
           match slice_checked buf ~offset:0. ~len:(int_of_float root) with
           | Some prefix -> Promise.resolve prefix
           | None -> reject_msg "invalid DEM header"
-        else range url 0. (root -. 1.) |> Promise.map fst)
+        else range ~browser_cache:true url 0. (root -. 1.) |> Promise.map fst)
 
 let blob v =
   {

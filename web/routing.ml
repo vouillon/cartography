@@ -364,15 +364,7 @@ let slice_checked (buf : Typed_array.arrayBuffer Js.t) ~offset ~len =
 let fetch_range url (offset, len) =
   if len <= 0 then Promise.resolve (new%js Typed_array.arrayBuffer 0)
   else
-    let init : Fetch.requestInit Js.t = Js.Unsafe.obj [||] in
-    init##.headers :=
-      Fetch.headers_of_list
-        [
-          ( "Range",
-            Printf.sprintf "bytes=%.0f-%.0f" offset (offset +. float (len - 1))
-          );
-        ];
-    Fetch.fetch_with_init (Js.string url) init
+    Range_request.fetch url ~first:offset ~last:(offset +. float (len - 1))
     |> Promise.then_ (fun (resp : Fetch.response Js.t) ->
         let status = resp##.status in
         if status <> 206 && status <> 200 then

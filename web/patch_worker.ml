@@ -320,10 +320,7 @@ type fetch_result =
   result
 
 let fetch url ~first ~last : fetch_result Promise.t =
-  let init : Fetch.requestInit Js.t = Js.Unsafe.obj [||] in
-  init##.headers :=
-    Fetch.headers_of_list [ ("Range", Printf.sprintf "bytes=%d-%d" first last) ];
-  Fetch.fetch_with_init (Js.string url) init
+  Range_request.fetch url ~first:(float first) ~last:(float last)
   |> Promise.then_ (fun (r : Fetch.response Js.t) ->
       let status = r##.status in
       if status <> 206 && status <> 200 then
