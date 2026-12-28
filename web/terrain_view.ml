@@ -52,7 +52,9 @@ type locs = {
   u_cell : Js.number_t WebGL.uniformLocation Js.t;
   u_cells : int WebGL.uniformLocation Js.t;
   u_cast_shadow : Js.number_t WebGL.uniformLocation Js.t;
-  u_view_eye : [ `vec4 ] WebGL.uniformLocation Js.t;
+  u_v_haze : [ `vec4 ] WebGL.uniformLocation Js.t;
+  u_v_eye : [ `vec3 ] WebGL.uniformLocation Js.t;
+  u_tilt_w : Js.number_t WebGL.uniformLocation Js.t;
 }
 
 type block = { bx : int; by : int; byte_offset : int; count : int }
@@ -75,8 +77,11 @@ type prog = { program : WebGL.program Js.t; locs : locs }
 
 type t = {
   gl : Gl.ctx;
-  prog_full : prog;
-  prog_no_cast : prog;
+  prog_4_cast : prog;
+  prog_4_plain : prog;
+  prog_5_cast : prog;
+  prog_5_plain : prog;
+  prog_flat : prog;
   vao : WebGL2.vertexArrayObject Js.t;
   meshes_coarse : (WebGL.buffer Js.t * block array) array;
   meshes_fine : (WebGL.buffer Js.t * block array) array;
@@ -132,7 +137,7 @@ let heights_size = 1024
 let first_unit = Perspective.unit_ + 1
 let slopes_unit = first_unit + 7
 
-let vertex =
+let vertex ~cast_shadow =
   "#version 300 es\n" ^ Perspective.glsl
   ^ {|
 uniform vec4 u_square; // its centre from that of the view, its middle; east, north, CSS pixels
@@ -140,82 +145,21 @@ uniform float u_cell;
 uniform int u_cells;
 uniform vec2 u_rot;    // cosine and sine of the bearing
 uniform vec4 u_far;    // of the view from above: half sizes, ordinate
-out vec2 v_at;         // CSS pixels from the centre of the view
-out highp vec2 v_p;    // afar_box clip space for cast-shadow height marching
+uniform highp vec4 u_v_haze; // h0, haze distance, eye distance, px per metre
+uniform highp vec3 u_v_eye;  // -d*sin, d*cos, px_per_metre * rise
+|}
+  ^ (if cast_shadow then
+       "uniform mediump float u_cast_shadow;\n\
+        out mediump float v_cast_shadow;\n"
+     else "")
+  ^ {|out vec2 v_at;         // CSS pixels from the centre of the view
 out float v_away;
 out highp float v_height;
-void main() {
-  int stride = u_cells + 1;
-  int half_c = u_cells >> 1;
-  ivec2 i = ivec2(gl_VertexID % stride, gl_VertexID / stride);
-  vec2 g = u_square.xy + vec2(i - half_c) * u_cell;
-  vec2 r = abs(g - u_square.zw) / (float(half_c) * u_cell);
-  float m = smoothstep(0.70, 0.92, max(r.x, r.y));
-  v_at = vec2(g.x * u_rot.x - g.y * u_rot.y, g.x * u_rot.y + g.y * u_rot.x);
-  vec2 p = vec2(v_at.x, v_at.y - u_far.z) / u_far.xy;
-  highp float h = ground(p);
-  ivec2 odd = i & 1;
-  if (m > 0.0 && (odd.x != 0 || odd.y != 0)) {
-    vec2 d = (odd.x != 0 && odd.y != 0) ? vec2(1.0, -1.0) : vec2(odd);
-    vec2 da = vec2(d.x * u_rot.x - d.y * u_rot.y, d.x * u_rot.y + d.y * u_rot.x) * u_cell / u_far.xy;
-    h = mix(h, 0.5 * (ground(p - da) + ground(p + da)), m);
-  }
-  v_p = p;
-  v_height = h;
-  gl_Position = u_tilt * vec4(p, v_height, 1.0);
-  v_away = gl_Position.w;
-}
-|}
-
-(* A contour line of the pictures would go up and down with the triangles of a steep side,
-   where the least error of place is a large one of height. There, the lines are those of
-   the heights of the mesh itself. Not where the ground is less steep: the heights are
-   too coarse for it. *)
-let fragment ~cast_shadow =
-  {|#version 300 es
-precision mediump float;
-uniform sampler2D u_near;
-uniform sampler2D u_middle;
-uniform sampler2D u_afar;
-uniform sampler2D u_far1;
-uniform sampler2D u_far2;
-uniform int u_count;
-uniform highp vec3 u_views[10];  // to the clip space of each picture
-uniform highp sampler2D u_slopes[5]; // the way down, east and north, in each picture
-uniform highp vec2 u_shade;     // height of the centre, contrast
-uniform vec2 u_turn;      // cosine and sine of the bearing
-uniform highp vec4 u_haze;      // colour, distance it takes
-uniform vec3 u_ground;    // the colour of what is not drawn yet
-uniform highp vec4 u_lines[3];   // of the first pictures: interval, phases, pixels of the view for one
-uniform highp vec4 u_line;       // CSS pixels for a metre, their device pixels, distance of the eye, dark
+out mediump float v_haze;
+out mediump vec3 v_view_dir;
 |}
   ^ (if cast_shadow then
-       {|uniform highp sampler2DArray u_heights;
-uniform mediump int u_layers;
-uniform highp vec3 u_height_x[4];
-uniform highp vec3 u_height_y[4];
-uniform highp float u_above[4];
-uniform highp vec4 u_far;
-uniform mediump float u_cast_shadow; // > 0: cast mountain shadow strength (0 in dense cities)
-|}
-     else "")
-  ^ {|uniform highp vec4 u_view_eye;       // (0, -d*sin, d*cos, px_per_metre * rise)
-in highp vec2 v_at;
-in highp vec2 v_p;
-in highp float v_away;
-in highp float v_height;
-out vec4 o_colour;
-uniform sampler2D u_kinds1;       // what the ground is made of (rgb) + water mask (a)
-uniform sampler2D u_kinds2;
-uniform vec4 u_textures;          // of the woods and the rock, of the scree; whether there
-uniform highp vec4 u_paper;       // its place at the centre, east, north and up; units for a pixel
-uniform highp vec4 u_paper_at;    // units for a metre up; levels above the coarsest; rotation
-|}
-  ^ Relief.light_glsl ^ Relief.shade_glsl ^ Relief.cliffs_glsl
-  ^ Chunk_renderer.noise_glsl
-  ^ (if cast_shadow then
-       {|
-// Single-layer elevation sample for soft cast mountain shadows.
+       {|// Single-layer elevation sample for soft cast mountain shadows.
 highp float fast_ground(highp vec2 p, out float ok) {
   highp vec3 q = vec3(p, 1.0);
   for (int i = 0; i < u_layers; i++) {
@@ -233,38 +177,178 @@ highp float fast_ground(highp vec2 p, out float ok) {
 }
 |}
      else "")
-  ^ {|// The grain of the paper laid on a steep side: along it, and up.
-float paper(highp vec2 q, float level, vec3 kinds) {
+  ^ {|void main() {
+  int stride = u_cells + 1;
+  int half_c = u_cells >> 1;
+  ivec2 i = ivec2(gl_VertexID % stride, gl_VertexID / stride);
+  vec2 g = u_square.xy + vec2(i - half_c) * u_cell;
+  vec2 r = abs(g - u_square.zw) / (float(half_c) * u_cell);
+  float m = smoothstep(0.70, 0.92, max(r.x, r.y));
+  v_at = vec2(g.x * u_rot.x - g.y * u_rot.y, g.x * u_rot.y + g.y * u_rot.x);
+  vec2 p = vec2(v_at.x, v_at.y - u_far.z) / u_far.xy;
+  highp float h = ground(p);
+  ivec2 odd = i & 1;
+  if (m > 0.0 && (odd.x != 0 || odd.y != 0)) {
+    vec2 d = (odd.x != 0 && odd.y != 0) ? vec2(1.0, -1.0) : vec2(odd);
+    vec2 da = vec2(d.x * u_rot.x - d.y * u_rot.y, d.x * u_rot.y + d.y * u_rot.x) * u_cell / u_far.xy;
+    h = mix(h, 0.5 * (ground(p - da) + ground(p + da)), m);
+  }
+  v_height = h;
+  gl_Position = u_tilt * vec4(p, v_height, 1.0);
+  v_away = gl_Position.w;
+  v_view_dir = normalize(vec3(-v_at.x, u_v_eye.x - v_at.y, u_v_eye.y - h * u_v_eye.z));
+  // Altitude-aware valley haze: slightly denser mist in deep valleys, clearer air on high peaks.
+  float elev = u_v_haze.x + h;
+  float valley_mist = 1.0
+    + 0.38 * (1.0 - smoothstep(-700.0, 0.0, h))
+    - 0.30 * smoothstep(100.0, 1200.0, h) * smoothstep(1200.0, 3200.0, elev);
+  v_haze = 1.0 - exp(-pow(max(0.0, v_away - u_v_haze.z) / u_v_haze.y * valley_mist, 1.3));
+|}
+  ^ (if cast_shadow then
+       {|  // Soft cast mountain shadows marched along the sun vector in u_heights.
+  float cs = 0.0;
+  if (u_cast_shadow > 0.01) {
+    highp vec2 sun_p = vec2(-0.65, 0.76) / u_far.xy;
+    const float tan_alt = 0.58;
+    const float steps[6] = float[6](22.0, 52.0, 110.0, 220.0, 440.0, 860.0);
+    for (int k = 0; k < 6; k++) {
+      float d_px = steps[k];
+      float ok;
+      highp float h_occ = fast_ground(p + sun_p * d_px, ok);
+      if (ok > 0.5) {
+        highp float d_m = d_px / max(u_v_haze.w, 1e-4);
+        highp float excess = h_occ - h - d_m * tan_alt;
+        cs = max(cs, clamp(excess / (d_m * 0.20 + 14.0), 0.0, 1.0));
+      }
+    }
+    cs *= u_cast_shadow;
+  }
+  v_cast_shadow = cs;
+|}
+     else "")
+  ^ "}\n"
+
+(* Specialized noise helpers for terrain_view: avoids pulling Chunk_renderer's
+   full water-ripples/Voronoi-stones/ridgy-branch uber-helper into the fragment shader. *)
+let terrain_noise_glsl ~steep =
+  {|uniform mediump sampler2D u_noise;
+float noiseGrid1(highp vec2 p) {
+  highp vec2 i = floor(p);
+  vec2 f = vec2(p - i);
+  vec4 h = texelFetch(u_noise, ivec2(i) & 127, 1);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(h.r, h.g, f.x), mix(h.b, h.a, f.x), f.y);
+}
+|}
+  ^
+  if steep then
+    {|float noiseAt(highp vec2 p) {
+  return texelFetch(u_noise, ivec2(p) & 255, 0).r;
+}
+float noiseGrid0(highp vec2 p) {
+  highp vec2 i = floor(p);
+  vec2 f = vec2(p - i);
+  vec4 h = texelFetch(u_noise, ivec2(i) & 255, 0);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(h.r, h.g, f.x), mix(h.b, h.a, f.x), f.y);
+}
+float noiseGrid2Ridgy(highp vec2 p) {
+  highp vec2 i = floor(p);
+  vec2 f = vec2(p - i);
+  vec4 h = texelFetch(u_noise, ivec2(i) & 63, 2);
+  h = 1.0 - abs(2.0 * h - 1.0);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(h.r, h.g, f.x), mix(h.b, h.a, f.x), f.y);
+}
+float sides(float slope) { return smoothstep(0.8, 1.4, slope); }
+|}
+  else ""
+
+(* A contour line of the pictures would go up and down with the triangles of a steep side,
+   where the least error of place is a large one of height. There, the lines are those of
+   the heights of the mesh itself. Not where the ground is less steep: the heights are
+   too coarse for it. *)
+let fragment ~cast_shadow ~far_count ~steep =
+  {|#version 300 es
+precision mediump float;
+uniform sampler2D u_near;
+uniform sampler2D u_middle;
+uniform sampler2D u_afar;
+uniform sampler2D u_far1;
+|}
+  ^ (if far_count >= 5 then "uniform sampler2D u_far2;\n" else "")
+  ^ {|uniform int u_count;
+uniform highp vec3 u_views[10];  // to the clip space of each picture
+uniform highp sampler2D u_slopes[5]; // the way down, east and north, in each picture
+uniform highp vec2 u_shade;     // height of the centre, contrast
+uniform vec2 u_turn;      // cosine and sine of the bearing
+uniform highp vec4 u_haze;      // colour, distance it takes
+uniform vec3 u_ground;    // the colour of what is not drawn yet
+|}
+  ^ (if steep then
+       "uniform highp vec4 u_lines[3];   // of the first pictures: interval, \
+        phases, pixels of the view for one\n"
+     else "")
+  ^ {|uniform highp vec4 u_line;       // CSS pixels for a metre, their device pixels, distance of the eye, dark
+uniform mediump float u_tilt_w;  // smoothstep(0.15, 0.70, sin(pitch))
+in highp vec2 v_at;
+in highp float v_away;
+in highp float v_height;
+in mediump float v_haze;
+|}
+  ^ (if cast_shadow then "in mediump float v_cast_shadow;\n" else "")
+  ^ {|in mediump vec3 v_view_dir;
+out vec4 o_colour;
+uniform sampler2D u_kinds1;       // what the ground is made of (rgb) + water mask (a)
+uniform sampler2D u_kinds2;
+uniform vec4 u_textures;          // of the woods and the rock, of the scree; whether there
+uniform highp vec4 u_paper;       // its place at the centre, east, north and up; units for a pixel
+uniform highp vec4 u_paper_at;    // units for a metre up; levels above the coarsest; rotation
+|}
+  ^ Relief.light_glsl ^ Relief.shade_glsl
+  ^ (if steep then Relief.cliffs_glsl else "")
+  ^ terrain_noise_glsl ~steep
+  ^ (if steep then
+       {|// The grain of the paper laid on a steep side: along the dominant horizontal axis, and up.
+float side(highp vec2 xy, bool use_y, vec3 kinds, float level, float w_max) {
+  float vis = 1.0 - smoothstep(1.0, 2.0, w_max * exp2(level));
+  if (vis <= 0.0) return 0.0;
+  highp float z = v_height * u_paper_at.x + u_paper.z;
+  highp vec2 q = vec2(use_y ? xy.y : xy.x, z);
   float n = floor(level), t = level - n;
   q *= exp2(n);
-  float mid = noiseGrid(q * 2.0, 0, false) - 0.5;
-  float a = 0.70 * (noiseGrid(q, 0, false) - 0.5) + 0.30 * mid;
-  float b = 0.70 * mid + 0.30 * (noiseGrid(q * 4.0, 0, false) - 0.5);
+  float mid = noiseGrid0(q * 2.0) - 0.5;
+  float a = 0.70 * (noiseGrid0(q) - 0.5) + 0.30 * mid;
+  float b = 0.70 * mid + 0.30 * (noiseGrid0(q * 4.0) - 0.5);
   float g = 0.068 * mix(a, b, t);
-  // The textures of the pictures: rock, woods, scree
+  // Dominant landcover texture on the steep face (rock, woods, or scree).
   vec3 much = kinds * u_textures.xxy;
-  float over = 0.0;
-  if (much.r > 0.01) over += much.r * mix(landcover(q, a, 3.0), landcover(q * 2.0, b, 3.0), t);
-  if (much.g > 0.01) over += much.g * mix(landcover(q, a, 2.0), landcover(q * 2.0, b, 2.0), t);
-  if (much.b > 0.01) over += much.b * mix(landcover(q, a, 4.0), landcover(q * 2.0, b, 4.0), t);
-  return g + over * (u_line.w > 0.0 ? 0.6 : 1.0);
-}
-float side(highp vec2 slope, vec3 kinds) {
-  vec2 r = u_paper_at.zw;
-  mat2 back = mat2(r.x, -r.y, r.y, r.x);
-  highp vec3 q = vec3(back * v_at * u_paper.w, v_height * u_paper_at.x) + u_paper.xyz;
-  highp vec2 s = back * slope;
-  highp float m = max(abs(s.x), abs(s.y));
-  s /= max(m, 1e-9);
-  float east = smoothstep(0.35, 0.65, float(s.x * s.x / dot(s, s)));
-  // As fine on the screen near and far
-  float level = clamp(u_paper_at.y + log2(float(u_line.z / v_away)), 0.0, 7.0);
-  float g = 0.0;
-  if (east > 0.0) g += east * paper(q.yz, level, kinds);
-  if (east < 1.0) g += (1.0 - east) * paper(q.xz, level, kinds);
-  // Not where it is seen edge-on
-  highp vec3 wide = fwidth(q) * exp2(level);
-  return g * (1.0 - smoothstep(1.0, 2.0, float(max(max(wide.x, wide.y), wide.z))));
+  float w = max(much.r, max(much.g, much.b));
+  if (w > 0.01) {
+    highp vec2 ql = t > 0.5 ? q * 2.0 : q;
+    float gl = t > 0.5 ? b : a;
+    float over;
+    if (much.r >= much.g && much.r >= much.b) {
+      highp vec2 p = vec2(ql.x + ql.y, 2.0 * ql.y - ql.x);
+      float rn = noiseGrid2Ridgy(p * 0.25) - 0.5;
+      float crack = (1.0 - smoothstep(0.01, 0.14, abs(rn)))
+                  * (1.0 - smoothstep(-0.15, 0.20, gl));
+      over = 0.085 * rn - 0.095 * (crack - 0.13);
+    } else if (much.g >= much.b) {
+      highp vec2 p = vec2(ql.x + ql.y, ql.y - ql.x);
+      float wn = noiseGrid1(p * 0.5) - 0.5;
+      over = 0.05 * (smoothstep(-0.15, 0.15, wn + 0.32 * gl) - 0.5);
+    } else {
+      highp vec2 p = vec2(ql.x + ql.y, ql.y - ql.x) * 0.45;
+      highp vec2 cell = floor(p);
+      vec2 f = vec2(p - cell);
+      vec2 j = vec2(noiseAt(cell), noiseAt(cell + vec2(37.0, 91.0)));
+      vec2 d = 0.12 + 0.76 * j - f;
+      over = 0.08 * (2.0 * j.x - 1.0) * (1.0 - smoothstep(0.11, 0.25, dot(d, d)));
+    }
+    g += w * over * (u_line.w > 0.0 ? 0.6 : 1.0);
+  }
+  return g * vis;
 }
 float line(highp float interval, highp float phase, highp float grad, float width, vec2 crowded) {
   float density = float(grad * u_line.y / interval);
@@ -274,14 +358,16 @@ float line(highp float interval, highp float phase, highp float grad, float widt
   return fade * (1.0 - smoothstep(radius - 0.5, radius + 0.5, float(from / max(grad, 1e-7))));
 }
 // As in the relief
-float lines(highp vec4 l, highp float grad) {
+float lines(highp vec4 l, highp float grad, float inv_away) {
   if (l.x <= 0.0) return 0.0;
-  float wide = float(l.w) * min(1.5, float(u_line.z / v_away));
+  float wide = float(l.w) * min(1.5, inv_away);
   float major = line(5.0 * l.x, l.z, grad, 1.25 * wide, vec2(1.0 / 6.0, 1.0 / 3.0));
   float minor = line(l.x, l.y, grad, 0.80 * wide, vec2(1.0 / 8.0, 1.0 / 4.0));
   return major * 0.44 + (1.0 - major) * minor * 0.28;
 }
-highp vec2 ax, ay;     // from this pixel to the next ones
+|}
+     else "")
+  ^ {|highp vec2 ax, ay;     // from this pixel to the next ones
 vec2 down;
 vec4 sum;        // what is seen (rgb and ground-shading mask in a), and what is left for the next pictures
 float left;
@@ -303,125 +389,126 @@ float look(sampler2D s, highp sampler2D slopes, highp vec3 vx, highp vec3 vy) {
 void main() {
   ax = dFdx(v_at);
   ay = dFdy(v_at);
-  highp vec2 dh = vec2(dFdx(v_height), dFdy(v_height));
-  sum = vec4(0.0);
+|}
+  ^ (if steep then "  highp vec2 dh = vec2(dFdx(v_height), dFdy(v_height));\n"
+     else "")
+  ^ {|  sum = vec4(0.0);
   down = vec2(0.0);
   left = 1.0;
   float a = look(u_near, u_slopes[0], u_views[0], u_views[1]);
   float b = look(u_middle, u_slopes[1], u_views[2], u_views[3]);
   float c = look(u_afar, u_slopes[2], u_views[4], u_views[5]);
   if (u_count >= 4) look(u_far1, u_slopes[3], u_views[6], u_views[7]);
-  if (u_count >= 5) look(u_far2, u_slopes[4], u_views[8], u_views[9]);
-  // Altitude-aware valley haze: slightly denser mist in deep valleys, clearer air on high peaks.
-  float elev = float(u_shade.x + v_height);
-  float valley_mist = 1.0
-    + 0.38 * (1.0 - smoothstep(-700.0, 0.0, float(v_height)))
-    - 0.30 * smoothstep(100.0, 1200.0, float(v_height)) * smoothstep(1200.0, 3200.0, elev);
-  float haze = 1.0 - exp(-pow(float(max(0.0, v_away - u_line.z) / u_haze.w) * valley_mist, 1.3));
-  float seen = 1.0 - left;
+|}
+  ^ (if far_count >= 5 then
+       "  if (u_count >= 5) look(u_far2, u_slopes[4], u_views[8], u_views[9]);\n"
+     else "")
+  ^ {|  float seen = 1.0 - left;
   if (seen <= 0.0) {
-    o_colour = vec4(mix(u_ground, u_haze.rgb, haze), 1.0);
+    o_colour = vec4(mix(u_ground, u_haze.rgb, v_haze), 1.0);
     return;
   }
   vec3 colour = sum.rgb / seen;
   // Alpha holds the landcover mask (1 on ground, 0 on roads, water, flat buildings).
   float shade_mask = sum.a / seen;
-  // The slope, from what changes to the next pixels.
-  highp float det = ax.x * ay.y - ax.y * ay.x;
-  highp vec2 slope = abs(det) < 1e-9 ? vec2(0.0)
-    : vec2(dh.x * ay.y - dh.y * ax.y, dh.y * ax.x - dh.x * ay.x)
-      * (u_line.x / det);
-  float slope_len = float(length(slope));
-  float steep = cliffs(slope_len);
-  float upright = sides(slope_len) * max(max(a, b), c);
-  vec4 k1 = vec4(0.0);
-  vec4 k2 = vec4(0.0);
-  if ((upright > 0.0 && shade_mask > 0.01) || shade_mask < 0.99) {
-    highp vec3 at = vec3(v_at, 1.0);
-    if (u_textures.z > 0.0)
-      k1 = textureLod(u_kinds1,
-        0.5 + 0.5 * vec2(dot(at, u_views[2]), dot(at, u_views[3])), 0.0);
-    if (u_textures.w > 0.0)
-      k2 = textureLod(u_kinds2,
-        0.5 + 0.5 * vec2(dot(at, u_views[4]), dot(at, u_views[5])), 0.0);
-  }
-  float grain = 0.0;
-  if (upright > 0.0 && shade_mask > 0.01) {
-    grain = upright * shade_mask * side(slope, mix(c * k2.rgb, k1.rgb, b));
-  }
+  vec4 lit = vec4(0.0);
+  float light = 0.0;
+  if (shade_mask > 0.01) {
+    // The light stays at the top left of the screen, however old the pictures.
+    down /= seen;
+    down = vec2(down.x * u_turn.x - down.y * u_turn.y, down.x * u_turn.y + down.y * u_turn.x);
+    lit = shade(normalize(vec3(down, 1.0)), float(u_shade.x + v_height), float(u_shade.y), light);
 |}
   ^ (if cast_shadow then
-       {|  // Real cast mountain shadows marched along the sun vector in u_heights.
-  float cast_shadow = 0.0;
-  if (u_cast_shadow > 0.01 && shade_mask > 0.01) {
-    highp vec2 sun_p = vec2(-0.65, 0.76) / u_far.xy;
-    const float tan_alt = 0.58;
-    float steps[6] = float[6](22.0, 52.0, 110.0, 220.0, 440.0, 860.0);
-    for (int k = 0; k < 6; k++) {
-      float d_px = steps[k];
-      float ok;
-      highp float h_occ = fast_ground(v_p + sun_p * d_px, ok);
-      if (ok > 0.5) {
-        // Over 65,504 when zoomed out: too much for 16 bits
-        highp float d_m = d_px / max(u_line.x, 1e-4);
-        highp float excess = h_occ - v_height - d_m * tan_alt;
-        float occ = float(clamp(excess / (d_m * 0.20 + 14.0), 0.0, 1.0));
-        cast_shadow = max(cast_shadow, occ);
-      }
+       {|    float cs = v_cast_shadow;
+    if (cs > 0.0 && light > 0.0) {
+      lit *= 1.0 - 0.65 * cs;
     }
-    cast_shadow *= u_cast_shadow;
-  }
 |}
      else "")
-  ^ {|  // The light stays at the top left of the screen, however old the pictures.
-  down /= seen;
-  down = vec2(down.x * u_turn.x - down.y * u_turn.y, down.x * u_turn.y + down.y * u_turn.x);
-  float light;
-  vec4 lit = shade(normalize(vec3(down, 1.0)), elev, float(u_shade.y), light);
+  ^ {|    lit *= shade_mask;
+    colour = lit.rgb + (1.0 - lit.a) * colour;
 |}
   ^ (if cast_shadow then
-       {|  if (cast_shadow > 0.0 && light > 0.0) {
-    lit *= 1.0 - 0.65 * cast_shadow;
-  }
+       {|    if (cs > 0.0) {
+      vec3 cast_tint = u_line.w > 0.0 ? vec3(0.06, 0.08, 0.14) : vec3(0.14, 0.21, 0.36);
+      float sun_fac = clamp(0.65 + 0.55 * light, 0.35, 1.0);
+      colour = mix(colour, cast_tint, cs * shade_mask * 0.25 * sun_fac);
+    }
 |}
      else "")
-  ^ {|  lit *= shade_mask;
-  colour = lit.rgb + (1.0 - lit.a) * colour + grain;
+  ^ "  }\n"
+  ^ (if steep then
+       {|  // Steep cliff contours & side textures vs water Fresnel/ripples are mutually
+  // exclusive in scope so Mali keeps the full shader within 32 work registers (100% occ).
+  if (shade_mask > 0.5) {
+    highp float det = ax.x * ay.y - ax.y * ay.x;
+    highp vec2 slope = abs(det) < 1e-9 ? vec2(0.0)
+      : vec2(dh.x * ay.y - dh.y * ax.y, dh.y * ax.x - dh.x * ay.x)
+        * (u_line.x / det);
+    float slope_len = float(length(slope));
+    float w_max = float(max(max(abs(ax.x) + abs(ay.x), abs(ax.y) + abs(ay.y)) * u_paper.w,
+                            (abs(dh.x) + abs(dh.y)) * u_paper_at.x));
+    highp float grad = length(dh);
+    vec2 r_rot = u_paper_at.zw;
+    mat2 back = mat2(r_rot.x, -r_rot.y, r_rot.y, r_rot.x);
+    highp vec2 bs = back * slope;
+    bool use_y = abs(bs.x) >= abs(bs.y);
+    float inv_away = float(u_line.z / max(v_away, 1.0));
+    float steep = cliffs(slope_len);
+    if (steep > 0.0) {
+      vec4 ink = line_ink(lit, light, u_line.w > 0.0);
+      highp vec4 lp = a >= 0.5 ? u_lines[0] : (b >= 0.5 ? u_lines[1] : u_lines[2]);
+      float l = lines(lp, grad, inv_away) * steep * shade_mask;
+      colour = mix(colour, ink.rgb, l * ink.a);
+    }
+    float upright = sides(slope_len) * max(max(a, b), c);
+    if (upright > 0.0) {
+      highp vec3 at = vec3(v_at, 1.0);
+      vec3 kinds = vec3(0.0);
+      if (u_textures.w > 0.0)
+        kinds = c * textureLod(u_kinds2,
+          0.5 + 0.5 * vec2(dot(at, u_views[4]), dot(at, u_views[5])), 0.0).rgb;
+      if (u_textures.z > 0.0)
+        kinds = mix(kinds, textureLod(u_kinds1,
+          0.5 + 0.5 * vec2(dot(at, u_views[2]), dot(at, u_views[3])), 0.0).rgb, b);
+      highp vec2 back_at = back * v_at * u_paper.w + u_paper.xy;
+      float level = clamp(float(u_paper_at.y) + log2(inv_away), 0.0, 7.0);
+      colour += upright * shade_mask * side(back_at, use_y, kinds, level, w_max);
+    }
+  } else {
 |}
-  ^ (if cast_shadow then
-       {|  if (cast_shadow > 0.0) {
-    vec3 cast_tint = u_line.w > 0.0 ? vec3(0.06, 0.08, 0.14) : vec3(0.14, 0.21, 0.36);
-    float sun_fac = clamp(0.65 + 0.55 * light, 0.35, 1.0);
-    colour = mix(colour, cast_tint, cast_shadow * shade_mask * 0.25 * sun_fac);
-  }
-|}
-     else "")
-  ^ {|  // Soft grazing-angle Fresnel sky sheen with continuous, Nyquist-filtered ripples on water.
-  if (shade_mask < 0.99) {
-    float water = mix(c * k2.a, k1.a, clamp(a + b, 0.0, 1.0));
+     else "  if (shade_mask < 0.99) {\n")
+  ^ {|    // Soft grazing-angle Fresnel sky sheen with continuous, Nyquist-filtered ripples on water.
+    highp vec3 at = vec3(v_at, 1.0);
+    float water = 0.0;
+    if (u_textures.w > 0.0)
+      water = c * textureLod(u_kinds2,
+        0.5 + 0.5 * vec2(dot(at, u_views[4]), dot(at, u_views[5])), 0.0).a;
+    if (u_textures.z > 0.0)
+      water = mix(water, textureLod(u_kinds1,
+        0.5 + 0.5 * vec2(dot(at, u_views[2]), dot(at, u_views[3])), 0.0).a, clamp(a + b, 0.0, 1.0));
     water *= (1.0 - shade_mask) * smoothstep(0.02, 0.08, colour.b - colour.r);
     if (water > 0.01) {
-      float tilt_w = smoothstep(0.15, 0.70, float(-u_view_eye.y / max(u_line.z, 1.0)));
       vec2 r_rot = u_paper_at.zw;
       mat2 back = mat2(r_rot.x, -r_rot.y, r_rot.y, r_rot.x);
+      highp vec2 back_at = back * v_at * u_paper.w + u_paper.xy;
+      float w_pix = float(0.5 * max(length(ax), length(ay)) * u_paper.w);
       // Crossfade two world-locked octaves across zoom and distance to avoid shimmer/pops.
       float wlvl = clamp(float(u_paper_at.y) + log2(float(u_line.z / max(v_away, 1.0))) - 0.6, 0.0, 6.0);
       float wn = floor(wlvl), wt = wlvl - wn;
       highp float wscale = exp2(wn);
-      highp vec2 wq = 0.5 * (back * v_at * u_paper.w + u_paper.xy);
-      highp vec2 wq0 = wq * wscale;
-      highp vec2 wq1 = wq0 * 2.0;
-      float w_base = float(0.5 * max(length(ax), length(ay)) * u_paper.w * wscale);
+      highp vec2 wq0 = (0.5 * back_at) * wscale;
+      float w_base = w_pix * float(wscale);
       float aa0 = 1.0 - smoothstep(0.25, 0.65, w_base);
+      vec2 r0 = vec2(noiseGrid1(wq0) - 0.5,
+                     noiseGrid1(wq0 + vec2(37.0, 91.0)) - 0.5) * aa0;
       float aa1 = 1.0 - smoothstep(0.25, 0.65, w_base * 2.0);
-      vec2 r0 = vec2(noiseGrid(wq0, 1, false) - 0.5,
-                     noiseGrid(wq0 + vec2(37.0, 91.0), 1, false) - 0.5) * aa0;
-      vec2 r1 = vec2(noiseGrid(wq1, 1, false) - 0.5,
-                     noiseGrid(wq1 + vec2(37.0, 91.0), 1, false) - 0.5) * aa1;
+      vec2 r1 = vec2(noiseGrid1(wq0 * 2.0) - 0.5,
+                     noiseGrid1(wq0 * 2.0 + vec2(37.0, 91.0)) - 0.5) * aa1;
       vec2 rip = mix(r0, r1, wt) * 0.13;
       vec3 nw = normalize(vec3(rip, 1.0));
-      highp vec3 to_eye = u_view_eye.xyz - vec3(v_at, float(v_height) * u_view_eye.w);
-      vec3 view_dir = normalize(vec3(to_eye));
+      vec3 view_dir = normalize(v_view_dir);
       float ndv = clamp(dot(nw, view_dir), 0.0, 1.0);
       float fresnel = pow(1.0 - ndv, 1.85);
       bool is_dark = u_line.w > 0.0;
@@ -449,20 +536,10 @@ void main() {
       if (is_dark) spec *= 0.38;
       vec3 sun_col = is_dark ? vec3(0.30, 0.40, 0.54) : vec3(1.0, 0.99, 0.95);
       wcol = mix(wcol, sun_col, spec);
-      colour = mix(colour, wcol, water * tilt_w);
+      colour = mix(colour, wcol, water * u_tilt_w);
     }
   }
-  if (steep > 0.0 && shade_mask > 0.01) {
-    highp float grad = length(dh);
-    float l = 0.0;
-    if (a > 0.0) l += a * lines(u_lines[0], grad);
-    if (a < 1.0 && b > 0.0) l += (1.0 - a) * b * lines(u_lines[1], grad);
-    if ((1.0 - a) * (1.0 - b) * c > 0.0) l += (1.0 - a) * (1.0 - b) * c * lines(u_lines[2], grad);
-    l *= steep * shade_mask;
-    vec4 ink = line_ink(lit, light, u_line.w > 0.0);
-    colour = mix(colour, ink.rgb, l * ink.a);
-  }
-  o_colour = vec4(mix(mix(u_ground, colour, seen), u_haze.rgb, haze), 1.0);
+  o_colour = vec4(mix(mix(u_ground, colour, seen), u_haze.rgb, v_haze), 1.0);
 }
 |}
 
@@ -473,9 +550,10 @@ let create (gl : Gl.ctx) =
   | None -> None
   | Some _ -> (
       try
-        let make_prog ~name ~cast_shadow =
+        let make_prog ~name ~cast_shadow ~far_count ~steep =
           let program =
-            Gl.program gl ~name ~vertex ~fragment:(fragment ~cast_shadow)
+            Gl.program gl ~name ~vertex:(vertex ~cast_shadow)
+              ~fragment:(fragment ~cast_shadow ~far_count ~steep)
           in
           let persp = Perspective.locs gl program in
           gl##useProgram program;
@@ -511,14 +589,28 @@ let create (gl : Gl.ctx) =
               u_cell = u "u_cell";
               u_cells = u "u_cells";
               u_cast_shadow = u "u_cast_shadow";
-              u_view_eye = u "u_view_eye";
+              u_v_haze = u "u_v_haze";
+              u_v_eye = u "u_v_eye";
+              u_tilt_w = u "u_tilt_w";
             }
           in
           { program; locs }
         in
-        let prog_full = make_prog ~name:"terrain view" ~cast_shadow:true
-        and prog_no_cast =
-          make_prog ~name:"terrain view plain" ~cast_shadow:false
+        let prog_4_cast =
+          make_prog ~name:"terrain view 4" ~cast_shadow:true ~far_count:4
+            ~steep:true
+        and prog_4_plain =
+          make_prog ~name:"terrain view 4 plain" ~cast_shadow:false ~far_count:4
+            ~steep:true
+        and prog_5_cast =
+          make_prog ~name:"terrain view 5" ~cast_shadow:true ~far_count:5
+            ~steep:true
+        and prog_5_plain =
+          make_prog ~name:"terrain view 5 plain" ~cast_shadow:false ~far_count:5
+            ~steep:true
+        and prog_flat =
+          make_prog ~name:"terrain view flat" ~cast_shadow:false ~far_count:4
+            ~steep:false
         in
         let vao = gl##createVertexArray in
         gl##bindVertexArray vao;
@@ -648,8 +740,11 @@ let create (gl : Gl.ctx) =
         Some
           {
             gl;
-            prog_full;
-            prog_no_cast;
+            prog_4_cast;
+            prog_4_plain;
+            prog_5_cast;
+            prog_5_plain;
+            prog_flat;
             vao;
             meshes_coarse;
             meshes_fine;
@@ -1554,7 +1649,14 @@ let draw ?(fine = true) (t : t) (cam : Camera.t) (v : views) tilt ~h0
   let gl = t.gl in
   let rise = Camera.rise cam in
   let cast_shadow = if fine && contrast >. 0. then rise *. contrast else 0. in
-  let pr = if cast_shadow >. 0.01 then t.prog_full else t.prog_no_cast in
+  let n = shown t v in
+  let pr =
+    if n <= 4 && (cam.flat_ground || contrast <=. 0.) then t.prog_flat
+    else if n <= 4 then
+      if cast_shadow >. 0.01 then t.prog_4_cast else t.prog_4_plain
+    else if cast_shadow >. 0.01 then t.prog_5_cast
+    else t.prog_5_plain
+  in
   let locs = pr.locs in
   gl##viewport 0 0 gl##.drawingBufferWidth gl##.drawingBufferHeight;
   gl##disable gl##._BLEND;
@@ -1578,7 +1680,6 @@ let draw ?(fine = true) (t : t) (cam : Camera.t) (v : views) tilt ~h0
   let d = Camera.eye_distance cam in
   let hw, hh, y = v.afar_box in
   four locs.u_far hw hh y 0.;
-  let n = shown t v in
   gl##uniform1i locs.u_count n;
   for i = 0 to 4 do
     gl##activeTexture (gl##._TEXTURE0 + first_unit + i);
@@ -1610,8 +1711,14 @@ let draw ?(fine = true) (t : t) (cam : Camera.t) (v : views) tilt ~h0
   gl##uniform2f locs.u_shade (Js.float h0) (Js.float contrast);
   gl##uniform2f locs.u_turn (Js.float cam.cos) (Js.float cam.sin);
   (* In the mountains, one sees tens of kilometres away. *)
+  let haze_dist = Float.max (14_000. *. px_per_metre) (2.4 *. d) in
   three locs.u_ground (background.r, background.g, background.b);
-  four locs.u_haze r g b (Float.max (14_000. *. px_per_metre) (2.4 *. d));
+  four locs.u_haze r g b haze_dist;
+  four locs.u_v_haze h0 haze_dist d px_per_metre;
+  three locs.u_v_eye (-.d *. cam.tsin, d *. cam.tcos, px_per_metre *. rise);
+  let tilt_t = Float.max 0. (Float.min 1. ((cam.tsin -. 0.15) /. 0.55)) in
+  gl##uniform1f locs.u_tilt_w
+    (Js.float (tilt_t *. tilt_t *. (3. -. (2. *. tilt_t))));
   (let from = Float.floor cam.zoom -. 4. in
    let units = 0.32 *. Map_format.Mercator.pixels_per_unit ~zoom:from in
    let up = units *. px_per_metre /. Camera.pixels_per_unit cam in
@@ -1643,8 +1750,6 @@ let draw ?(fine = true) (t : t) (cam : Camera.t) (v : views) tilt ~h0
   four locs.u_line px_per_metre cam.dpr d (if dark then 1. else 0.);
   if cast_shadow >. 0.01 then
     gl##uniform1f locs.u_cast_shadow (Js.float cast_shadow);
-  four locs.u_view_eye 0. (-.d *. cam.tsin) (d *. cam.tcos)
-    (px_per_metre *. rise);
   gl##bindVertexArray t.vao;
   gl##uniform2f locs.u_rot (Js.float cam.cos) (Js.float cam.sin);
   let scale = Camera.pixels_per_unit cam in

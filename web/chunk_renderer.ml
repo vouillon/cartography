@@ -235,21 +235,15 @@ uniform highp vec4 u_sides_at;   // >= 0: slopes, -1: none, -2: kinds; inv_ex; 1
 }
 |}
 
-(* Paper-only grain without landcover or kinds classification: used by building
-   extrusions (world-locked in 3D tilted view, no [u_sides]) and the background
-   grain pass (with [u_sides]). *)
-let paper_only_glsl ~sides ~world_3d =
+(* Paper-only grain without landcover or kinds classification: used by 2D building
+   extrusions (no [u_sides]) and the background grain pass (with [u_sides]). *)
+let paper_only_glsl ~sides =
   {|uniform highp vec2 u_grain_vp;
 uniform highp vec2 u_grain_rot;  // cosine and sine of the bearing
 uniform highp vec4 u_grain0;
 uniform highp vec4 u_grain1;
 uniform mediump sampler2D u_noise;
 |}
-  ^ (if world_3d then
-       {|in highp vec2 v_paper_uv;
-uniform highp float u_paper_k;
-|}
-     else "")
   ^ (if sides then
        {|uniform highp sampler2D u_sides; // slopes from Relief.draw ~slopes:true
 uniform highp vec4 u_sides_at;   // >= 0: slopes, -1: none; inv_ex; 1/w, 1/h
@@ -264,57 +258,28 @@ float sides(float slope) { return smoothstep(0.8, 1.4, slope); }
   return mix(mix(h.r, h.g, f.x), mix(h.b, h.a, f.x), f.y);
 }
 vec4 paper_fill(vec4 colour) {
+  if (u_grain0.w <= 0.0 && u_grain1.w <= 0.0) return colour;
 |}
-  ^ (if world_3d then
-       {|  highp vec2 q0, q1;
-  float w0, w1;
-  if (u_paper_k > 0.0) {
-    highp float zoom_scale = clamp(u_paper_k * gl_FragCoord.w, 1.0, 128.0);
-    highp vec2 wide = fwidth(v_paper_uv) * zoom_scale;
-    float vis = 1.0 - smoothstep(1.0, 2.0, float(max(wide.x, wide.y)));
-    if (vis <= 0.0) return colour;
-    float level = float(log2(zoom_scale));
-    float n = floor(level);
-    float t = level - n;
-    q0 = v_paper_uv * exp2(n);
-    q1 = q0 * 2.0;
-    w0 = vis * (1.0 - t);
-    w1 = vis * t;
-  } else {
-    if (u_grain0.w <= 0.0 && u_grain1.w <= 0.0) return colour;
-    highp vec2 d = gl_FragCoord.xy - u_grain_vp;
-    d = vec2(d.x * u_grain_rot.x + d.y * u_grain_rot.y, d.y * u_grain_rot.x - d.x * u_grain_rot.y);
-    q0 = d * u_grain0.z + u_grain0.xy;
-    q1 = d * u_grain1.z + u_grain1.xy;
-    w0 = u_grain0.w;
-    w1 = u_grain1.w;
-  }
-|}
-     else
-       {|  if (u_grain0.w <= 0.0 && u_grain1.w <= 0.0) return colour;
-|}
-       ^ (if sides then
-            {|  float lying = 1.0;
+  ^ (if sides then
+       {|  float lying = 1.0;
   if (u_sides_at.x >= 0.0) {
     highp vec2 slope = textureLod(u_sides, gl_FragCoord.xy * u_sides_at.zw, 0.0).rg * u_sides_at.y;
     lying = 1.0 - sides(length(slope));
     if (lying == 0.0) return colour;
   }
 |}
-          else "")
-       ^ {|  highp vec2 d = gl_FragCoord.xy - u_grain_vp;
+     else "")
+  ^ {|  highp vec2 d = gl_FragCoord.xy - u_grain_vp;
   d = vec2(d.x * u_grain_rot.x + d.y * u_grain_rot.y, d.y * u_grain_rot.x - d.x * u_grain_rot.y);
   highp vec2 q0 = d * u_grain0.z + u_grain0.xy;
   highp vec2 q1 = d * u_grain1.z + u_grain1.xy;
-  float w0 = u_grain0.w, w1 = u_grain1.w;
-|})
-  ^ {|  float mid = noiseGrid0(q1) - 0.5;
+  float mid = noiseGrid0(q1) - 0.5;
   float g0 = 0.70 * (noiseGrid0(q0) - 0.5) + 0.30 * mid;
   float g1 = 0.0;
-  if (w1 > 0.0) {
+  if (u_grain1.w > 0.0) {
     g1 = 0.70 * mid + 0.30 * (noiseGrid0(q1 * 2.0) - 0.5);
   }
-  float g = 0.068 * (w0 * g0 + w1 * g1);
+  float g = 0.068 * (u_grain0.w * g0 + u_grain1.w * g1);
   return vec4(clamp(colour.rgb + |}
   ^ (if sides then "lying * g" else "g")
   ^ {|, 0.0, 1.0), colour.a);
@@ -336,7 +301,7 @@ precision mediump float;
 uniform mediump vec4 u_colour;  // premultiplied
 out vec4 o_colour;
 |}
-  ^ paper_only_glsl ~sides:true ~world_3d:false
+  ^ paper_only_glsl ~sides:true
   ^ {|void main() { o_colour = paper_fill(u_colour); }
 |}
 
@@ -1331,9 +1296,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
            let ex =
              Extrude.create gl ~quads:(Line_program.quads line) ~width
                ~grain:
-                 (if grain then
-                    Some (paper_only_glsl ~sides:false ~world_3d:true)
-                  else None)
+                 (if grain then Some (paper_only_glsl ~sides:false) else None)
            in
            let locs part =
              let p = Extrude.program ex part in
@@ -3721,12 +3684,13 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
         in
         let each ?(view = view) ?bind_elements part f =
           Extrude.use ex part view;
-          (match (part, grain, slope_grain) with
-          | Extrude.Roofs, Some (locs, _), _ -> set_grain locs
-          | Walls, Some (_, locs), _ -> set_grain locs
-          | Slopes, _, Some (locs, _) -> set_grain locs
-          | Slope_walls, _, Some (_, locs) -> set_grain locs
-          | _ -> ());
+          (if not raised_only then
+             match (part, grain, slope_grain) with
+             | Extrude.Roofs, Some (locs, _), _ -> set_grain locs
+             | Walls, Some (_, locs), _ -> set_grain locs
+             | Slopes, _, Some (locs, _) -> set_grain locs
+             | Slope_walls, _, Some (_, locs) -> set_grain locs
+             | _ -> ());
           draw_raised ?bind_elements part f
         in
         let draw_roof_tris c s =

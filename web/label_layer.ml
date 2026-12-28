@@ -7,28 +7,41 @@ module P = Label_place
    uniforms (which cap out at 256 vec4s). *)
 let max_classes = 512
 
-let vertex =
-  "#version 300 es\n" ^ Perspective.glsl
-  ^ Printf.sprintf
-      {|
+let vertex ~tilted =
+  "#version 300 es\n"
+  ^ (if tilted then Perspective.glsl else "")
+  ^ {|
 uniform vec2 u_centre;     // view centre - reference point, frame metres
 uniform float u_ppu;       // device pixels per metre
 uniform vec2 u_rot;        // cosine and sine of the bearing
-uniform vec2 u_since;      // of what the view turned by since the layout
-uniform vec2 u_half;       // half the drawing buffer, device pixels
+|}
+  ^ (if tilted then
+       "uniform vec2 u_since;      // of what the view turned by since the \
+        layout\n"
+     else "")
+  ^ {|uniform vec2 u_half;       // half the drawing buffer, device pixels
 uniform float u_now;       // ms
 uniform vec2 u_atlas;      // atlas size, pixels
-uniform float u_h0;        // reference elevation in tilted view, metres
-layout(std140) uniform Styles {
+|}
+  ^ (if tilted then
+       "uniform float u_h0;        // reference elevation in tilted view, metres\n"
+     else "")
+  ^ Printf.sprintf
+      {|layout(std140) uniform Styles {
   vec4 u_fill[%d];         // premultiplied
   vec4 u_halo[%d];
 };
-in vec2 a_anchor;          // frame metres - reference point
-in vec2 a_offset;          // device pixels, y down
-in vec2 a_uv;              // atlas pixels
-in vec4 a_misc;            // class, fade start (ms), fade direction, mode (0 ribbon, 1 snap mask, 2 snap RGBA)
-in float a_lift;           // > -1e8: exact absolute elevation (m) on a lifted 3D bridge; else ground
-out vec2 v_uv;
+layout(location = 0) in vec2 a_anchor;   // frame metres - reference point
+layout(location = 1) in vec2 a_offset;   // device pixels, y down
+layout(location = 2) in vec2 a_uv;       // atlas pixels
+layout(location = 3) in vec4 a_misc;     // class, fade start (ms), fade direction, mode (0 ribbon, 1 snap mask, 2 snap RGBA)
+|}
+      max_classes max_classes
+  ^ (if tilted then
+       "layout(location = 4) in float a_lift;    // > -1e8: exact absolute \
+        elevation (m) on a lifted 3D bridge; else ground\n"
+     else "")
+  ^ {|out vec2 v_uv;
 flat out vec4 v_fill;
 flat out vec4 v_halo;
 flat out float v_alpha;
@@ -49,30 +62,33 @@ void main() {
   // The texts are laid out for the bearing; only the anchors turn, and those along a line
   // in a tilted view, that is not laid out at every frame.
   p = vec2(p.x * u_rot.x - p.y * u_rot.y, -(p.x * u_rot.y + p.y * u_rot.x));
-  if (u_tilted == 1) {
-    vec2 flip = vec2(1.0, -1.0);
-    vec2 at = p * flip / u_half;
-    // Along a line, the text lies on the ground (or lifted bridge deck); else it stands.
-    vec2 o = a_offset * flip;
-    o = vec2(o.x * u_since.x - o.y * u_since.y, o.x * u_since.y + o.y * u_since.x);
-    vec2 q_pos = a_misc.w > 0.5 ? at : at + o / u_half;
-    highp float z_m = a_lift > -1e8 ? (a_lift - u_h0) : ground(q_pos);
-    vec4 c = u_tilt * vec4(q_pos, z_m, 1.0);
-    if (c.w <= 0.0 || alpha <= 0.0) { alpha = 0.0; gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }
-    else {
-      if (a_misc.w > 0.5) {
-        // Not to whole pixels: as the view moves, each would tremble on its own.
-        vec2 q = c.xy / c.w * u_half + a_offset * flip;
-        c.xy = q / u_half * c.w;
-      }
-      gl_Position = vec4(c.xy, 0.0, c.w);
+|}
+  ^ (if tilted then
+       {|  vec2 flip = vec2(1.0, -1.0);
+  vec2 at = p * flip / u_half;
+  // Along a line, the text lies on the ground (or lifted bridge deck); else it stands.
+  vec2 o = a_offset * flip;
+  o = vec2(o.x * u_since.x - o.y * u_since.y, o.x * u_since.y + o.y * u_since.x);
+  vec2 q_pos = a_misc.w > 0.5 ? at : at + o / u_half;
+  highp float z_m = a_lift > -1e8 ? (a_lift - u_h0) : ground(q_pos);
+  vec4 c = u_tilt * vec4(q_pos, z_m, 1.0);
+  if (c.w <= 0.0) { alpha = 0.0; gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }
+  else {
+    if (a_misc.w > 0.5) {
+      // Not to whole pixels: as the view moves, each would tremble on its own.
+      vec2 q = c.xy / c.w * u_half + a_offset * flip;
+      c.xy = q / u_half * c.w;
     }
-  } else {
-  if (a_misc.w > 0.5) p = floor(p + u_half + 0.5) - u_half;
+    gl_Position = vec4(c.xy, 0.0, c.w);
+  }
+|}
+     else
+       {|  if (a_misc.w > 0.5) p = floor(p + u_half + 0.5) - u_half;
   p += a_offset;
   gl_Position = vec4(p.x / u_half.x, -p.y / u_half.y, 0.0, 1.0);
-  }
-  v_uv = a_uv / u_atlas;
+|})
+  ^ Printf.sprintf
+      {|  v_uv = a_uv / u_atlas;
   int cls = clamp(int(a_misc.x + 0.5), 0, %d);
   v_fill = u_fill[cls];
   v_halo = u_halo[cls];
@@ -80,7 +96,7 @@ void main() {
   v_direct = a_misc.w > 1.5 ? 1.0 : 0.0;
 }
 |}
-      max_classes max_classes (max_classes - 1)
+      (max_classes - 1)
 
 let fragment =
   {|#version 300 es
@@ -253,6 +269,19 @@ and frame = {
   f_uploads : int;
 }
 
+type prog = {
+  program : WebGL.program Js.t;
+  u_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
+  u_ppu : Js.number_t WebGL.uniformLocation Js.t;
+  u_rot : [ `vec2 ] WebGL.uniformLocation Js.t;
+  u_since : [ `vec2 ] WebGL.uniformLocation Js.t option;
+  u_half : [ `vec2 ] WebGL.uniformLocation Js.t;
+  u_now : Js.number_t WebGL.uniformLocation Js.t;
+  u_atlas : [ `vec2 ] WebGL.uniformLocation Js.t;
+  u_h0 : Js.number_t WebGL.uniformLocation Js.t option;
+  persp : Perspective.locs option;
+}
+
 type t = {
   gl : Gl.ctx;
   manifest : Map_manifest.t;
@@ -267,18 +296,10 @@ type t = {
       (** Those of [atlas_styles] at a text scale of 1. *)
   mutable text_scale : float;
   atlas : Text_atlas.t;
-  program : WebGL.program Js.t;
+  prog_2d : prog;
+  prog_3d : prog;
   ubo : WebGL.buffer Js.t;
   palette : Typed_array.float32Array Js.t;
-  u_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
-  u_ppu : Js.number_t WebGL.uniformLocation Js.t;
-  u_rot : [ `vec2 ] WebGL.uniformLocation Js.t;
-  u_since : [ `vec2 ] WebGL.uniformLocation Js.t;
-  u_half : [ `vec2 ] WebGL.uniformLocation Js.t;
-  u_now : Js.number_t WebGL.uniformLocation Js.t;
-  u_atlas : [ `vec2 ] WebGL.uniformLocation Js.t;
-  u_h0 : Js.number_t WebGL.uniformLocation Js.t;
-  persp : Perspective.locs;
   vao : WebGL2.vertexArrayObject Js.t;
   vbuf : WebGL.buffer Js.t;
   mutable base : float;
@@ -485,7 +506,37 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     if Array.length styles = max_classes then styles
     else Array.append styles [| contour_style |]
   in
-  let p = Gl.program gl ~name:"labels" ~vertex ~fragment in
+  let make_prog ~name ~tilted =
+    let p = Gl.program gl ~name ~vertex:(vertex ~tilted) ~fragment in
+    gl##useProgram p;
+    gl##uniform1i (Gl.uniform gl p "u_tex") 0;
+    let block : Js.Unsafe.any =
+      Js.Unsafe.meth_call gl "getUniformBlockIndex"
+        [| Js.Unsafe.inject p; Js.Unsafe.inject (Js.string "Styles") |]
+    in
+    let invalid : Js.Unsafe.any =
+      Js.Unsafe.get gl (Js.string "INVALID_INDEX")
+    in
+    if Js.strict_equals block invalid then failwith "no uniform block Styles";
+    ignore
+      (Js.Unsafe.meth_call gl "uniformBlockBinding"
+         [| Js.Unsafe.inject p; block; Js.Unsafe.inject 0 |]
+        : Js.Unsafe.any);
+    {
+      program = p;
+      u_centre = Gl.uniform gl p "u_centre";
+      u_ppu = Gl.uniform gl p "u_ppu";
+      u_rot = Gl.uniform gl p "u_rot";
+      u_since = (if tilted then Some (Gl.uniform gl p "u_since") else None);
+      u_half = Gl.uniform gl p "u_half";
+      u_now = Gl.uniform gl p "u_now";
+      u_atlas = Gl.uniform gl p "u_atlas";
+      u_h0 = (if tilted then Some (Gl.uniform gl p "u_h0") else None);
+      persp = (if tilted then Some (Perspective.locs gl p) else None);
+    }
+  in
+  let prog_2d = make_prog ~name:"labels 2d" ~tilted:false
+  and prog_3d = make_prog ~name:"labels 3d" ~tilted:true in
   let palette = new%js Typed_array.float32Array (8 * max_classes) in
   let fill_palette theme =
     Array.iteri
@@ -505,18 +556,6 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
       atlas_styles
   in
   fill_palette Map_theme.General;
-  gl##useProgram p;
-  gl##uniform1i (Gl.uniform gl p "u_tex") 0;
-  let block : Js.Unsafe.any =
-    Js.Unsafe.meth_call gl "getUniformBlockIndex"
-      [| Js.Unsafe.inject p; Js.Unsafe.inject (Js.string "Styles") |]
-  in
-  let invalid : Js.Unsafe.any = Js.Unsafe.get gl (Js.string "INVALID_INDEX") in
-  if Js.strict_equals block invalid then failwith "no uniform block Styles";
-  ignore
-    (Js.Unsafe.meth_call gl "uniformBlockBinding"
-       [| Js.Unsafe.inject p; block; Js.Unsafe.inject 0 |]
-      : Js.Unsafe.any);
   let ubo_target : WebGL.bufferTarget =
     Js.Unsafe.get gl (Js.string "UNIFORM_BUFFER")
   in
@@ -532,17 +571,11 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
   let vbuf = gl##createBuffer and ibuf = gl##createBuffer in
   gl##bindBuffer gl##._ARRAY_BUFFER_ vbuf;
   List.iter
-    (fun (name, size, off) ->
-      let a = Gl.attrib gl p name in
-      gl##enableVertexAttribArray a;
-      gl##vertexAttribPointer a size gl##._FLOAT Js._false (4 * floats) (4 * off))
-    [
-      ("a_anchor", 2, 0);
-      ("a_offset", 2, 2);
-      ("a_uv", 2, 4);
-      ("a_misc", 4, 6);
-      ("a_lift", 1, 10);
-    ];
+    (fun (loc, size, off) ->
+      gl##enableVertexAttribArray loc;
+      gl##vertexAttribPointer loc size gl##._FLOAT Js._false (4 * floats)
+        (4 * off))
+    [ (0, 2, 0); (1, 2, 2); (2, 2, 4); (3, 4, 6); (4, 1, 10) ];
   gl##bindBuffer gl##._ELEMENT_ARRAY_BUFFER_ ibuf;
   gl##bindVertexArray_ Js.null;
   {
@@ -555,18 +588,10 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     text_scale = 1.;
     atlas =
       Text_atlas.create ?rows:atlas_rows ~icons:m.extras.icons gl atlas_styles;
-    program = p;
+    prog_2d;
+    prog_3d;
     ubo;
     palette;
-    u_centre = Gl.uniform gl p "u_centre";
-    u_ppu = Gl.uniform gl p "u_ppu";
-    u_rot = Gl.uniform gl p "u_rot";
-    u_since = Gl.uniform gl p "u_since";
-    u_half = Gl.uniform gl p "u_half";
-    u_now = Gl.uniform gl p "u_now";
-    u_atlas = Gl.uniform gl p "u_atlas";
-    u_h0 = Gl.uniform gl p "u_h0";
-    persp = Perspective.locs gl p;
     vao;
     vbuf;
     base = now ();
@@ -2856,31 +2881,36 @@ let draw ?tilt ?(h0 = 0.) ?(defer_layout = false) t (cam : Camera.t) =
       and h = float gl##.drawingBufferHeight in
       if w <=. 0. || h <=. 0. then 0
       else begin
-        gl##useProgram t.program;
-        Perspective.set gl t.persp tilt;
+        let pr = if Option.is_some tilt then t.prog_3d else t.prog_2d in
+        gl##useProgram pr.program;
+        Option.iter (fun persp -> Perspective.set gl persp tilt) pr.persp;
         gl##bindVertexArray t.vao;
         Text_atlas.flush t.atlas;
         gl##activeTexture gl##._TEXTURE0;
         gl##bindTexture gl##._TEXTURE_2D_ (Text_atlas.texture t.atlas);
-        gl##uniform2f t.u_centre
+        gl##uniform2f pr.u_centre
           (Js.float (cam.cx -. t.ref_x))
           (Js.float (cam.cy -. t.ref_y));
-        gl##uniform1f t.u_ppu (Js.float (Camera.pixels_per_unit cam *. cam.dpr));
-        gl##uniform2f t.u_rot (Js.float cam.cos) (Js.float cam.sin);
-        (let cos, sin =
-           Camera.rotation (Camera.difference t.layout_bearing cam.bearing)
-         and k =
-           if Float.is_finite t.layout_zoom then
-             Float.pow 2. (cam.zoom -. t.layout_zoom)
-           else 1.
-         in
-         gl##uniform2f t.u_since (Js.float (cos *. k)) (Js.float (sin *. k)));
-        gl##uniform2f t.u_half (Js.float (w /. 2.)) (Js.float (h /. 2.));
-        gl##uniform1f t.u_now (Js.float (now () -. t.base));
-        gl##uniform2f t.u_atlas
+        gl##uniform1f pr.u_ppu
+          (Js.float (Camera.pixels_per_unit cam *. cam.dpr));
+        gl##uniform2f pr.u_rot (Js.float cam.cos) (Js.float cam.sin);
+        Option.iter
+          (fun u_since ->
+            let cos, sin =
+              Camera.rotation (Camera.difference t.layout_bearing cam.bearing)
+            and k =
+              if Float.is_finite t.layout_zoom then
+                Float.pow 2. (cam.zoom -. t.layout_zoom)
+              else 1.
+            in
+            gl##uniform2f u_since (Js.float (cos *. k)) (Js.float (sin *. k)))
+          pr.u_since;
+        gl##uniform2f pr.u_half (Js.float (w /. 2.)) (Js.float (h /. 2.));
+        gl##uniform1f pr.u_now (Js.float (now () -. t.base));
+        gl##uniform2f pr.u_atlas
           (Js.float (float (Text_atlas.width t.atlas)))
           (Js.float (float (Text_atlas.height t.atlas)));
-        gl##uniform1f t.u_h0 (Js.float h0);
+        Option.iter (fun u_h0 -> gl##uniform1f u_h0 (Js.float h0)) pr.u_h0;
         gl##drawElements gl##._TRIANGLES t.n_indices gl##._UNSIGNED_INT_ 0;
         gl##bindVertexArray_ Js.null;
         t.draw_ms <- now () -. t_start;

@@ -13,8 +13,12 @@ let from_zoom = 15.5
    apart, with its uniforms: half more draw calls with the parts of the buildings. *)
 let styles_width = 64
 
-let common ~mask ~shift =
-  "#version 300 es\n" ^ Perspective.glsl_loop
+let common ~persp ~mask ~shift =
+  "#version 300 es\n"
+  ^ (match persp with
+    | `None -> ""
+    | `Unroll -> Perspective.glsl
+    | `Loop -> Perspective.glsl_loop)
   ^ Printf.sprintf
       {|
 uniform highp sampler2D u_points;
@@ -38,76 +42,86 @@ vec4 colour_of(vec4 style) {
 }
 // Of a roof: the part of the distance from the ground to the eye
 float lift_of(float metres) { return min(0.6, u_rate * metres); }
-// NDC z from 0.99 on the ground to -0.99 at 0.6 of the way to the eye
-vec4 placed(vec2 p, float lift) {
-  if (u_tilted == 1) {
-    // The true height: undoes [drawn].
-    float metres = 1000.0 * lift;
-    float high = metres > 60.0 ? 60.0 + (metres - 60.0) / 0.4 : metres;
-    return tilted(p, u_raise.x * mix(metres, high, u_raise.y));
-  }
-  float w = 1.0 - lift;
-  return vec4(p, -1.32 + 2.31 * w, w);
-}
 // Of two roofs, or walls, at the same place the one of the first layer is seen, in
 // whatever order they are drawn.
 float behind(vec4 style) { return 4e-7 * style.w; }
 const vec4 nowhere = vec4(2.0, 2.0, 2.0, 1.0);
 |}
       mask shift mask shift (styles_width - 1) styles_width
-
-(* In the view tilted, a building stands on the ground at one place ({!Bases}): its roof is
-   level on a slope. The foot of its walls follows the ground. *)
-let based ~mask ~shift =
-  Printf.sprintf
-    {|
-uniform highp isampler2D u_bases;
+  ^
+  match persp with
+  | `None ->
+      {|// NDC z from 0.99 on the ground to -0.99 at 0.6 of the way to the eye
+vec4 placed(vec2 p, float lift) {
+  float w = 1.0 - lift;
+  return vec4(p, -1.32 + 2.31 * w, w);
+}
+|}
+  | `Unroll | `Loop ->
+      (* In the view tilted, a building stands on the ground at one place ({!Bases}):
+         its roof is level on a slope. The foot of its walls follows the ground. *)
+      Printf.sprintf
+        {|uniform highp isampler2D u_bases;
 vec2 base_of(int i) {
-  if (u_tilted == 0) return vec2(0.0);
   i += u_row_shift;
   return u_scale * (%g * vec2(texelFetch(u_bases, ivec2(i & %d, i >> %d), 0).xy) - u_centre);
 }
 vec4 placed_on(vec2 base, vec2 p, float lift) {
-  if (u_tilted == 0) return placed(p, lift);
+  // The true height: undoes [drawn].
   float metres = 1000.0 * lift;
   float high = metres > 60.0 ? 60.0 + (metres - 60.0) / 0.4 : metres;
   return u_tilt * vec4(p, ground(base) + u_raise.x * mix(metres, high, u_raise.y), 1.0);
 }
 |}
-    Bases.unit_ mask shift
+        Bases.unit_ mask shift
 
 (* The grain of a roof stays on it as it leans, that of the zoom it is seen at: as
-   [Chunk_renderer]'s for the map, but from the lift. In the tilted 3D view, world-locked
-   paper coordinates are passed to the fragment shader instead. *)
-let roof_grain has =
+   [Chunk_renderer]'s for the map, but from the lift. *)
+let roof_grain_2d has =
   if has then
     {|
 uniform vec4 u_seen;  // the zoom, its whole part, grain units per pixel there
 uniform vec2 u_phases[5];
-uniform highp vec4 u_paper3d;  // tilted: phase x, phase y, units/Mercator m, units/vertical m
 flat out highp vec4 v_grain0;
 flat out highp vec4 v_grain1;
-out highp vec2 v_paper_uv;
-void grain(float lift, vec2 pt) {
-  if (u_tilted == 1) {
-    v_grain0 = vec4(0.0);
-    v_grain1 = vec4(0.0);
-    v_paper_uv = (pt - u_centre) * u_paper3d.z + u_paper3d.xy;
-    return;
-  }
+void grain(float lift) {
   float zoom = u_seen.x - log2(1.0 - lift), z = floor(zoom);
   int k = clamp(int(z - u_seen.y), 0, 3);
   float unit = u_seen.z * exp2(z - u_seen.y) * (1.0 - lift);
   v_grain0 = vec4(u_phases[k], unit, 1.0 - (zoom - z));
   v_grain1 = vec4(u_phases[k + 1], 2.0 * unit, zoom - z);
-  v_paper_uv = vec2(0.0);
 }
 |}
-  else "\nvoid grain(float lift, vec2 pt) {}\n"
+  else "\nvoid grain(float lift) {}\n"
 
-let roof_vertex ~has_grain ~mask ~shift =
-  common ~mask ~shift ^ based ~mask ~shift ^ roof_grain has_grain
-  ^ {|
+let roof_vertex ~tilted ~has_grain ~mask ~shift =
+  if tilted then
+    common ~persp:`Unroll ~mask ~shift
+    ^ (if has_grain then
+         {|
+uniform highp vec4 u_paper3d;  // phase x, phase y, units/Mercator m, units/vertical m
+out highp vec2 v_paper_uv;
+|}
+       else "")
+    ^ {|
+flat out mediump vec4 v_colour;
+void main() {
+  vec4 style = style_of(gl_VertexID);
+  float lift = lift_of(style.y);
+  v_colour = colour_of(style);
+  vec2 pt = point(gl_VertexID);
+  gl_Position = placed_on(base_of(gl_VertexID), u_scale * (pt - u_centre), lift);
+|}
+    ^ (if has_grain then
+         "  v_paper_uv = (pt - u_centre) * u_paper3d.z + u_paper3d.xy;\n"
+       else "")
+    ^ {|  gl_Position.z += behind(style) * gl_Position.w;
+}
+|}
+  else
+    common ~persp:`None ~mask ~shift
+    ^ roof_grain_2d has_grain
+    ^ {|
 uniform vec4 u_over;  // instead of its colour, but for a negative alpha
 uniform vec2 u_bevel; // clip-space shift for the sunlit roof edge
 flat out mediump vec4 v_colour;
@@ -115,9 +129,8 @@ void main() {
   vec4 style = style_of(gl_VertexID);
   float lift = lift_of(style.y);
   v_colour = u_over.a < 0.0 ? colour_of(style) : u_over;
-  vec2 pt = point(gl_VertexID);
-  gl_Position = placed_on(base_of(gl_VertexID), u_scale * (pt - u_centre), lift);
-  grain(lift, pt);
+  grain(lift);
+  gl_Position = placed(u_scale * (point(gl_VertexID) - u_centre), lift);
   gl_Position.xy += u_bevel * gl_Position.w;
   gl_Position.z += behind(style) * gl_Position.w;
 }
@@ -132,7 +145,8 @@ vec2 shift_of(float metres) { return u_shadow.xy * min(u_shadow.w, u_shadow.z * 
 
 (* The fills, moved there, as the ends of the shadows. *)
 let shadow_end_vertex ~mask ~shift =
-  common ~mask ~shift ^ shadow_shift
+  common ~persp:`None ~mask ~shift
+  ^ shadow_shift
   ^ {|
 void main() {
   vec2 p = point(gl_VertexID) + shift_of(style_of(gl_VertexID).y);
@@ -164,10 +178,17 @@ vec3 normal_of(vec4 c) {
 |}
     mask shift
 
-let slope_vertex ~has_grain ~mask ~shift =
-  common ~mask ~shift ^ based ~mask ~shift ^ corners ~mask ~shift
-  ^ roof_grain has_grain
-  ^ {|
+let slope_vertex ~tilted ~has_grain ~mask ~shift =
+  if tilted then
+    common ~persp:`Unroll ~mask ~shift
+    ^ corners ~mask ~shift
+    ^ (if has_grain then
+         {|
+uniform highp vec4 u_paper3d;
+out highp vec2 v_paper_uv;
+|}
+       else "")
+    ^ {|
 uniform vec3 u_light;  // east, north, up
 uniform float u_diffuse;
 flat out mediump vec4 v_colour;
@@ -181,8 +202,64 @@ void main() {
   vec3 n = normal_of(c);
   v_shade = max(0.66, 1.0 + u_diffuse * (dot(n, u_light) - u_light.z));
   gl_Position = placed_on(base_of(gl_VertexID), u_scale * (pt - u_centre), mix(foot, lift, c.x));
-  grain(0.5 * (foot + lift), pt);
+|}
+    ^ (if has_grain then
+         "  v_paper_uv = (pt - u_centre) * u_paper3d.z + u_paper3d.xy;\n"
+       else "")
+    ^ {|  gl_Position.z += behind(style) * gl_Position.w;
+}
+|}
+  else
+    common ~persp:`None ~mask ~shift
+    ^ corners ~mask ~shift ^ roof_grain_2d has_grain
+    ^ {|
+uniform vec3 u_light;  // east, north, up
+uniform float u_diffuse;
+flat out mediump vec4 v_colour;
+out mediump float v_shade;
+void main() {
+  vec4 c = corner_of(gl_VertexID);
+  vec4 style = style_of(gl_VertexID);
+  float foot = lift_of(style.x), lift = lift_of(style.y);
+  v_colour = colour_of(style);
+  grain(0.5 * (foot + lift));
+  vec3 n = normal_of(c);
+  v_shade = max(0.66, 1.0 + u_diffuse * (dot(n, u_light) - u_light.z));
+  gl_Position = placed(u_scale * (point(gl_VertexID) - u_centre), mix(foot, lift, c.x));
   gl_Position.z += behind(style) * gl_Position.w;
+}
+|}
+
+(* Pure 3D world-locked paper grain for tilted buildings (u_noise on unit 2). *)
+let paper_3d_glsl =
+  {|uniform mediump sampler2D u_noise;
+in highp vec2 v_paper_uv;
+uniform highp float u_paper_k;
+float noiseGrid0(highp vec2 p) {
+  highp vec2 i = floor(p);
+  vec2 f = vec2(p - i);
+  vec4 h = texelFetch(u_noise, ivec2(i) & 255, 0);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(h.r, h.g, f.x), mix(h.b, h.a, f.x), f.y);
+}
+vec4 paper_fill(vec4 colour) {
+  highp float zoom_scale = clamp(u_paper_k * gl_FragCoord.w, 1.0, 128.0);
+  highp vec2 wide = fwidth(v_paper_uv) * zoom_scale;
+  float vis = 1.0 - smoothstep(1.0, 2.0, float(max(wide.x, wide.y)));
+  if (vis <= 0.0) return colour;
+  float level = float(log2(zoom_scale));
+  float n = floor(level);
+  float t = level - n;
+  highp vec2 q0 = v_paper_uv * exp2(n);
+  highp vec2 q1 = q0 * 2.0;
+  float mid = noiseGrid0(q1) - 0.5;
+  float g0 = 0.70 * (noiseGrid0(q0) - 0.5) + 0.30 * mid;
+  float g1 = 0.0;
+  if (t > 0.0) {
+    g1 = 0.70 * mid + 0.30 * (noiseGrid0(q1 * 2.0) - 0.5);
+  }
+  float g = 0.068 * vis * ((1.0 - t) * g0 + t * g1);
+  return vec4(clamp(colour.rgb + g, 0.0, 1.0), colour.a);
 }
 |}
 
@@ -190,7 +267,11 @@ let paper = function
   | Some glsl -> glsl
   | None -> "vec4 paper_fill(vec4 colour) { return colour; }\n"
 
-(* With the steps of the grain from the vertices ({!roof_grain}). *)
+let paper_3d = function
+  | Some _ -> paper_3d_glsl
+  | None -> "vec4 paper_fill(vec4 colour) { return colour; }\n"
+
+(* With the steps of the grain from the vertices ({!roof_grain_2d}). *)
 let leaning_paper grain =
   let match_prefix line =
     if String.starts_with ~prefix:"uniform highp vec4 u_grain" line then
@@ -208,13 +289,13 @@ let leaning_paper grain =
       | None -> line)
   |> String.concat "\n"
 
-let roof_fragment grain =
+let roof_fragment ~tilted grain =
   {|#version 300 es
 precision mediump float;
 flat in mediump vec4 v_colour;
 out vec4 o_colour;
 |}
-  ^ leaning_paper grain
+  ^ (if tilted then paper_3d grain else leaning_paper grain)
   ^ {|uniform mediump float u_opacity;
 void main() { o_colour = paper_fill(v_colour) * u_opacity; }
 |}
@@ -228,12 +309,15 @@ out vec4 o_colour;
 void main() { o_colour = v_colour * u_opacity; }
 |}
 
-let segment =
+let segment ~tilted =
   {|
 uniform vec2 u_half_viewport;  // device pixels
 uniform int u_first;
 const int corners[6] = int[6](0, 1, 2, 2, 1, 3);
-uniform highp vec2 u_range;  // tilted: the lowest and highest heights around, metres
+|}
+  ^
+  if tilted then
+    {|uniform highp vec2 u_range;  // tilted: the lowest and highest heights around, metres
 // In the view tilted, off the screen whatever the ground and the height there: known
 // before reading them.
 bool off_screen(vec2 a, vec2 b) {
@@ -246,23 +330,25 @@ bool off_screen(vec2 a, vec2 b) {
   return min(min(l.x, l.y), min(r.x, r.y)) < 0.0;
 }
 |}
+  else ""
 
-let slope_fragment grain =
+let slope_fragment ~tilted grain =
   {|#version 300 es
 precision mediump float;
 flat in mediump vec4 v_colour;
 in mediump float v_shade;
 out vec4 o_colour;
 |}
-  ^ leaning_paper grain
+  ^ (if tilted then paper_3d grain else leaning_paper grain)
   ^ {|uniform mediump float u_opacity;
 void main() { o_colour = paper_fill(vec4(min(vec3(1.0), v_colour.rgb * v_shade), v_colour.a)) * u_opacity; }
 |}
 
 (* Only the walls facing the centre are seen: the others are under their roof. So a
    wall is lit as if it faced the centre, whatever the direction of its ring. *)
-let wall_vertex ~has_grain ~slopes ~mask ~shift =
-  common ~mask ~shift ^ based ~mask ~shift ^ segment
+let wall_vertex ~tilted ~has_grain ~slopes ~mask ~shift =
+  common ~persp:(if tilted then `Loop else `None) ~mask ~shift
+  ^ segment ~tilted
   ^ (if slopes then
        corners ~mask ~shift
        ^ {|
@@ -289,7 +375,7 @@ const float at_foot = 1.0;
 bool of_dome(int seg) { return false; }
 float shade_at(int i) { return 1.0; }
 |})
-  ^ (if has_grain then
+  ^ (if tilted && has_grain then
        {|
 uniform highp vec4 u_paper3d;
 out highp vec2 v_paper_uv;
@@ -308,10 +394,10 @@ void main() {
   vec2 a = point(seg), b = point(seg + 1);
   v_light = vec2(0.0);
 |}
-  ^ (if has_grain then "  v_paper_uv = vec2(0.0);\n" else "")
+  ^ (if tilted && has_grain then "  v_paper_uv = vec2(0.0);\n" else "")
   ^ {|  if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { gl_Position = nowhere; return; }
 |}
-  ^ (if has_grain then
+  ^ (if tilted && has_grain then
        {|  vec2 dm = b - a;
   vec2 pt_m = (corner & 1) == 1 ? b : a;
   float u_w = abs(dm.x) >= abs(dm.y)
@@ -321,50 +407,63 @@ void main() {
      else "")
   ^ {|  a = u_scale * (a - u_centre);
   b = u_scale * (b - u_centre);
-  // Lift only moves points further from the origin, so segments outside a side stay outside.
-  // Not in the view tilted, that sees further than the picture from above.
-  if (u_tilted == 0 && ((a.x > 1.0 && b.x > 1.0) || (a.x < -1.0 && b.x < -1.0)
-      || (a.y > 1.0 && b.y > 1.0) || (a.y < -1.0 && b.y < -1.0))) {
+|}
+  ^ (if tilted then
+       "  if (off_screen(a, b)) { gl_Position = nowhere; return; }\n"
+     else
+       {|  // Lift only moves points further from the origin, so segments outside a side stay outside.
+  if ((a.x > 1.0 && b.x > 1.0) || (a.x < -1.0 && b.x < -1.0)
+      || (a.y > 1.0 && b.y > 1.0) || (a.y < -1.0 && b.y < -1.0)) {
     gl_Position = nowhere;
     return;
   }
-  if (u_tilted == 1 && off_screen(a, b)) { gl_Position = nowhere; return; }
-  vec4 style = style_of(seg);
+|})
+  ^ {|  vec4 style = style_of(seg);
   v_colour = colour_of(style);
   v_shades = mix(u_low, u_high, darker(style.y)) * vec3(1.0, 1.0, at_foot);
   float foot = lift_of(style.x), roof = lift_of(style.y);
   vec2 d = (b - a) * u_half_viewport;
   vec2 n = vec2(-d.y, d.x) / max(length(d), 1e-6);
-  vec2 eye = u_tilted == 1 ? u_eye.xy : vec2(0.0);
-  if (dot(n, (a - eye) * u_half_viewport) > 0.0) n = -n;
+|}
+  ^ (if tilted then
+       {|  if (dot(n, (a - u_eye.xy) * u_half_viewport) > 0.0) n = -n;
   bool up = (corner & 2) == 2;
   // The small recesses of a front, of one shade: they would shimmer as the map moves.
   float seen = smoothstep(small.x, small.y, length(d));
-  v_light = vec2(0.5 + 0.5 * seen * dot(n, u_tilted == 1 ? vec2(-0.93, -0.1) : vec2(-0.65, 0.76)), up ? 1.0 : 0.0);
-  if (of_dome(seg)) {
+  v_light = vec2(0.5 + 0.5 * seen * dot(n, vec2(-0.93, -0.1)), up ? 1.0 : 0.0);
+|}
+     else
+       {|  if (dot(n, a * u_half_viewport) > 0.0) n = -n;
+  bool up = (corner & 2) == 2;
+  // The small recesses of a front, of one shade: they would shimmer as the map moves.
+  float seen = smoothstep(small.x, small.y, length(d));
+  v_light = vec2(0.5 + 0.5 * seen * dot(n, vec2(-0.65, 0.76)), up ? 1.0 : 0.0);
+|})
+  ^ {|  if (of_dome(seg)) {
     v_shades = vec3(0.0, 1.0, 0.0);
     v_light.x = shade_at((corner & 1) == 1 ? seg + 1 : seg);
   }
   vec2 p = (corner & 1) == 1 ? b : a;
   float lift = up ? top((corner & 1) == 1 ? seg + 1 : seg, foot, roof) : foot;
 |}
-  ^ (if has_grain then
-       {|  if (u_tilted == 1) {
-    float metres = 1000.0 * lift;
-    float high = metres > 60.0 ? 60.0 + (metres - 60.0) / 0.4 : metres;
-    v_paper_uv = vec2(u_w, mix(metres, high, u_raise.y) * u_paper3d.w);
-  }
+  ^ (if tilted && has_grain then
+       {|  float metres = 1000.0 * lift;
+  float high = metres > 60.0 ? 60.0 + (metres - 60.0) / 0.4 : metres;
+  v_paper_uv = vec2(u_w, mix(metres, high, u_raise.y) * u_paper3d.w);
 |}
      else "")
-  ^ {|  gl_Position = placed_on(up || style.x > 0.0 ? base_of(seg) : p, p, lift);
-  // Behind the roofs they carry; of two walls at the same place, a tower on the front of
+  ^ (if tilted then
+       "  gl_Position = placed_on(up || style.x > 0.0 ? base_of(seg) : p, p, \
+        lift);\n"
+     else "  gl_Position = placed(p, lift);\n")
+  ^ {|  // Behind the roofs they carry; of two walls at the same place, a tower on the front of
   // its building, the higher one is seen.
   gl_Position.z += u_bias * (1.5 - style.y / 330.0) * gl_Position.w + behind(style) * gl_Position.w;
 }
 |}
 
 (* Less of the sky is seen from the foot of a wall. *)
-let wall_fragment grain =
+let wall_fragment ~tilted grain =
   {|#version 300 es
 precision mediump float;
 flat in mediump vec4 v_colour;
@@ -372,7 +471,7 @@ flat in mediump vec3 v_shades;
 in mediump vec2 v_light;
 out vec4 o_colour;
 |}
-  ^ paper grain
+  ^ (if tilted then paper_3d grain else paper grain)
   ^ {|void main() {
   float low = 1.0 - v_light.y;
   float shade = mix(v_shades.x, v_shades.y, v_light.x) * (1.0 - v_shades.z * low * low);
@@ -386,7 +485,7 @@ out vec4 o_colour;
    nearly the same, but its many overlaps took a phone 2 ms a frame in the centre of
    Paris. *)
 let contact_vertex ~mask ~shift =
-  common ~mask ~shift
+  common ~persp:`None ~mask ~shift
   ^ {|
 uniform float u_strength;
 flat out mediump float v_strength;
@@ -407,41 +506,55 @@ void main() { o_colour = vec4(v_strength); }
 |}
 
 (* Around the roofs: also their antialiasing. *)
-let edge_vertex ~mask ~shift =
-  common ~mask ~shift ^ based ~mask ~shift ^ segment
+let edge_vertex ~tilted ~mask ~shift =
+  common ~persp:(if tilted then `Unroll else `None) ~mask ~shift
+  ^ segment ~tilted
   ^ {|
 uniform mediump float u_half_width;
 uniform float u_bias;
 flat out mediump vec4 v_colour;
-out float v_across;
+out mediump float v_across;
 void main() {
   int seg = u_first + gl_VertexID / 6, corner = corners[gl_VertexID % 6];
   vec2 a = point(seg), b = point(seg + 1);
   v_across = 0.0;
   if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { gl_Position = nowhere; return; }
-  if (u_tilted == 1) {
-    vec2 c = u_scale * (a - u_centre), d = u_scale * (b - u_centre);
-    if (off_screen(c, d)) { gl_Position = nowhere; return; }
-  }
+|}
+  ^ (if tilted then
+       {|  vec2 ca = u_scale * (a - u_centre), cb = u_scale * (b - u_centre);
+  if (off_screen(ca, cb)) { gl_Position = nowhere; return; }
   vec4 style = style_of(seg);
+  float lift = lift_of(style.y);
+  float k = 1.0 / (1.0 - lift);
+  vec2 pa = ca * u_half_viewport * k;
+  vec2 pb = cb * u_half_viewport * k;
+  float r = u_half_width + 1.0;
+|}
+     else
+       {|  vec4 style = style_of(seg);
   float lift = lift_of(style.y);
   float k = 1.0 / (1.0 - lift);
   vec2 pa = u_scale * (a - u_centre) * u_half_viewport * k;
   vec2 pb = u_scale * (b - u_centre) * u_half_viewport * k;
   float r = u_half_width + 1.0;
   vec2 lim = u_half_viewport + r;
-  if (u_tilted == 0 && ((pa.x > lim.x && pb.x > lim.x) || (pa.x < -lim.x && pb.x < -lim.x)
-      || (pa.y > lim.y && pb.y > lim.y) || (pa.y < -lim.y && pb.y < -lim.y))) {
+  if ((pa.x > lim.x && pb.x > lim.x) || (pa.x < -lim.x && pb.x < -lim.x)
+      || (pa.y > lim.y && pb.y > lim.y) || (pa.y < -lim.y && pb.y < -lim.y)) {
     gl_Position = nowhere;
     return;
   }
-  v_colour = colour_of(style);
+|})
+  ^ {|  v_colour = colour_of(style);
   vec2 t = (pb - pa) / max(length(pb - pa), 1e-6);
   v_across = (corner & 2) == 2 ? r : -r;
   vec2 p = ((corner & 1) == 1 ? pb + t * u_half_width : pa - t * u_half_width)
          + vec2(-t.y, t.x) * v_across;
-  gl_Position = placed_on(base_of(seg), p / (u_half_viewport * k), lift);
-  gl_Position.z += (behind(style) - u_bias) * gl_Position.w;
+|}
+  ^ (if tilted then
+       "  gl_Position = placed_on(base_of(seg), p / (u_half_viewport * k), \
+        lift);\n"
+     else "  gl_Position = placed(p / (u_half_viewport * k), lift);\n")
+  ^ {|  gl_Position.z += (behind(style) - u_bias) * gl_Position.w;
 }
 |}
 
@@ -451,7 +564,7 @@ precision mediump float;
 flat in mediump vec4 v_colour;
 uniform mediump float u_half_width;
 uniform mediump float u_opacity;
-in highp float v_across;
+in mediump float v_across;
 out vec4 o_colour;
 void main() {
   float alpha = clamp(u_half_width + 0.5 - abs(v_across), 0.0, 1.0);
@@ -462,7 +575,8 @@ void main() {
 (* The shadow of a wall on the ground: what it sweeps when moved by [shift_of], paler
    further from the building. *)
 let shadow_vertex ~mask ~shift =
-  common ~mask ~shift ^ segment ^ shadow_shift
+  common ~persp:`None ~mask ~shift
+  ^ segment ~tilted:false ^ shadow_shift
   ^ {|
 out mediump float v_strength;
 void main() {
@@ -543,7 +657,7 @@ module Names = Hashtbl.Make (String)
 
 type prog = {
   p : WebGL.program Js.t;
-  persp : Perspective.locs;
+  persp : Perspective.locs option;
   uniforms : Js.Unsafe.any Names.t;
   centre : [ `vec2 ] WebGL.uniformLocation Js.t;
   scale : [ `mat2 ] WebGL.uniformLocation Js.t;
@@ -563,7 +677,9 @@ type target = {
 
 type t = {
   gl : Gl.ctx;
-  progs : (part * prog) list;
+  progs_2d : (part * prog) list;
+  progs_3d : (part * prog) list;
+  mutable tilted : bool;
   has_grain : bool;
   shade : WebGL.program Js.t;
   shade_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
@@ -596,7 +712,7 @@ let contact_unit = rows_unit
 let create gl ~quads ~width ~grain =
   let mask = width - 1 and shift = Line_program.width_shift width in
   let has_grain = Option.is_some grain in
-  let prog part name vertex fragment =
+  let make_prog ~tilted part name vertex fragment =
     let p = Gl.program gl ~name ~vertex:(vertex ~mask ~shift) ~fragment in
     gl##useProgram p;
     let unit name u = gl##uniform1i (Gl.uniform gl p name) u in
@@ -611,18 +727,19 @@ let create gl ~quads ~width ~grain =
       | Slope_walls -> (true, true)
     in
     if slopes then unit "u_corners" corners_unit;
-    if has_bases part then unit "u_bases" bases_unit;
+    if tilted && has_bases part then unit "u_bases" bases_unit;
+    if tilted && has_grain && part != Edges then unit "u_noise" 2;
     let given b name = if b then Some (Gl.uniform gl p name) else None in
     ( part,
       {
         p;
-        persp = Perspective.locs gl p;
+        persp = (if tilted then Some (Perspective.locs gl p) else None);
         uniforms = Names.create 8;
         centre = Gl.uniform gl p "u_centre";
         scale = Gl.uniform gl p "u_scale";
         row_shift = Gl.uniform gl p "u_row_shift";
         first = given (lines || part == Shadow) "u_first";
-        range = given lines "u_range";
+        range = given (tilted && lines) "u_range";
         half_viewport = given lines "u_half_viewport";
         corner_shift = given slopes "u_shift";
       } )
@@ -637,21 +754,50 @@ let create gl ~quads ~width ~grain =
   {
     gl;
     has_grain;
-    progs =
+    tilted = false;
+    progs_2d =
       [
-        prog Contact "foot of buildings" contact_vertex contact_fragment;
-        prog Shadow "shadows of buildings" shadow_vertex shadow_fragment;
-        prog Shadow_ends "shadows of roofs" shadow_end_vertex plain_fragment;
-        prog Roofs "roofs" (roof_vertex ~has_grain) (roof_fragment grain);
-        prog Bevel "roof bevel" (roof_vertex ~has_grain:false) bevel_fragment;
-        prog Walls "walls"
-          (wall_vertex ~has_grain ~slopes:false)
-          (wall_fragment grain);
-        prog Edges "roof edges" edge_vertex edge_fragment;
-        prog Slopes "slopes" (slope_vertex ~has_grain) (slope_fragment grain);
-        prog Slope_walls "walls of slopes"
-          (wall_vertex ~has_grain ~slopes:true)
-          (wall_fragment grain);
+        make_prog ~tilted:false Contact "foot of buildings" contact_vertex
+          contact_fragment;
+        make_prog ~tilted:false Shadow "shadows of buildings" shadow_vertex
+          shadow_fragment;
+        make_prog ~tilted:false Shadow_ends "shadows of roofs" shadow_end_vertex
+          plain_fragment;
+        make_prog ~tilted:false Roofs "roofs"
+          (roof_vertex ~tilted:false ~has_grain)
+          (roof_fragment ~tilted:false grain);
+        make_prog ~tilted:false Bevel "roof bevel"
+          (roof_vertex ~tilted:false ~has_grain:false)
+          bevel_fragment;
+        make_prog ~tilted:false Walls "walls"
+          (wall_vertex ~tilted:false ~has_grain ~slopes:false)
+          (wall_fragment ~tilted:false grain);
+        make_prog ~tilted:false Edges "roof edges"
+          (edge_vertex ~tilted:false)
+          edge_fragment;
+        make_prog ~tilted:false Slopes "slopes"
+          (slope_vertex ~tilted:false ~has_grain)
+          (slope_fragment ~tilted:false grain);
+        make_prog ~tilted:false Slope_walls "walls of slopes"
+          (wall_vertex ~tilted:false ~has_grain ~slopes:true)
+          (wall_fragment ~tilted:false grain);
+      ];
+    progs_3d =
+      [
+        make_prog ~tilted:true Roofs "roofs 3d"
+          (roof_vertex ~tilted:true ~has_grain)
+          (roof_fragment ~tilted:true grain);
+        make_prog ~tilted:true Walls "walls 3d"
+          (wall_vertex ~tilted:true ~has_grain ~slopes:false)
+          (wall_fragment ~tilted:true grain);
+        make_prog ~tilted:true Edges "roof edges 3d" (edge_vertex ~tilted:true)
+          edge_fragment;
+        make_prog ~tilted:true Slopes "slopes 3d"
+          (slope_vertex ~tilted:true ~has_grain)
+          (slope_fragment ~tilted:true grain);
+        make_prog ~tilted:true Slope_walls "walls of slopes 3d"
+          (wall_vertex ~tilted:true ~has_grain ~slopes:true)
+          (wall_fragment ~tilted:true grain);
       ];
     shade;
     shade_colour = Gl.uniform gl shade "u_colour";
@@ -696,8 +842,11 @@ let grown ~zoom = Float.max 0. (Float.min 1. ((zoom -. from_zoom) /. 0.7))
 (* From this zoom on, they lean no more: a roof would hide what is around it. *)
 let still_zoom = 18.
 let flat_rate ~zoom = Float.pow 2. (Float.min 0. (still_zoom -. zoom)) /. eye
-let prog t part = List.assq part t.progs
-let program t part = (prog t part).p
+
+let prog t part =
+  if t.tilted then List.assq part t.progs_3d else List.assq part t.progs_2d
+
+let program t part = (List.assq part t.progs_2d).p
 
 (* Asked once. *)
 let uniform t p name =
@@ -765,7 +914,16 @@ let walls_shades ~dark =
   else ((0.8, 0.98, 0.2), (0.56, 0.88, 0.3))
 
 let use t part v =
-  let gl = t.gl and p = prog t part in
+  let gl = t.gl in
+  let is_tilted =
+    Option.is_some v.tilt
+    &&
+    match part with
+    | Roofs | Walls | Edges | Slopes | Slope_walls -> true
+    | Contact | Shadow | Shadow_ends | Bevel -> false
+  in
+  t.tilted <- is_tilted;
+  let p = prog t part in
   let zoom = v.cam.zoom and dpr = v.cam.dpr in
   gl##useProgram p.p;
   let loc name = uniform t p name in
@@ -788,26 +946,23 @@ let use t part v =
     (fun l -> gl##uniform2f l (Js.float (v.w /. 2.)) (Js.float (v.h /. 2.)))
     p.half_viewport;
   let grown = grown ~zoom in
-  Perspective.set gl p.persp v.tilt;
+  Option.iter (fun persp -> Perspective.set gl persp v.tilt) p.persp;
   let paper3d () =
-    if t.has_grain then
-      match v.tilt with
-      | None -> one "u_paper_k" 0.
-      | Some _ ->
-          let from = Float.floor zoom -. 4. in
-          let units = 0.32 *. Mercator.pixels_per_unit ~zoom:from in
-          let place x =
-            let r = Float.rem x 256. in
-            if r <. 0. then r +. 256. else r
-          in
-          let up = units *. (v.px_per_metre /. v.ppu) in
-          four "u_paper3d"
-            (place (v.cam.cx *. units), place (v.cam.cy *. units), units, up);
-          one "u_paper_k"
-            (Float.pow 2. (zoom -. from) *. Camera.eye_distance v.cam)
+    if t.has_grain && is_tilted then begin
+      let from = Float.floor zoom -. 4. in
+      let units = 0.32 *. Mercator.pixels_per_unit ~zoom:from in
+      let place x =
+        let r = Float.rem x 256. in
+        if r <. 0. then r +. 256. else r
+      in
+      let up = units *. (v.px_per_metre /. v.ppu) in
+      four "u_paper3d"
+        (place (v.cam.cx *. units), place (v.cam.cy *. units), units, up);
+      one "u_paper_k" (Float.pow 2. (zoom -. from) *. Camera.eye_distance v.cam)
+    end
   in
   let rate () =
-    if Option.is_some v.tilt then one "u_rate" (0.001 *. grown)
+    if is_tilted then one "u_rate" (0.001 *. grown)
     else one "u_rate" (grown *. v.px_per_metre *. flat_rate ~zoom /. dpr)
   and shadow () =
     let x, y = v.towards in
@@ -815,7 +970,7 @@ let use t part v =
   and roof () =
     one "u_opacity" grown;
     paper3d ();
-    if t.has_grain && Option.is_none v.tilt then begin
+    if t.has_grain && not is_tilted then begin
       let z0 = Float.floor zoom in
       four "u_seen" (zoom, z0, v.grain_px z0, 0.);
       for i = 0 to 4 do
@@ -854,8 +1009,10 @@ let use t part v =
   | Roofs ->
       rate ();
       roof ();
-      four "u_over" (0., 0., 0., -1.);
-      gl##uniform2f (loc "u_bevel") (Js.float 0.) (Js.float 0.)
+      if not is_tilted then begin
+        four "u_over" (0., 0., 0., -1.);
+        gl##uniform2f (loc "u_bevel") (Js.float 0.) (Js.float 0.)
+      end
   | Bevel ->
       rate ();
       one "u_opacity" grown;
@@ -890,12 +1047,12 @@ let set_over t colour =
     | None -> { r = 0.; g = 0.; b = 0.; a = -1. }
   in
   t.gl##uniform4f
-    (uniform t (prog t Bevel) "u_over")
+    (uniform t (List.assq Bevel t.progs_2d) "u_over")
     (Js.float c.r) (Js.float c.g) (Js.float c.b) (Js.float c.a)
 
 let set_bevel t dx dy =
   t.gl##uniform2f
-    (uniform t (prog t Bevel) "u_bevel")
+    (uniform t (List.assq Bevel t.progs_2d) "u_bevel")
     (Js.float dx) (Js.float dy)
 
 (* [data]: [size] bytes a point. *)
@@ -970,7 +1127,7 @@ let set_chunk t part ~points ~rows ~corners ~bases x y =
     gl##bindTexture gl##._TEXTURE_2D_ tex
   in
   bind rows_unit rows;
-  if has_bases part then bind bases_unit bases;
+  if t.tilted && has_bases part then bind bases_unit bases;
   (match part with
   | Slopes | Slope_walls -> Option.iter (bind corners_unit) corners
   | _ -> ());
