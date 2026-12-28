@@ -241,12 +241,13 @@ let build_all pbf dir out name domains memory overlap render_domains
          ]
         @ m_flags @ w_flags @ p_flags)
     in
-    let routing_argv ~d ~mem ~work ~map =
+    let routing_argv ~d ~mem ~work ~map ~drop_inputs =
       let m_flags = match mem with Some m -> [ "--memory"; m ] | None -> [] in
       let w_flags = match work with Some w -> [ "--work"; w ] | None -> [] in
       let map_flags =
         match map with Some mp -> [ "--map"; mp ] | None -> []
       in
+      let drop_flags = if drop_inputs then [ "--drop-inputs" ] else [] in
       let cch_flags = match cch with Some c -> [ "--cch"; c ] | None -> [] in
       let cell_flags =
         match cells with
@@ -273,8 +274,8 @@ let build_all pbf dir out name domains memory overlap render_domains
            "--domains";
            string_of_int d;
          ]
-        @ m_flags @ w_flags @ map_flags @ cch_flags @ cell_flags @ grp_flags
-        @ dem_flags)
+        @ m_flags @ w_flags @ map_flags @ drop_flags @ cch_flags @ cell_flags
+        @ grp_flags @ dem_flags)
     in
     let timings =
       if no_routing then
@@ -320,7 +321,7 @@ let build_all pbf dir out name domains memory overlap render_domains
                 );
                 ( "routing",
                   routing_argv ~d:d_route ~mem:mem_route ~work:(Some w_route)
-                    ~map:None );
+                    ~map:None ~drop_inputs:false );
               ])
       end
       else begin
@@ -328,10 +329,22 @@ let build_all pbf dir out name domains memory overlap render_domains
           run_stage "render-chunks"
             (render_argv ~d:domains ~mem:memory ~work:None)
         in
+        let drop_db = not (keep_work || skip_load || skip_assemble) in
+        if drop_db then begin
+          let db = Db.open_ dir in
+          List.iter
+            (fun t ->
+              if
+                String.starts_with ~prefix:"geometry/" t
+                || String.starts_with ~prefix:"render/" t
+              then Db.drop db t)
+            (Db.tables db)
+        end;
         let map_path = Filename.concat out (name ^ ".map") in
         let t_rt =
           run_stage "routing-pack"
-            (routing_argv ~d:domains ~mem:memory ~work:None ~map:(Some map_path))
+            (routing_argv ~d:domains ~mem:memory ~work:None ~map:(Some map_path)
+               ~drop_inputs:drop_db)
         in
         [ ("render-chunks", t_r); ("routing-pack", t_rt) ]
       end

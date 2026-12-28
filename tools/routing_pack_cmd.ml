@@ -203,8 +203,8 @@ let exec_cells binary pack ~kib ~partition =
           --release; or pass --cch)"
          cmd (Unix.error_message e))
 
-let routing_pack memory domains dir out map cch cells groups reuse partition_out
-    previous work dem =
+let routing_pack memory domains dir out map cch cells groups reuse drop_inputs
+    partition_out previous work dem =
   Option.iter Config.set_domains domains;
   Option.iter
     (fun m ->
@@ -222,6 +222,11 @@ let routing_pack memory domains dir out map cch cells groups reuse partition_out
         failwith
           "--previous needs --partition-out: the partition of this build is \
            the one the next build reads";
+      if drop_inputs && reuse then
+        failwith "--drop-inputs cannot be used with --reuse";
+      if drop_inputs && work <> None then
+        failwith
+          "--drop-inputs cannot be used with --work (DB_DIR is read-only)";
       (match previous with
       | Some f when not (Sys.file_exists f) ->
           failwith ("--previous " ^ f ^ ": no such file")
@@ -261,12 +266,31 @@ let routing_pack memory domains dir out map cch cells groups reuse partition_out
             Route_tables.Restrictions.table work_db )
         end
         else
+          let base = Extract.base_of_db db in
           let r =
             Dem_args.with_heights dem @@ fun heights ->
             Extract.run_compact ?heights
               ~drop:(fun p -> if Db.mem work_db p then Db.drop work_db p)
-              (Extract.in_db work_db) (Extract.base_of_db db)
+              (Extract.in_db work_db) base
           in
+          List.iter Table.release
+            [
+              base.nodes;
+              base.node_tags;
+              base.way_nodes;
+              base.way_tags;
+              base.rel_tags;
+              base.rel_members;
+              r.ways;
+            ];
+          if drop_inputs then begin
+            if Db.mem work_db Route_tables.Ways.path then
+              Db.drop work_db Route_tables.Ways.path;
+            List.iter
+              (fun p ->
+                if String.starts_with ~prefix:"base/" p then Db.drop db p)
+              (Db.tables db)
+          end;
           (r.vertices, r.edges, r.restrictions)
       in
       let tmp = Printf.sprintf "%s.tmp.%d" out (Unix.getpid ()) in
@@ -289,11 +313,19 @@ let routing_pack memory domains dir out map cch cells groups reuse partition_out
         Routing_pack.write ~restrictions
           ~on_before_cch:(fun () ->
             Table.release vertices;
-            Table.release restrictions)
+            Table.release restrictions;
+            if drop_inputs then begin
+              if Db.mem work_db Route_tables.Vertices.path then
+                Db.drop work_db Route_tables.Vertices.path;
+              if Db.mem work_db Route_tables.Restrictions.path then
+                Db.drop work_db Route_tables.Restrictions.path
+            end)
           ~frame ~groups ~cch:build_cch ~vertices ~edges ~tmp out
       in
       Option.iter (fun f -> try Sys.remove f with Sys_error _ -> ()) nodes;
       Table.release edges;
+      if drop_inputs && Db.mem work_db Route_tables.Edges.path then
+        Db.drop work_db Route_tables.Edges.path;
       Printf.printf "wrote %s: %d bytes, %.2f s CPU (osmq), %.2f s wall\n" out
         sizes.file_bytes
         (Sys.time () -. c0)
@@ -424,6 +456,16 @@ let routing_pack_cmd =
              they are in the database (from $(b,routing-graph)) instead of \
              extracting the graph again; $(b,--dem) is then of no use.")
   in
+  let drop_inputs =
+    Arg.(
+      value & flag
+      & info [ "drop-inputs" ]
+          ~doc:
+            "Drop base/* tables right after routing graph extraction and \
+             routing/* tables as soon as they are no longer needed, to reduce \
+             peak disk usage in one-shot pipelines (incompatible with \
+             $(b,--reuse) and $(b,--work)).")
+  in
   let partition_out =
     Arg.(
       value
@@ -467,6 +509,7 @@ let routing_pack_cmd =
           written as it is built (streamed).")
     Term.(
       const routing_pack $ memory $ domains $ db_arg $ out $ map_pack $ cch
-      $ cells $ groups $ reuse $ partition_out $ previous $ work $ Dem_args.term)
+      $ cells $ groups $ reuse $ drop_inputs $ partition_out $ previous $ work
+      $ Dem_args.term)
 
 let cmds = [ routing_pack_cmd ]
