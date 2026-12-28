@@ -619,7 +619,9 @@ let unpack_metric_ext b c =
   let present =
     List.filter_map
       (fun name ->
-        Option.map (fun (e : Container.entry) -> (name, e)) (Container.find c name))
+        Option.map
+          (fun (e : Container.entry) -> (name, e))
+          (Container.find c name))
       metric_ext_names
   in
   uleb b (List.length present);
@@ -659,9 +661,7 @@ let repack_metric_ext r =
       if kind = 1 then begin
         let n = get r in
         let vs = values r n get_u32 in
-        let a =
-          Array1.init int32 c_layout n (fun i -> Int64.to_int32 vs.(i))
-        in
+        let a = Array1.init int32 c_layout n (fun i -> Int64.to_int32 vs.(i)) in
         (name, Container.U32 a)
       end
       else if kind = 0 then begin
@@ -748,8 +748,11 @@ let unpack_transit b c =
 let repack_transit r =
   let h = values r 4 get in
   let nl = h.(2) and nn = h.(3) in
-  if nl < 0 || nn < 0 || nl > max_count || nn > max_count || nl > left r || nn > left r then
-    fail "unpacked chunk: transit counts %d/%d" nl nn;
+  if
+    nl < 0 || nn < 0 || nl > max_count || nn > max_count
+    || nl > left r
+    || nn > left r
+  then fail "unpacked chunk: transit counts %d/%d" nl nn;
   let leaf_edge = values r nl get_u32 in
   let leaf_w = values r nl get_u32 in
   let leaf_head = values r nl get_u32 in

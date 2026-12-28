@@ -117,7 +117,10 @@ let find_climbs t =
         decr b
       done;
       let d = float (!b - !a) *. step in
-      if d >. 0. && Float.is_finite t.heights.(!a) && Float.is_finite t.heights.(!b)
+      if
+        d >. 0.
+        && Float.is_finite t.heights.(!a)
+        && Float.is_finite t.heights.(!b)
       then 100. *. (t.heights.(!b) -. t.heights.(!a)) /. d
       else Option.value ~default:nan (slope t first)
   in
@@ -146,7 +149,7 @@ let find_climbs t =
   let m = Array.length runs in
   for i = 0 to m - 1 do
     runs.(i).prev <- i - 1;
-    runs.(i).next <- if i + 1 < m then i + 1 else -1
+    runs.(i).next <- (if i + 1 < m then i + 1 else -1)
   done;
   let least =
     let dist_m = Float.max 250. (Float.min 1000. (t.length_m /. 40.)) in
@@ -162,15 +165,15 @@ let find_climbs t =
   let heap_id = ref (Array.make (max 16 m) 0) in
   let hlen = ref 0 in
   let less a b =
-    let sa = (!heap_sz).(a) and sb = (!heap_sz).(b) in
-    sa < sb || (sa = sb && (!heap_id).(a) < (!heap_id).(b))
+    let sa = !heap_sz.(a) and sb = !heap_sz.(b) in
+    sa < sb || (sa = sb && !heap_id.(a) < !heap_id.(b))
   in
   let swap a b =
-    let ts = (!heap_sz).(a) and ti = (!heap_id).(a) in
-    (!heap_sz).(a) <- (!heap_sz).(b);
-    (!heap_id).(a) <- (!heap_id).(b);
-    (!heap_sz).(b) <- ts;
-    (!heap_id).(b) <- ti
+    let ts = !heap_sz.(a) and ti = !heap_id.(a) in
+    !heap_sz.(a) <- !heap_sz.(b);
+    !heap_id.(a) <- !heap_id.(b);
+    !heap_sz.(b) <- ts;
+    !heap_id.(b) <- ti
   in
   let push sz id =
     let cap = Array.length !heap_sz in
@@ -185,8 +188,8 @@ let find_climbs t =
     end;
     let i = ref !hlen in
     incr hlen;
-    (!heap_sz).(!i) <- sz;
-    (!heap_id).(!i) <- id;
+    !heap_sz.(!i) <- sz;
+    !heap_id.(!i) <- id;
     while !i > 0 do
       let p = (!i - 1) / 2 in
       if less !i p then begin
@@ -197,12 +200,12 @@ let find_climbs t =
     done
   in
   let pop () =
-    let sz = (!heap_sz).(0) and id = (!heap_id).(0) in
+    let sz = !heap_sz.(0) and id = !heap_id.(0) in
     decr hlen;
     let n = !hlen in
     if n > 0 then begin
-      (!heap_sz).(0) <- (!heap_sz).(n);
-      (!heap_id).(0) <- (!heap_id).(n);
+      !heap_sz.(0) <- !heap_sz.(n);
+      !heap_id.(0) <- !heap_id.(n);
       let i = ref 0 in
       let go = ref true in
       while !go do

@@ -113,7 +113,8 @@ val hash_bytes : int
 
 type chunk_meta = {
   ck_kind : int;
-      (** 0: geometry, 1: separator piece, 2: piece metric, 3: cell, 4: transit. *)
+      (** 0: geometry, 1: separator piece, 2: piece metric, 3: cell, 4: transit.
+      *)
   ck_arg0 : int;
   ck_arg1 : int;
   ck_offset : float;
@@ -145,7 +146,8 @@ type cell_info = {
   cl_tgeom_count : int;
       (** Leading entries in [cl_geom_chunks] used by [OSMRTRAN] (format 10). *)
   cl_transit_chunks : int array;
-      (** Per metric slot of this cell's group (-1 if none), or empty for format < 10. *)
+      (** Per metric slot of this cell's group (-1 if none), or empty for format
+          < 10. *)
 }
 
 type page_dir = {

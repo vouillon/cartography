@@ -340,6 +340,7 @@ fn random_corruption_never_panics() {
 
 #[test]
 fn safety_and_accuracy_regressions() {
+    use cch_build::SymGraph;
     use cch_build::cch::copies::Copies;
     use cch_build::cch::pack::Pack;
     use cch_build::cch::snap::nearest_brute;
@@ -348,12 +349,19 @@ fn safety_and_accuracy_regressions() {
     use cch_build::partition::{GroupPartition, tree_of_sizes};
     use cch_build::reuse::{self, Limits};
     use cch_build::turns::{self, Restriction};
-    use cch_build::SymGraph;
 
     // 1. Copies::new rejects duplicate unmoved arc_edge entries instead of panicking.
     let (g, _) = Graph::from_edges(2, &[(0, 1), (0, 1)], vec![0, 10], vec![0, 0]).unwrap();
     assert!(
-        Copies::new(&g, &[0, 0], 1, |_| true, Cow::Borrowed(&[]), Cow::Borrowed(&[])).is_err()
+        Copies::new(
+            &g,
+            &[0, 0],
+            1,
+            |_| true,
+            Cow::Borrowed(&[]),
+            Cow::Borrowed(&[])
+        )
+        .is_err()
     );
 
     // 2. Pack::from_bytes rejects empty profiles + length metric without panicking.
@@ -439,10 +447,14 @@ fn safety_and_accuracy_regressions() {
         // Edges: e0=(0,1), e1=(1,2), e2=(2,0), e3=(2,3).
         // Arcs (bidir): 2*e for forward, 2*e+1 for reverse.
         let edges = [
-            (0, 1), (1, 0), // e0: 0, 1
-            (1, 2), (2, 1), // e1: 2, 3
-            (2, 0), (0, 2), // e2: 4, 5
-            (2, 3), (3, 2), // e3: 6, 7
+            (0, 1),
+            (1, 0), // e0: 0, 1
+            (1, 2),
+            (2, 1), // e1: 2, 3
+            (2, 0),
+            (0, 2), // e2: 4, 5
+            (2, 3),
+            (3, 2), // e3: 6, 7
         ];
         let (gt, ids) =
             Graph::from_edges(4, &edges, vec![0, 10, 20, 30], vec![0, 0, 10, 10]).unwrap();

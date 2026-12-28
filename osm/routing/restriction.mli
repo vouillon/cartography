@@ -49,9 +49,9 @@ val sequences :
     Via a node: every edge of [from] that arrives there with every edge of [to]
     that leaves it; when both are one way that goes on past the node, only with
     itself if [u_turn] is true (turning round), otherwise only continuing past
-    the node. A node inside an edge is no junction of the graph: nothing.
-    Via ways: from an end of an edge of [from] touching the first [via] (or any
-    [via] when unordered) to an end of [to] touching the last (or any [via]),
-    by the shortest path of their edges. Relations with multiple via nodes,
-    mixed via nodes and ways, or exceeding internal BFS/sequence bounds are
-    dropped in full. *)
+    the node. A node inside an edge is no junction of the graph: nothing. Via
+    ways: from an end of an edge of [from] touching the first [via] (or any
+    [via] when unordered) to an end of [to] touching the last (or any [via]), by
+    the shortest path of their edges. Relations with multiple via nodes, mixed
+    via nodes and ways, or exceeding internal BFS/sequence bounds are dropped in
+    full. *)

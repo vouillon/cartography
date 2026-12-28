@@ -759,7 +759,14 @@ fn version_and_sha256_integrity() {
     assert_eq!(old[8..12], 9u32.to_le_bytes());
     old[8..12].copy_from_slice(&7u32.to_le_bytes());
     ffi_lazy_with(
-        "format 7", &sy.bytes, &old, &cp_v9.index, &cp_v9.chunks, 60, 5, true,
+        "format 7",
+        &sy.bytes,
+        &old,
+        &cp_v9.index,
+        &cp_v9.chunks,
+        60,
+        5,
+        true,
     );
 
     // Format 10 (default): Layer 1 + Layer 2 transit manifest version is 10.
@@ -1516,8 +1523,13 @@ fn manifest_sibling_overlap_and_load_page_rollback() {
         let sec = pc.get("cell_stats").unwrap();
         (sec.bytes.as_ptr() as usize - bad_page.as_ptr() as usize) + (sec.count - 1) * 4
     };
-    let cur = u32::from_le_bytes(bad_page[last_edge_count_off..last_edge_count_off + 4].try_into().unwrap());
-    bad_page[last_edge_count_off..last_edge_count_off + 4].copy_from_slice(&(cur ^ 1).to_le_bytes());
+    let cur = u32::from_le_bytes(
+        bad_page[last_edge_count_off..last_edge_count_off + 4]
+            .try_into()
+            .unwrap(),
+    );
+    bad_page[last_edge_count_off..last_edge_count_off + 4]
+        .copy_from_slice(&(cur ^ 1).to_le_bytes());
 
     let mut mf2 = Manifest::from_bytes(&cp.manifest).unwrap();
     assert_eq!(
@@ -1590,7 +1602,8 @@ fn layer1_and_layer2_single_wave_and_summary() {
                             *route_cells += 1;
                         }
                         let (buf, l) = boxed(
-                            &cp.chunks[meta.offset as usize..(meta.offset + meta.length as u64) as usize],
+                            &cp.chunks
+                                [meta.offset as usize..(meta.offset + meta.length as u64) as usize],
                         );
                         r.load(ch as usize, buf, l, false).unwrap();
                     }
@@ -1651,12 +1664,18 @@ fn layer1_and_layer2_single_wave_and_summary() {
                 Err(e) => panic!("route: {e:?}"),
             }
         };
-        assert_eq!(summary.cost, full.cost, "query {q} metric {k}: summary cost");
+        assert_eq!(
+            summary.cost, full.cost,
+            "query {q} metric {k}: summary cost"
+        );
         assert_eq!(
             summary.length_dm, full.length_dm,
             "query {q} metric {k}: summary length_dm"
         );
-        assert_eq!(summary.time, full.time, "query {q} metric {k}: summary time");
+        assert_eq!(
+            summary.time, full.time,
+            "query {q} metric {k}: summary time"
+        );
         assert_eq!(
             transit_cells_loaded, 0,
             "query {q} metric {k}: transit route should load 0 OSMRCELL chunks"
@@ -1672,8 +1691,14 @@ fn layer1_and_layer2_single_wave_and_summary() {
         max_unpack_waves = max_unpack_waves.max(unpack_waves);
         checked += 1;
     }
-    assert!(checked >= 20, "expected >= 20 routes checked, got {checked}");
-    assert!(max_unpack_waves >= 1, "expected multi-piece transit unpacks");
+    assert!(
+        checked >= 20,
+        "expected >= 20 routes checked, got {checked}"
+    );
+    assert!(
+        max_unpack_waves >= 1,
+        "expected multi-piece transit unpacks"
+    );
 
     // Verify corrupt OSMRTRAN chunks are rejected without panicking.
     let mut mf_full = Manifest::from_bytes(&cp.manifest).unwrap();

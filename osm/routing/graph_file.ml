@@ -599,8 +599,7 @@ let write_streamed ~stripe_bytes ~graph_file ~arc_edge_file ~need_edge_map
                            (A.unsafe_get first_out u))
                     in
                     let u_bytes = (d_u * bytes_per_arc) + 12 in
-                    if u > !cur_lo && !cur_bytes + u_bytes > stripe_budget
-                    then begin
+                    if u > !cur_lo && !cur_bytes + u_bytes > stripe_budget then begin
                       if !cur_arcs > 0 then begin
                         let base =
                           Int64.to_int (A.unsafe_get first_out !cur_lo)

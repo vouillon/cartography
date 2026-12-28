@@ -48,8 +48,8 @@ type t = {
   u_taps : int WebGL.uniformLocation Js.t;
   tap_buf : Typed_array.float32Array Js.t;
   mutable targets : target list;
-      (** One a size, the last used first: the pictures of a tilted view, drawn in
-          turn, have three. *)
+      (** One a size, the last used first: the pictures of a tilted view, drawn
+          in turn, have three. *)
 }
 
 let create gl ~name =

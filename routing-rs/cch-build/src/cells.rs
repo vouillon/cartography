@@ -2188,8 +2188,8 @@ pub fn split_into_keeping<W: Write>(
                                 } else {
                                     arc_tail[au]
                                 };
-                                let id = *tb.leaf_map.entry((orig_a, head_rank)).or_insert_with(
-                                    || {
+                                let id =
+                                    *tb.leaf_map.entry((orig_a, head_rank)).or_insert_with(|| {
                                         let idx = tb.leaf_edge.len() as u32;
                                         let te = tgeom_edge_local[orig_e];
                                         assert!(
@@ -2203,8 +2203,7 @@ pub fn split_into_keeping<W: Write>(
                                         }
                                         tb.leaf_head.push(head_rank);
                                         LEAF_TAG | idx
-                                    },
-                                );
+                                    });
                                 memo[au][d] = id;
                             } else {
                                 let z = h;
@@ -2245,11 +2244,7 @@ pub fn split_into_keeping<W: Write>(
                         }
                         let lp = owner as usize;
                         let d_lp = piece_depth[lp] as usize;
-                        let max_item_depth = if max_d == 0 {
-                            usize::MAX
-                        } else {
-                            d_lp + max_d
-                        };
+                        let max_item_depth = if max_d == 0 { usize::MAX } else { d_lp + max_d };
                         for a in cch.up_arcs(r as u32) {
                             let sa = sep_arc_idx[a] as usize;
                             let v = cch.up_head[a];
@@ -2291,8 +2286,7 @@ pub fn split_into_keeping<W: Write>(
                                         sep_tref[2 * sa + d] = (lc as u32, root_nid);
                                     }
                                     if paged {
-                                        let pg =
-                                            group_first_page[g] + (lc / opt.page_cells) as u32;
+                                        let pg = group_first_page[g] + (lc / opt.page_cells) as u32;
                                         let b = sep_need_pool.len() as u32;
                                         sep_need_pool.push((2 * pg + 1, piece_depth[lp]));
                                         sep_need_span[2 * sa + d] = (b, b + 1);
@@ -2325,8 +2319,7 @@ pub fn split_into_keeping<W: Write>(
                                     if !merged.is_empty() {
                                         let b = sep_need_pool.len() as u32;
                                         sep_need_pool.extend_from_slice(&merged);
-                                        sep_need_span[2 * sa + d] =
-                                            (b, sep_need_pool.len() as u32);
+                                        sep_need_span[2 * sa + d] = (b, sep_need_pool.len() as u32);
                                     }
                                 }
                             }
@@ -2488,10 +2481,9 @@ pub fn split_into_keeping<W: Write>(
                                     if g_transit {
                                         let (lc_ref, raw_root) = sep_tref[2 * sa + d];
                                         if lc_ref != INVALID {
-                                            let nl = transit_builders[lc_ref as usize]
-                                                .leaf_edge
-                                                .len()
-                                                as u32;
+                                            let nl =
+                                                transit_builders[lc_ref as usize].leaf_edge.len()
+                                                    as u32;
                                             let root = if raw_root & LEAF_TAG != 0 {
                                                 raw_root & !LEAF_TAG
                                             } else {
@@ -2528,7 +2520,10 @@ pub fn split_into_keeping<W: Write>(
                             }
                         }
                         if !need_items.is_empty() || !tref_arc.is_empty() {
-                            mw.u32s("ext_head", &[need_items.len() as u32, tref_arc.len() as u32]);
+                            mw.u32s(
+                                "ext_head",
+                                &[need_items.len() as u32, tref_arc.len() as u32],
+                            );
                             if !need_items.is_empty() {
                                 mw.u8s("need_deg", &bp(&need_deg))
                                     .u8s("need_items", &bp(&need_items));

@@ -292,7 +292,9 @@ let bicycle_direction tags cls =
   | Some o when List.mem o both_set -> (true, true)
   | _ ->
       let opposite =
-        [ "opposite"; "opposite_lane"; "opposite_track"; "opposite_share_busway" ]
+        [
+          "opposite"; "opposite_lane"; "opposite_track"; "opposite_share_busway";
+        ]
       in
       if
         List.exists
@@ -302,8 +304,7 @@ let bicycle_direction tags cls =
       else
         let cf, cb = car_direction tags cls in
         let side_dir k =
-          if
-            tag_in tags k [ "track"; "lane"; "share_busway"; "shared_lane" ]
+          if tag_in tags k [ "track"; "lane"; "share_busway"; "shared_lane" ]
           then
             match tag tags (k ^ ":oneway") with
             | Some o when List.mem o fwd_set -> (true, false)
@@ -1457,8 +1458,7 @@ let turn_restrictions ~relations (g : graph) =
             match (via, via_nodes) with
             | [], [ v ] ->
                 let passes =
-                  List.length
-                    (List.filter (fun s -> from_ s = v) (directed f))
+                  List.length (List.filter (fun s -> from_ s = v) (directed f))
                 in
                 List.concat_map
                   (fun a ->

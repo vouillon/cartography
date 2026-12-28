@@ -2551,7 +2551,8 @@ impl CellRouter {
             route.time = if time_metric == k {
                 route.cost
             } else {
-                let tw = self.edge_weight(self.weight_slot[time_metric], s.part, s.edge, best.1 == 0);
+                let tw =
+                    self.edge_weight(self.weight_slot[time_metric], s.part, s.edge, best.1 == 0);
                 part(tw, (t.frac - s.frac).abs())
             };
         }

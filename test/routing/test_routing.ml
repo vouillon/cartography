@@ -1085,7 +1085,14 @@ let way_vocabulary =
     ("foot", [ "no"; "yes" ]);
     ("maxspeed", [ "50"; "30 mph"; "none"; "walk"; "fast"; "20 km/h"; "0" ]);
     ("oneway:bicycle", [ "no"; "yes" ]);
-    ("cycleway", [ "opposite"; "lane"; "opposite_lane"; "opposite_track"; "opposite_share_busway" ]);
+    ( "cycleway",
+      [
+        "opposite";
+        "lane";
+        "opposite_lane";
+        "opposite_track";
+        "opposite_share_busway";
+      ] );
     ("area", [ "yes"; "no" ]);
     ("motorroad", [ "yes"; "no" ]);
     ("route", [ "ferry"; "bus" ]);
@@ -1671,11 +1678,14 @@ let bridge_tests () =
     List.init chain_n (fun i -> bridge 99 (i + 1) (i + 2) (seg_dm i))
   in
   let total_dm =
-    List.fold_left (fun acc (b : Slope.bridge) -> acc + b.length_dm) 0
-      chain_bridges
+    List.fold_left
+      (fun acc (b : Slope.bridge) -> acc + b.length_dm)
+      0 chain_bridges
   in
   let chain_h =
-    heights ~on_ground:[ 1; chain_n + 1 ] chain_bridges
+    heights
+      ~on_ground:[ 1; chain_n + 1 ]
+      chain_bridges
       [ (1, 100.); (chain_n + 1, 200.) ]
   in
   expect "viaduct chain length" (List.length chain_h = chain_n - 1);
@@ -1854,11 +1864,7 @@ let dem_tests () =
     [ mk_edge 10 0 1 2 true false; mk_edge 10 1 2 3 true false ]
   in
   let m_self =
-    [
-      (Restriction.From, 10);
-      (Restriction.Via_node, 2);
-      (Restriction.To, 10);
-    ]
+    [ (Restriction.From, 10); (Restriction.Via_node, 2); (Restriction.To, 10) ]
   in
   let seq_ow_straight =
     Restriction.sequences ~u_turn:false ~members:m_self ~edges:oneway_edges
@@ -1965,7 +1971,8 @@ let dem_tests () =
     way_of [ ("highway", "trunk"); ("motorroad", "yes"); ("bicycle", "yes") ]
   in
   expect "motorroad=yes with explicit bicycle=yes allows bike"
-    (Option.is_some mr_bike.bicycle.forward && Option.is_none mr_bike.foot.forward);
+    (Option.is_some mr_bike.bicycle.forward
+    && Option.is_none mr_bike.foot.forward);
   let opp_bus =
     way_of
       [
@@ -1997,7 +2004,9 @@ let dem_tests () =
         ("cycleway:right", "track");
       ]
   in
-  expect "single-sided cycleway:right=track only exempts forward direction from cobblestone"
+  expect
+    "single-sided cycleway:right=track only exempts forward direction from \
+     cobblestone"
     (one_side_track.bicycle.forward = Some 180
     && one_side_track.bicycle.backward = Some 80);
   let pad_lanes = way_of [ ("highway", "primary"); ("lanes", "02") ] in

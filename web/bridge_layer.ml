@@ -483,8 +483,7 @@ let bands ~inner ~colour routes =
         routes
     in
     if half >=. inner -. 1e-6 then middle
-    else
-      ((-.inner, -.half, plain) :: middle) @ [ (half, inner, plain) ]
+    else ((-.inner, -.half, plain) :: middle) @ [ (half, inner, plain) ]
 
 let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~routes
     ~chunks =

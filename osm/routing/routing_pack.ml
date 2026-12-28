@@ -1262,8 +1262,7 @@ let write ?restrictions ~frame ~groups ~cch ~vertices ~edges ~tmp out =
       in
       let est_in_mem = ((n_edges + 1) * 8) + (points * 8) + (n_segments * 32) in
       let use_streaming =
-        n_segments > 0
-        && (n_segments > 0xFFFF_FFFF || est_in_mem > mem_limit)
+        n_segments > 0 && (n_segments > 0xFFFF_FFFF || est_in_mem > mem_limit)
       in
       Fun.protect
         ~finally:(fun () ->

@@ -665,7 +665,10 @@ fn parse_cells_sections(
             }
             let (t0, t1) = (tf[i] as usize, tf[i + 1] as usize);
             let tcs = &tc[t0..t1];
-            if tcs.iter().any(|&x| x != INVALID && x as usize >= total_chunks) {
+            if tcs
+                .iter()
+                .any(|&x| x != INVALID && x as usize >= total_chunks)
+            {
                 return Err(Error::Invalid("cell transit chunk"));
             }
             (cnt as u32, tcs.to_vec())
@@ -1046,10 +1049,7 @@ impl Manifest {
                         return Err(Error::Invalid("page group"));
                     }
                     let (fc, cc) = (pg_cells[2 * i], pg_cells[2 * i + 1]);
-                    if fc != cur_cell
-                        || cc == 0
-                        || fc.checked_add(cc).is_none_or(|e| e > c_end)
-                    {
+                    if fc != cur_cell || cc == 0 || fc.checked_add(cc).is_none_or(|e| e > c_end) {
                         return Err(Error::Invalid("page cell range"));
                     }
                     cur_cell += cc;
@@ -2748,8 +2748,7 @@ impl PieceMetric {
     /// Whether exact shortcut `(length_dm, time_ds)` summaries are available on this piece.
     #[inline]
     pub fn has_summary(&self, is_length_metric: bool, same_time_metric: bool) -> bool {
-        (is_length_metric || self.len_up.is_some())
-            && (same_time_metric || self.time_up.is_some())
+        (is_length_metric || self.len_up.is_some()) && (same_time_metric || self.time_up.is_some())
     }
 
     /// Exact shortcut length in decimetres for `(arc, up)`, if summaries are present.

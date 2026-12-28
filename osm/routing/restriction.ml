@@ -17,7 +17,8 @@ let kind_of_tags tag =
   | Some "restriction", Some kind
     when not (Option.fold ~none:false ~some:excepted (tag "except")) ->
       let u_turn = String.ends_with ~suffix:"_u_turn" kind in
-      if String.starts_with ~prefix:"no_" kind then Some { only = false; u_turn }
+      if String.starts_with ~prefix:"no_" kind then
+        Some { only = false; u_turn }
       else if String.starts_with ~prefix:"only_" kind then
         Some { only = true; u_turn }
       else None
@@ -223,7 +224,8 @@ let sequences ~u_turn ~members ~edges =
               let ef = ends f in
               let ordered_start = Int_set.inter ef first_ends in
               let start_nodes =
-                (if Int_set.is_empty ordered_start then Int_set.inter ef via_ends
+                (if Int_set.is_empty ordered_start then
+                   Int_set.inter ef via_ends
                  else ordered_start)
                 |> Int_set.elements
               in

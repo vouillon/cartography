@@ -421,173 +421,178 @@ let wait_loaded loaded id p =
 let rec fetch_pages t pages =
   if t.closed then reject_msg "routing: closed"
   else
-  let c = cells_exn t in
-  let pages = List.sort_uniq compare pages in
-  let todo =
-    List.filter
-      (fun pg -> not (c.page_loaded.(pg) || Int_tbl.mem c.pending_pages pg))
-      pages
-  in
-  let waits =
-    List.filter_map
-      (fun pg ->
-        Option.map (wait_loaded c.page_loaded pg)
-          (Int_tbl.find_opt c.pending_pages pg))
-      pages
-  in
-  if List.is_empty todo then Promise.all waits |> Promise.map ignore
-  else begin
-    let range pg =
-      let pd = c.manifest.c_pages.(pg) in
-      (pd.pg_offset, pd.pg_length)
+    let c = cells_exn t in
+    let pages = List.sort_uniq compare pages in
+    let todo =
+      List.filter
+        (fun pg -> not (c.page_loaded.(pg) || Int_tbl.mem c.pending_pages pg))
+        pages
     in
-    let fetch_run (a, b, l) =
-      let o = fst (range a) in
-      let e = fst (range b) +. float (snd (range b)) in
-      match c.store with
-      | None ->
-          fetch_range c.index_url (o, int_of_float (e -. o))
-          |> Promise.then_ (fun (buf : Typed_array.arrayBuffer Js.t) ->
-              c.fetched <- c.fetched +. float buf##.byteLength;
-              c.fetches <- c.fetches + 1;
-              let rec slice_all acc = function
-                | [] -> Promise.resolve (List.rev acc)
-                | pg :: rest -> (
-                    let off, len = range pg in
-                    match slice_checked buf ~offset:(off -. o) ~len with
-                    | Some s -> slice_all ((pg, s, false, false) :: acc) rest
-                    | None ->
-                        reject_msg
-                          (Printf.sprintf "routing: page %d range out of bounds"
-                             pg))
+    let waits =
+      List.filter_map
+        (fun pg ->
+          Option.map
+            (wait_loaded c.page_loaded pg)
+            (Int_tbl.find_opt c.pending_pages pg))
+        pages
+    in
+    if List.is_empty todo then Promise.all waits |> Promise.map ignore
+    else begin
+      let range pg =
+        let pd = c.manifest.c_pages.(pg) in
+        (pd.pg_offset, pd.pg_length)
+      in
+      let fetch_run (a, b, l) =
+        let o = fst (range a) in
+        let e = fst (range b) +. float (snd (range b)) in
+        match c.store with
+        | None ->
+            fetch_range c.index_url (o, int_of_float (e -. o))
+            |> Promise.then_ (fun (buf : Typed_array.arrayBuffer Js.t) ->
+                c.fetched <- c.fetched +. float buf##.byteLength;
+                c.fetches <- c.fetches + 1;
+                let rec slice_all acc = function
+                  | [] -> Promise.resolve (List.rev acc)
+                  | pg :: rest -> (
+                      let off, len = range pg in
+                      match slice_checked buf ~offset:(off -. o) ~len with
+                      | Some s -> slice_all ((pg, s, false, false) :: acc) rest
+                      | None ->
+                          reject_msg
+                            (Printf.sprintf
+                               "routing: page %d range out of bounds" pg))
+                in
+                slice_all [] l)
+        | Some s ->
+            let items =
+              List.map
+                (fun pg -> (c.page_keys.(pg), fst (range pg), snd (range pg)))
+                l
+            in
+            fst (Store.fetch s ~url:c.index_url ~first:o ~last:(e -. 1.) items)
+            |> Promise.then_ (fun (r : Store.fetched) ->
+                c.fetched <- c.fetched +. float r.bytes;
+                c.fetches <- c.fetches + 1;
+                let rec collect acc l_pg l_buf =
+                  match (l_pg, l_buf) with
+                  | [], [] -> Promise.resolve (List.rev acc)
+                  | pg :: rest_pg, (_, Some buf) :: rest_buf ->
+                      (* Verified by Web Crypto in store_worker.js. *)
+                      collect ((pg, buf, false, true) :: acc) rest_pg rest_buf
+                  | pg :: _, (_, None) :: _ ->
+                      reject_msg
+                        (Printf.sprintf
+                           "routing: page %d differs from the manifest on the \
+                            server (the pack was rebuilt: reload the page)"
+                           pg)
+                  | _ -> reject_msg "routing: unexpected page count from store"
+                in
+                collect [] l r.chunks)
+      in
+      let stored, net =
+        match c.store with
+        | Some s -> List.partition (fun pg -> Store.has s c.page_keys.(pg)) todo
+        | None -> ([], todo)
+      in
+      let from_store =
+        match c.store with
+        | None -> Promise.resolve []
+        | Some s ->
+            let ver = Store.verify s in
+            Promise.all
+              (List.map
+                 (fun pg ->
+                   Store.get s c.page_keys.(pg) ~length:(snd (range pg))
+                   |> Promise.map (fun b -> (pg, b, ver)))
+                 stored)
+      in
+      let p =
+        from_store
+        |> Promise.then_ (fun hits ->
+            let found =
+              List.filter_map
+                (fun (pg, b, ver) -> Option.map (fun b -> (pg, b, true, ver)) b)
+                hits
+            in
+            let missed =
+              List.filter_map
+                (fun (pg, b, _) -> if Option.is_none b then Some pg else None)
+                hits
+            in
+            Promise.all
+              (List.map fetch_run
+                 (runs ~gap:4096 ~range (List.sort compare (net @ missed))))
+            |> Promise.map (fun l -> found @ List.concat l))
+        |> Promise.then_ (fun l ->
+            Promise.all waits |> Promise.map (fun _ -> l))
+        |> Promise.then_ (fun bufs ->
+            if t.closed then reject_msg "routing: closed"
+            else begin
+              let retry = ref [] in
+              let loaded_ids = ref [] in
+              let error = ref None in
+              List.iter
+                (fun (pg, buf, from_store, verified) ->
+                  if Option.is_some !error then ()
+                  else begin
+                    Int_tbl.remove c.pending_pages pg;
+                    if not c.page_loaded.(pg) then
+                      if not from_store then
+                        begin match load_page_buf t pg buf ~verified with
+                        | ids -> loaded_ids := ids @ !loaded_ids
+                        | exception Failure msg -> error := Some msg
+                        | exception Map_format.Container.Format_error msg ->
+                            error := Some msg
+                        end
+                      else
+                        match load_page_buf t pg buf ~verified with
+                        | ids ->
+                            c.store_hits <- c.store_hits + 1;
+                            c.store_bytes <-
+                              c.store_bytes +. float buf##.byteLength;
+                            loaded_ids := ids @ !loaded_ids
+                        | exception
+                            (Failure msg | Map_format.Container.Format_error msg)
+                          ->
+                            Console.console##warn
+                              (Js.string
+                                 (Printf.sprintf
+                                    "routing: stored %s, fetching it again" msg));
+                            Option.iter
+                              (fun s -> Store.remove s [ c.page_keys.(pg) ])
+                              c.store;
+                            retry := pg :: !retry
+                  end)
+                bufs;
+              let notify () =
+                if not (List.is_empty !loaded_ids) then
+                  let ids = List.sort_uniq compare !loaded_ids in
+                  List.iter (fun f -> f ids) c.on_page_load
               in
-              slice_all [] l)
-      | Some s ->
-          let items =
-            List.map
-              (fun pg -> (c.page_keys.(pg), fst (range pg), snd (range pg)))
-              l
-          in
-          fst (Store.fetch s ~url:c.index_url ~first:o ~last:(e -. 1.) items)
-          |> Promise.then_ (fun (r : Store.fetched) ->
-              c.fetched <- c.fetched +. float r.bytes;
-              c.fetches <- c.fetches + 1;
-              let rec collect acc l_pg l_buf =
-                match (l_pg, l_buf) with
-                | [], [] -> Promise.resolve (List.rev acc)
-                | pg :: rest_pg, (_, Some buf) :: rest_buf ->
-                    (* Verified by Web Crypto in store_worker.js. *)
-                    collect ((pg, buf, false, true) :: acc) rest_pg rest_buf
-                | pg :: _, (_, None) :: _ ->
-                    reject_msg
-                      (Printf.sprintf
-                         "routing: page %d differs from the manifest on the \
-                          server (the pack was rebuilt: reload the page)"
-                         pg)
-                | _ -> reject_msg "routing: unexpected page count from store"
-              in
-              collect [] l r.chunks)
-    in
-    let stored, net =
-      match c.store with
-      | Some s -> List.partition (fun pg -> Store.has s c.page_keys.(pg)) todo
-      | None -> ([], todo)
-    in
-    let from_store =
-      match c.store with
-      | None -> Promise.resolve []
-      | Some s ->
-          let ver = Store.verify s in
-          Promise.all
-            (List.map
+              match !error with
+              | Some msg ->
+                  notify ();
+                  reject_msg msg
+              | None ->
+                  notify ();
+                  if List.is_empty !retry then Promise.resolve ()
+                  else fetch_pages t !retry
+            end)
+      in
+      List.iter (fun pg -> Int_tbl.replace c.pending_pages pg p) todo;
+      ignore
+        (Promise.catch
+           (fun _ ->
+             List.iter
                (fun pg ->
-                 Store.get s c.page_keys.(pg) ~length:(snd (range pg))
-                 |> Promise.map (fun b -> (pg, b, ver)))
-               stored)
-    in
-    let p =
-      from_store
-      |> Promise.then_ (fun hits ->
-          let found =
-            List.filter_map
-              (fun (pg, b, ver) -> Option.map (fun b -> (pg, b, true, ver)) b)
-              hits
-          in
-          let missed =
-            List.filter_map
-              (fun (pg, b, _) -> if Option.is_none b then Some pg else None)
-              hits
-          in
-          Promise.all
-            (List.map fetch_run
-               (runs ~gap:4096 ~range (List.sort compare (net @ missed))))
-          |> Promise.map (fun l -> found @ List.concat l))
-      |> Promise.then_ (fun l -> Promise.all waits |> Promise.map (fun _ -> l))
-      |> Promise.then_ (fun bufs ->
-          if t.closed then reject_msg "routing: closed"
-          else begin
-          let retry = ref [] in
-          let loaded_ids = ref [] in
-          let error = ref None in
-          List.iter
-            (fun (pg, buf, from_store, verified) ->
-              if Option.is_some !error then ()
-              else begin
-                Int_tbl.remove c.pending_pages pg;
-                if not c.page_loaded.(pg) then
-                  if not from_store then
-                    begin match load_page_buf t pg buf ~verified with
-                    | ids -> loaded_ids := ids @ !loaded_ids
-                    | exception Failure msg -> error := Some msg
-                    | exception Map_format.Container.Format_error msg ->
-                        error := Some msg
-                    end
-                  else
-                    match load_page_buf t pg buf ~verified with
-                    | ids ->
-                        c.store_hits <- c.store_hits + 1;
-                        c.store_bytes <- c.store_bytes +. float buf##.byteLength;
-                        loaded_ids := ids @ !loaded_ids
-                    | exception (Failure msg | Map_format.Container.Format_error msg) ->
-                        Console.console##warn
-                          (Js.string
-                             (Printf.sprintf
-                                "routing: stored %s, fetching it again" msg));
-                        Option.iter
-                          (fun s -> Store.remove s [ c.page_keys.(pg) ])
-                          c.store;
-                        retry := pg :: !retry
-              end)
-            bufs;
-          let notify () =
-            if not (List.is_empty !loaded_ids) then
-              let ids = List.sort_uniq compare !loaded_ids in
-              List.iter (fun f -> f ids) c.on_page_load
-          in
-          match !error with
-          | Some msg ->
-              notify ();
-              reject_msg msg
-          | None ->
-              notify ();
-              if List.is_empty !retry then Promise.resolve ()
-              else fetch_pages t !retry
-          end)
-    in
-    List.iter (fun pg -> Int_tbl.replace c.pending_pages pg p) todo;
-    ignore
-      (Promise.catch
-         (fun _ ->
-           List.iter
-             (fun pg ->
-               match Int_tbl.find_opt c.pending_pages pg with
-               | Some q when q == p -> Int_tbl.remove c.pending_pages pg
-               | _ -> ())
-             todo;
-           Promise.resolve ())
-         p);
-    p
-  end
+                 match Int_tbl.find_opt c.pending_pages pg with
+                 | Some q when q == p -> Int_tbl.remove c.pending_pages pg
+                 | _ -> ())
+               todo;
+             Promise.resolve ())
+           p);
+      p
+    end
 
 let chunk_kind c ch =
   match c.manifest.c_chunks.(ch) with Some ck -> ck.ck_kind | None -> 3
@@ -621,225 +626,226 @@ let geometry_there c ch =
 let rec fetch_chunks t chunks =
   if t.closed then reject_msg "routing: closed"
   else
-  let c = cells_exn t in
-  let chunks = List.sort_uniq compare chunks in
-  let todo =
-    List.filter
-      (fun ch -> not (c.loaded.(ch) || Int_tbl.mem c.pending ch))
-      chunks
-  in
-  let waits =
-    List.filter_map
-      (fun ch ->
-        Option.map (wait_loaded c.loaded ch) (Int_tbl.find_opt c.pending ch))
-      chunks
-  in
-  if List.is_empty todo then Promise.all waits |> Promise.map ignore
-  else if
-    Option.is_some c.store
-    && List.exists (fun ch -> Option.is_none c.keys.(ch)) todo
-  then
-    let ch = List.find (fun ch -> Option.is_none c.keys.(ch)) todo in
-    reject_msg (Printf.sprintf "routing: chunk %d key not loaded" ch)
-  else begin
-    let range = Route_pack.chunk_range c.manifest in
-    let parts = c.manifest.c_chunk_parts in
-    let fetch_run (a, b, l) =
-      let o = fst (range a) in
-      let e = fst (range b) +. float (snd (range b)) in
-      let part, part_base = Map_format.Parts.of_offset parts o in
-      let url = Map_format.Parts.part_url c.chunks_url part in
-      match c.store with
-      | None ->
-          fetch_range url (o -. part_base, int_of_float (e -. o))
-          |> Promise.then_ (fun (buf : Typed_array.arrayBuffer Js.t) ->
-              c.fetched <- c.fetched +. float buf##.byteLength;
-              c.fetches <- c.fetches + 1;
-              let rec slice_all acc = function
-                | [] -> Promise.resolve (List.rev acc)
-                | ch :: rest -> (
-                    let off, len = range ch in
-                    match slice_checked buf ~offset:(off -. o) ~len with
-                    | Some s -> slice_all ((ch, s, false, false) :: acc) rest
-                    | None ->
-                        reject_msg
-                          (Printf.sprintf
-                             "routing: chunk %d range out of bounds (%d bytes)"
-                             ch buf##.byteLength))
-              in
-              slice_all [] l)
-      | Some s ->
-          let items =
-            List.map
-              (fun ch ->
-                (chunk_key c ch, fst (range ch) -. part_base, snd (range ch)))
-              l
-          in
-          fst
-            (Store.fetch s ~url ~first:(o -. part_base)
-               ~last:(e -. 1. -. part_base)
-               items)
-          |> Promise.then_ (fun (r : Store.fetched) ->
-              c.fetched <- c.fetched +. float r.bytes;
-              c.fetches <- c.fetches + 1;
-              let rec collect acc l_ch l_buf =
-                match (l_ch, l_buf) with
-                | [], [] -> Promise.resolve (List.rev acc)
-                | ch :: rest_ch, (_, Some buf) :: rest_buf ->
-                    (* Verified by Web Crypto in store_worker.js. *)
-                    collect ((ch, buf, false, true) :: acc) rest_ch rest_buf
-                | ch :: _, (_, None) :: _ ->
-                    reject_msg
-                      (Printf.sprintf
-                         "routing: chunk %d differs from the manifest on the \
-                          server (the pack was rebuilt: reload the page)"
-                         ch)
-                | _ -> reject_msg "routing: unexpected chunk count from store"
-              in
-              collect [] l r.chunks)
+    let c = cells_exn t in
+    let chunks = List.sort_uniq compare chunks in
+    let todo =
+      List.filter
+        (fun ch -> not (c.loaded.(ch) || Int_tbl.mem c.pending ch))
+        chunks
     in
-    let stored, net =
-      match c.store with
-      | Some s -> List.partition (fun ch -> Store.has s (chunk_key c ch)) todo
-      | None -> ([], todo)
+    let waits =
+      List.filter_map
+        (fun ch ->
+          Option.map (wait_loaded c.loaded ch) (Int_tbl.find_opt c.pending ch))
+        chunks
     in
-    let from_store =
-      match c.store with
-      | None -> Promise.resolve []
-      | Some s ->
-          let ver = Store.verify s in
-          Promise.all
-            (List.map
-               (fun ch ->
-                 Store.get s (chunk_key c ch) ~length:(snd (range ch))
-                 |> Promise.map (fun b -> (ch, b, ver)))
-               stored)
-    in
-    let count_stored (buf : Typed_array.arrayBuffer Js.t) =
-      c.store_hits <- c.store_hits + 1;
-      c.store_bytes <- c.store_bytes +. float buf##.byteLength
-    in
-    let by_kind =
-      List.sort (fun (a, _, _, _) (b, _, _, _) ->
-          let d = compare (chunk_kind c a) (chunk_kind c b) in
-          if d <> 0 then d else compare a b)
-    in
-    (* What arrived and is not loaded yet. Each answer is loaded as it comes, for
+    if List.is_empty todo then Promise.all waits |> Promise.map ignore
+    else if
+      Option.is_some c.store
+      && List.exists (fun ch -> Option.is_none c.keys.(ch)) todo
+    then
+      let ch = List.find (fun ch -> Option.is_none c.keys.(ch)) todo in
+      reject_msg (Printf.sprintf "routing: chunk %d key not loaded" ch)
+    else begin
+      let range = Route_pack.chunk_range c.manifest in
+      let parts = c.manifest.c_chunk_parts in
+      let fetch_run (a, b, l) =
+        let o = fst (range a) in
+        let e = fst (range b) +. float (snd (range b)) in
+        let part, part_base = Map_format.Parts.of_offset parts o in
+        let url = Map_format.Parts.part_url c.chunks_url part in
+        match c.store with
+        | None ->
+            fetch_range url (o -. part_base, int_of_float (e -. o))
+            |> Promise.then_ (fun (buf : Typed_array.arrayBuffer Js.t) ->
+                c.fetched <- c.fetched +. float buf##.byteLength;
+                c.fetches <- c.fetches + 1;
+                let rec slice_all acc = function
+                  | [] -> Promise.resolve (List.rev acc)
+                  | ch :: rest -> (
+                      let off, len = range ch in
+                      match slice_checked buf ~offset:(off -. o) ~len with
+                      | Some s -> slice_all ((ch, s, false, false) :: acc) rest
+                      | None ->
+                          reject_msg
+                            (Printf.sprintf
+                               "routing: chunk %d range out of bounds (%d \
+                                bytes)"
+                               ch buf##.byteLength))
+                in
+                slice_all [] l)
+        | Some s ->
+            let items =
+              List.map
+                (fun ch ->
+                  (chunk_key c ch, fst (range ch) -. part_base, snd (range ch)))
+                l
+            in
+            fst
+              (Store.fetch s ~url ~first:(o -. part_base)
+                 ~last:(e -. 1. -. part_base)
+                 items)
+            |> Promise.then_ (fun (r : Store.fetched) ->
+                c.fetched <- c.fetched +. float r.bytes;
+                c.fetches <- c.fetches + 1;
+                let rec collect acc l_ch l_buf =
+                  match (l_ch, l_buf) with
+                  | [], [] -> Promise.resolve (List.rev acc)
+                  | ch :: rest_ch, (_, Some buf) :: rest_buf ->
+                      (* Verified by Web Crypto in store_worker.js. *)
+                      collect ((ch, buf, false, true) :: acc) rest_ch rest_buf
+                  | ch :: _, (_, None) :: _ ->
+                      reject_msg
+                        (Printf.sprintf
+                           "routing: chunk %d differs from the manifest on the \
+                            server (the pack was rebuilt: reload the page)"
+                           ch)
+                  | _ -> reject_msg "routing: unexpected chunk count from store"
+                in
+                collect [] l r.chunks)
+      in
+      let stored, net =
+        match c.store with
+        | Some s -> List.partition (fun ch -> Store.has s (chunk_key c ch)) todo
+        | None -> ([], todo)
+      in
+      let from_store =
+        match c.store with
+        | None -> Promise.resolve []
+        | Some s ->
+            let ver = Store.verify s in
+            Promise.all
+              (List.map
+                 (fun ch ->
+                   Store.get s (chunk_key c ch) ~length:(snd (range ch))
+                   |> Promise.map (fun b -> (ch, b, ver)))
+                 stored)
+      in
+      let count_stored (buf : Typed_array.arrayBuffer Js.t) =
+        c.store_hits <- c.store_hits + 1;
+        c.store_bytes <- c.store_bytes +. float buf##.byteLength
+      in
+      let by_kind =
+        List.sort (fun (a, _, _, _) (b, _, _, _) ->
+            let d = compare (chunk_kind c a) (chunk_kind c b) in
+            if d <> 0 then d else compare a b)
+      in
+      (* What arrived and is not loaded yet. Each answer is loaded as it comes, for
        {!fetch_some}; what cannot be (its geometry is still on its way, or it is
        damaged) is left to [load_sorted], once everything is there. *)
-    let waiting = ref [] in
-    let arrived items =
-      if t.closed then ()
-      else
-      waiting :=
-        List.filter
-          (fun (ch, buf, from_store, verified) ->
-            if c.loaded.(ch) then begin
-              Int_tbl.remove c.pending ch;
-              false
-            end
-            else if not (geometry_there c ch) then true
-            else
-              match load_chunk t ch buf ~verified with
-              | () ->
+      let waiting = ref [] in
+      let arrived items =
+        if t.closed then ()
+        else
+          waiting :=
+            List.filter
+              (fun (ch, buf, from_store, verified) ->
+                if c.loaded.(ch) then begin
                   Int_tbl.remove c.pending ch;
-                  if from_store then count_stored buf;
                   false
-              | exception Failure _ -> true)
-          (by_kind (items @ !waiting))
-    in
-    let rec load_sorted sorted =
-      if t.closed then reject_msg "routing: closed"
-      else begin
-      let retry = ref [] in
-      let deferred = ref [] in
-      let failed_kind = ref max_int in
-      let error = ref None in
-      List.iter
-        (fun ((ch, buf, from_store, verified) as item) ->
-          if Option.is_some !error then ()
-          else if chunk_kind c ch > !failed_kind then
-            deferred := item :: !deferred
-          else begin
-            Int_tbl.remove c.pending ch;
-            if not c.loaded.(ch) then
-              if not from_store then
-                begin match load_chunk t ch buf ~verified with
-                | () -> ()
-                | exception Failure msg -> error := Some msg
                 end
+                else if not (geometry_there c ch) then true
+                else
+                  match load_chunk t ch buf ~verified with
+                  | () ->
+                      Int_tbl.remove c.pending ch;
+                      if from_store then count_stored buf;
+                      false
+                  | exception Failure _ -> true)
+              (by_kind (items @ !waiting))
+      in
+      let rec load_sorted sorted =
+        if t.closed then reject_msg "routing: closed"
+        else begin
+          let retry = ref [] in
+          let deferred = ref [] in
+          let failed_kind = ref max_int in
+          let error = ref None in
+          List.iter
+            (fun ((ch, buf, from_store, verified) as item) ->
+              if Option.is_some !error then ()
+              else if chunk_kind c ch > !failed_kind then
+                deferred := item :: !deferred
+              else begin
+                Int_tbl.remove c.pending ch;
+                if not c.loaded.(ch) then
+                  if not from_store then
+                    begin match load_chunk t ch buf ~verified with
+                    | () -> ()
+                    | exception Failure msg -> error := Some msg
+                    end
+                  else
+                    match load_chunk t ch buf ~verified with
+                    | () -> count_stored buf
+                    | exception Failure msg ->
+                        Console.console##warn
+                          (Js.string
+                             (Printf.sprintf
+                                "routing: stored %s, fetching it again" msg));
+                        Option.iter
+                          (fun s -> Store.remove s [ chunk_key c ch ])
+                          c.store;
+                        if chunk_kind c ch < !failed_kind then
+                          failed_kind := chunk_kind c ch;
+                        retry := ch :: !retry
+              end)
+            sorted;
+          match !error with
+          | Some msg -> reject_msg msg
+          | None ->
+              if List.is_empty !retry then Promise.resolve ()
               else
-                match load_chunk t ch buf ~verified with
-                | () -> count_stored buf
-                | exception Failure msg ->
-                    Console.console##warn
-                      (Js.string
-                         (Printf.sprintf "routing: stored %s, fetching it again"
-                            msg));
-                    Option.iter
-                      (fun s -> Store.remove s [ chunk_key c ch ])
-                      c.store;
-                    if chunk_kind c ch < !failed_kind then
-                      failed_kind := chunk_kind c ch;
-                    retry := ch :: !retry
-          end)
-        sorted;
-      match !error with
-      | Some msg -> reject_msg msg
-      | None ->
-          if List.is_empty !retry then Promise.resolve ()
-          else
-            fetch_chunks t !retry
-            |> Promise.then_ (fun () ->
-                let rest = List.rev !deferred in
-                if List.is_empty rest then Promise.resolve ()
-                else load_sorted rest)
-      end
-    in
-    let from_net =
-      Promise.all
-        (List.map
-           (fun run -> fetch_run run |> Promise.map arrived)
-           (runs ~parts ~gap ~range (List.sort compare net)))
-    in
-    let from_store =
-      from_store
-      |> Promise.then_ (fun hits ->
-          let found =
-            List.filter_map
-              (fun (ch, b, ver) -> Option.map (fun b -> (ch, b, true, ver)) b)
-              hits
-          in
-          arrived found;
-          let missed =
-            List.filter_map
-              (fun (ch, b, _) -> if Option.is_none b then Some ch else None)
-              hits
-          in
-          Promise.all
-            (List.map
-               (fun run -> fetch_run run |> Promise.map arrived)
-               (runs ~parts ~gap ~range (List.sort compare missed))))
-    in
-    let p =
-      Promise.all [ from_store; from_net ]
-      |> Promise.then_ (fun _ -> Promise.all waits)
-      |> Promise.then_ (fun _ -> load_sorted (by_kind !waiting))
-    in
-    List.iter (fun ch -> Int_tbl.replace c.pending ch p) todo;
-    ignore
-      (Promise.catch
-         (fun _ ->
-           List.iter
-             (fun ch ->
-               match Int_tbl.find_opt c.pending ch with
-               | Some q when q == p -> Int_tbl.remove c.pending ch
-               | _ -> ())
-             todo;
-           Promise.resolve ())
-         p);
-    p
-  end
+                fetch_chunks t !retry
+                |> Promise.then_ (fun () ->
+                    let rest = List.rev !deferred in
+                    if List.is_empty rest then Promise.resolve ()
+                    else load_sorted rest)
+        end
+      in
+      let from_net =
+        Promise.all
+          (List.map
+             (fun run -> fetch_run run |> Promise.map arrived)
+             (runs ~parts ~gap ~range (List.sort compare net)))
+      in
+      let from_store =
+        from_store
+        |> Promise.then_ (fun hits ->
+            let found =
+              List.filter_map
+                (fun (ch, b, ver) -> Option.map (fun b -> (ch, b, true, ver)) b)
+                hits
+            in
+            arrived found;
+            let missed =
+              List.filter_map
+                (fun (ch, b, _) -> if Option.is_none b then Some ch else None)
+                hits
+            in
+            Promise.all
+              (List.map
+                 (fun run -> fetch_run run |> Promise.map arrived)
+                 (runs ~parts ~gap ~range (List.sort compare missed))))
+      in
+      let p =
+        Promise.all [ from_store; from_net ]
+        |> Promise.then_ (fun _ -> Promise.all waits)
+        |> Promise.then_ (fun _ -> load_sorted (by_kind !waiting))
+      in
+      List.iter (fun ch -> Int_tbl.replace c.pending ch p) todo;
+      ignore
+        (Promise.catch
+           (fun _ ->
+             List.iter
+               (fun ch ->
+                 match Int_tbl.find_opt c.pending ch with
+                 | Some q when q == p -> Int_tbl.remove c.pending ch
+                 | _ -> ())
+               todo;
+             Promise.resolve ())
+           p);
+      p
+    end
 
 let fetch_needed t items =
   let pages =
@@ -870,8 +876,7 @@ let fetch_some t items ~after =
             if not !done_ then
               ignore
                 (Dom_html.window##setTimeout
-                   (Js.wrap_callback (fun () ->
-                        if not !done_ then resolve ()))
+                   (Js.wrap_callback (fun () -> if not !done_ then resolve ()))
                    (Js.float after)))
           :: c.on_load)
   in

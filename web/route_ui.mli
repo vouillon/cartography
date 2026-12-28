@@ -51,7 +51,8 @@ val set_point :
     alternatives are looked for. *)
 
 val set_stops : t -> (float * float) list -> unit
-(** Replaces all stops in one update (at least 2 points, capped at max stops). *)
+(** Replaces all stops in one update (at least 2 points, capped at max stops).
+*)
 
 val follow : t -> float -> float -> unit
 (** Moves the origin to where the user now is. An alternative that was selected

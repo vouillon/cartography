@@ -172,7 +172,9 @@ let car_directions s cls =
 
 let is_opposite s i =
   match slot s i with
-  | Some ("opposite" | "opposite_lane" | "opposite_track" | "opposite_share_busway") ->
+  | Some
+      ("opposite" | "opposite_lane" | "opposite_track" | "opposite_share_busway")
+    ->
       true
   | _ -> false
 
@@ -189,7 +191,9 @@ let bike_directions s cls =
         let cf, cb = car_directions s cls in
         let side_dir tag oneway_tag =
           if is_bike_facility (slot s tag) then
-            Option.value (oneway_rule (slot s oneway_tag)) ~default:(false, false)
+            Option.value
+              (oneway_rule (slot s oneway_tag))
+              ~default:(false, false)
           else (false, false)
         in
         let lf, lb = side_dir s_cycleway_left s_cycleway_left_oneway

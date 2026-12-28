@@ -323,7 +323,7 @@ let solve_dense_spd m (a : float array array) (b : float array) =
   done;
   (* Diagonal solve D z = y *)
   for i = 0 to m - 1 do
-    y.(i) <- if d.(i) >. 0. then y.(i) /. d.(i) else 0.
+    y.(i) <- (if d.(i) >. 0. then y.(i) /. d.(i) else 0.)
   done;
   (* Backward solve L^T x = z *)
   for i = m - 1 downto 0 do
@@ -346,7 +346,9 @@ let solve_pcg a diag b x0 =
     done;
     !s
   in
-  let inv_d = Array.init n (fun i -> if diag.(i) >. 0. then 1. /. diag.(i) else 0.) in
+  let inv_d =
+    Array.init n (fun i -> if diag.(i) >. 0. then 1. /. diag.(i) else 0.)
+  in
   let x = Array.make n x0 in
   let ax0 = a x in
   let r = Array.init n (fun i -> b.(i) -. ax0.(i)) in
@@ -456,14 +458,16 @@ let between_ends bridges ~on_ground ~ground =
                 end)
           (edges node))
       nodes;
-    if not !anchored then
-      List.init n (fun i -> (nodes.(i), nan))
+    if not !anchored then List.init n (fun i -> (nodes.(i), nan))
     else begin
       let active = Array.make n true in
       let q = Queue.create () in
       let in_q = Array.make n false in
       let maybe_push i =
-        if active.(i) && (not in_q.(i)) && List.compare_length_with adj.(i) 2 <= 0
+        if
+          active.(i)
+          && (not in_q.(i))
+          && List.compare_length_with adj.(i) 2 <= 0
         then begin
           in_q.(i) <- true;
           Queue.push i q
@@ -574,14 +578,15 @@ let between_ends bridges ~on_ground ~ground =
       end;
       List.iter
         (function
-          | Elim0 (i, r, aw) -> x.(i) <- if aw >. 0. then r /. aw else 0.
+          | Elim0 (i, r, aw) -> x.(i) <- (if aw >. 0. then r /. aw else 0.)
           | Elim1 (i, j, w, r, total) ->
-              x.(i) <- if total >. 0. then (r +. (w *. x.(j))) /. total else 0.
+              x.(i) <-
+                (if total >. 0. then (r +. (w *. x.(j))) /. total else 0.)
           | Elim2 (i, j, wj, k, wk, r, total) ->
               x.(i) <-
-                if total >. 0. then
-                  (r +. (wj *. x.(j)) +. (wk *. x.(k))) /. total
-                else 0.)
+                (if total >. 0. then
+                   (r +. (wj *. x.(j)) +. (wk *. x.(k))) /. total
+                 else 0.))
         !stack;
       List.combine (Array.to_list nodes) (Array.to_list x)
     end

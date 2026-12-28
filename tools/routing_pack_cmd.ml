@@ -235,8 +235,8 @@ let routing_pack memory domains dir out map cch cells groups reuse partition_out
               if String.equal p tm && parsed_groups.(t) <> parsed_groups.(k)
               then
                 failwith
-                  (Printf.sprintf "--groups: %s and %s in two groups"
-                     m.metric tm))
+                  (Printf.sprintf "--groups: %s and %s in two groups" m.metric
+                     tm))
             (Array.of_list profiles))
         Profile.metrics;
       let frame = frame_of db map in
@@ -312,9 +312,7 @@ let routing_pack memory domains dir out map cch cells groups reuse partition_out
       Gc.full_major ();
       let partition_key f =
         (* tmp.<g>.cch.partition -> sort numerically by <g> *)
-        let base =
-          Filename.remove_extension (Filename.remove_extension f)
-        in
+        let base = Filename.remove_extension (Filename.remove_extension f) in
         match String.rindex_opt base '.' with
         | Some i -> (
             match
@@ -450,12 +448,12 @@ let routing_pack_cmd =
   Cmd.v
     (Cmd.info "routing-pack"
        ~doc:
-         "Build the routing pack of the browser client (format 5): \
-          graph, one CCH topology per profile group, edge shapes in the map's \
-          frame, snapping segments, in one file. Extracts the routing graph \
-          first (unless $(b,--reuse)). The graph and each topology pass \
-          through temporary files next to the output (FILE.routing.tmp.*); the \
-          pack is written as it is built (streamed).")
+         "Build the routing pack of the browser client (format 5): graph, one \
+          CCH topology per profile group, edge shapes in the map's frame, \
+          snapping segments, in one file. Extracts the routing graph first \
+          (unless $(b,--reuse)). The graph and each topology pass through \
+          temporary files next to the output (FILE.routing.tmp.*); the pack is \
+          written as it is built (streamed).")
     Term.(
       const routing_pack $ memory $ domains $ db_arg $ out $ map_pack $ cch
       $ cells $ groups $ reuse $ partition_out $ previous $ work $ Dem_args.term)
