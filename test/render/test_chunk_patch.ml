@@ -1170,7 +1170,9 @@ let synthetic_chunks n =
       Bytes.set_int32_le hdr 4 (Int32.of_int (String.length ab));
       Bytes.to_string hdr ^ ab ^ vb
     in
-    let need_deg = ints (2 * n) (fun () -> int 3) in
+    let n_sets = min 12 (max 0 (n / 3)) in
+    let need_set = ints n (fun () -> if n_sets = 0 then 0 else int (n_sets + 1)) in
+    let need_deg = ints n_sets (fun () -> 1 + int 4) in
     let n_need = Array.fold_left ( + ) 0 need_deg in
     let need_items = ints n_need (fun () -> int 100) in
     let n_tref = min n (1 + int (max 1 (n / 3))) in
@@ -1191,10 +1193,14 @@ let synthetic_chunks n =
         ("time_down", Container.Bytes (sparse_down time_up));
       ]
       @
-      if n_need > 0 || n_tref > 0 then
-        [ u32_arr "ext_head" [ n_need; n_tref ] ]
-        @ (if n_need > 0 then
-             [ packed "need_deg" need_deg; packed "need_items" need_items ]
+      if n_sets > 0 || n_tref > 0 then
+        [ u32_arr "ext_head" [ n_sets; n_need; n_tref ] ]
+        @ (if n_sets > 0 then
+             [
+               packed "need_set" need_set;
+               packed "need_deg" need_deg;
+               packed "need_items" need_items;
+             ]
            else [])
         @
         if n_tref > 0 then

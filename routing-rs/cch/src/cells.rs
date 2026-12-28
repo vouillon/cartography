@@ -2543,7 +2543,11 @@ pub struct PieceMetric {
     time_up: Option<Packed<'static>>,
     time_down_arc: Vec<u32>,
     time_down_val: Vec<u32>,
-    /// Optional 1-wave prefetch CSR per directed arc `2 * arc + dir` (`need_first.len() == 2 * a + 1` or `0`).
+    /// Optional lazy-packed per-arc prefetch set index (`a` entries, `0` = empty,
+    /// `1..=n_sets` = index into `need_first`/`need_items`; `None` for legacy CSR).
+    need_set: Option<Packed<'static>>,
+    /// Optional 1-wave prefetch CSR: either per unique non-empty set (`n_sets + 1`
+    /// when `need_set.is_some()`) or legacy per directed arc (`2 * a + 1`).
     /// Each item in `need_items` is `2 * dp` (piece `dp`) or `2 * pg + 1` (manifest page `pg`).
     need_first: Vec<u32>,
     need_items: Vec<u32>,
@@ -2630,6 +2634,7 @@ impl PieceMetric {
                 (None, Vec::new(), Vec::new())
             };
 
+        let mut need_set = None;
         let mut need_first = Vec::new();
         let mut need_items = Vec::new();
         let mut tref_arc = Vec::new();
@@ -2641,36 +2646,77 @@ impl PieceMetric {
         let g_c0 = mf.group_info(g, GROUP_FIRST_CELL);
         let g_nc = mf.group_info(g, GROUP_CELLS);
         if c.get("ext_head").is_some() {
-            let eh = c.u32s("ext_head", Some(2))?;
-            let n_need = eh[0] as usize;
-            let n_tref = eh[1] as usize;
-            if n_need > 0 || c.get("need_deg").is_some() {
-                let da = pi
-                    .arcs
-                    .checked_mul(2)
-                    .ok_or(Error::BadSection("need_deg"))? as usize;
-                let deg = bp32::decode(c.u8s("need_deg", None)?, da)
-                    .map_err(|_| Error::BadSection("need_deg"))?;
-                need_first.reserve(da + 1);
-                let mut acc = 0u32;
-                need_first.push(0);
-                for &d in &deg {
-                    acc = acc.checked_add(d).ok_or(Error::BadSection("need_deg"))?;
-                    need_first.push(acc);
-                }
-                if acc as usize != n_need {
-                    return Err(Error::BadSection("need_items"));
-                }
-                need_items = bp32::decode(c.u8s("need_items", None)?, n_need)
-                    .map_err(|_| Error::BadSection("need_items"))?;
-                for &x in &need_items {
-                    let id = x >> 1;
-                    if x & 1 == 0 {
-                        if id >= ns || mf.pieces[id as usize].group as usize != g {
-                            return Err(Error::Invalid("need_items piece out of range"));
+            let eh = c.u32s("ext_head", None)?;
+            let (n_sets, n_need, n_tref) = match eh.len() {
+                2 => (None, eh[0] as usize, eh[1] as usize),
+                3 => (Some(eh[0] as usize), eh[1] as usize, eh[2] as usize),
+                _ => return Err(Error::BadSection("ext_head")),
+            };
+            match n_sets {
+                Some(ns_cnt) => {
+                    if ns_cnt > 0 || n_need > 0 || c.get("need_set").is_some() {
+                        if ns_cnt == 0 && n_need > 0 {
+                            return Err(Error::BadSection("need_items"));
                         }
-                    } else if id >= npg || mf.pages[id as usize].group as usize != g {
-                        return Err(Error::Invalid("need_items page out of range"));
+                        need_set =
+                            Some(Packed::new(c.u8s("need_set", None)?, a, "need_set")?.into_owned());
+                        let deg = bp32::decode(c.u8s("need_deg", None)?, ns_cnt)
+                            .map_err(|_| Error::BadSection("need_deg"))?;
+                        need_first.reserve(ns_cnt + 1);
+                        let mut acc = 0u32;
+                        need_first.push(0);
+                        for &d in &deg {
+                            acc = acc.checked_add(d).ok_or(Error::BadSection("need_deg"))?;
+                            need_first.push(acc);
+                        }
+                        if acc as usize != n_need {
+                            return Err(Error::BadSection("need_items"));
+                        }
+                        need_items = bp32::decode(c.u8s("need_items", None)?, n_need)
+                            .map_err(|_| Error::BadSection("need_items"))?;
+                        for &x in &need_items {
+                            let id = x >> 1;
+                            if x & 1 == 0 {
+                                if id >= ns || mf.pieces[id as usize].group as usize != g {
+                                    return Err(Error::Invalid("need_items piece out of range"));
+                                }
+                            } else if id >= npg || mf.pages[id as usize].group as usize != g {
+                                return Err(Error::Invalid("need_items page out of range"));
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if n_need > 0 || c.get("need_deg").is_some() {
+                        let da = pi
+                            .arcs
+                            .checked_mul(2)
+                            .ok_or(Error::BadSection("need_deg"))?
+                            as usize;
+                        let deg = bp32::decode(c.u8s("need_deg", None)?, da)
+                            .map_err(|_| Error::BadSection("need_deg"))?;
+                        need_first.reserve(da + 1);
+                        let mut acc = 0u32;
+                        need_first.push(0);
+                        for &d in &deg {
+                            acc = acc.checked_add(d).ok_or(Error::BadSection("need_deg"))?;
+                            need_first.push(acc);
+                        }
+                        if acc as usize != n_need {
+                            return Err(Error::BadSection("need_items"));
+                        }
+                        need_items = bp32::decode(c.u8s("need_items", None)?, n_need)
+                            .map_err(|_| Error::BadSection("need_items"))?;
+                        for &x in &need_items {
+                            let id = x >> 1;
+                            if x & 1 == 0 {
+                                if id >= ns || mf.pieces[id as usize].group as usize != g {
+                                    return Err(Error::Invalid("need_items piece out of range"));
+                                }
+                            } else if id >= npg || mf.pages[id as usize].group as usize != g {
+                                return Err(Error::Invalid("need_items page out of range"));
+                            }
+                        }
                     }
                 }
             }
@@ -2704,6 +2750,7 @@ impl PieceMetric {
             time_up,
             time_down_arc,
             time_down_val,
+            need_set,
             need_first,
             need_items,
             tref_arc,
@@ -2786,6 +2833,18 @@ impl PieceMetric {
         if self.need_first.is_empty() {
             return &[];
         }
+        if let Some(ref ns) = self.need_set {
+            let Some(sid) = ns.get(arc) else {
+                return &[];
+            };
+            let sid = sid as usize;
+            if sid == 0 || sid >= self.need_first.len() {
+                return &[];
+            }
+            let b = self.need_first[sid - 1] as usize;
+            let e = self.need_first[sid] as usize;
+            return &self.need_items[b..e];
+        }
         let idx = 2 * arc + if up { 0 } else { 1 };
         let b = self.need_first[idx] as usize;
         let e = self.need_first[idx + 1] as usize;
@@ -2812,6 +2871,7 @@ impl PieceMetric {
             + 4 * (self.len_down_arc.len() + self.len_down_val.len())
             + self.time_up.as_ref().map_or(0, Packed::heap_bytes)
             + 4 * (self.time_down_arc.len() + self.time_down_val.len())
+            + self.need_set.as_ref().map_or(0, Packed::heap_bytes)
             + 4 * (self.need_first.len()
                 + self.need_items.len()
                 + self.tref_arc.len()

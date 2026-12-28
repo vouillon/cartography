@@ -608,6 +608,7 @@ let metric_ext_names =
     "time_up";
     "time_down";
     "ext_head";
+    "need_set";
     "need_deg";
     "need_items";
     "tref_arc";

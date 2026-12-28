@@ -2422,12 +2422,14 @@ pub fn split_into_keeping<W: Write>(
                         Vec::new()
                     };
                     let is_internal = pb.flags & PIECE_LEAF == 0;
-                    let mut need_deg = if use_transit && is_internal {
-                        Vec::with_capacity(2 * a_p)
+                    let mut arc_need_set = if use_transit && is_internal {
+                        Vec::with_capacity(a_p)
                     } else {
                         Vec::new()
                     };
-                    let mut need_items = Vec::new();
+                    let mut need_set_map: HashMap<Vec<u32>, u32> = HashMap::new();
+                    let mut need_sets: Vec<(Vec<u32>, u32)> = Vec::new();
+                    let mut tmp_need: Vec<u32> = Vec::new();
                     let mut tref_arc = Vec::new();
                     let mut tref_cell = Vec::new();
                     let mut tref_root = Vec::new();
@@ -2471,14 +2473,36 @@ pub fn split_into_keeping<W: Write>(
                                     }
                                 }
                                 let sa = sep_arc_idx[ga] as usize;
-                                for d in 0..2 {
-                                    if is_internal {
+                                if is_internal {
+                                    tmp_need.clear();
+                                    for d in 0..2 {
                                         let (nb, ne_i) = sep_need_span[2 * sa + d];
-                                        let ns_list = &sep_need_pool[nb as usize..ne_i as usize];
-                                        need_deg.push(ns_list.len() as u32);
-                                        need_items.extend(ns_list.iter().map(|&(code, _)| code));
+                                        tmp_need.extend(
+                                            sep_need_pool[nb as usize..ne_i as usize]
+                                                .iter()
+                                                .map(|&(code, _)| code),
+                                        );
                                     }
-                                    if g_transit {
+                                    if tmp_need.is_empty() {
+                                        arc_need_set.push(0);
+                                    } else {
+                                        tmp_need.sort_unstable();
+                                        tmp_need.dedup();
+                                        let sid = if let Some(&id) = need_set_map.get(&tmp_need) {
+                                            need_sets[id as usize].1 += 1;
+                                            id
+                                        } else {
+                                            let id = need_sets.len() as u32;
+                                            let key = tmp_need.clone();
+                                            need_sets.push((key.clone(), 1));
+                                            need_set_map.insert(key, id);
+                                            id
+                                        };
+                                        arc_need_set.push(sid + 1);
+                                    }
+                                }
+                                if g_transit {
+                                    for d in 0..2 {
                                         let (lc_ref, raw_root) = sep_tref[2 * sa + d];
                                         if lc_ref != INVALID {
                                             let nl =
@@ -2498,8 +2522,30 @@ pub fn split_into_keeping<W: Write>(
                             }
                         }
                     }
+                    // Order unique non-empty need sets by descending frequency so BP32
+                    // assigns the smallest bit-widths to the most common arc subsets.
+                    let n_sets = need_sets.len();
+                    let mut need_deg = Vec::with_capacity(n_sets);
+                    let mut need_items = Vec::new();
+                    if n_sets > 0 {
+                        let mut order: Vec<usize> = (0..n_sets).collect();
+                        order.sort_unstable_by(|&a, &b| {
+                            need_sets[b].1.cmp(&need_sets[a].1).then_with(|| a.cmp(&b))
+                        });
+                        let mut remap = vec![0u32; n_sets];
+                        for (new_i, &old_i) in order.iter().enumerate() {
+                            remap[old_i] = (new_i + 1) as u32;
+                            need_deg.push(need_sets[old_i].0.len() as u32);
+                            need_items.extend_from_slice(&need_sets[old_i].0);
+                        }
+                        for x in &mut arc_need_set {
+                            if *x > 0 {
+                                *x = remap[(*x - 1) as usize];
+                            }
+                        }
+                    }
                     let has_ext = (use_summaries && (!is_len_metric || !same_time))
-                        || !need_items.is_empty()
+                        || n_sets > 0
                         || !tref_arc.is_empty();
                     let pm_ver = if has_ext { VERSION } else { VERSION_7 };
                     let mut mw = Writer::new(PIECE_METRIC_MAGIC, pm_ver);
@@ -2519,13 +2565,14 @@ pub fn split_into_keeping<W: Write>(
                                     .u8s("time_down", &encode_sparse_down(&time_up, &time_down));
                             }
                         }
-                        if !need_items.is_empty() || !tref_arc.is_empty() {
+                        if n_sets > 0 || !tref_arc.is_empty() {
                             mw.u32s(
                                 "ext_head",
-                                &[need_items.len() as u32, tref_arc.len() as u32],
+                                &[n_sets as u32, need_items.len() as u32, tref_arc.len() as u32],
                             );
-                            if !need_items.is_empty() {
-                                mw.u8s("need_deg", &bp(&need_deg))
+                            if n_sets > 0 {
+                                mw.u8s("need_set", &bp(&arc_need_set))
+                                    .u8s("need_deg", &bp(&need_deg))
                                     .u8s("need_items", &bp(&need_items));
                             }
                             if !tref_arc.is_empty() {
