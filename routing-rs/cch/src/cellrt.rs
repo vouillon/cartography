@@ -1331,79 +1331,151 @@ impl CellRouter {
         let sl = self.slot[k];
         if x.0 < ns {
             let p = x.0 as usize;
-            let (a0, a1, k_p) = {
-                let pp = self.piece(p);
-                (
-                    pp.p.up_first_out[x.1 as usize] as usize,
-                    pp.p.up_first_out[x.1 as usize + 1] as usize,
-                    pp.p.rank.len() as u32,
-                )
-            };
             let w: &[Pair] = &self.piece_metrics[p][sl].as_ref().expect("piece metric").w;
-            for a in a0..a1 {
-                let nd = dx.saturating_add(w[a][d]);
-                if nd == INF {
-                    continue;
-                }
-                let yh = self.piece(p).p.up_head[a];
-                if yh < k_p {
-                    let dst = self.pieces[p].as_mut().expect("loaded piece");
-                    let (dist, pred) = if d == 0 {
-                        (&mut dst.fwd, &mut dst.fwd_pred)
-                    } else {
-                        (&mut dst.bwd, &mut dst.bwd_pred)
-                    };
+            let (a0, a1, mut i) = {
+                let pp = self.pieces[p].as_mut().expect("loaded piece");
+                let a0 = pp.p.up_first_out[x.1 as usize] as usize;
+                let a1 = pp.p.up_first_out[x.1 as usize + 1] as usize;
+                let k_p = pp.p.rank.len() as u32;
+                let heads = &pp.p.up_head[a0..a1];
+                let ws = &w[a0..a1];
+                let (dist, pred) = if d == 0 {
+                    (&mut pp.fwd, &mut pp.fwd_pred)
+                } else {
+                    (&mut pp.bwd, &mut pp.bwd_pred)
+                };
+                let mut i = 0usize;
+                while i < heads.len() {
+                    let yh = heads[i];
+                    if yh >= k_p {
+                        break;
+                    }
+                    let nd = dx.saturating_add(ws[i][d]);
                     if nd < dist[yh as usize] {
                         dist[yh as usize] = nd;
-                        pred[yh as usize] = (x.0, a as u32);
+                        pred[yh as usize] = (x.0, (a0 + i) as u32);
                     }
-                } else {
-                    let (yp, yl) = self.mf.resolve_anc(p, yh);
-                    let dst = self.pieces[yp as usize].as_mut().expect("ancestor piece");
-                    let (dist, pred) = if d == 0 {
-                        (&mut dst.fwd, &mut dst.fwd_pred)
+                    i += 1;
+                }
+                (a0, a1, i)
+            };
+            let n = a1 - a0;
+            if i < n {
+                // `up_head[a0..a1]` is strictly increasing (validated in `read_up`),
+                // so advance monotonically through `p`'s ancestor chain instead of
+                // calling `resolve_anc` and re-borrowing `self.pieces` per arc.
+                let ws = &w[a0..a1];
+                let ancs = self.mf.piece_ancestors(p);
+                let voff = self.mf.piece_anc_voff(p);
+                let mut j = 1usize;
+                while i < n {
+                    let h0 = self.pieces[p].as_ref().expect("loaded piece").p.up_head[a0 + i];
+                    while j + 1 < ancs.len() && h0 >= voff[j + 1] {
+                        j += 1;
+                    }
+                    let yp = ancs[j] as usize;
+                    let base = voff[j];
+                    let limit = voff[j + 1];
+                    let (src_pp, dst_pp) = if p < yp {
+                        let (lo, hi) = self.pieces.split_at_mut(yp);
+                        (
+                            lo[p].as_ref().expect("loaded piece"),
+                            hi[0].as_mut().expect("ancestor piece"),
+                        )
                     } else {
-                        (&mut dst.bwd, &mut dst.bwd_pred)
+                        let (lo, hi) = self.pieces.split_at_mut(p);
+                        (
+                            hi[0].as_ref().expect("loaded piece"),
+                            lo[yp].as_mut().expect("ancestor piece"),
+                        )
                     };
-                    if nd < dist[yl as usize] {
-                        dist[yl as usize] = nd;
-                        pred[yl as usize] = (x.0, a as u32);
+                    let heads = &src_pp.p.up_head[a0..a1];
+                    let (dist, pred) = if d == 0 {
+                        (&mut dst_pp.fwd, &mut dst_pp.fwd_pred)
+                    } else {
+                        (&mut dst_pp.bwd, &mut dst_pp.bwd_pred)
+                    };
+                    while i < n {
+                        let yh = heads[i];
+                        if yh >= limit {
+                            break;
+                        }
+                        let nd = dx.saturating_add(ws[i][d]);
+                        let yl = (yh - base) as usize;
+                        if nd < dist[yl] {
+                            dist[yl] = nd;
+                            pred[yl] = (x.0, (a0 + i) as u32);
+                        }
+                        i += 1;
                     }
+                    j += 1;
                 }
             }
         } else {
-            // Looked up once: the cells are in a tree.
+            // Looked up once: the cells are in a tree, disjoint from `self.pieces`.
             let cp = self.cells.get_mut(&(x.0 - ns)).expect("loaded cell");
             let k_c = cp.c.k;
             let pp_id = cp.parent_piece as usize;
             let a0 = cp.c.up_first_out[x.1 as usize] as usize;
             let a1 = cp.c.up_first_out[x.1 as usize + 1] as usize;
-            let w: &[Pair] = &cp.w[sl];
-            for a in a0..a1 {
-                let nd = dx.saturating_add(w[a][d]);
-                if nd == INF {
-                    continue;
-                }
-                let yh = cp.c.up_head[a];
-                let (dist, pred, yl) = if yh < k_c {
-                    if d == 0 {
-                        (&mut cp.fwd, &mut cp.fwd_pred, yh)
-                    } else {
-                        (&mut cp.bwd, &mut cp.bwd_pred, yh)
-                    }
+            let heads = &cp.c.up_head[a0..a1];
+            let ws = &cp.w[sl][a0..a1];
+            let n = heads.len();
+            let mut i = 0usize;
+            {
+                let (dist, pred) = if d == 0 {
+                    (&mut cp.fwd, &mut cp.fwd_pred)
                 } else {
-                    let ah = cp.c.boundary[(yh - k_c) as usize];
-                    let (yp, yl) = self.mf.resolve_anc(pp_id, ah);
-                    let dst = self.pieces[yp as usize].as_mut().expect("ancestor piece");
-                    if d == 0 {
-                        (&mut dst.fwd, &mut dst.fwd_pred, yl)
-                    } else {
-                        (&mut dst.bwd, &mut dst.bwd_pred, yl)
-                    }
+                    (&mut cp.bwd, &mut cp.bwd_pred)
                 };
-                if nd < dist[yl as usize] {
-                    dist[yl as usize] = nd;
-                    pred[yl as usize] = (x.0, a as u32);
+                while i < n {
+                    let yh = heads[i];
+                    if yh >= k_c {
+                        break;
+                    }
+                    let nd = dx.saturating_add(ws[i][d]);
+                    if nd < dist[yh as usize] {
+                        dist[yh as usize] = nd;
+                        pred[yh as usize] = (x.0, (a0 + i) as u32);
+                    }
+                    i += 1;
+                }
+            }
+            if i < n {
+                // `boundary` is strictly increasing too, so `ah = boundary[yh - k_c]`
+                // walks monotonically through `pp_id`'s ancestor chain.
+                let boundary = &cp.c.boundary;
+                let ancs = self.mf.piece_ancestors(pp_id);
+                let voff = self.mf.piece_anc_voff(pp_id);
+                let mut j = 0usize;
+                while i < n {
+                    let ah0 = boundary[(heads[i] - k_c) as usize];
+                    while j + 1 < ancs.len() && ah0 >= voff[j + 1] {
+                        j += 1;
+                    }
+                    let yp = ancs[j] as usize;
+                    let base = voff[j];
+                    let limit = voff[j + 1];
+                    let dst_pp = self.pieces[yp].as_mut().expect("ancestor piece");
+                    let (dist, pred) = if d == 0 {
+                        (&mut dst_pp.fwd, &mut dst_pp.fwd_pred)
+                    } else {
+                        (&mut dst_pp.bwd, &mut dst_pp.bwd_pred)
+                    };
+                    while i < n {
+                        let ah = boundary[(heads[i] - k_c) as usize];
+                        if ah >= limit {
+                            break;
+                        }
+                        let nd = dx.saturating_add(ws[i][d]);
+                        let yl = (ah - base) as usize;
+                        if nd < dist[yl] {
+                            dist[yl] = nd;
+                            pred[yl] = (x.0, (a0 + i) as u32);
+                        }
+                        i += 1;
+                    }
+                    j += 1;
                 }
             }
         }
@@ -2167,38 +2239,83 @@ impl CellRouter {
         cand.clear();
         for (&q, gp) in &self.geoms {
             if gp.mask & (1 << k) != 0 {
-                cand.push((box_d2(&gp.bbox, x, y), q));
+                let bd2 = box_d2(&gp.bbox, x, y);
+                if may_hold(bd2, max_d2) {
+                    cand.push((bd2, q));
+                }
             }
         }
-        cand.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        for &(bd2, q) in &cand {
-            if !may_hold(bd2, best.map_or(max_d2, |b| b.d2.min(max_d2))) {
-                break;
+        let cmp_cand = |a: &(f64, u32), b: &(f64, u32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+        let search_geom = |this: &mut Self,
+                           q: u32,
+                           best: &mut Option<Snap>,
+                           best_geom: &mut u32|
+         -> Result<(), CellError> {
+            let part = this.mf.geom_part_of(q as usize, g);
+            if !part.is_some_and(|p| this.part_loaded(p)) {
+                return Ok(());
             }
-            // Only here, for the few near enough: two lookups in trees.
-            let part = self.mf.geom_part_of(q as usize, g);
-            if !part.is_some_and(|p| self.part_loaded(p)) {
-                continue;
-            }
-            let gp = self.geoms.get_mut(&q).expect("loaded geometry");
-            let pts = &mut self.pts;
+            let gp = this.geoms.get_mut(&q).expect("loaded geometry");
+            let pts = &mut this.pts;
             let inconsistent = |_| CellError::Route(RouteError::Inconsistent);
             if gp.tree.is_none() {
                 let tree = build_tree(&gp.g, &gp.bbox, pts).map_err(inconsistent)?;
                 gp.bytes += tree.bytes();
                 gp.tree = Some(tree);
-                self.trees_built += 1;
+                this.trees_built += 1;
             }
             let tree = gp.tree.as_mut().expect("built");
             let geom: &Geom = &gp.g;
             let before = best.map(|s| (s.d2.to_bits(), s.tie));
-            best = tree
-                .search(k, x, y, max_d2, best, |leaf, best| {
+            *best = tree
+                .search(k, x, y, max_d2, *best, |leaf, best| {
                     snap_leaf(geom, leaf, 1 << k, x, y, max_d2, pts, best)
                 })
                 .map_err(inconsistent)?;
             if best.map(|s| (s.d2.to_bits(), s.tie)) != before {
-                best_geom = q;
+                *best_geom = q;
+            }
+            Ok(())
+        };
+        if cand.len() <= 16 {
+            cand.sort_unstable_by(cmp_cand);
+            for &(bd2, q) in &cand {
+                if !may_hold(bd2, best.map_or(max_d2, |b| b.d2.min(max_d2))) {
+                    break;
+                }
+                search_geom(self, q, &mut best, &mut best_geom)?;
+            }
+        } else {
+            // Avoid O(N log N) full sort across thousands of loaded geoms:
+            // search the 8 nearest bboxes first to tighten `best`, then filter
+            // and sort only the tiny surviving tail.
+            let k_head = 8;
+            cand.select_nth_unstable_by(k_head - 1, cmp_cand);
+            cand[..k_head].sort_unstable_by(cmp_cand);
+            for i in 0..k_head {
+                let (bd2, q) = cand[i];
+                if !may_hold(bd2, best.map_or(max_d2, |b| b.d2.min(max_d2))) {
+                    break;
+                }
+                search_geom(self, q, &mut best, &mut best_geom)?;
+            }
+            let bound = best.map_or(max_d2, |b| b.d2.min(max_d2));
+            let mut tail_end = k_head;
+            for i in k_head..cand.len() {
+                if may_hold(cand[i].0, bound) {
+                    cand[tail_end] = cand[i];
+                    tail_end += 1;
+                }
+            }
+            if tail_end > k_head {
+                cand[k_head..tail_end].sort_unstable_by(cmp_cand);
+                for i in k_head..tail_end {
+                    let (bd2, q) = cand[i];
+                    if !may_hold(bd2, best.map_or(max_d2, |b| b.d2.min(max_d2))) {
+                        break;
+                    }
+                    search_geom(self, q, &mut best, &mut best_geom)?;
+                }
             }
         }
         self.snap_cand = cand;

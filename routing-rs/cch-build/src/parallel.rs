@@ -70,17 +70,34 @@ pub fn customize(
     let (ranges, top) = plan(cch, 8 * threads, 2048);
     let up = Up::of(cch);
     let (w, how, node_arc) = metric.parts_mut();
-    // Prefix offsets for `top` ranges so each worker only allocates
-    // `(range_len + top_total)` scratch instead of `O(N)` (~1.2 GB/thread on Planet).
-    let mut top_off: Vec<u32> = Vec::with_capacity(top.len() + 1);
+    // 2-level sparse page table mapping `top` separator vertices `y -> slot`
+    // in O(1) (shared read-only across all workers, <10 MB even on Planet) so
+    // `relax_mapped`'s inner triangle loop never binary-searches `top`, while
+    // each worker still only allocates `(range_len + top_total)` scratch.
+    const PAGE_SHIFT: u32 = 10;
+    const PAGE_SIZE: usize = 1 << PAGE_SHIFT;
+    const PAGE_MASK: usize = PAGE_SIZE - 1;
+    let n_nodes = cch.node_count();
+    let mut top_page_dir: Vec<u32> = vec![INVALID; n_nodes.div_ceil(PAGE_SIZE)];
+    let mut top_pages: Vec<u32> = Vec::new();
     let mut top_total = 0u32;
     for &(tb, te) in &top {
-        top_off.push(top_total);
-        top_total += te - tb;
+        for y in tb..te {
+            let pg = (y >> PAGE_SHIFT) as usize;
+            let base = if top_page_dir[pg] == INVALID {
+                let b_off = top_pages.len() as u32;
+                top_page_dir[pg] = b_off;
+                top_pages.resize(top_pages.len() + PAGE_SIZE, INVALID);
+                b_off
+            } else {
+                top_page_dir[pg]
+            };
+            top_pages[base as usize + (y as usize & PAGE_MASK)] = top_total;
+            top_total += 1;
+        }
     }
-    top_off.push(top_total);
-    let top_ref = &top;
-    let top_off_ref = &top_off;
+    let top_page_dir_ref = &top_page_dir;
+    let top_pages_ref = &top_pages;
     {
         // Disjoint arc slices, one per range.
         let mut slices: Vec<Mutex<Option<(u32, u32, usize, &mut [Pair], &mut [[How; 2]])>>> =
@@ -128,13 +145,11 @@ pub fn customize(
                             if y >= b && y < e {
                                 Some((y - b) as usize)
                             } else {
-                                let idx = top_ref.partition_point(|&(_, te)| te <= y);
-                                if idx < top_ref.len() {
-                                    let (tb, te) = top_ref[idx];
-                                    if y >= tb && y < te {
-                                        return Some(
-                                            local_len + (top_off_ref[idx] + (y - tb)) as usize,
-                                        );
+                                let base = *top_page_dir_ref.get((y >> PAGE_SHIFT) as usize)?;
+                                if base != INVALID {
+                                    let s = top_pages_ref[base as usize + (y as usize & PAGE_MASK)];
+                                    if s != INVALID {
+                                        return Some(local_len + s as usize);
                                     }
                                 }
                                 None
