@@ -4187,7 +4187,11 @@ let check_runs name db tables ~work =
   and several = Hashtbl.create 4096
   and seen = Hashtbl.create 4096 in
   let bad = ref 0 and cut = ref 0 in
+  let in_tier = Array.init Style.count (Tiers.in_tier tier) in
+  (* But those of the low zooms only (long rivers, large roads in tunnels). *)
   Q.scan (Db.table db "render/lines" ~def:J.def)
+  |> Q.filter
+       (E.func1 "in_tier" Type.int Type.bool (fun c -> in_tier.(c)) J.cls)
   |> Q.iter_rows (fun r ->
       let ways = Array.of_list (Row.get r J.ways)
       and starts = Array.of_list (Row.get r J.starts) in

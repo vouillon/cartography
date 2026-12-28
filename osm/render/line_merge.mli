@@ -93,6 +93,10 @@ val track_id : int -> int
 (** The id of the line of the track laid in a way that is also a road
     ({!Style.track_class}). *)
 
+val low_tunnel_id : int -> int
+(** The id of the line of a large road in a tunnel at the low zooms
+    ({!Style.low_tunnel}). *)
+
 val long_river_id : int -> int
 (** The id of the line of a way of a long river ({!Build.long_river_class}). *)
 

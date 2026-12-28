@@ -479,6 +479,7 @@ let rev_in_place a =
 (* The routes' lines have the ids of their ways plus 2^48 and 2^49. *)
 let track_id way = way + (3 lsl 48)
 let long_river_id way = way + (4 lsl 48)
+let low_tunnel_id way = way + (5 lsl 48)
 
 let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
   let route_flags =
@@ -514,6 +515,7 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
            let complete_v = Slice.Bool.of_slice (Batch.column b M.complete) in
            let classify = Style.compile_classifier Line ~keys:kc ~values:vc in
            let track_class = Style.compile_track_class ~keys:kc ~values:vc in
+           let low_tunnel = Style.compile_low_tunnel ~keys:kc ~values:vc in
            let lay = Layering.compile ~keys:kc ~values:vc in
            let line_meta = lay.line_meta_row in
            fun row ->
@@ -580,7 +582,8 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
                   end);
                if with_routes then
                  let rf = route_flags oid and river = long_river oid in
-                 if rf <> 0 || river >= 0 then begin
+                 let tunnel = low_tunnel row c in
+                 if rf <> 0 || river >= 0 || tunnel >= 0 then begin
                    let emit rc id =
                      if rc >= 0 then begin
                        let o = Rows.record out in
@@ -598,7 +601,8 @@ let classified_gen ~directed ~only_directed_classes (t : Build.tables) =
                    in
                    emit (Build.route_class rf ~cycle:true) (oid + (1 lsl 48));
                    emit (Build.route_class rf ~cycle:false) (oid + (2 lsl 48));
-                   emit river (long_river_id oid)
+                   emit river (long_river_id oid);
+                   emit tunnel (low_tunnel_id oid)
                  end
              end)
     |> Q.select

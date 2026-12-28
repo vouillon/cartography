@@ -126,7 +126,8 @@ let class_min_zoom c =
 
 let in_tier t c =
   class_min_zoom c <. t.max_zoom
-  && not (Style.is_long_river c && t.max_zoom >. Style.river_zoom)
+  && (not (Style.is_long_river c && t.max_zoom >. Style.river_zoom))
+  && not (Style.is_low_tunnel c && t.max_zoom >. Style.tunnel_zoom)
 
 (* Classes whose features tile an area (the sea, cut on a grid): a small piece is not
    dropped, or the tiling would have holes. *)
@@ -281,6 +282,7 @@ let raw_lines ?route_flags ?long_river ?tier (module M : F.LINES) table =
          in
          let classify = Style.compile_classifier Line ~keys:kc ~values:vc in
          let track_class = Style.compile_track_class ~keys:kc ~values:vc in
+         let low_tunnel = Style.compile_low_tunnel ~keys:kc ~values:vc in
          fun row ->
            let c = classify row in
            if c >= 0 then begin
@@ -295,6 +297,14 @@ let raw_lines ?route_flags ?long_river ?tier (module M : F.LINES) table =
                Record.set_int o Raw_line_out.cls tc;
                Record.set_int o Raw_line_out.out_osm_id
                  (Line_merge.track_id oid);
+               Rows.commit out
+             end;
+             let tunnel = low_tunnel row c in
+             if tunnel >= 0 then begin
+               let o = Rows.record out in
+               Record.set_int o Raw_line_out.cls tunnel;
+               Record.set_int o Raw_line_out.out_osm_id
+                 (Line_merge.low_tunnel_id oid);
                Rows.commit out
              end;
              let river = match long_river with Some f -> f oid | None -> -1 in

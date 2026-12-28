@@ -2345,6 +2345,12 @@ end. The lines are second lines of the ways, of the classes `river_200km`, `rive
 and `river_50km` (`Style.long_river`, id `Line_merge.long_river_id`), only in the tiers
 below zoom 10: from there on, nothing changes. Only the length within the extract counts.
 
+**Tunnels at low zooms** (for maps built since December 28, 2026): `tunnel_major` starts at
+zoom 12, so the motorways had gaps below, under the signs of their numbers. The tunnels of
+the motorways, trunk, primary and secondary roads (not of the slip roads) have second lines
+of the classes `motorway_tunnel` and so on (`Style.low_tunnel`, id
+`Line_merge.low_tunnel_id`), drawn as the roads, only in the tiers below zoom 12.
+
 **Low zooms** (December 28, 2026): the roads have no edges below zoom 12 (13 for the minor
 ones), and their pale colours were lost under the railways and the borders of the regions.
 There the light themes draw the roads and rivers darker, the railways and these borders

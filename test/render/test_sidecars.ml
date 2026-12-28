@@ -498,7 +498,8 @@ let test_rivers db =
   let river ?name () =
     (match name with Some n -> [ ("name", n) ] | None -> [])
     @ [ ("waterway", "river") ]
-  and canal = [ ("waterway", "canal") ] in
+  and canal = [ ("waterway", "canal") ]
+  and tunnel v = [ ("highway", v); ("tunnel", "yes") ] in
   let ways =
     [
       (* Relation 1: 120 km, a canalised stretch included, not the side channel. *)
@@ -517,6 +518,12 @@ let test_rivers db =
       (10, river ~name:"Great" (), 40, 41, 19);
       (11, river (), 50, 51, 4);
       (12, [ ("name", "Great"); ("waterway", "stream") ], 41, 42, 19);
+      (* Roads in tunnels: only the large ones, but for the slip roads. *)
+      (20, tunnel "motorway", 60, 61, 1);
+      (21, tunnel "secondary", 62, 63, 1);
+      (22, tunnel "motorway_link", 64, 65, 1);
+      (23, tunnel "tertiary", 66, 67, 1);
+      (24, [ ("highway", "motorway") ], 61, 68, 1);
     ]
   in
   let rels =
@@ -599,10 +606,14 @@ let test_rivers db =
   |> Q.iter_rows (fun r ->
       let id = Row.get r LM.Line.osm_id
       and name = Style.name (Row.get r LM.Line.cls) in
-      if id > 1 lsl 48 || id = 1 then rows := (id, name) :: !rows);
+      if id > 1 lsl 48 || id = 1 || (id >= 20 && id <= 24) then
+        rows := (id, name) :: !rows);
   let l w name = (LM.long_river_id w, name) in
   check "rivers: a second line for the long ones"
-    (List.sort compare !rows
+    (List.sort compare
+       (List.filter
+          (fun (_, name) -> String.starts_with ~prefix:"river" name)
+          !rows)
     = [
         (1, "river");
         l 1 "river_100km";
@@ -611,6 +622,20 @@ let test_rivers db =
         l 6 "river_50km";
         l 7 "river_50km";
         l 10 "river_200km";
+      ]);
+  check "tunnels: a second line for the large roads"
+    (List.sort compare
+       (List.filter
+          (fun (_, name) -> not (String.starts_with ~prefix:"river" name))
+          !rows)
+    = [
+        (20, "tunnel_major");
+        (21, "tunnel_major");
+        (22, "tunnel_major");
+        (23, "tunnel_minor");
+        (24, "motorway");
+        (LM.low_tunnel_id 20, "motorway_tunnel");
+        (LM.low_tunnel_id 21, "secondary_tunnel");
       ]);
   let module T = Osm_render.Tiers in
   let tiers name =
@@ -622,7 +647,15 @@ let test_rivers db =
     (tiers "river_200km" = [ 0.; 7. ]
     && tiers "river_100km" = [ 7. ]
     && tiers "river_50km" = [ 7. ]
-    && tiers "river" = [ 10.; 12.; 14. ])
+    && tiers "river" = [ 10.; 12.; 14. ]);
+  check "tunnels: drawn as the roads in the tiers below zoom 12 only"
+    (List.for_all
+       (fun road ->
+         tiers (road ^ "_tunnel")
+         = List.filter (fun z -> z < Style.tunnel_zoom) (tiers road))
+       [ "motorway"; "trunk"; "primary"; "secondary" ]
+    && tiers "motorway_tunnel" = [ 0.; 7.; 10. ]
+    && tiers "tunnel_major" = [ 12.; 14. ])
 
 let () =
   test_places ();

@@ -507,6 +507,12 @@ let warm_casing name (c : colour) =
   then shift 0.045 (-0.005) (-0.055) c
   else c
 
+(* The large roads in tunnels are drawn as the roads at the low zooms. *)
+let road_of_tunnel cls =
+  if String.ends_with ~suffix:"_tunnel" cls then
+    String.sub cls 0 (String.length cls - String.length "_tunnel")
+  else cls
+
 let apply_layers theme classes layers =
   let part =
     Array.map
@@ -517,7 +523,9 @@ let apply_layers theme classes layers =
   in
   let glass = Array.map Building_height.is_glass classes in
   let metal = Array.map Building_height.metal classes in
-  let classes = Array.map Building_height.flat_class classes in
+  let classes =
+    Array.map (fun c -> road_of_tunnel (Building_height.flat_class c)) classes
+  in
   theme_layers theme classes layers
   |> Array.map (fun (l : Map_manifest.layer) ->
       let name =
@@ -626,7 +634,7 @@ let low_zoom theme cls (l : Map_manifest.layer) =
         if String.ends_with ~suffix n then
           String.sub n 0 (String.length n - String.length suffix)
         else n)
-      cls
+      (road_of_tunnel cls)
       [ "_lanes"; "_lane_left"; "_lane_right" ]
   in
   let edged ?(until = 12.) c =

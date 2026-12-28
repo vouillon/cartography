@@ -767,7 +767,9 @@ let test_classifier () =
   let got = Array.make (List.length cases) (-1) in
   LM.classified tables
   |> Q.iter_rows (fun r ->
-      got.(Row.get r LM.Line.osm_id - 1) <- Row.get r LM.Line.cls);
+      (* Not the second lines (a large road in a tunnel). *)
+      let id = Row.get r LM.Line.osm_id in
+      if id < 1 lsl 48 then got.(id - 1) <- Row.get r LM.Line.cls);
   let got = Array.to_list got and want = List.map (Style.classify Line) cases in
   let name c = if c < 0 then "-" else Style.name c in
   check "compiled line classifier = Style.classify" (got = want)
@@ -1212,7 +1214,14 @@ let test_classifier () =
     (* The themes, their other names, and what names end with. *)
     List.iter add
       ([ ""; "bike"; "cycle"; "default"; "hiking"; "night"; "topo" ]
-      @ [ "_lanes"; "_lane_left"; "_lane_right"; "_local"; "_route_local" ]);
+      @ [
+          "_lanes";
+          "_lane_left";
+          "_lane_right";
+          "_local";
+          "_route_local";
+          "_tunnel";
+        ]);
     List.iter
       (fun t ->
         add (T.to_string t);
@@ -1279,6 +1288,28 @@ let test_classifier () =
   check "Map_theme dark: motorways first, then trunk, primary, secondary"
     (List.for_all (fun z -> falls (order z)) [ 8.; 11.; 14. ])
     (show (order 8.) ^ " / " ^ show (order 14.));
+  check "Map_theme low zooms: tunnels in the colours of the roads"
+    (List.for_all
+       (fun th ->
+         let colour name =
+           let ls = T.apply_layers th classes layers in
+           let l =
+             List.find
+               (fun (l : Map_format.Map_manifest.layer) ->
+                 classes.(l.cls) = name
+                 && l.pass = Map_format.Map_pack.Inline
+                 && Option.is_none l.paint.offset)
+               (Array.to_list ls)
+           in
+           List.map
+             (fun zoom -> T.layer_colour th name l ~zoom)
+             [ 6.; 9.; 11.; 11.6; 11.9 ]
+         in
+         List.for_all
+           (fun r -> colour r = colour (r ^ "_tunnel"))
+           [ "motorway"; "trunk"; "primary"; "secondary" ])
+       T.all)
+    "";
   let water = at 14. Map_format.Map_pack.Fill "water"
   and rail = at 9. Map_format.Map_pack.Inline "rail" in
   check "Map_theme dark: water apart from the ground, railways behind"

@@ -74,6 +74,25 @@ val long_river : int -> int
 
 val is_long_river : int -> bool
 
+val tunnel_zoom : float
+(** Where the large roads in tunnels get a drawing of their own
+    (["tunnel_major"]). *)
+
+val low_tunnel : tags -> int -> int
+(** The class of the second line ({!Line_merge.low_tunnel_id}) of a large road
+    in a tunnel, given its own class: drawn as the road below {!tunnel_zoom}.
+    [-1] for the others (slip roads included). *)
+
+val compile_low_tunnel :
+  keys:Engine.Slice.String_list_codes.codes ->
+  values:Engine.Slice.String_list_codes.codes ->
+  int ->
+  int ->
+  int
+(** {!low_tunnel} of a row and its class, over dictionary-coded tag slices. *)
+
+val is_low_tunnel : int -> bool
+
 val least_long_river : int
 (** The least length with a class. *)
 

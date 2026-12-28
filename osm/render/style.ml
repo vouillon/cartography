@@ -347,6 +347,34 @@ let river_colour = hex 0xaad3df
 let long_river_layers min_zoom =
   [ stroke ~min_zoom ~z:22 river_colour (pixels 1.2) ]
 
+(* The large roads in tunnels below the zoom of "tunnel_major" ({!low_tunnel}): as the
+   roads, or these would have gaps there, but under those of the ground. *)
+let tunnel_zoom = 12.
+let low_tunnel_roads = [ "motorway"; "trunk"; "primary"; "secondary" ]
+
+let low_tunnels defs =
+  let layer road =
+    let _, (c : style_class) =
+      List.find
+        (fun (_, (c : style_class)) -> String.equal c.name road)
+        (Array.to_list defs)
+    in
+    List.find
+      (fun l -> match l.pass with Map_pack.Inline -> true | _ -> false)
+      c.layers
+  in
+  Array.of_list
+    (List.map
+       (fun road ->
+         ( any [],
+           {
+             name = road ^ "_tunnel";
+             geometry = Line;
+             select = eval_pred (any []);
+             layers = [ layer road ];
+           } ))
+       low_tunnel_roads)
+
 let area name pred layers =
   (pred, { name; geometry = Area; select = eval_pred pred; layers })
 
@@ -814,10 +842,10 @@ let class_defs =
     line "tunnel_major"
       (all [ in_tunnel; is "highway" major_roads ])
       [
-        stroke ~pass:Casing ~min_zoom:12. ~extra_px:2. ~z:26
+        stroke ~pass:Casing ~min_zoom:tunnel_zoom ~extra_px:2. ~z:26
           ~dash:(dashes 4. 3.) (hex 0xc9b8ad)
           (metres 10.5 ~min_px:1.2 ~max_px:27.);
-        stroke ~min_zoom:12. ~z:28 (hex 0xf7ebe1)
+        stroke ~min_zoom:tunnel_zoom ~z:28 (hex 0xf7ebe1)
           (metres 10.5 ~min_px:1.2 ~max_px:27.);
       ];
     line "tunnel_minor"
@@ -1528,6 +1556,7 @@ let class_defs =
          line "river_100km" (any []) (long_river_layers 8.);
          line "river_50km" (any []) (long_river_layers 9.);
        |]
+  |> fun defs -> Array.append defs (low_tunnels defs)
 
 let classes = Array.map snd class_defs
 
@@ -2391,6 +2420,35 @@ let long_river metres =
   | Some (_, c) -> c
   | None -> -1
 
+let low_tunnel_classes =
+  List.map (fun road -> (road, class_named (road ^ "_tunnel"))) low_tunnel_roads
+
+let low_tunnel tags c =
+  if c <> class_named "tunnel_major" then -1
+  else
+    Option.value ~default:(-1)
+      (Option.bind (assoc_str "highway" tags) (fun v ->
+           assoc_str v low_tunnel_classes))
+
+let compile_low_tunnel ~keys:kc ~values:vc =
+  let major = class_named "tunnel_major" in
+  let k_hw = C.find_code kc "highway" in
+  fun row cls ->
+    if cls <> major || k_hw < 0 then -1
+    else
+      let k0 = C.row_start kc row and k1 = C.row_end kc row in
+      let v0 = C.row_start vc row in
+      let rec go k =
+        if k >= k1 then -1
+        else if C.code kc k = k_hw then
+          low_tunnel
+            [ ("highway", C.get_string vc (C.code vc (v0 + k - k0))) ]
+            cls
+        else go (k + 1)
+      in
+      go k0
+
+let is_low_tunnel c = List.exists (fun (_, t) -> t = c) low_tunnel_classes
 let is_long_river c = Array.exists (fun (_, r) -> r = c) long_rivers
 
 let route_class =
