@@ -230,7 +230,9 @@ void main() {
 }
 |}
 
-(* Pure 3D world-locked paper grain for tilted buildings (u_noise on unit 2). *)
+(* Pure 3D world-locked paper grain for tilted buildings (u_noise on unit 2).
+   Two-octave crossfade keeps continuous grain across zoom/distance while
+   cutting texture fetches from 3 to 2 and avoiding dynamic branching. *)
 let paper_3d_glsl =
   {|uniform mediump sampler2D u_noise;
 in highp vec2 v_paper_uv;
@@ -243,23 +245,16 @@ float noiseGrid0(highp vec2 p) {
   return mix(mix(h.r, h.g, f.x), mix(h.b, h.a, f.x), f.y);
 }
 vec4 paper_fill(vec4 colour) {
-  highp float zoom_scale = clamp(u_paper_k * gl_FragCoord.w, 1.0, 128.0);
-  highp vec2 wide = fwidth(v_paper_uv) * zoom_scale;
-  float vis = 1.0 - smoothstep(1.0, 2.0, float(max(wide.x, wide.y)));
+  float zoom_scale = clamp(float(u_paper_k * gl_FragCoord.w), 1.0, 128.0);
+  vec2 wide = vec2(fwidth(v_paper_uv)) * zoom_scale;
+  float vis = 1.0 - smoothstep(1.0, 2.0, max(wide.x, wide.y));
   if (vis <= 0.0) return colour;
-  float level = float(log2(zoom_scale));
+  float level = log2(zoom_scale);
   float n = floor(level);
   float t = level - n;
   highp vec2 q0 = v_paper_uv * exp2(n);
-  highp vec2 q1 = q0 * 2.0;
-  float mid = noiseGrid0(q1) - 0.5;
-  float g0 = 0.70 * (noiseGrid0(q0) - 0.5) + 0.30 * mid;
-  float g1 = 0.0;
-  if (t > 0.0) {
-    g1 = 0.70 * mid + 0.30 * (noiseGrid0(q1 * 2.0) - 0.5);
-  }
-  float g = 0.068 * vis * ((1.0 - t) * g0 + t * g1);
-  return vec4(clamp(colour.rgb + g, 0.0, 1.0), colour.a);
+  float g = mix(noiseGrid0(q0), noiseGrid0(q0 * 2.0), t) - 0.5;
+  return vec4(clamp(colour.rgb + (0.068 * vis) * g, 0.0, 1.0), colour.a);
 }
 |}
 
@@ -396,7 +391,19 @@ void main() {
 |}
   ^ (if tilted && has_grain then "  v_paper_uv = vec2(0.0);\n" else "")
   ^ {|  if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { gl_Position = nowhere; return; }
+  vec2 ca = u_scale * (a - u_centre);
+  vec2 cb = u_scale * (b - u_centre);
 |}
+  ^ (if tilted then
+       "  if (off_screen(ca, cb)) { gl_Position = nowhere; return; }\n"
+     else
+       {|  // Lift only moves points further from the origin, so segments outside a side stay outside.
+  if ((ca.x > 1.0 && cb.x > 1.0) || (ca.x < -1.0 && cb.x < -1.0)
+      || (ca.y > 1.0 && cb.y > 1.0) || (ca.y < -1.0 && cb.y < -1.0)) {
+    gl_Position = nowhere;
+    return;
+  }
+|})
   ^ (if tilted && has_grain then
        {|  vec2 dm = b - a;
   vec2 pt_m = (corner & 1) == 1 ? b : a;
@@ -405,38 +412,28 @@ void main() {
     : (pt_m.y - u_centre.y) * u_paper3d.z + u_paper3d.y;
 |}
      else "")
-  ^ {|  a = u_scale * (a - u_centre);
-  b = u_scale * (b - u_centre);
-|}
-  ^ (if tilted then
-       "  if (off_screen(a, b)) { gl_Position = nowhere; return; }\n"
-     else
-       {|  // Lift only moves points further from the origin, so segments outside a side stay outside.
-  if ((a.x > 1.0 && b.x > 1.0) || (a.x < -1.0 && b.x < -1.0)
-      || (a.y > 1.0 && b.y > 1.0) || (a.y < -1.0 && b.y < -1.0)) {
-    gl_Position = nowhere;
-    return;
-  }
-|})
-  ^ {|  vec4 style = style_of(seg);
+  ^ {|  a = ca;
+  b = cb;
+  vec4 style = style_of(seg);
   v_colour = colour_of(style);
   v_shades = mix(u_low, u_high, darker(style.y)) * vec3(1.0, 1.0, at_foot);
   float foot = lift_of(style.x), roof = lift_of(style.y);
   vec2 d = (b - a) * u_half_viewport;
-  vec2 n = vec2(-d.y, d.x) / max(length(d), 1e-6);
+  float dlen = length(d);
+  vec2 n = vec2(-d.y, d.x) / max(dlen, 1e-6);
 |}
   ^ (if tilted then
        {|  if (dot(n, (a - u_eye.xy) * u_half_viewport) > 0.0) n = -n;
   bool up = (corner & 2) == 2;
   // The small recesses of a front, of one shade: they would shimmer as the map moves.
-  float seen = smoothstep(small.x, small.y, length(d));
+  float seen = smoothstep(small.x, small.y, dlen);
   v_light = vec2(0.5 + 0.5 * seen * dot(n, vec2(-0.93, -0.1)), up ? 1.0 : 0.0);
 |}
      else
        {|  if (dot(n, a * u_half_viewport) > 0.0) n = -n;
   bool up = (corner & 2) == 2;
   // The small recesses of a front, of one shade: they would shimmer as the map moves.
-  float seen = smoothstep(small.x, small.y, length(d));
+  float seen = smoothstep(small.x, small.y, dlen);
   v_light = vec2(0.5 + 0.5 * seen * dot(n, vec2(-0.65, 0.76)), up ? 1.0 : 0.0);
 |})
   ^ {|  if (of_dome(seg)) {

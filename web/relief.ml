@@ -269,7 +269,7 @@ type resident = {
   base : float;
   step : float;
   max_h : float;
-  max_grad_merc : float;
+  steep : bool;
   samples : bytes;
   anchors : Typed_array.float32Array Js.t;
   payload : Typed_array.arrayBuffer Js.t option;
@@ -746,33 +746,47 @@ let upload (gl : Gl.ctx) l ~z (d : Dem_source.decoded) =
           (new%js Typed_array.uint8Array_inBuffer
              d.samples##.buffer d.samples##.byteOffset d.samples##.byteLength)
       in
-      let max_raw = ref 0 and max_diff = ref 0 in
+      let max_raw = ref 0 and steep_cells = ref 0 in
       let n_bytes = Bytes.length samples in
-      (* Measure slope over a ~25 m ground baseline (stride 4 at z14, 2 at z13,
-         1 at z<=12) so 1-pixel LiDAR quay walls/bridges do not trigger mountain
-         cliff shaders across flat cities, while real cliffs always trigger. *)
+      (* Count cells on a step-2 grid whose ~25 m baseline gradient exceeds 0.42
+         in Mercator units (~0.60 true slope at mid-latitudes). Requiring >= 32
+         steep cells (~5,000 m^2) prevents isolated LiDAR quay/quarry walls in
+         flat cities like Paris from forcing the mountain cliff shader, while
+         always enabling it on real coastal cliffs and alpine slopes. *)
       let stride = 1 lsl max 0 (z - 12) in
-      if n_bytes >= 260 * 260 * 2 then
-        for row = 0 to 259 do
-          let base_off = row * 520 in
-          let has_up = row >= stride in
-          let up_delta = stride * 520 in
-          for col = 0 to 259 do
-            let off = base_off + (col lsl 1) in
+      let span_merc =
+        float stride *. Mercator.radius *. 2. *. Float.pi /. float (256 lsl z)
+      in
+      let steep_thresh =
+        if d.step >. 0. then int_of_float (0.42 *. span_merc /. d.step)
+        else max_int
+      in
+      if n_bytes >= 260 * 260 * 2 then begin
+        let k = ref 0 in
+        while !k + 1 < n_bytes do
+          let v = Bytes.get_uint16_le samples !k in
+          if v > !max_raw then max_raw := v;
+          k := !k + 2
+        done;
+        let up_delta = stride * 520 and left_delta = stride lsl 1 in
+        let row = ref stride in
+        while !row < 258 do
+          let base_off = !row * 520 in
+          let col = ref stride in
+          while !col < 258 do
+            let off = base_off + (!col lsl 1) in
             let v = Bytes.get_uint16_le samples off in
-            if v > !max_raw then max_raw := v;
-            if col >= stride then begin
-              let dx =
-                abs (v - Bytes.get_uint16_le samples (off - (stride lsl 1)))
-              in
-              if dx > !max_diff then max_diff := dx
-            end;
-            if has_up then begin
-              let dy = abs (v - Bytes.get_uint16_le samples (off - up_delta)) in
-              if dy > !max_diff then max_diff := dy
-            end
-          done
+            if
+              abs (v - Bytes.get_uint16_le samples (off - left_delta))
+              >= steep_thresh
+              || abs (v - Bytes.get_uint16_le samples (off - up_delta))
+                 >= steep_thresh
+            then incr steep_cells;
+            col := !col + 2
+          done;
+          row := !row + 2
         done
+      end
       else begin
         let k = ref 0 in
         while !k + 1 < n_bytes do
@@ -782,10 +796,7 @@ let upload (gl : Gl.ctx) l ~z (d : Dem_source.decoded) =
         done
       end;
       let max_h = d.base +. (float !max_raw *. d.step) in
-      let span_merc =
-        float stride *. Mercator.radius *. 2. *. Float.pi /. float (256 lsl z)
-      in
-      let max_grad_merc = float !max_diff *. d.step /. span_merc in
+      let steep = !steep_cells >= 32 in
       Lru.add l.lru d.index ~bytes:1;
       Int_tbl.replace l.states d.index
         (Resident
@@ -795,7 +806,7 @@ let upload (gl : Gl.ctx) l ~z (d : Dem_source.decoded) =
              base = d.base;
              step = d.step;
              max_h;
-             max_grad_merc;
+             steep;
              samples;
              anchors = d.labels;
              payload = d.payload;
@@ -1674,16 +1685,13 @@ let max_elevation t =
       l.max_h
   | _ -> Float.neg_infinity
 
-let has_steep t (frame : Map_pack.frame) (cam : Camera.t) =
+let has_steep t (_frame : Map_pack.frame) (_cam : Camera.t) =
   match t.state with
   | Loaded l ->
-      let cosh_lat =
-        Float.cosh ((cam.cy +. frame.origin_y) /. Mercator.radius)
-      in
       List.exists
         (fun tile ->
           match resolve l tile with
-          | Some (r, _, _, _) -> r.max_grad_merc *. cosh_lat >=. 0.55
+          | Some (r, _, _, _) -> r.steep
           | None -> false)
         l.visible
   | _ -> false
