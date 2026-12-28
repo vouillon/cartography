@@ -32,22 +32,27 @@ and batch = {
   style : style;
 }
 
-type prog3d = {
+type prog3d_base = {
   prog : WebGL.program Js.t;
-  vao : WebGL2.vertexArrayObject Js.t;
   persp : Perspective.locs;
   u_width_mask : int WebGL.uniformLocation Js.t;
   u_width_shift : int WebGL.uniformLocation Js.t;
   u_first : int WebGL.uniformLocation Js.t;
-  u_last : int WebGL.uniformLocation Js.t;
   u_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_scale : [ `mat2 ] WebGL.uniformLocation Js.t;
   u_half_vp : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_half_width : Js.number_t WebGL.uniformLocation Js.t;
+  u_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
+}
+
+type prog3d = {
+  vao : WebGL2.vertexArrayObject Js.t;
+  stroke : prog3d_base;
+  u_last : int WebGL.uniformLocation Js.t;
   u_spread : Js.number_t WebGL.uniformLocation Js.t;
   u_has_dist : int WebGL.uniformLocation Js.t;
   u_mode : int WebGL.uniformLocation Js.t;
-  u_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
+  chevron : prog3d_base;
   u_chevron : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_dpr : Js.number_t WebGL.uniformLocation Js.t;
 }
@@ -326,7 +331,7 @@ let draw t lp (cam : Camera.t) ~ppu ~w ~h =
     t.layers;
   (!calls, !segments)
 
-let vertex_3d =
+let vertex_3d_stroke =
   "#version 300 es\nprecision highp float;\n" ^ Perspective.glsl
   ^ {|
 uniform highp sampler2D u_points;
@@ -336,19 +341,14 @@ uniform int u_width_shift;
 uniform int u_first;
 uniform int u_last;             // the last segment
 uniform int u_has_dist;
-uniform mediump int u_mode;
 uniform vec2 u_centre;
 uniform mat2 u_scale;
 uniform vec2 u_half_vp;
 uniform highp float u_half_width;
 uniform highp float u_spread;
-uniform highp vec2 u_chevron;   // (power-of-2 spacing in Mercator metres, odd-chevron opacity)
-uniform highp float u_dpr;
 out highp vec2 v_pos;
 flat out highp float v_len;
 out highp vec2 v_d;
-flat out mediump vec4 v_arrow;  // (cl, cw, ct, 0)
-flat out mediump vec2 v_dash;   // (mod(first, 2.0), odd opacity)
 // Across the joins, along and beside the segment: what is beyond belongs to the next one.
 flat out highp vec2 v_cut_a;
 flat out highp vec2 v_cut_b;
@@ -387,8 +387,6 @@ void cull() {
   v_pos = vec2(0.0);
   v_len = 0.0;
   v_d = vec2(0.0, 1.0);
-  v_arrow = vec4(0.0);
-  v_dash = vec2(0.0, 1.0);
 }
 void main() {
   int seg = u_first + gl_VertexID / 6;
@@ -431,92 +429,37 @@ void main() {
   vec2 t_dir = len > 1e-4 ? d / len : vec2(1.0, 0.0);
   vec2 n_dir = vec2(-t_dir.y, t_dir.x);
   v_cut_a = v_cut_b = vec2(0.0);
-  if (u_mode != 3 && len > 1e-3) {
+  if (len > 1e-3) {
     vec2 s;
     if (seg > u_first && a_whole && on_screen(seg - 1, s)) v_cut_a = cut(t_dir, n_dir, s, sa);
     if (seg < u_last && b_whole && on_screen(seg + 2, s)) v_cut_b = cut(t_dir, n_dir, sb, s);
   }
   bool at_b = (corner & 1) == 1;
   float side = (corner & 2) == 2 ? 1.0 : -1.0;
-  if (u_mode == 3) {
-    // Ground-pinned power-of-2 chevrons (matches 2D Line_program mode 9).
-    float k = u_dpr;
-    float cl = 3.8 * k;
-    float cw = min(2.4 * k, max(0.0, u_half_width - 0.5 * k));
-    float ct = 0.80 * k;
-    float step_m = u_chevron.x;
-    float start = da.x;
-    float end_d = db.x;
-    float extent = da.y;
-    float scale = len / max(end_d - start, 1e-6);
-    float first_i = max(1.0, ceil(start / step_m));
-    float after_i = min(ceil(end_d / step_m), ceil((extent - 6.0 * k / max(scale, 1e-6)) / step_m));
-    if (cw <= 0.5 * k || after_i <= first_i || len < 1e-4 || end_d <= start) {
-      cull();
-      return;
-    }
-    float period = step_m * scale;
-    float origin = (first_i * step_m - start) * scale - 0.5 * period;
-    float margin = cl + ct + 1.0;
-    float x = at_b ? (after_i - first_i - 0.5) * period + margin : 0.5 * period - margin;
-    float ry = cw + ct + 1.5;
-    float along = origin + x;
-    vec2 sp = sa + t_dir * along + n_dir * (side * ry);
-    float u_frac = clamp(along / len, 0.0, 1.0);
-    float z_ndc = mix(za, zb, u_frac) - 0.0008;
-    gl_Position = vec4(sp / u_half_vp, max(-0.999, z_ndc), 1.0);
-    v_pos = vec2(x, side * ry);
-    v_len = period;
-    v_d = vec2(0.0, 1.0);
-    v_arrow = vec4(cl, cw, ct, 0.0);
-    v_dash = vec2(mod(first_i, 2.0), u_chevron.y);
-    return;
-  }
   vec2 sp = (at_b ? sb + t_dir * r : sa - t_dir * r) + n_dir * (side * r);
   float z_ndc = (at_b ? zb : za) - 0.0008;
   gl_Position = vec4(sp / u_half_vp, max(-0.999, z_ndc), 1.0);
   v_pos = vec2(at_b ? len + r : -r, side * r);
   v_len = len;
   v_d = at_b ? db : da;
-  v_arrow = vec4(0.0);
-  v_dash = vec2(0.0, 1.0);
 }
 |}
 
-let fragment_3d =
+let fragment_3d_stroke =
   {|#version 300 es
 precision mediump float;
 in highp vec2 v_pos;
 flat in highp float v_len;
 in highp vec2 v_d;
-flat in mediump vec4 v_arrow;
-flat in mediump vec2 v_dash;
 flat in highp vec2 v_cut_a;
 flat in highp vec2 v_cut_b;
-uniform mediump int u_mode;    // 0: stroke, 1: shadow, 2: ramp, 3: chevrons
+uniform mediump int u_mode;    // 0: stroke, 1: shadow, 2: ramp
 uniform mediump vec4 u_colour; // premultiplied
 uniform highp float u_half_width;
 uniform highp float u_spread;
 uniform mediump sampler2D u_ramp;
 out mediump vec4 o_colour;
 void main() {
-  if (u_mode == 3) {
-    float i = floor(v_pos.x / v_len);
-    float u = v_pos.x - (i + 0.5) * v_len;
-    float v = abs(v_pos.y);
-    float cl = v_arrow.x, cw = v_arrow.y, ct = v_arrow.z;
-    vec2 a_pt = vec2(-0.30 * cl, cw);
-    vec2 b_pt = vec2(0.70 * cl, 0.0);
-    vec2 pa = vec2(u, v) - a_pt;
-    vec2 ba = b_pt - a_pt;
-    float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
-    float d = length(pa - ba * h);
-    float alpha = clamp(ct + 0.5 - d, 0.0, 1.0);
-    if (mod(v_dash.x + i, 2.0) > 0.5) alpha *= v_dash.y;
-    if (alpha <= 0.0) discard;
-    o_colour = u_colour * alpha;
-    return;
-  }
   // Translucent, a pixel is only drawn once around a join.
   if (u_mode == 1 || u_colour.a < 0.999) {
     if (dot(v_pos, v_cut_a) < 0.0) discard;
@@ -543,38 +486,183 @@ void main() {
 }
 |}
 
+let vertex_3d_chevron =
+  "#version 300 es\nprecision highp float;\n" ^ Perspective.glsl
+  ^ {|
+uniform highp sampler2D u_points;
+uniform highp sampler2D u_dist;
+uniform int u_width_mask;
+uniform int u_width_shift;
+uniform int u_first;
+uniform vec2 u_centre;
+uniform mat2 u_scale;
+uniform vec2 u_half_vp;
+uniform highp float u_half_width;
+uniform highp vec2 u_chevron;   // (power-of-2 spacing in Mercator metres, odd-chevron opacity)
+uniform highp float u_dpr;
+out highp vec2 v_pos;
+flat out highp float v_len;
+flat out mediump vec4 v_arrow;  // (cl, cw, ct, 0)
+flat out mediump vec2 v_dash;   // (mod(first, 2.0), odd opacity)
+const int corners[6] = int[6](0, 1, 2, 2, 1, 3);
+vec2 point(int i) {
+  return texelFetch(u_points, ivec2(i & u_width_mask, i >> u_width_shift), 0).xy;
+}
+vec2 dist_of(int i) {
+  return texelFetch(u_dist, ivec2(i & u_width_mask, i >> u_width_shift), 0).xy;
+}
+void cull() {
+  gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+  v_pos = vec2(0.0);
+  v_len = 0.0;
+  v_arrow = vec4(0.0);
+  v_dash = vec2(0.0, 1.0);
+}
+void main() {
+  int seg = u_first + gl_VertexID / 6;
+  int corner = corners[gl_VertexID % 6];
+  vec2 a = point(seg);
+  vec2 b = point(seg + 1);
+  if (abs(a.x) > 1e29 || abs(b.x) > 1e29) { cull(); return; }
+  vec2 pa_g = u_scale * (a - u_centre);
+  vec2 pb_g = u_scale * (b - u_centre);
+  highp float ha = ground(pa_g);
+  highp float hb = ground(pb_g);
+  highp vec4 ca = u_tilt * vec4(pa_g, ha, 1.0);
+  highp vec4 cb = u_tilt * vec4(pb_g, hb, 1.0);
+  vec2 da = dist_of(seg);
+  vec2 db = dist_of(seg + 1);
+  const float near_w = 0.05;
+  if (ca.w <= near_w && cb.w <= near_w) { cull(); return; }
+  if (ca.w < near_w) {
+    float t = (near_w - ca.w) / (cb.w - ca.w);
+    ca = mix(ca, cb, t);
+    da = mix(da, db, t);
+  } else if (cb.w < near_w) {
+    float t = (near_w - cb.w) / (ca.w - cb.w);
+    cb = mix(cb, ca, t);
+    db = mix(db, da, t);
+  }
+  vec2 sa = (ca.xy / ca.w) * u_half_vp;
+  vec2 sb = (cb.xy / cb.w) * u_half_vp;
+  float za = ca.z / ca.w;
+  float zb = cb.z / cb.w;
+  float r = max(u_half_width, 0.5) + 1.5;
+  if (max(sa.x, sb.x) < -u_half_vp.x - r || min(sa.x, sb.x) > u_half_vp.x + r
+      || max(sa.y, sb.y) < -u_half_vp.y - r || min(sa.y, sb.y) > u_half_vp.y + r) {
+    cull();
+    return;
+  }
+  vec2 d = sb - sa;
+  float len = length(d);
+  vec2 t_dir = len > 1e-4 ? d / len : vec2(1.0, 0.0);
+  vec2 n_dir = vec2(-t_dir.y, t_dir.x);
+  bool at_b = (corner & 1) == 1;
+  float side = (corner & 2) == 2 ? 1.0 : -1.0;
+  // Ground-pinned power-of-2 chevrons (matches 2D Line_program mode 9).
+  float k = u_dpr;
+  float cl = 3.8 * k;
+  float cw = min(2.4 * k, max(0.0, u_half_width - 0.5 * k));
+  float ct = 0.80 * k;
+  float step_m = u_chevron.x;
+  float start = da.x;
+  float end_d = db.x;
+  float extent = da.y;
+  float scale = len / max(end_d - start, 1e-6);
+  float first_i = max(1.0, ceil(start / step_m));
+  float after_i = min(ceil(end_d / step_m), ceil((extent - 6.0 * k / max(scale, 1e-6)) / step_m));
+  if (cw <= 0.5 * k || after_i <= first_i || len < 1e-4 || end_d <= start) {
+    cull();
+    return;
+  }
+  float period = step_m * scale;
+  float origin = (first_i * step_m - start) * scale - 0.5 * period;
+  float margin = cl + ct + 1.0;
+  float x = at_b ? (after_i - first_i - 0.5) * period + margin : 0.5 * period - margin;
+  float ry = cw + ct + 1.5;
+  float along = origin + x;
+  vec2 sp = sa + t_dir * along + n_dir * (side * ry);
+  float u_frac = clamp(along / len, 0.0, 1.0);
+  float z_ndc = mix(za, zb, u_frac) - 0.0008;
+  gl_Position = vec4(sp / u_half_vp, max(-0.999, z_ndc), 1.0);
+  v_pos = vec2(x, side * ry);
+  v_len = period;
+  v_arrow = vec4(cl, cw, ct, 0.0);
+  v_dash = vec2(mod(first_i, 2.0), u_chevron.y);
+}
+|}
+
+let fragment_3d_chevron =
+  {|#version 300 es
+precision mediump float;
+in highp vec2 v_pos;
+flat in highp float v_len;
+flat in mediump vec4 v_arrow;
+flat in mediump vec2 v_dash;
+uniform mediump vec4 u_colour; // premultiplied
+out mediump vec4 o_colour;
+void main() {
+  float i = floor(v_pos.x / v_len);
+  float u = float(v_pos.x - (i + 0.5) * v_len);
+  float v = abs(float(v_pos.y));
+  float cl = v_arrow.x, cw = v_arrow.y, ct = v_arrow.z;
+  vec2 a_pt = vec2(-0.30 * cl, cw);
+  vec2 b_pt = vec2(0.70 * cl, 0.0);
+  vec2 pa = vec2(u, v) - a_pt;
+  vec2 ba = b_pt - a_pt;
+  float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+  float d = length(pa - ba * h);
+  float alpha = clamp(ct + 0.5 - d, 0.0, 1.0);
+  if (fract((v_dash.x + i) * 0.5) > 0.25) alpha *= v_dash.y;
+  if (alpha <= 0.0) discard;
+  o_colour = u_colour * alpha;
+}
+|}
+
 let get_prog3d t =
   match t.p3d with
   | Some p -> p
   | None ->
       let gl = t.gl in
-      let prog =
-        Gl.program gl ~name:"overlay_3d" ~vertex:vertex_3d ~fragment:fragment_3d
-      in
-      let persp = Perspective.locs gl prog in
-      gl##useProgram prog;
-      gl##uniform1i (Gl.uniform gl prog "u_points") 0;
-      gl##uniform1i (Gl.uniform gl prog "u_dist") 1;
-      gl##uniform1i (Gl.uniform gl prog "u_ramp") 4;
-      let p =
+      let make_base name ~vertex ~fragment =
+        let prog = Gl.program gl ~name ~vertex ~fragment in
+        let persp = Perspective.locs gl prog in
+        gl##useProgram prog;
+        gl##uniform1i (Gl.uniform gl prog "u_points") 0;
+        gl##uniform1i (Gl.uniform gl prog "u_dist") 1;
         {
           prog;
-          vao = gl##createVertexArray;
           persp;
           u_width_mask = Gl.uniform gl prog "u_width_mask";
           u_width_shift = Gl.uniform gl prog "u_width_shift";
           u_first = Gl.uniform gl prog "u_first";
-          u_last = Gl.uniform gl prog "u_last";
           u_centre = Gl.uniform gl prog "u_centre";
           u_scale = Gl.uniform gl prog "u_scale";
           u_half_vp = Gl.uniform gl prog "u_half_vp";
           u_half_width = Gl.uniform gl prog "u_half_width";
-          u_spread = Gl.uniform gl prog "u_spread";
-          u_has_dist = Gl.uniform gl prog "u_has_dist";
-          u_mode = Gl.uniform gl prog "u_mode";
           u_colour = Gl.uniform gl prog "u_colour";
-          u_chevron = Gl.uniform gl prog "u_chevron";
-          u_dpr = Gl.uniform gl prog "u_dpr";
+        }
+      in
+      let stroke =
+        make_base "overlay_3d" ~vertex:vertex_3d_stroke
+          ~fragment:fragment_3d_stroke
+      in
+      gl##uniform1i (Gl.uniform gl stroke.prog "u_ramp") 4;
+      let chevron =
+        make_base "overlay_3d_chevron" ~vertex:vertex_3d_chevron
+          ~fragment:fragment_3d_chevron
+      in
+      let p =
+        {
+          vao = gl##createVertexArray;
+          stroke;
+          u_last = Gl.uniform gl stroke.prog "u_last";
+          u_spread = Gl.uniform gl stroke.prog "u_spread";
+          u_has_dist = Gl.uniform gl stroke.prog "u_has_dist";
+          u_mode = Gl.uniform gl stroke.prog "u_mode";
+          chevron;
+          u_chevron = Gl.uniform gl chevron.prog "u_chevron";
+          u_dpr = Gl.uniform gl chevron.prog "u_dpr";
         }
       in
       t.p3d <- Some p;
@@ -616,22 +704,16 @@ let draw_3d t (cam : Camera.t) ~tilt ~ppu ~w ~h =
     in
     let calls = ref 0 and segments = ref 0 and used = ref false in
     let p_ref = ref None in
-    let ensure_used () =
+    let stroke_init = ref false and chevron_init = ref false in
+    let active_prog = ref None in
+    let ensure_p () =
       match !p_ref with
       | Some p -> p
       | None ->
           let p = get_prog3d t in
           p_ref := Some p;
           used := true;
-          gl##useProgram p.prog;
           gl##bindVertexArray p.vao;
-          Perspective.set gl p.persp (Some tilt);
-          Gl.turned_scale gl p.u_scale ~cos:cam.cos ~sin:cam.sin
-            ~sx:(2. *. ppu /. w)
-            ~sy:(2. *. ppu /. h);
-          gl##uniform2f p.u_centre (Js.float cam.cx) (Js.float cam.cy);
-          gl##uniform2f p.u_half_vp (Js.float (w /. 2.)) (Js.float (h /. 2.));
-          gl##uniform1f p.u_dpr (Js.float dpr);
           gl##enable gl##._DEPTH_TEST_;
           gl##depthMask Js._false;
           gl##depthFunc gl##._LEQUAL;
@@ -639,30 +721,68 @@ let draw_3d t (cam : Camera.t) ~tilt ~ppu ~w ~h =
           gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
           p
     in
+    let use_base (b : prog3d_base) init =
+      let need_use =
+        match !active_prog with Some cur -> cur != b.prog | None -> true
+      in
+      if need_use then begin
+        gl##useProgram b.prog;
+        active_prog := Some b.prog
+      end;
+      if not !init then begin
+        init := true;
+        Perspective.set gl b.persp (Some tilt);
+        Gl.turned_scale gl b.u_scale ~cos:cam.cos ~sin:cam.sin
+          ~sx:(2. *. ppu /. w)
+          ~sy:(2. *. ppu /. h);
+        gl##uniform2f b.u_centre (Js.float cam.cx) (Js.float cam.cy);
+        gl##uniform2f b.u_half_vp (Js.float (w /. 2.)) (Js.float (h /. 2.))
+      end
+    in
     List.iter
       (fun l ->
         List.iter
           (fun b ->
             if b.count > 1 then begin
-              let p = ensure_used () in
-              gl##activeTexture gl##._TEXTURE0;
-              gl##bindTexture gl##._TEXTURE_2D_ l.texture;
-              gl##uniform1i p.u_width_mask (l.width - 1);
-              gl##uniform1i p.u_width_shift (shift_of_pow2 l.width);
-              gl##uniform1i p.u_first b.first;
-              gl##uniform1i p.u_last (b.first + b.count - 2);
+              let p = ensure_p () in
               let hw = b.width_px *. dpr /. 2. in
-              gl##uniform1f p.u_half_width (Js.float hw);
               let r, g, bl, a = Line_program.premultiplied b.colour in
-              gl##uniform4f p.u_colour (Js.float r) (Js.float g) (Js.float bl)
-                (Js.float a);
+              let bind_common (base : prog3d_base) =
+                gl##activeTexture gl##._TEXTURE0;
+                gl##bindTexture gl##._TEXTURE_2D_ l.texture;
+                gl##uniform1i base.u_width_mask (l.width - 1);
+                gl##uniform1i base.u_width_shift (shift_of_pow2 l.width);
+                gl##uniform1i base.u_first b.first;
+                gl##uniform1f base.u_half_width (Js.float hw);
+                gl##uniform4f base.u_colour (Js.float r) (Js.float g)
+                  (Js.float bl) (Js.float a)
+              in
               let draw_batch () =
                 gl##drawArrays gl##._TRIANGLES 0 (6 * (b.count - 1));
                 incr calls;
                 segments := !segments + b.count - 1
               in
               match b.style with
+              | Chevrons spacing ->
+                  Option.iter
+                    (fun dist_tex ->
+                      let first_ch = not !chevron_init in
+                      use_base p.chevron chevron_init;
+                      if first_ch then gl##uniform1f p.u_dpr (Js.float dpr);
+                      bind_common p.chevron;
+                      gl##activeTexture gl##._TEXTURE1;
+                      gl##bindTexture gl##._TEXTURE_2D_ dist_tex;
+                      gl##activeTexture gl##._TEXTURE0;
+                      let step_m, odd =
+                        chevron_step ~spacing ~ppu:(Float.max px_per_unit 1e-6)
+                      in
+                      gl##uniform2f p.u_chevron (Js.float step_m) (Js.float odd);
+                      draw_batch ())
+                    l.distances
               | Ramp when Option.is_some l.ramp && Option.is_some l.distances ->
+                  use_base p.stroke stroke_init;
+                  bind_common p.stroke;
+                  gl##uniform1i p.u_last (b.first + b.count - 2);
                   gl##activeTexture gl##._TEXTURE1;
                   gl##bindTexture gl##._TEXTURE_2D_ (Option.get l.distances);
                   gl##activeTexture gl##._TEXTURE4;
@@ -673,30 +793,21 @@ let draw_3d t (cam : Camera.t) ~tilt ~ppu ~w ~h =
                   gl##uniform1f p.u_spread (Js.float 0.);
                   draw_batch ()
               | Stroke | Ramp ->
+                  use_base p.stroke stroke_init;
+                  bind_common p.stroke;
+                  gl##uniform1i p.u_last (b.first + b.count - 2);
                   gl##uniform1i p.u_has_dist 0;
                   gl##uniform1i p.u_mode 0;
                   gl##uniform1f p.u_spread (Js.float 0.);
                   draw_batch ()
               | Shadow spread ->
+                  use_base p.stroke stroke_init;
+                  bind_common p.stroke;
+                  gl##uniform1i p.u_last (b.first + b.count - 2);
                   gl##uniform1i p.u_has_dist 0;
                   gl##uniform1i p.u_mode 1;
                   gl##uniform1f p.u_spread (Js.float (spread *. dpr));
                   draw_batch ()
-              | Chevrons spacing ->
-                  Option.iter
-                    (fun dist_tex ->
-                      gl##activeTexture gl##._TEXTURE1;
-                      gl##bindTexture gl##._TEXTURE_2D_ dist_tex;
-                      gl##activeTexture gl##._TEXTURE0;
-                      gl##uniform1i p.u_has_dist 1;
-                      gl##uniform1i p.u_mode 3;
-                      gl##uniform1f p.u_spread (Js.float 0.);
-                      let step_m, odd =
-                        chevron_step ~spacing ~ppu:(Float.max px_per_unit 1e-6)
-                      in
-                      gl##uniform2f p.u_chevron (Js.float step_m) (Js.float odd);
-                      draw_batch ())
-                    l.distances
             end)
           (match l.select with None -> l.batches | Some f -> f view))
       t.layers;

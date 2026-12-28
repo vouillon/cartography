@@ -34,15 +34,16 @@ layout(location = 2) in vec3 a_col;   // rgb
 uniform vec2 u_centre;
 uniform mat2 u_scale;
 uniform float u_h0;
+uniform vec2 u_haze_d;                // eye_d, 1 / haze_dist
 out vec3 v_norm;
 out vec3 v_col;
-out float v_away;
+out mediump float v_haze;
 void main() {
   vec2 p = u_scale * (a_pos.xy - u_centre);
   gl_Position = u_tilt * vec4(p, a_pos.z - u_h0, 1.0);
   v_norm = a_norm;
   v_col = a_col;
-  v_away = gl_Position.w;
+  v_haze = 1.0 - exp(-pow(max(0.0, gl_Position.w - u_haze_d.x) * u_haze_d.y, 1.3));
 }
 |}
 
@@ -51,16 +52,15 @@ let fragment =
 precision mediump float;
 in vec3 v_norm;
 in vec3 v_col;
-in float v_away;
+in float v_haze;
 uniform vec3 u_light;
 uniform mediump float u_dark;
-uniform vec4 u_haze;
-uniform float u_eye_d;
+uniform vec3 u_haze;
 out vec4 o;
 void main() {
   vec3 n = normalize(v_norm);
   float ndl = dot(n, u_light);
-  float wrap = clamp((ndl + 0.45) / 1.45, 0.0, 1.0);
+  float wrap = clamp((ndl + 0.45) * 0.6896552, 0.0, 1.0);
   float hemi = 0.5 + 0.5 * n.z;
   // Top deck faces stay close to true road colour; vertical sides & piers get crisp 3D shading.
   float top = smoothstep(0.65, 0.95, n.z);
@@ -70,8 +70,7 @@ void main() {
   vec3 tint = mix(vec3(0.93, 0.96, 1.04), vec3(1.03, 1.01, 0.96), wrap);
   vec3 c = v_col * shade * mix(tint, vec3(1.0), top * 0.7 + 0.35 * u_dark);
   c = clamp(c, 0.0, 1.0);
-  float haze = 1.0 - exp(-pow(max(0.0, v_away - u_eye_d) / u_haze.w, 1.3));
-  o = vec4(mix(c, u_haze.rgb, haze), 1.0);
+  o = vec4(mix(c, u_haze, v_haze), 1.0);
 }
 |}
 
@@ -115,8 +114,8 @@ type t = {
   u_h0 : Js.number_t WebGL.uniformLocation Js.t;
   u_light : [ `vec3 ] WebGL.uniformLocation Js.t;
   u_dark : Js.number_t WebGL.uniformLocation Js.t;
-  u_haze : [ `vec4 ] WebGL.uniformLocation Js.t;
-  u_eye_d : Js.number_t WebGL.uniformLocation Js.t;
+  u_haze : [ `vec3 ] WebGL.uniformLocation Js.t;
+  u_haze_d : [ `vec2 ] WebGL.uniformLocation Js.t;
   mutable ref_x : float;
   mutable ref_y : float;
   mutable vert_count : int;
@@ -162,7 +161,7 @@ let create (gl : Gl.ctx) frame =
     u_light = u "u_light";
     u_dark = u "u_dark";
     u_haze = u "u_haze";
-    u_eye_d = u "u_eye_d";
+    u_haze_d = u "u_haze_d";
     ref_x = 0.;
     ref_y = 0.;
     vert_count = 0;
@@ -1235,9 +1234,8 @@ let draw_3d ?(fast = false) t (cam : Camera.t) ~tilt ~(theme : Map_theme.t) ~h0
       let hz_r, hz_g, hz_b =
         if dark then (0.09, 0.11, 0.15) else (0.80, 0.87, 0.93)
       in
-      gl##uniform4f t.u_haze (Js.float hz_r) (Js.float hz_g) (Js.float hz_b)
-        (Js.float haze_dist);
-      gl##uniform1f t.u_eye_d (Js.float eye_d);
+      gl##uniform3f t.u_haze (Js.float hz_r) (Js.float hz_g) (Js.float hz_b);
+      gl##uniform2f t.u_haze_d (Js.float eye_d) (Js.float (1. /. haze_dist));
       gl##enable gl##._DEPTH_TEST_;
       gl##depthMask Js._true;
       gl##depthFunc gl##._LESS;

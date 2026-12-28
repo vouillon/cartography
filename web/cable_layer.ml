@@ -18,14 +18,15 @@ uniform vec2 u_centre;
 uniform mat2 u_scale;
 uniform float u_h0;
 uniform vec2 u_half_px;                // half viewport in device pixels
-uniform highp float u_dpr;
-uniform highp float u_tick_alpha;
+uniform mediump float u_dpr;
+uniform mediump float u_tick_alpha;
+uniform vec2 u_haze_d;                 // eye_d, 1 / haze_dist
 out float v_across;                    // signed across distance, device pixels
 out highp float v_along;
 out float v_px_per_m;                  // device pixels per metre along segment
 out float v_core_hw;                   // effective core half-width, device pixels
 out float v_core_ink;                  // ink-conserving scale when filtered wider than true width
-out float v_away;
+out mediump float v_haze;
 out float v_is_pylon;
 out highp vec2 v_ground;               // in the clip space of the view from above
 void main() {
@@ -37,7 +38,7 @@ void main() {
   if (c0.w <= w_min && c1.w <= w_min) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     v_across = 0.0; v_along = 0.0; v_px_per_m = 0.0;
-    v_core_hw = 0.0; v_core_ink = 0.0; v_away = 0.0; v_is_pylon = 0.0; v_ground = vec2(0.0);
+    v_core_hw = 0.0; v_core_ink = 0.0; v_haze = 0.0; v_is_pylon = 0.0; v_ground = vec2(0.0);
     return;
   }
   float clip_f = 1.0;
@@ -71,7 +72,7 @@ void main() {
   v_px_per_m = slen / max(0.01, abs(a_side.w) * clip_f);
   v_core_hw = core_hw;
   v_core_ink = core_ink;
-  v_away = c0.w;
+  v_haze = 1.0 - exp(-pow(max(0.0, c0.w - u_haze_d.x) * u_haze_d.y, 1.3));
   v_is_pylon = is_pylon ? 1.0 : 0.0;
   v_ground = p0;
 }
@@ -85,14 +86,13 @@ in highp float v_along;
 in float v_px_per_m;
 in float v_core_hw;
 in float v_core_ink;
-in float v_away;
+in float v_haze;
 in float v_is_pylon;
 uniform vec4 u_col;
-uniform highp float u_dpr;
-uniform highp float u_tick_alpha;
+uniform mediump float u_dpr;
+uniform mediump float u_tick_alpha;
 uniform highp float u_tick_step_m;
-uniform vec4 u_haze;
-uniform float u_eye_d;
+uniform vec3 u_haze;
 out vec4 o;
 in highp vec2 v_ground;
 uniform highp vec3 u_cover[4];   // to the clip space of the two finest pictures
@@ -108,7 +108,7 @@ void main() {
   if (v_is_pylon < 0.5 && u_tick_alpha > 0.0) {
     // Power-of-2 octave selection in perspective: coarse ticks stay full strength
     // while intermediate odd ticks fade smoothly as the cable recedes uphill.
-    float base_px = u_tick_step_m * v_px_per_m;
+    float base_px = float(u_tick_step_m) * v_px_per_m;
     float oct_f = max(0.0, log2((15.0 * u_dpr) / max(1e-3, base_px)));
     float oct = floor(oct_f);
     float frac = oct_f - oct;
@@ -117,19 +117,18 @@ void main() {
     float t_hw = max(0.75 * u_dpr, 0.85);
     float t_across = clamp(3.6 * u_dpr + 0.5 - d_across, 0.0, 1.0);
     highp float dm_hi = abs(mod(v_along + 0.5 * step_hi, step_hi) - 0.5 * step_hi);
-    float t_hi = clamp(t_hw + 0.5 - dm_hi * v_px_per_m, 0.0, 1.0);
+    float t_hi = clamp(t_hw + 0.5 - float(dm_hi) * v_px_per_m, 0.0, 1.0);
     highp float dm_lo = abs(mod(v_along + 0.5 * step_lo, step_lo) - 0.5 * step_lo);
     float odd_w = 1.0 - smoothstep(0.15, 0.85, frac);
-    float t_lo = clamp(t_hw + 0.5 - dm_lo * v_px_per_m, 0.0, 1.0) * odd_w;
-    float nyq = smoothstep(4.0 * u_dpr, 7.0 * u_dpr, step_hi * v_px_per_m);
+    float t_lo = clamp(t_hw + 0.5 - float(dm_lo) * v_px_per_m, 0.0, 1.0) * odd_w;
+    float nyq = smoothstep(4.0 * u_dpr, 7.0 * u_dpr, float(step_hi) * v_px_per_m);
     cov = max(cov, max(t_hi, t_lo) * t_across * u_tick_alpha * nyq);
   }
   float a = cov * u_col.a * (v_is_pylon > 0.5 ? 0.72 : 1.0);
   // As the ground (Terrain_view): further, the pictures have the lines, flat.
   a *= 1.0 - (1.0 - inside(u_cover[0], u_cover[1])) * (1.0 - inside(u_cover[2], u_cover[3]));
   if (a <= 0.005) discard;
-  float haze = 1.0 - exp(-pow(max(0.0, v_away - u_eye_d) / u_haze.w, 1.3));
-  vec3 c = mix(u_col.rgb, u_haze.rgb, haze);
+  vec3 c = mix(u_col.rgb, u_haze, v_haze);
   o = vec4(c * a, a);
 }
 |}
@@ -158,8 +157,8 @@ type t = {
   u_col : [ `vec4 ] WebGL.uniformLocation Js.t;
   u_tick_alpha : Js.number_t WebGL.uniformLocation Js.t;
   u_tick_step_m : Js.number_t WebGL.uniformLocation Js.t;
-  u_haze : [ `vec4 ] WebGL.uniformLocation Js.t;
-  u_eye_d : Js.number_t WebGL.uniformLocation Js.t;
+  u_haze : [ `vec3 ] WebGL.uniformLocation Js.t;
+  u_haze_d : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_cover : [ `vec3 ] WebGL.uniformLocation Js.t array;
   mutable ref_x : float;
   mutable ref_y : float;
@@ -207,7 +206,7 @@ let create (gl : Gl.ctx) frame =
     u_tick_alpha = u "u_tick_alpha";
     u_tick_step_m = u "u_tick_step_m";
     u_haze = u "u_haze";
-    u_eye_d = u "u_eye_d";
+    u_haze_d = u "u_haze_d";
     u_cover = Array.init 4 (fun i -> u (Printf.sprintf "u_cover[%d]" i));
     ref_x = 0.;
     ref_y = 0.;
@@ -822,9 +821,8 @@ let draw_3d ?(fast = false) t (cam : Camera.t) ~view_zoom ~tilt ~cover
       let hz_r, hz_g, hz_b =
         if dark then (0.09, 0.11, 0.15) else (0.80, 0.87, 0.93)
       in
-      gl##uniform4f t.u_haze (Js.float hz_r) (Js.float hz_g) (Js.float hz_b)
-        (Js.float haze_dist);
-      gl##uniform1f t.u_eye_d (Js.float eye_d);
+      gl##uniform3f t.u_haze (Js.float hz_r) (Js.float hz_g) (Js.float hz_b);
+      gl##uniform2f t.u_haze_d (Js.float eye_d) (Js.float (1. /. haze_dist));
       Array.iteri
         (fun i (x, y, z) ->
           gl##uniform3f t.u_cover.(i) (Js.float x) (Js.float y) (Js.float z))

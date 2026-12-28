@@ -14,7 +14,7 @@ type hedge = { origin_x : float; origin_y : float; points : Map_pack.float32s }
 let ground (f : Map_pack.frame) y = Float.cosh ((f.origin_y +. y) /. 6378137.)
 let opacity ~zoom = Float.max 0. (Float.min 1. ((zoom -. 16.5) /. 0.5))
 
-let vertex =
+let vertex ~shadow =
   {|#version 300 es
 precision highp float;
 layout(location = 0) in vec2 a_corner;
@@ -24,20 +24,26 @@ uniform vec2 u_rot;          // cosine and sine of the bearing
 uniform float u_ppu;         // device pixels per metre
 uniform vec2 u_half;         // half the viewport, device pixels
 uniform float u_min_radius;  // device pixels
-uniform mediump float u_shadow;
-out vec2 v_q;                // from the centre of the crown, on the screen: its radius is 1
+|}
+  ^ (if shadow then "uniform mediump float u_shadow;\n" else "")
+  ^ {|out vec2 v_q;                // from the centre of the crown, on the screen: its radius is 1
 out vec2 v_g;                // the same, on the ground
 flat out float v_radius;     // device pixels
 flat out float v_seed;
 flat out float v_conifer;
+flat out mediump vec4 v_p58; // (sin(40s), cos(40s), sin(97s), cos(97s))
+flat out mediump vec2 v_p13; // (sin(61s), cos(61s))
 void main() {
   vec2 d = (a_tree.xy - u_centre) * u_ppu;
   vec2 p = vec2(d.x * u_rot.x - d.y * u_rot.y, d.x * u_rot.y + d.y * u_rot.x);
   float r = max(a_tree.z * u_ppu, u_min_radius);
   float k = 1.12 + 1. / r;
-  // The light comes from the top left of the screen, as the relief's.
-  p += u_shadow * r * vec2(0.30, -0.36);
-  float pad = k * r;
+|}
+  ^ (if shadow then
+       "  // The light comes from the top left of the screen, as the relief's.\n\
+       \  p += u_shadow * r * vec2(0.30, -0.36);\n"
+     else "")
+  ^ {|  float pad = k * r;
   if (abs(p.x) > u_half.x + pad || abs(p.y) > u_half.y + pad) {
     gl_Position = vec4(2., 2., 2., 1.);
     return;
@@ -45,13 +51,47 @@ void main() {
   v_q = a_corner * k;
   v_g = vec2(v_q.x * u_rot.x + v_q.y * u_rot.y, v_q.y * u_rot.x - v_q.x * u_rot.y);
   v_radius = r;
-  v_seed = fract(a_tree.w);
+  float s = fract(a_tree.w);
+  v_seed = s;
   v_conifer = step(1., a_tree.w);
+  float a5 = s * 40.0, a8 = s * 97.0, a13 = s * 61.0;
+  v_p58 = vec4(sin(a5), cos(a5), sin(a8), cos(a8));
+  v_p13 = vec2(sin(a13), cos(a13));
   gl_Position = vec4((p + v_q * r) / u_half, 0., 1.);
 }
 |}
 
-let fragment =
+let edge_glsl =
+  {|vec2 cmul(vec2 a, vec2 b) {
+  return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+float crown_edge(float len, float detail, out float ray) {
+  float edge = v_conifer > 0.5 ? 1.04 : 1.;
+  ray = 0.;
+  if (detail > 0.0) {
+    vec2 e1 = v_g * (1.0 / max(len, 1e-4));
+    vec2 e2 = cmul(e1, e1);
+    if (v_conifer > 0.5) {
+      float a = atan(v_g.y, v_g.x);
+      float n = 9. + floor(v_seed * 3.99);
+      ray = abs(fract(a * n * 0.15915494 + v_seed * 5.) - 0.5) * 2.;
+      vec2 e3 = cmul(e2, e1);
+      edge = 1.04 - detail * (0.30 * ray + 0.05 * dot(e3, v_p58.xy));
+    } else {
+      vec2 e4 = cmul(e2, e2);
+      vec2 e5 = cmul(e4, e1);
+      vec2 e8 = cmul(e4, e4);
+      vec2 e13 = cmul(e8, e5);
+      edge = 1. + detail * (0.055 * dot(e5, v_p58.xy)
+                            + 0.045 * dot(e8, v_p58.zw)
+                            + 0.025 * dot(e13, v_p13));
+    }
+  }
+  return edge;
+}
+|}
+
+let fragment_shadow =
   {|#version 300 es
 precision mediump float;
 in vec2 v_q;
@@ -59,11 +99,39 @@ in vec2 v_g;
 flat in float v_radius;
 flat in float v_seed;
 flat in float v_conifer;
+flat in vec4 v_p58;
+flat in vec2 v_p13;
+uniform vec4 u_shadow_colour;
+out vec4 o;
+|}
+  ^ edge_glsl
+  ^ {|void main() {
+  float len = length(v_q);
+  float pad = max(1., 0.12 * v_radius);
+  float bound = (v_conifer > 0.5 ? 1.09 : 1.125) + 0.5 * pad / v_radius;
+  if (len >= bound) discard;
+  float detail = v_conifer > 0.5 ? smoothstep(2.5, 6., v_radius) : smoothstep(4., 10., v_radius);
+  float ray;
+  float edge = crown_edge(len, detail, ray);
+  float c = clamp((edge - len) * v_radius / pad + 0.5, 0., 1.);
+  if (c <= 0.0) discard;
+  o = vec4(u_shadow_colour.rgb, 1.) * (u_shadow_colour.a * c);
+}
+|}
+
+let fragment_crown =
+  {|#version 300 es
+precision mediump float;
+in vec2 v_q;
+in vec2 v_g;
+flat in float v_radius;
+flat in float v_seed;
+flat in float v_conifer;
+flat in vec4 v_p58;
+flat in vec2 v_p13;
 uniform mediump sampler2D u_noise;
 uniform vec4 u_colour;       // not premultiplied
 uniform vec4 u_conifer;
-uniform vec4 u_shadow_colour;
-uniform mediump float u_shadow;
 out vec4 o;
 float noise(highp vec2 p) {
   highp vec2 i = floor(p);
@@ -72,33 +140,16 @@ float noise(highp vec2 p) {
   vec4 h = texelFetch(u_noise, ivec2(i) & 255, 0);
   return mix(mix(h.r, h.g, f.x), mix(h.b, h.a, f.x), f.y);
 }
-void main() {
+|}
+  ^ edge_glsl
+  ^ {|void main() {
   float len = length(v_q);
-  float pad = u_shadow > 0.5 ? max(1., 0.12 * v_radius) : 1.;
-  float bound = (v_conifer > 0.5 ? 1.09 : 1.125) + 0.5 * pad / v_radius;
+  float bound = (v_conifer > 0.5 ? 1.09 : 1.125) + 0.5 / v_radius;
   if (len >= bound) discard;
   // Small crowns are plain discs; a conifer is told by its outline, sooner.
   float detail = v_conifer > 0.5 ? smoothstep(2.5, 6., v_radius) : smoothstep(4., 10., v_radius);
-  float edge = v_conifer > 0.5 ? 1.04 : 1.;
-  float ray = 0.;
-  if (detail > 0.0) {
-    float a = atan(v_g.y, v_g.x);
-    if (v_conifer > 0.5) {
-      float n = 9. + floor(v_seed * 3.99);
-      ray = abs(fract(a * n / 6.2831853 + v_seed * 5.) - 0.5) * 2.;
-      edge = 1.04 - detail * (0.30 * ray + 0.05 * sin(3. * a + v_seed * 40.));
-    } else {
-      edge = 1. + detail * (0.055 * sin(5. * a + v_seed * 40.)
-                            + 0.045 * sin(8. * a + v_seed * 97.)
-                            + 0.025 * sin(13. * a + v_seed * 61.));
-    }
-  }
-  if (u_shadow > 0.5) {
-    float c = clamp((edge - len) * v_radius / pad + 0.5, 0., 1.);
-    if (c <= 0.0) discard;
-    o = vec4(u_shadow_colour.rgb, 1.) * (u_shadow_colour.a * c);
-    return;
-  }
+  float ray;
+  float edge = crown_edge(len, detail, ray);
   float cover = clamp((edge - len) * v_radius + 0.5, 0., 1.);
   if (cover <= 0.0) discard;
   float leaves = 0.;
@@ -136,11 +187,13 @@ uniform float u_inv_ground;
 uniform float u_grow;
 uniform float u_ruffle;
 uniform float u_max_scale;
+uniform vec2 u_haze_d;                 // eye_d, 1 / haze_dist
 out vec3 v_norm;
 out vec3 v_local;
 out float v_part;
-out float v_away;
+out mediump float v_haze;
 flat out float v_seed;
+flat out mediump vec3 v_col_var;
 void main() {
   vec2 p_base = u_scale * (a_tree.xy - u_centre);
   highp float g0 = ground(p_base);
@@ -180,8 +233,12 @@ void main() {
   v_norm = normalize(vec3(n_rot, n.z));
   v_local = a_pos;
   v_part = a_part;
-  v_away = gl_Position.w;
+  v_haze = 1.0 - exp(-pow(max(0.0, gl_Position.w - u_haze_d.x) * u_haze_d.y, 1.3));
   v_seed = s;
+  float sc = 0.93 + 0.14 * s;
+  v_col_var = vec3(sc * (1.0 + 0.10 * (fract(s * 7.3) - 0.5)),
+                   sc * (1.0 + 0.04 * (fract(s * 13.7) - 0.5)),
+                   sc);
 }
 |}
 
@@ -191,15 +248,15 @@ precision mediump float;
 in vec3 v_norm;
 in vec3 v_local;
 in float v_part;
-in float v_away;
+in float v_haze;
 flat in float v_seed;
+flat in vec3 v_col_var;
 uniform mediump sampler2D u_noise;
 uniform vec3 u_colour;
 uniform vec3 u_bark;
 uniform vec3 u_light;
 uniform mediump float u_dark;
-uniform vec4 u_haze;
-uniform float u_eye_d;
+uniform vec3 u_haze;
 out vec4 o;
 float noise(highp vec2 p) {
   highp vec2 i = floor(p);
@@ -211,30 +268,27 @@ float noise(highp vec2 p) {
 void main() {
   vec3 n = normalize(v_norm);
   float ndl = dot(n, u_light);
-  float haze = 1.0 - exp(-pow(max(0.0, v_away - u_eye_d) / u_haze.w, 1.3));
   if (v_part < 0.75) {
-    float th = clamp(v_part / 0.45, 0.0, 1.0);
+    float th = clamp(v_part * 2.2222222, 0.0, 1.0);
     float lit = 0.62 + 0.38 * clamp(ndl * 0.6 + 0.4, 0.0, 1.0);
     float ao = mix(0.84, 1.0, smoothstep(0.0, 0.25, th))
              * mix(1.0, 0.66, smoothstep(0.60, 1.0, th));
     vec3 c = clamp(u_bark * lit * ao * (0.92 + 0.16 * v_seed), 0.0, 1.0);
-    o = vec4(mix(c, u_haze.rgb, haze), 1.0);
+    o = vec4(mix(c, u_haze, v_haze), 1.0);
     return;
   }
   float fh = clamp(v_part - 1.0, 0.0, 1.0);
   highp vec2 gp = v_local.xy * 2.2 + vec2(v_local.z * 1.4, -v_local.z * 1.1) + v_seed * 53.0;
   float leaves = noise(gp) * 0.65 + noise(gp * 2.1 + v_seed * 19.0) * 0.35 - 0.5;
-  float wrap = clamp((ndl + 0.55) / 1.55, 0.0, 1.0);
+  float wrap = clamp((ndl + 0.55) * 0.6451613, 0.0, 1.0);
   float hemi = 0.5 + 0.5 * n.z;
   float ao = mix(0.76, 1.06, fh);
   float shade = (0.72 + 0.36 * wrap + 0.14 * hemi) * ao + 0.24 * leaves;
-  vec3 c = u_colour * shade * (0.93 + 0.14 * v_seed);
-  c.r *= 1.0 + 0.10 * (fract(v_seed * 7.3) - 0.5);
-  c.g *= 1.0 + 0.04 * (fract(v_seed * 13.7) - 0.5);
+  vec3 c = u_colour * shade * v_col_var;
   vec3 tint = mix(vec3(0.92, 0.96, 1.05), vec3(1.04, 1.02, 0.94), wrap);
   c *= mix(tint, vec3(1.0), 0.35 * u_dark);
   c = clamp(c, 0.0, 1.0);
-  o = vec4(mix(c, u_haze.rgb, haze), 1.0);
+  o = vec4(mix(c, u_haze, v_haze), 1.0);
 }
 |}
 
@@ -567,17 +621,22 @@ let make_mesh (gl : Gl.ctx) (verts, indices) =
   gl##bindVertexArray_ Js.null;
   { vao; index_count = Array.length indices; instance_buf }
 
-type t = {
-  gl : Gl.ctx;
-  frame : Map_pack.frame;
-  program : WebGL.program Js.t;
-  vao : WebGL2.vertexArrayObject Js.t;
-  buffer : WebGL.buffer Js.t;
+type tree_2d_prog = {
+  p : WebGL.program Js.t;
   u_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_rot : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_ppu : Js.number_t WebGL.uniformLocation Js.t;
   u_half : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_min_radius : Js.number_t WebGL.uniformLocation Js.t;
+}
+
+type t = {
+  gl : Gl.ctx;
+  frame : Map_pack.frame;
+  prog_crown : tree_2d_prog;
+  prog_shadow : tree_2d_prog;
+  vao : WebGL2.vertexArrayObject Js.t;
+  buffer : WebGL.buffer Js.t;
   u_shadow : Js.number_t WebGL.uniformLocation Js.t;
   u_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
   u_conifer : [ `vec4 ] WebGL.uniformLocation Js.t;
@@ -595,8 +654,8 @@ type t = {
   u3_bark : [ `vec3 ] WebGL.uniformLocation Js.t;
   u3_light : [ `vec3 ] WebGL.uniformLocation Js.t;
   u3_dark : Js.number_t WebGL.uniformLocation Js.t;
-  u3_haze : [ `vec4 ] WebGL.uniformLocation Js.t;
-  u3_eye_d : Js.number_t WebGL.uniformLocation Js.t;
+  u3_haze : [ `vec3 ] WebGL.uniformLocation Js.t;
+  u3_haze_d : [ `vec2 ] WebGL.uniformLocation Js.t;
   broad_mesh : mesh;
   conifer_mesh : mesh;
   bush_mesh : mesh;
@@ -620,9 +679,21 @@ type t = {
 let now () = Js.to_float Performance.performance##now
 
 let create (gl : Gl.ctx) frame =
-  let p = Gl.program gl ~name:"trees" ~vertex ~fragment in
-  gl##useProgram p;
-  gl##uniform1i (Gl.uniform gl p "u_noise") 2;
+  let make_2d name ~shadow fragment =
+    let p = Gl.program gl ~name ~vertex:(vertex ~shadow) ~fragment in
+    {
+      p;
+      u_centre = Gl.uniform gl p "u_centre";
+      u_rot = Gl.uniform gl p "u_rot";
+      u_ppu = Gl.uniform gl p "u_ppu";
+      u_half = Gl.uniform gl p "u_half";
+      u_min_radius = Gl.uniform gl p "u_min_radius";
+    }
+  in
+  let prog_crown = make_2d "trees" ~shadow:false fragment_crown
+  and prog_shadow = make_2d "trees shadow" ~shadow:true fragment_shadow in
+  gl##useProgram prog_crown.p;
+  gl##uniform1i (Gl.uniform gl prog_crown.p "u_noise") 2;
   let vao = gl##createVertexArray in
   gl##bindVertexArray vao;
   let corners = new%js Typed_array.float32Array 8 in
@@ -650,18 +721,14 @@ let create (gl : Gl.ctx) frame =
   {
     gl;
     frame;
-    program = p;
+    prog_crown;
+    prog_shadow;
     vao;
     buffer;
-    u_centre = Gl.uniform gl p "u_centre";
-    u_rot = Gl.uniform gl p "u_rot";
-    u_ppu = Gl.uniform gl p "u_ppu";
-    u_half = Gl.uniform gl p "u_half";
-    u_min_radius = Gl.uniform gl p "u_min_radius";
-    u_shadow = Gl.uniform gl p "u_shadow";
-    u_colour = Gl.uniform gl p "u_colour";
-    u_conifer = Gl.uniform gl p "u_conifer";
-    u_shadow_colour = Gl.uniform gl p "u_shadow_colour";
+    u_shadow = Gl.uniform gl prog_shadow.p "u_shadow";
+    u_colour = Gl.uniform gl prog_crown.p "u_colour";
+    u_conifer = Gl.uniform gl prog_crown.p "u_conifer";
+    u_shadow_colour = Gl.uniform gl prog_shadow.p "u_shadow_colour";
     prog3d;
     persp;
     u3_centre = Gl.uniform gl prog3d "u_centre";
@@ -675,7 +742,7 @@ let create (gl : Gl.ctx) frame =
     u3_light = Gl.uniform gl prog3d "u_light";
     u3_dark = Gl.uniform gl prog3d "u_dark";
     u3_haze = Gl.uniform gl prog3d "u_haze";
-    u3_eye_d = Gl.uniform gl prog3d "u_eye_d";
+    u3_haze_d = Gl.uniform gl prog3d "u_haze_d";
     broad_mesh;
     conifer_mesh;
     bush_mesh;
@@ -925,46 +992,47 @@ let draw ?(shadows_only = false) t (cam : Camera.t) ~size:(w, h)
       (* Before this layer's own state: it draws. *)
       let masked = mask () in
       let w = float w and h = float h in
-      gl##useProgram t.program;
+      let ppu = Camera.pixels_per_unit cam *. cam.dpr
+      and min_r = 2.2 *. cam.dpr in
+      let bind_common (pr : tree_2d_prog) =
+        gl##useProgram pr.p;
+        gl##uniform2f pr.u_centre
+          (Js.float (cam.cx -. t.ref_x))
+          (Js.float (cam.cy -. t.ref_y));
+        gl##uniform2f pr.u_rot (Js.float cam.cos) (Js.float cam.sin);
+        gl##uniform1f pr.u_ppu (Js.float ppu);
+        gl##uniform2f pr.u_half (Js.float (w /. 2.)) (Js.float (h /. 2.));
+        gl##uniform1f pr.u_min_radius (Js.float min_r)
+      in
       gl##bindVertexArray t.vao;
-      gl##uniform2f t.u_centre
-        (Js.float (cam.cx -. t.ref_x))
-        (Js.float (cam.cy -. t.ref_y));
-      gl##uniform2f t.u_rot (Js.float cam.cos) (Js.float cam.sin);
-      gl##uniform1f t.u_ppu (Js.float (Camera.pixels_per_unit cam *. cam.dpr));
-      gl##uniform2f t.u_half (Js.float (w /. 2.)) (Js.float (h /. 2.));
-      gl##uniform1f t.u_min_radius (Js.float (2.2 *. cam.dpr));
       let { Map_pack.r; g; b; _ } = leaves theme and shadow = shadow theme in
       let (r', g', b'), alpha =
         match theme with
         | Dark -> ((0.17, 0.27, 0.25), 0.85)
         | _ -> ((0.40, 0.57, 0.46), 0.86)
       in
-      gl##uniform4f t.u_colour (Js.float r) (Js.float g) (Js.float b)
-        (Js.float (alpha *. o));
-      gl##uniform4f t.u_conifer (Js.float r') (Js.float g') (Js.float b')
-        (Js.float (alpha *. o));
-      gl##uniform4f t.u_shadow_colour (Js.float 0.) (Js.float 0.) (Js.float 0.)
-        (Js.float (shadow *. o));
       (* Every shadow under every crown, and none on the buildings.
          In 3D (shadows_only), cast slightly further to match the raised crowns. *)
-      let draw ~shadow =
-        gl##uniform1f t.u_shadow
-          (Js.float
-             (if not shadow then 0. else if shadows_only then 1.4 else 1.));
-        gl##drawArraysInstanced gl##._TRIANGLE_STRIP_ 0 4 t.count
-      in
       if masked then begin
         gl##enable gl##._STENCIL_TEST_;
         gl##stencilFunc gl##._NOTEQUAL 1 0xff;
         gl##stencilOp gl##._KEEP gl##._KEEP gl##._KEEP
       end;
-      draw ~shadow:true;
+      bind_common t.prog_shadow;
+      gl##uniform4f t.u_shadow_colour (Js.float 0.) (Js.float 0.) (Js.float 0.)
+        (Js.float (shadow *. o));
+      gl##uniform1f t.u_shadow (Js.float (if shadows_only then 1.4 else 1.));
+      gl##drawArraysInstanced gl##._TRIANGLE_STRIP_ 0 4 t.count;
       if masked then gl##disable gl##._STENCIL_TEST_;
       let calls =
         if shadows_only then 1
         else begin
-          draw ~shadow:false;
+          bind_common t.prog_crown;
+          gl##uniform4f t.u_colour (Js.float r) (Js.float g) (Js.float b)
+            (Js.float (alpha *. o));
+          gl##uniform4f t.u_conifer (Js.float r') (Js.float g') (Js.float b')
+            (Js.float (alpha *. o));
+          gl##drawArraysInstanced gl##._TRIANGLE_STRIP_ 0 4 t.count;
           2
         end
       in
@@ -1004,9 +1072,8 @@ let draw_3d t (cam : Camera.t) ~tilt ~(theme : Map_theme.t) ~rows ~hedges =
       let hz_r, hz_g, hz_b =
         if dark then (0.09, 0.11, 0.15) else (0.80, 0.87, 0.93)
       in
-      gl##uniform4f t.u3_haze (Js.float hz_r) (Js.float hz_g) (Js.float hz_b)
-        (Js.float haze_dist);
-      gl##uniform1f t.u3_eye_d (Js.float eye_d);
+      gl##uniform3f t.u3_haze (Js.float hz_r) (Js.float hz_g) (Js.float hz_b);
+      gl##uniform2f t.u3_haze_d (Js.float eye_d) (Js.float (1. /. haze_dist));
       let bark_r, bark_g, bark_b =
         if dark then (0.24, 0.19, 0.16) else (0.46, 0.36, 0.27)
       in

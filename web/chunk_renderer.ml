@@ -351,15 +351,16 @@ out vec4 o_colour;
    fills keep their one-line shader. *)
 let pattern_fragment =
   {|#version 300 es
-precision highp float;
-uniform vec4 u_colour;         // premultiplied
-uniform vec2 u_half_viewport;  // device pixels
-uniform vec2 u_rot;            // cosine and sine of the bearing
-uniform highp int u_kind;      // 1 hatch, 2 dots, 3 bars, 4 crosses
-uniform vec4 u_pat;            // spacing, row, size, thickness (CSS pixels at the step)
-uniform vec3 u_dir;            // cos angle, sin angle, stagger
-uniform vec4 u_step0;          // phase x, y (pattern pixels); k; weight
-uniform vec4 u_step1;          // the other step of a crossfade (weight 0: none)
+precision mediump float;
+uniform vec4 u_colour;               // premultiplied
+uniform highp vec2 u_half_viewport;  // device pixels
+uniform highp vec2 u_rot;            // cosine and sine of the bearing
+uniform highp int u_kind;            // 1 hatch, 2 dots, 3 bars, 4 crosses
+uniform highp vec4 u_pat;            // spacing, row, size, thickness (CSS pixels at the step)
+uniform highp vec4 u_inv;            // 1/spacing, 1/row, 1/k0, 1/k1
+uniform vec3 u_dir;                  // cos angle, sin angle, stagger
+uniform highp vec4 u_step0;          // phase x, y (pattern pixels); k; weight
+uniform highp vec4 u_step1;          // the other step of a crossfade (weight 0: none)
 out vec4 o_colour;
 float band(float h, float d) {
   return clamp(h + 0.5 - d, 0.0, 1.0) - clamp(0.5 - h - d, 0.0, 1.0);
@@ -367,31 +368,32 @@ float band(float h, float d) {
 float box(float hu, float hv, float u, float v, float k) {
   return band(hu * k, abs(u) * k) * band(hv * k, abs(v) * k);
 }
-float cover(vec2 f, vec4 st) {
-  float k = st.z;
-  vec2 q = f / k + st.xy;
-  float s = u_pat.x;
+float cover(highp vec2 f, highp vec4 st, highp float inv_k) {
+  float k = float(st.z);
+  highp vec2 q = f * inv_k + st.xy;
+  highp float s = u_pat.x;
   if (u_kind == 1) {
-    float v = dot(vec2(-u_dir.y, u_dir.x), q);
-    return band(0.5 * u_pat.z * k, abs(v - s * floor(v / s + 0.5)) * k);
+    highp float v = dot(vec2(-u_dir.y, u_dir.x), q);
+    float lv = float(v - s * floor(v * u_inv.x + 0.5));
+    return band(0.5 * float(u_pat.z) * k, abs(lv) * k);
   }
-  float r = u_pat.y;
-  float j = floor(q.y / r + 0.5);
-  float x = q.x - ((u_dir.z > 0.5 && mod(j, 2.0) > 0.5) ? 0.5 * s : 0.0);
-  float lx = x - s * floor(x / s + 0.5);
-  float ly = q.y - j * r;
-  if (u_kind == 2) return band(0.5 * u_pat.z * k, length(vec2(lx, ly)) * k);
+  highp float r = u_pat.y;
+  highp float j = floor(q.y * u_inv.y + 0.5);
+  highp float x = q.x - ((u_dir.z > 0.5 && fract(j * 0.5) > 0.25) ? 0.5 * s : 0.0);
+  float lx = float(x - s * floor(x * u_inv.x + 0.5));
+  float ly = float(q.y - j * r);
+  if (u_kind == 2) return band(0.5 * float(u_pat.z) * k, length(vec2(lx, ly)) * k);
   if (u_kind == 3)
-    return box(0.5 * u_pat.z, 0.5 * u_pat.w, u_dir.x * lx + u_dir.y * ly,
+    return box(0.5 * float(u_pat.z), 0.5 * float(u_pat.w), u_dir.x * lx + u_dir.y * ly,
                u_dir.x * ly - u_dir.y * lx, k);
-  float l = u_pat.z, t = 0.5 * u_pat.w;
-  return max(box(t, 0.5 * l, lx, ly, k), box(l / 3.0, t, lx, ly - l / 6.0, k));
+  float l = float(u_pat.z), t = 0.5 * float(u_pat.w);
+  return max(box(t, 0.5 * l, lx, ly, k), box(l * 0.33333334, t, lx, ly - l * 0.16666667, k));
 }
 void main() {
-  vec2 f = gl_FragCoord.xy - u_half_viewport;
+  highp vec2 f = gl_FragCoord.xy - u_half_viewport;
   f = vec2(f.x * u_rot.x + f.y * u_rot.y, f.y * u_rot.x - f.x * u_rot.y);
-  float c = u_step0.w * cover(f, u_step0);
-  if (u_step1.w > 0.0) c += u_step1.w * cover(f, u_step1);
+  float c = float(u_step0.w) * cover(f, u_step0, u_inv.z);
+  if (u_step1.w > 0.0) c += float(u_step1.w) * cover(f, u_step1, u_inv.w);
   if (c <= 0.0) discard;
   o_colour = u_colour * c;
 }
@@ -495,6 +497,7 @@ type pattern_program = {
   p_rot : [ `vec2 ] WebGL.uniformLocation Js.t;
   p_kind : int WebGL.uniformLocation Js.t;
   p_pat : [ `vec4 ] WebGL.uniformLocation Js.t;
+  p_inv : [ `vec4 ] WebGL.uniformLocation Js.t;
   p_dir : [ `vec3 ] WebGL.uniformLocation Js.t;
   p_step0 : [ `vec4 ] WebGL.uniformLocation Js.t;
   p_step1 : [ `vec4 ] WebGL.uniformLocation Js.t;
@@ -993,6 +996,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       p_rot = Gl.uniform gl pp.fp "u_rot";
       p_kind = Gl.uniform gl pp.fp "u_kind";
       p_pat = Gl.uniform gl pp.fp "u_pat";
+      p_inv = Gl.uniform gl pp.fp "u_inv";
       p_dir = Gl.uniform gl pp.fp "u_dir";
       p_step0 = Gl.uniform gl pp.fp "u_step0";
       p_step1 = Gl.uniform gl pp.fp "u_step1";
@@ -3313,16 +3317,29 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
       gl##uniform4f loc (Js.float ax) (Js.float ay) (Js.float k)
         (Js.float weight)
     in
-    match Pattern.steps ~band:t.pattern_band cam.zoom with
-    | [ s0; s1 ] ->
-        set pp.p_step0 (step s0);
-        set pp.p_step1 (step s1)
-    | s0 :: _ ->
-        set pp.p_step0 (step s0);
-        set pp.p_step1 (0., 0., 1., 0.)
-    | [] ->
-        set pp.p_step0 (0., 0., 1., 0.);
-        set pp.p_step1 (0., 0., 1., 0.)
+    let inv x = if x >. 0. then 1. /. x else 0. in
+    let inv_s = inv q.spacing_px and inv_r = inv q.row_px in
+    let k0, k1 =
+      match Pattern.steps ~band:t.pattern_band cam.zoom with
+      | [ s0; s1 ] ->
+          let ((_, _, k0, _) as t0) = step s0
+          and ((_, _, k1, _) as t1) = step s1 in
+          set pp.p_step0 t0;
+          set pp.p_step1 t1;
+          (k0, k1)
+      | s0 :: _ ->
+          let ((_, _, k0, _) as t0) = step s0 in
+          set pp.p_step0 t0;
+          set pp.p_step1 (0., 0., 1., 0.);
+          (k0, 1.)
+      | [] ->
+          set pp.p_step0 (0., 0., 1., 0.);
+          set pp.p_step1 (0., 0., 1., 0.);
+          (1., 1.)
+    in
+    gl##uniform4f pp.p_inv (Js.float inv_s) (Js.float inv_r)
+      (Js.float (inv k0))
+      (Js.float (inv k1))
   in
   let centre c = (cam.cx -. c.origin_x, cam.cy -. c.origin_y) in
   let layers, runs =

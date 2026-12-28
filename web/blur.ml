@@ -7,26 +7,44 @@ void main() {
 }
 |}
 
-let fragment =
-  {|#version 300 es
+(* Specialised per tap count (2..8): fixed loop bounds let Adreno batch
+   texture fetches before syncing, and separate highp offsets / mediump
+   weights keep the accumulation in FP16 on Mali and Adreno. *)
+let fragment n_taps =
+  let pairs = n_taps - 1 in
+  let b = Buffer.create 512 in
+  Printf.bprintf b
+    {|#version 300 es
 precision mediump float;
 uniform mediump sampler2D u_tex;
 uniform highp vec2 u_step;     // a texel along the pass
-uniform highp vec2 u_tap[8];   // offset (texels), weight; the first in the middle
-uniform int u_taps;            // active tap count (1..8)
 uniform highp vec2 u_texel;
-out vec4 o_colour;
+uniform mediump float u_w[%d];
+|}
+    n_taps;
+  if pairs > 0 then Printf.bprintf b "uniform highp float u_off[%d];\n" pairs;
+  Buffer.add_string b
+    {|out vec4 o_colour;
 void main() {
   highp vec2 p = gl_FragCoord.xy * u_texel;
-  float s = texture(u_tex, p).r * u_tap[0].y;
-  for (int i = 1; i < 8; i++) {
-    if (i >= u_taps) break;
-    highp vec2 d = u_step * u_tap[i].x;
-    s += (texture(u_tex, p + d).r + texture(u_tex, p - d).r) * u_tap[i].y;
-  }
-  o_colour = vec4(s);
+  float s = texture(u_tex, p).r * u_w[0];
+|};
+  for i = 0 to pairs - 1 do
+    Printf.bprintf b
+      "  highp vec2 d%d = u_step * u_off[%d];\n\
+      \  s += (texture(u_tex, p + d%d).r + texture(u_tex, p - d%d).r) * u_w[%d];\n"
+      i i i i (i + 1)
+  done;
+  Buffer.add_string b "  o_colour = vec4(s);\n}\n";
+  Buffer.contents b
+
+type blur_prog = {
+  program : WebGL.program Js.t;
+  u_step : [ `vec2 ] WebGL.uniformLocation Js.t;
+  u_texel : [ `vec2 ] WebGL.uniformLocation Js.t;
+  u_w : Js.number_t WebGL.uniformLocation Js.t;
+  u_off : Js.number_t WebGL.uniformLocation Js.t option;
 }
-|}
 
 type target = {
   w : int;
@@ -41,29 +59,46 @@ type target = {
 
 type t = {
   gl : Gl.ctx;
-  program : WebGL.program Js.t;
-  u_step : [ `vec2 ] WebGL.uniformLocation Js.t;
-  u_texel : [ `vec2 ] WebGL.uniformLocation Js.t;
-  u_tap : [ `vec2 ] WebGL.uniformLocation Js.t;
-  u_taps : int WebGL.uniformLocation Js.t;
-  tap_buf : Typed_array.float32Array Js.t;
+  name : string;
+  progs : blur_prog option array;
+  w_buf : Typed_array.float32Array Js.t;
+  off_buf : Typed_array.float32Array Js.t;
   mutable targets : target list;
       (** One a size, the last used first: the pictures of a tilted view, drawn
           in turn, have three. *)
 }
 
-let create gl ~name =
-  let p = Gl.program gl ~name ~vertex:quad ~fragment in
+let make_prog gl ~name n_taps =
+  let p =
+    Gl.program gl
+      ~name:(Printf.sprintf "%s (%d)" name n_taps)
+      ~vertex:quad ~fragment:(fragment n_taps)
+  in
   gl##useProgram p;
   gl##uniform1i (Gl.uniform gl p "u_tex") 0;
   {
-    gl;
     program = p;
     u_step = Gl.uniform gl p "u_step";
     u_texel = Gl.uniform gl p "u_texel";
-    u_tap = Gl.uniform gl p "u_tap[0]";
-    u_taps = Gl.uniform gl p "u_taps";
-    tap_buf = new%js Typed_array.float32Array 16;
+    u_w = Gl.uniform gl p "u_w[0]";
+    u_off = (if n_taps > 1 then Some (Gl.uniform gl p "u_off[0]") else None);
+  }
+
+let prog_for t n_taps =
+  match t.progs.(n_taps) with
+  | Some p -> p
+  | None ->
+      let p = make_prog t.gl ~name:t.name n_taps in
+      t.progs.(n_taps) <- Some p;
+      p
+
+let create gl ~name =
+  {
+    gl;
+    name;
+    progs = Array.make 9 None;
+    w_buf = new%js Typed_array.float32Array 8;
+    off_buf = new%js Typed_array.float32Array 7;
     targets = [];
   }
 
@@ -130,7 +165,8 @@ let start t ~w ~h =
   gl##clear gl##._COLOR_BUFFER_BIT_
 
 (* A Gaussian, its taps two by two between texels (radius up to 14 texels). *)
-let fill_taps (buf : Typed_array.float32Array Js.t) sigma =
+let fill_taps (w_buf : Typed_array.float32Array Js.t)
+    (off_buf : Typed_array.float32Array Js.t) sigma =
   let radius = min 14 (max 1 (int_of_float (Float.ceil (3. *. sigma)))) in
   let pairs = (radius + 1) / 2 in
   let g i =
@@ -141,14 +177,13 @@ let fill_taps (buf : Typed_array.float32Array Js.t) sigma =
   for i = 1 to radius do
     total := !total +. (2. *. g i)
   done;
-  Typed_array.set buf 0 (Js.float 0.);
-  Typed_array.set buf 1 (Js.float (g 0 /. !total));
+  Typed_array.set w_buf 0 (Js.float (g 0 /. !total));
   for k = 1 to pairs do
     let i = (2 * k) - 1 in
     let s = g i +. g (i + 1) in
     let off = if s >. 0. then float i +. (g (i + 1) /. s) else float i in
-    Typed_array.set buf (2 * k) (Js.float off);
-    Typed_array.set buf ((2 * k) + 1) (Js.float (s /. !total))
+    Typed_array.set off_buf (k - 1) (Js.float off);
+    Typed_array.set w_buf k (Js.float (s /. !total))
   done;
   pairs + 1
 
@@ -178,20 +213,26 @@ let finish t ~sigma =
     (Js.Unsafe.meth_call gl "invalidateFramebuffer"
        [| rf; inj (Js.array [| gl##._COLOR_ATTACHMENT0_ |]) |]);
   gl##disable gl##._BLEND;
-  gl##useProgram t.program;
+  let n_taps = fill_taps t.w_buf t.off_buf sigma in
+  let bp = prog_for t n_taps in
+  gl##useProgram bp.program;
   gl##activeTexture gl##._TEXTURE0;
-  gl##uniform2f t.u_texel
+  gl##uniform2f bp.u_texel
     (Js.float (1. /. float g.w))
     (Js.float (1. /. float g.h));
-  let n_taps = fill_taps t.tap_buf sigma in
-  gl##uniform1i t.u_taps n_taps;
   ignore
-    (Js.Unsafe.meth_call gl "uniform2fv"
-       [| inj t.u_tap; inj t.tap_buf; inj 0; inj (2 * n_taps) |]);
+    (Js.Unsafe.meth_call gl "uniform1fv"
+       [| inj bp.u_w; inj t.w_buf; inj 0; inj n_taps |]);
+  Option.iter
+    (fun u_off ->
+      ignore
+        (Js.Unsafe.meth_call gl "uniform1fv"
+           [| inj u_off; inj t.off_buf; inj 0; inj (n_taps - 1) |]))
+    bp.u_off;
   let pass src dst x y =
     gl##bindFramebuffer gl##._FRAMEBUFFER dst;
     gl##bindTexture gl##._TEXTURE_2D_ src;
-    gl##uniform2f t.u_step (Js.float x) (Js.float y);
+    gl##uniform2f bp.u_step (Js.float x) (Js.float y);
     gl##drawArrays gl##._TRIANGLES 0 3
   in
   pass g.ta g.b (1. /. float g.w) 0.;

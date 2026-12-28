@@ -29,13 +29,14 @@ uniform vec2 u_centre;
 uniform mat2 u_scale;
 uniform float u_h0;
 uniform vec2 u_half_px;                // half viewport in device pixels
-uniform highp float u_dpr;
+uniform mediump float u_dpr;
+uniform vec2 u_haze_d;                 // eye_d, 1 / haze_dist
 out float v_across;                    // signed across distance, device pixels
 out highp float v_along;
 out float v_px_per_m;                  // device pixels per metre along segment
 out float v_core_hw;
 out float v_core_ink;
-out float v_away;
+out mediump float v_haze;
 void main() {
   vec2 p0 = u_scale * (a_pos.xy - u_centre);
   vec2 p1 = u_scale * (a_other.xy - u_centre);
@@ -45,7 +46,7 @@ void main() {
   if (c0.w <= w_min && c1.w <= w_min) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     v_across = 0.0; v_along = 0.0; v_px_per_m = 0.0;
-    v_core_hw = 0.0; v_core_ink = 0.0; v_away = 0.0;
+    v_core_hw = 0.0; v_core_ink = 0.0; v_haze = 0.0;
     return;
   }
   float clip_f = 1.0;
@@ -74,7 +75,7 @@ void main() {
   v_px_per_m = slen / max(0.01, abs(a_side.w) * clip_f);
   v_core_hw = core_hw;
   v_core_ink = core_ink;
-  v_away = c0.w;
+  v_haze = 1.0 - exp(-pow(max(0.0, c0.w - u_haze_d.x) * u_haze_d.y, 1.3));
 }
 |}
 
@@ -86,35 +87,33 @@ in highp float v_along;
 in float v_px_per_m;
 in float v_core_hw;
 in float v_core_ink;
-in float v_away;
+in float v_haze;
 uniform vec4 u_col;
-uniform highp float u_dpr;
+uniform mediump float u_dpr;
 uniform highp float u_dash_step_m;
-uniform vec4 u_haze;
-uniform float u_eye_d;
+uniform vec3 u_haze;
 out vec4 o;
 void main() {
   float d_across = abs(v_across);
   float across_a = clamp(v_core_hw + 0.5 - d_across, 0.0, 1.0) * v_core_ink;
   // Perspective-stable power-of-2 dashed X-ray pattern: world-pinned along
   // the tunnel axis with smooth octave crossfade in the distance.
-  float base_px = u_dash_step_m * v_px_per_m;
+  float base_px = float(u_dash_step_m) * v_px_per_m;
   float oct_f = max(0.0, log2((13.0 * u_dpr) / max(1e-3, base_px)));
   float oct = floor(oct_f);
   float frac = oct_f - oct;
   highp float step_lo = u_dash_step_m * exp2(oct);
   highp float step_hi = step_lo * 2.0;
   highp float du_lo = abs(mod(v_along, step_lo) - 0.5 * step_lo);
-  float hd_lo = 0.27 * step_lo * v_px_per_m;
-  float d_lo = clamp(hd_lo + 0.5 - du_lo * v_px_per_m, 0.0, 1.0);
+  float hd_lo = 0.27 * float(step_lo) * v_px_per_m;
+  float d_lo = clamp(hd_lo + 0.5 - float(du_lo) * v_px_per_m, 0.0, 1.0);
   highp float du_hi = abs(mod(v_along, step_hi) - 0.5 * step_hi);
-  float hd_hi = 0.27 * step_hi * v_px_per_m;
-  float d_hi = clamp(hd_hi + 0.5 - du_hi * v_px_per_m, 0.0, 1.0);
+  float hd_hi = 0.27 * float(step_hi) * v_px_per_m;
+  float d_hi = clamp(hd_hi + 0.5 - float(du_hi) * v_px_per_m, 0.0, 1.0);
   float dash_a = mix(d_lo, d_hi, smoothstep(0.2, 0.8, frac));
   float a = across_a * dash_a * u_col.a;
   if (a <= 0.005) discard;
-  float haze = 1.0 - exp(-pow(max(0.0, v_away - u_eye_d) / u_haze.w, 1.3));
-  vec3 c = mix(u_col.rgb, u_haze.rgb, haze * 0.7);
+  vec3 c = mix(u_col.rgb, u_haze, v_haze * 0.7);
   o = vec4(c * a, a);
 }
 |}
@@ -228,8 +227,8 @@ type t = {
   u_dpr : Js.number_t WebGL.uniformLocation Js.t;
   u_col : [ `vec4 ] WebGL.uniformLocation Js.t;
   u_dash_step_m : Js.number_t WebGL.uniformLocation Js.t;
-  u_haze : [ `vec4 ] WebGL.uniformLocation Js.t;
-  u_eye_d : Js.number_t WebGL.uniformLocation Js.t;
+  u_haze : [ `vec3 ] WebGL.uniformLocation Js.t;
+  u_haze_d : [ `vec2 ] WebGL.uniformLocation Js.t;
   mutable ref_x : float;
   mutable ref_y : float;
   mutable major_verts : int;
@@ -280,7 +279,7 @@ let create (gl : Gl.ctx) frame =
     u_col = u "u_col";
     u_dash_step_m = u "u_dash_step_m";
     u_haze = u "u_haze";
-    u_eye_d = u "u_eye_d";
+    u_haze_d = u "u_haze_d";
     ref_x = 0.;
     ref_y = 0.;
     major_verts = 0;
@@ -1681,9 +1680,8 @@ let draw_3d ?(fast = false) t (cam : Camera.t) ~view_zoom ~tilt
       let hz_r, hz_g, hz_b =
         if dark then (0.09, 0.11, 0.15) else (0.80, 0.87, 0.93)
       in
-      gl##uniform4f t.u_haze (Js.float hz_r) (Js.float hz_g) (Js.float hz_b)
-        (Js.float haze_dist);
-      gl##uniform1f t.u_eye_d (Js.float eye_d);
+      gl##uniform3f t.u_haze (Js.float hz_r) (Js.float hz_g) (Js.float hz_b);
+      gl##uniform2f t.u_haze_d (Js.float eye_d) (Js.float (1. /. haze_dist));
       let view_ppu = Camera.pixels_per_unit { cam with zoom = view_zoom } in
       let view_px_per_m = g *. view_ppu in
       let target_m = 13.0 /. Float.max 1e-4 view_px_per_m in

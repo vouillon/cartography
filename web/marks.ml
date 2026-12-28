@@ -1,27 +1,27 @@
 open Js_of_ocaml
 open Map_format
 
-let vertex =
+let vertex ~picture =
   {|#version 300 es
 uniform vec4 u_rect;   // the bounds around the point, device pixels: left, top, right, bottom
 uniform vec4 u_place;  // the point, and the cosine and sine of the turn
 uniform vec2 u_scale;  // device pixels to clip units
-out highp vec2 v_at;   // from the point, device pixels
-out highp vec2 v_uv;
-void main() {
-  v_uv = vec2(gl_VertexID & 1, gl_VertexID >> 1);
-  v_at = mix(u_rect.xy, u_rect.zw, v_uv);
-  vec2 p = u_place.xy + vec2(v_at.x * u_place.z - v_at.y * u_place.w,
-                             v_at.x * u_place.w + v_at.y * u_place.z);
-  gl_Position = vec4(p.x * u_scale.x - 1.0, 1.0 - p.y * u_scale.y, 0.0, 1.0);
-}
 |}
+  ^ (if picture then "out highp vec2 v_uv;\n" else "out mediump vec2 v_at;\n")
+  ^ {|void main() {
+  vec2 uv = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+  vec2 at = mix(u_rect.xy, u_rect.zw, uv);
+  vec2 p = u_place.xy + vec2(at.x * u_place.z - at.y * u_place.w,
+                             at.x * u_place.w + at.y * u_place.z);
+  gl_Position = vec4(p.x * u_scale.x - 1.0, 1.0 - p.y * u_scale.y, 0.0, 1.0);
+|}
+  ^ (if picture then "  v_uv = uv;\n" else "  v_at = at;\n")
+  ^ "}\n"
 
 let picture =
   {|#version 300 es
 precision mediump float;
 uniform sampler2D u_tex;
-in highp vec2 v_at;
 in highp vec2 v_uv;
 out vec4 o_colour;
 void main() { o_colour = texture(u_tex, v_uv); }
@@ -29,12 +29,11 @@ void main() { o_colour = texture(u_tex, v_uv); }
 
 let round =
   {|#version 300 es
-precision highp float;
+precision mediump float;
 uniform vec4 u_fill;     // both premultiplied
 uniform vec4 u_stroke;
 uniform vec2 u_radius;   // and half the width of the outline
 in vec2 v_at;
-in vec2 v_uv;
 out vec4 o_colour;
 void main() {
   float d = length(v_at) - u_radius.x;
@@ -96,8 +95,8 @@ let dark () =
     (Dom_html.document##.body##.classList##contains (Js.string "theme-dark"))
 
 let create gl cam ~request =
-  let places name fragment =
-    let program = Gl.program gl ~name ~vertex ~fragment in
+  let places name ~picture fragment =
+    let program = Gl.program gl ~name ~vertex:(vertex ~picture) ~fragment in
     {
       program;
       rect = Gl.uniform gl program "u_rect";
@@ -105,7 +104,8 @@ let create gl cam ~request =
       scale = Gl.uniform gl program "u_scale";
     }
   in
-  let picture = places "marks" picture and round = places "disc" round in
+  let picture = places "marks" ~picture:true picture
+  and round = places "disc" ~picture:false round in
   gl##useProgram picture.program;
   gl##uniform1i (Gl.uniform gl picture.program "u_tex") 0;
   {

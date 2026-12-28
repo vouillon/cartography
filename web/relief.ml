@@ -275,22 +275,51 @@ type resident = {
 }
 
 (* The heights of the tiles alone, above that of the centre of the view. *)
+let height_vertex =
+  {|#version 300 es
+uniform vec4 u_bounds; // device pixels from the centre of the view, north up
+uniform mat2 u_view;   // to clip space, turned by the bearing
+uniform vec3 u_uv;     // offset and scale within the resident ancestor
+out vec2 uv;
+void main() {
+  vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+  uv = u_uv.xy + u_uv.z * corner;
+  gl_Position = vec4(u_view * mix(u_bounds.xy, u_bounds.zw, corner), 0., 1.);
+}
+|}
+
 let height_fragment =
   {|#version 300 es
-precision highp float;
+precision mediump float;
 precision highp int;
 uniform highp usampler2DArray u_grid;
 uniform int u_slot;
-uniform vec2 u_height;
-in vec2 uv;
-in float v_invMetres;
-out vec4 o_height;
-|}
-  ^ surface_glsl
-  ^ {|void main() {
-  float h0;
-  vec3 s = surface(uv * 256. + 2., u_slot, u_height.y, h0);
-  o_height = vec4(u_height.x + h0 * u_height.y + s.x + v_invMetres * 0., 1., 0., 1.);
+uniform highp vec2 u_height;
+in highp vec2 uv;
+out highp vec4 o_height;
+vec4 bspline_w(float t) {
+  float s = 1. - t, t2 = t * t, t3 = t2 * t;
+  return vec4(s * s * s, 3. * t3 - 6. * t2 + 4., -3. * t3 + 3. * t2 + 3. * t + 1., t3) * 0.16666667;
+}
+void main() {
+  highp vec2 p = uv * 256. + 2.;
+  ivec2 i = clamp(ivec2(floor(p)), ivec2(2), ivec2(257));
+  vec2 f = vec2(p - vec2(i));
+  vec4 wx = bspline_w(f.x);
+  vec4 wy = bspline_w(f.y);
+  highp int h0i = int(texelFetch(u_grid, ivec3(i, u_slot), 0).r);
+  highp vec4 rows;
+  for (int j = 0; j < 4; j++) {
+    highp vec4 h;
+    for (int k = 0; k < 4; k++) {
+      h[k] = (j == 1 && k == 1)
+        ? 0.
+        : float(int(texelFetch(u_grid, ivec3(i + ivec2(k - 1, j - 1), u_slot), 0).r) - h0i);
+    }
+    rows[j] = dot(h, wx);
+  }
+  highp float s = dot(rows, wy);
+  o_height = vec4(u_height.x + (float(h0i) + s) * u_height.y, 1., 0., 1.);
 }
 |}
 
@@ -1346,7 +1375,8 @@ let draw_heights t frame (cam : Camera.t) ~h0 =
         | Some p -> p
         | None ->
             let hp =
-              Gl.program gl ~name:"heights" ~vertex ~fragment:height_fragment
+              Gl.program gl ~name:"heights" ~vertex:height_vertex
+                ~fragment:height_fragment
             in
             gl##useProgram hp;
             let u name = Gl.uniform_if_used gl hp name in
