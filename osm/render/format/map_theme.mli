@@ -53,8 +53,10 @@ val layer_colour :
   t -> string -> Map_manifest.layer -> zoom:float -> Map_pack.colour
 (** [layer_colour theme cls layer ~zoom]: effective base colour for [layer] at
     [zoom], before zoom-fade opacity. Returns [layer.paint.colour] except for
-    the rules that vary with zoom (darker cliffs from z=16 in {!Outdoor}, local
-    routes as strong as the others by z=14). *)
+    the rules that vary with zoom (darker roads and rivers, lighter railways and
+    region borders at the zooms where the roads have no edges, but in {!Dark};
+    darker cliffs from z=16 in {!Outdoor}, local routes as strong as the others
+    by z=14). *)
 
 val label_zoom : t -> string -> float -> float
 (** [label_zoom theme style_name min_zoom]: themed minimum zoom for a label or

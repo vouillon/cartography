@@ -1259,6 +1259,67 @@ let test_classifier () =
     (List.for_all (fun (_, c) -> c >= 2.5 && c < infinity) contrasts)
     (String.concat ", "
        (List.map (fun (n, c) -> Printf.sprintf "%s %.2f" n c) contrasts));
+  (* At low zooms, where the roads have no edges. *)
+  let at theme zoom name =
+    let layer =
+      List.find
+        (fun (l : Map_format.Map_manifest.layer) ->
+          classes.(l.cls) = name
+          && (l.pass = Map_format.Map_pack.Inline || l.pass = Outline))
+        (Array.to_list (T.apply_layers theme classes layers))
+    in
+    T.layer_colour theme name layer ~zoom
+  in
+  let ground = luminance { r = 0.949; g = 0.937; b = 0.914; a = 1. } in
+  let contrast zoom name =
+    (ground +. 0.05) /. (luminance (at T.General zoom name) +. 0.05)
+  in
+  let order =
+    [ "motorway"; "trunk"; "primary"; "secondary" ]
+    |> List.map (fun n -> (n, contrast 9. n))
+  and behind =
+    List.map (fun n -> (n, contrast 9. n)) [ "rail"; "admin_boundary" ]
+  in
+  let rec falls = function
+    | (_, a) :: ((_, b) :: _ as l) -> a > b +. 0.1 && falls l
+    | _ -> true
+  in
+  check "Map_theme low zooms: motorways first, railways and borders behind"
+    (falls order
+    && List.for_all (fun (_, c) -> c < snd (List.hd order) -. 0.4) behind
+    && contrast 10.5 "tertiary" > 1.3
+    && contrast 11.5 "minor" > 1.15)
+    (String.concat ", "
+       (List.map
+          (fun (n, c) -> Printf.sprintf "%s %.2f" n c)
+          (order @ behind
+          @ [
+              ("tertiary", contrast 10.5 "tertiary");
+              ("minor", contrast 11.5 "minor");
+            ])));
+  let jumps =
+    List.concat_map
+      (fun th ->
+        Array.to_list (T.apply_layers th classes layers)
+        |> List.concat_map (fun (l : Map_format.Map_manifest.layer) ->
+            let name = classes.(l.cls) in
+            let c zoom = T.layer_colour th name l ~zoom in
+            let near (a : Map_format.Map_pack.colour)
+                (b : Map_format.Map_pack.colour) =
+              Float.abs (a.r -. b.r) < 0.02
+              && Float.abs (a.g -. b.g) < 0.02
+              && Float.abs (a.b -. b.b) < 0.02
+            in
+            List.init 401 (fun i -> 5. +. (0.02 *. float i))
+            |> List.filter (fun z ->
+                (not (near (c z) (c (z +. 0.02))))
+                || (z >= 13. && not (near (c z) l.paint.colour)))
+            |> List.map (Printf.sprintf "%s %s %.2f" (T.to_string th) name)))
+      T.all
+  in
+  check "Map_theme low zooms: no jump, and the map's colours from zoom 13"
+    (jumps = [])
+    (String.concat ", " (List.sort_uniq compare jumps));
   check "Map_theme keeps dark halos independent of label class"
     (let fg, bg = colours T.Dark "water" white in
      bg.r < fg.r && (fg, bg) = colours T.Dark "road_minor" white)

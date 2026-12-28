@@ -2345,6 +2345,12 @@ end. The lines are second lines of the ways, of the classes `river_200km`, `rive
 and `river_50km` (`Style.long_river`, id `Line_merge.long_river_id`), only in the tiers
 below zoom 10: from there on, nothing changes. Only the length within the extract counts.
 
+**Low zooms** (December 28, 2026): the roads have no edges below zoom 12 (13 for the minor
+ones), and their pale colours were lost under the railways and the borders of the regions.
+There the light themes draw the roads and rivers darker, the railways and these borders
+lighter, blending into the colours of the map by the zoom of the edges
+(`Map_theme.layer_colour`: the app only, no new map).
+
 **Private ways** (for maps built since December 26, 2026): paths, footways and cycleways
 (`path_private`), tracks (`track_private`) and steps (`steps_private`) are grey with longer
 gaps, a zoom level later, when the routing refuses them both on foot and by bicycle: the two

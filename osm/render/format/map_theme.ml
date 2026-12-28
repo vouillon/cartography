@@ -591,8 +591,56 @@ let apply_manifest theme (m : Map_manifest.t) =
         layers = apply_layers Dark m.classes m.layers;
       }
 
+(* At low zooms the roads have no edges ({!Osm_render.Style}: from zoom 12, 13 for the
+   minor ones), and their pale colours are lost on the ground under the railways and the
+   borders: the roads and rivers are darker there, these two lighter. The colour below
+   the first zoom, blending into that of the map at the second. *)
+let low_zoom theme cls (l : Map_manifest.layer) =
+  let base =
+    List.fold_left
+      (fun n suffix ->
+        if String.ends_with ~suffix n then
+          String.sub n 0 (String.length n - String.length suffix)
+        else n)
+      cls
+      [ "_lanes"; "_lane_left"; "_lane_right" ]
+  in
+  let edged ?(until = 12.) c =
+    let c = hex c in
+    (* The hiking routes are red too, as at the other zooms. *)
+    let c =
+      if theme == Outdoor then soften ~toward:(hex 0xf5f3ec) ~amount:0.3 c
+      else c
+    in
+    Some (c, until -. 0.7, until)
+  in
+  match (base, l.pass) with
+  (* The large roads are pale on purpose among the cycle routes. *)
+  | ("motorway" | "motorway_link" | "trunk" | "trunk_link"), Inline
+    when theme == Cycling ->
+      None
+  | ("motorway" | "motorway_link"), Inline -> edged 0xdd5f7c
+  | ("trunk" | "trunk_link"), Inline -> edged 0xef8a68
+  | ("primary" | "primary_link"), Inline -> edged 0xefbd74
+  | ("secondary" | "secondary_link"), Inline -> edged 0xe5dc8e
+  | ("tertiary" | "tertiary_link"), Inline -> edged 0xc6c0b7
+  | ("minor" | "minor_unpaved" | "living_street"), Inline ->
+      edged ~until:13. 0xdad5cd
+  | "rail", Inline -> Some (hex 0xa39f9b, 10.5, 12.)
+  | "admin_boundary", Outline -> Some (hex 0xc0a2c2, 10., 11.5)
+  | ("river" | "river_200km" | "river_100km" | "river_50km"), Inline ->
+      Some (hex 0x86bfd5, 10., 11.)
+  | _ -> None
+
 let layer_colour theme cls (l : Map_manifest.layer) ~zoom =
   match theme with
+  | (General | Outdoor | Cycling)
+    when zoom <. 13. && Option.is_none l.paint.offset -> (
+      let own = l.paint.colour in
+      match low_zoom theme cls l with
+      | Some (low, from, until) when zoom <. until && own.a >=. 1. ->
+          blend low own (Float.max 0. ((zoom -. from) /. (until -. from)))
+      | _ -> own)
   | _
     when zoom >. 13.
          && (match l.pass with Inline -> true | _ -> false)
