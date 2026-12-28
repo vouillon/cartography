@@ -407,10 +407,11 @@ let open_packs ?tool files =
       flush oc;
       really_input ic bytes 0 (Bytes.length bytes);
       Atomic.incr decoded;
-      let g =
-        grid n (fun i j ->
-            Int32.float_of_bits (Bytes.get_int32_le bytes (4 * ((j * n) + i))))
-      in
+      let g = A1.create Bigarray.float32 Bigarray.c_layout (n * n) in
+      for idx = 0 to (n * n) - 1 do
+        A1.unsafe_set g idx
+          (Int32.float_of_bits (Bytes.get_int32_le bytes (4 * idx)))
+      done;
       release_worker w;
       g
     with End_of_file | Sys_error _ ->
@@ -449,11 +450,14 @@ let bilinear (g : grid) ~row ~x ~y =
   and j = max 0 (min hi (Float.to_int (Float.floor y))) in
   let u = Float.max 0. (Float.min 1. (x -. float i))
   and v = Float.max 0. (Float.min 1. (y -. float j)) in
-  let at i j = A1.get g ((j * row) + i) in
-  let mix q a b = a +. (q *. (b -. a)) in
-  mix v
-    (mix u (at i j) (at (i + 1) j))
-    (mix u (at i (j + 1)) (at (i + 1) (j + 1)))
+  let idx0 = (j * row) + i in
+  let idx1 = idx0 + row in
+  let a00 = A1.unsafe_get g idx0
+  and a10 = A1.unsafe_get g (idx0 + 1)
+  and a01 = A1.unsafe_get g idx1
+  and a11 = A1.unsafe_get g (idx1 + 1) in
+  let r0 = a00 +. (u *. (a10 -. a00)) and r1 = a01 +. (u *. (a11 -. a01)) in
+  r0 +. (v *. (r1 -. r0))
 
 let coarse_tile t ~z ~x ~y =
   let key = (z lsl 24) lor (y lsl 12) lor x in
@@ -511,11 +515,16 @@ let smoothed t x y =
           let metres = 40_075_016.7 *. cos lat /. float (256 * side) in
           let sigma = sigma_m /. metres in
           let r = min 64 (Float.to_int (Float.ceil (2.5 *. sigma))) in
+          let klen = (2 * r) + 1 in
           let kernel =
-            Float.Array.init
-              ((2 * r) + 1)
-              (fun k -> exp (-0.5 *. ((float (k - r) /. sigma) ** 2.)))
+            Float.Array.init klen (fun k ->
+                exp (-0.5 *. ((float (k - r) /. sigma) ** 2.)))
           in
+          let kernel_sum = ref 0. in
+          for k = 0 to klen - 1 do
+            kernel_sum := !kernel_sum +. Float.Array.unsafe_get kernel k
+          done;
+          let ksum = !kernel_sum in
           let around =
             Array.init 9 (fun k ->
                 if k = 4 then Some own
@@ -540,34 +549,103 @@ let smoothed t x y =
           let sums = Float.Array.make (smooth_row * rows) 0.
           and weights = Float.Array.make (smooth_row * rows) 0. in
           let line = Float.Array.make rows 0. in
+          let any_nan = ref false in
           for j = 0 to rows - 1 do
+            let row_nan = ref false in
             for i = 0 to rows - 1 do
-              Float.Array.unsafe_set line i (sample (i - r) (j - r))
+              let h = sample (i - r) (j - r) in
+              if Float.is_nan h then row_nan := true;
+              Float.Array.unsafe_set line i h
             done;
-            for i = 0 to smooth_row - 1 do
-              let s = ref 0. and w = ref 0. in
-              for k = 0 to 2 * r do
-                let h = Float.Array.unsafe_get line (i + k) in
-                if not (Float.is_nan h) then begin
-                  let wk = Float.Array.unsafe_get kernel k in
-                  s := !s +. (wk *. h);
-                  w := !w +. wk
-                end
-              done;
-              Float.Array.unsafe_set sums ((j * smooth_row) + i) !s;
-              Float.Array.unsafe_set weights ((j * smooth_row) + i) !w
-            done
+            let row_off = j * smooth_row in
+            if not !row_nan then
+              for i = 0 to smooth_row - 1 do
+                let s = ref 0. in
+                for k = 0 to klen - 1 do
+                  s :=
+                    !s
+                    +. Float.Array.unsafe_get kernel k
+                       *. Float.Array.unsafe_get line (i + k)
+                done;
+                Float.Array.unsafe_set sums (row_off + i) !s;
+                Float.Array.unsafe_set weights (row_off + i) ksum
+              done
+            else begin
+              any_nan := true;
+              for i = 0 to smooth_row - 1 do
+                let s = ref 0. and w = ref 0. in
+                for k = 0 to klen - 1 do
+                  let h = Float.Array.unsafe_get line (i + k) in
+                  if not (Float.is_nan h) then begin
+                    let wk = Float.Array.unsafe_get kernel k in
+                    s := !s +. (wk *. h);
+                    w := !w +. wk
+                  end
+                done;
+                Float.Array.unsafe_set sums (row_off + i) !s;
+                Float.Array.unsafe_set weights (row_off + i) !w
+              done
+            end
           done;
-          Some
-            (grid smooth_row (fun i j ->
-                 let s = ref 0. and w = ref 0. in
-                 for k = 0 to 2 * r do
-                   let at = ((j + k) * smooth_row) + i in
-                   let wk = Float.Array.unsafe_get kernel k in
-                   s := !s +. (wk *. Float.Array.unsafe_get sums at);
-                   w := !w +. (wk *. Float.Array.unsafe_get weights at)
-                 done;
-                 !s /. !w)))
+          let g =
+            A1.create Bigarray.float32 Bigarray.c_layout
+              (smooth_row * smooth_row)
+          in
+          let row_s = Float.Array.make smooth_row 0. in
+          if not !any_nan then begin
+            let total_w = ref 0. in
+            for k = 0 to klen - 1 do
+              total_w := !total_w +. (Float.Array.unsafe_get kernel k *. ksum)
+            done;
+            let denom = !total_w in
+            for j = 0 to smooth_row - 1 do
+              for i = 0 to smooth_row - 1 do
+                Float.Array.unsafe_set row_s i 0.
+              done;
+              for k = 0 to klen - 1 do
+                let wk = Float.Array.unsafe_get kernel k in
+                let src = (j + k) * smooth_row in
+                for i = 0 to smooth_row - 1 do
+                  Float.Array.unsafe_set row_s i
+                    (Float.Array.unsafe_get row_s i
+                    +. (wk *. Float.Array.unsafe_get sums (src + i)))
+                done
+              done;
+              let dst = j * smooth_row in
+              for i = 0 to smooth_row - 1 do
+                A1.unsafe_set g (dst + i)
+                  (Float.Array.unsafe_get row_s i /. denom)
+              done
+            done
+          end
+          else begin
+            let row_w = Float.Array.make smooth_row 0. in
+            for j = 0 to smooth_row - 1 do
+              for i = 0 to smooth_row - 1 do
+                Float.Array.unsafe_set row_s i 0.;
+                Float.Array.unsafe_set row_w i 0.
+              done;
+              for k = 0 to klen - 1 do
+                let wk = Float.Array.unsafe_get kernel k in
+                let src = (j + k) * smooth_row in
+                for i = 0 to smooth_row - 1 do
+                  Float.Array.unsafe_set row_s i
+                    (Float.Array.unsafe_get row_s i
+                    +. (wk *. Float.Array.unsafe_get sums (src + i)));
+                  Float.Array.unsafe_set row_w i
+                    (Float.Array.unsafe_get row_w i
+                    +. (wk *. Float.Array.unsafe_get weights (src + i)))
+                done
+              done;
+              let dst = j * smooth_row in
+              for i = 0 to smooth_row - 1 do
+                A1.unsafe_set g (dst + i)
+                  (Float.Array.unsafe_get row_s i
+                  /. Float.Array.unsafe_get row_w i)
+              done
+            done
+          end;
+          Some g)
 
 let reader t =
   let key = ref (-1) and tile = ref None in

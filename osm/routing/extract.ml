@@ -1181,15 +1181,12 @@ let with_slopes ~(heights : heights) ~inside q =
   let columns =
     List.mapi
       (fun idx (((p : Profile.t), d), out) ->
-        let pace =
-          if String.equal p.name Profile.foot.name then Slope.foot_pace
-          else Slope.bicycle_pace
-        in
+        let is_foot = String.equal p.name Profile.foot.name in
         let backward =
           match d with Profile.Forward -> false | Profile.Backward -> true
         in
         let shift = 2 + (12 * idx) in
-        (pace, backward, int (time_name p d), shift, out))
+        (is_foot, backward, int (time_name p d), shift, out))
       Sloped.times
   in
   let reader_key = Domain.DLS.new_key heights in
@@ -1212,21 +1209,25 @@ let with_slopes ~(heights : heights) ~inside q =
          and lengths = ints length_dm
          and metas = ints slope_meta in
          let lons = Batch.column b lons and lats = Batch.column b lats in
-         let columns =
-           List.map
-             (fun (pace, backward, time, shift, out) ->
-               (pace, backward, ints time, shift, out))
-             columns
+         let cols =
+           Array.of_list
+             (List.map
+                (fun (is_foot, backward, time, shift, out) ->
+                  (is_foot, backward, ints time, shift, out))
+                columns)
          in
+         let n_cols = Array.length cols in
          let height = Domain.DLS.get reader_key in
          fun row ->
            let o = Rows.record out in
-           let open_ =
-             List.exists
-               (fun (_, _, time, _, _) -> not (Slice.Int.is_null time row))
-               columns
-           in
-           if open_ then begin
+           let open_ = ref false in
+           let idx = ref 0 in
+           while (not !open_) && !idx < n_cols do
+             let _, _, time, _, _ = Array.unsafe_get cols !idx in
+             if not (Slice.Int.is_null time row) then open_ := true
+             else incr idx
+           done;
+           if !open_ then begin
              let meta = Slice.Int.get metas row in
              let kind = Slope.kind_of_code (meta land 3) in
              let length_dm = Slice.Int.get lengths row in
@@ -1234,11 +1235,11 @@ let with_slopes ~(heights : heights) ~inside q =
                (match kind with Profile.Level -> true | _ -> false)
                || length_dm = 0
              then
-               List.iter
-                 (fun (_, _, time, _, out) ->
-                   if not (Slice.Int.is_null time row) then
-                     Record.set_int o out (Slice.Int.get time row))
-                 columns
+               for j = 0 to n_cols - 1 do
+                 let _, _, time, _, out_c = Array.unsafe_get cols j in
+                 if not (Slice.Int.is_null time row) then
+                   Record.set_int o out_c (Slice.Int.get time row)
+               done
              else begin
                let lons = Slice.get_int_array lons row
                and lats = Slice.get_int_array lats row in
@@ -1255,14 +1256,23 @@ let with_slopes ~(heights : heights) ~inside q =
                         (Slice.Int.get targets row)
                         (Array.length lons - 1))
                in
-               List.iter
-                 (fun (pace, backward, time, shift, out) ->
-                   if not (Slice.Int.is_null time row) then
-                     let speed = (meta lsr shift) land 0xfff in
-                     Record.set_int o out
-                       (Slope.time_ds_of_profile pace ~backward ~speed
-                          ~time:(Slice.Int.get time row) profile))
-                 columns
+               for j = 0 to n_cols - 1 do
+                 let is_foot, backward, time, shift, out_c =
+                   Array.unsafe_get cols j
+                 in
+                 if not (Slice.Int.is_null time row) then
+                   let speed = (meta lsr shift) land 0xfff in
+                   let t = Slice.Int.get time row in
+                   let t' =
+                     if is_foot then
+                       Slope.foot_time_ds_of_profile ~backward ~speed ~time:t
+                         profile
+                     else
+                       Slope.bicycle_time_ds_of_profile ~backward ~speed ~time:t
+                         profile
+                   in
+                   Record.set_int o out_c t'
+               done
              end
            end;
            Rows.commit out)

@@ -406,6 +406,7 @@ fn build_down_index(first_out: &[u32], head: &[u32], scratch: &mut CustScratch) 
 }
 
 fn check_edge_arcs(e: &Edges, first_out: &[u32], head: &[u32]) -> Result<(), Error> {
+    let n = first_out.len().saturating_sub(1);
     for i in 0..e.count() {
         let a = e.arc[i];
         let (s, t) = (e.end[2 * i], e.end[2 * i + 1]);
@@ -415,13 +416,13 @@ fn check_edge_arcs(e: &Edges, first_out: &[u32], head: &[u32]) -> Result<(), Err
             }
             continue;
         }
-        let tail = (first_out.partition_point(|&o| o <= a) - 1) as u32;
         let (lo, hi) = if e.flags[i] & E_SOURCE_LOW != 0 {
             (s, t)
         } else {
             (t, s)
         };
-        if tail != lo || head[a as usize] != hi {
+        let lo_u = lo as usize;
+        if lo_u >= n || a < first_out[lo_u] || a >= first_out[lo_u + 1] || head[a as usize] != hi {
             return Err(Error::Invalid("edge arc does not join its ends"));
         }
     }
@@ -544,6 +545,9 @@ pub struct CellRouter {
     /// The search for alternatives, and the metric of the last one.
     search: Search<Handle, PathEdge>,
     searched: usize,
+    /// Saved key `(k, max, endpoints, limits_bits)` when `alternatives_within`
+    /// paused on `CellError::Need` so retries resume directly at `next_candidate`.
+    alt_resume: Option<(usize, usize, [Option<(u32, u32, u64)>; 2], [u64; 5])>,
 }
 
 impl CellRouter {
@@ -616,6 +620,7 @@ impl CellRouter {
             needed_flat: Vec::new(),
             search: Search::default(),
             searched: 0,
+            alt_resume: None,
             mf,
         })
     }
@@ -728,6 +733,7 @@ impl CellRouter {
         for e in self.endpoints.iter_mut() {
             if e.is_some_and(|ep| ep.part == part) {
                 *e = None;
+                self.alt_resume = None;
             }
         }
     }
@@ -782,6 +788,9 @@ impl CellRouter {
                 let k = k as usize;
                 let pm = PieceMetric::from_bytes(bytes, p, k, &self.mf)?;
                 self.reset();
+                if self.piece_metrics[p][self.slot[k]].is_some() {
+                    self.alt_resume = None;
+                }
                 self.piece_metrics[p][self.slot[k]] = Some(pm);
                 Ok(())
             }
@@ -913,6 +922,7 @@ impl CellRouter {
         };
         self.reset();
         self.search.clear();
+        self.alt_resume = None;
         let ns = self.pieces.len();
         match meta.kind {
             Chunk::Piece(p) => {
@@ -1511,24 +1521,6 @@ impl CellRouter {
         }
     }
 
-    /// The arcs that go up from a vertex, and the weights of those of its part.
-    fn up_arcs(&self, k: usize, x: Handle) -> (core::ops::Range<usize>, &[u32], &[Pair]) {
-        let (i, ns, sl) = (x.1 as usize, self.pieces.len() as u32, self.slot[k]);
-        let (first, head, w): (&[u32], &[u32], &[Pair]) = if x.0 < ns {
-            let p = &self.piece(x.0 as usize).p;
-            let w = &self.piece_metrics[x.0 as usize][sl];
-            (
-                &p.up_first_out,
-                &p.up_head,
-                &w.as_ref().expect("piece metric").w,
-            )
-        } else {
-            let cp = self.cell((x.0 - ns) as usize);
-            (&cp.c.up_first_out, &cp.c.up_head, &cp.w[sl])
-        };
-        (first[i] as usize..first[i + 1] as usize, head, w)
-    }
-
     /// As `Query::labels`; the parts of the search space are loaded and customised.
     fn labels(
         &mut self,
@@ -1571,20 +1563,123 @@ impl CellRouter {
         for l in out.iter() {
             self.relax(k, l.v, d, limit.saturating_add(1));
         }
+        let ns = self.pieces.len() as u32;
+        let sl = self.slot[k];
+        let rev_d = 1 - d;
         for l in out.iter().rev() {
-            let (arcs, head, w) = self.up_arcs(k, l.v);
-            let old = self.dist_of(l.v, d);
-            let (mut best, mut by) = (old, INVALID);
-            for a in arcs {
-                let y = self.resolve(l.v.0, head[a]);
-                let c = self.dist_of(y, d).saturating_add(w[a][1 - d]);
-                if c < best && c <= limit {
-                    (best, by) = (c, a as u32);
+            let v = l.v;
+            let old = self.dist_of(v, d);
+            let mut best = old.min(limit.saturating_add(1));
+            let mut by = INVALID;
+            if v.0 < ns {
+                let p = v.0 as usize;
+                let pp = self.piece(p);
+                let a0 = pp.p.up_first_out[v.1 as usize] as usize;
+                let a1 = pp.p.up_first_out[v.1 as usize + 1] as usize;
+                let k_p = pp.p.rank.len() as u32;
+                let heads = &pp.p.up_head[a0..a1];
+                let ws = &self.piece_metrics[p][sl].as_ref().expect("piece metric").w[a0..a1];
+                let n = heads.len();
+                let mut i = 0usize;
+                let own_dist = if d == 0 { &pp.fwd } else { &pp.bwd };
+                while i < n {
+                    let yh = heads[i];
+                    if yh >= k_p {
+                        break;
+                    }
+                    let c = own_dist[yh as usize].saturating_add(ws[i][rev_d]);
+                    if c < best {
+                        best = c;
+                        by = (a0 + i) as u32;
+                    }
+                    i += 1;
+                }
+                if i < n {
+                    let ancs = self.mf.piece_ancestors(p);
+                    let voff = self.mf.piece_anc_voff(p);
+                    let mut j = 1usize;
+                    while i < n {
+                        let h0 = heads[i];
+                        while j + 1 < ancs.len() && h0 >= voff[j + 1] {
+                            j += 1;
+                        }
+                        let yp = ancs[j] as usize;
+                        let base = voff[j];
+                        let limit_h = voff[j + 1];
+                        let dst_pp = self.piece(yp);
+                        let dst_dist = if d == 0 { &dst_pp.fwd } else { &dst_pp.bwd };
+                        while i < n {
+                            let yh = heads[i];
+                            if yh >= limit_h {
+                                break;
+                            }
+                            let c = dst_dist[(yh - base) as usize].saturating_add(ws[i][rev_d]);
+                            if c < best {
+                                best = c;
+                                by = (a0 + i) as u32;
+                            }
+                            i += 1;
+                        }
+                        j += 1;
+                    }
+                }
+            } else {
+                let cp = self.cell((v.0 - ns) as usize);
+                let k_c = cp.c.k;
+                let pp_id = cp.parent_piece as usize;
+                let a0 = cp.c.up_first_out[v.1 as usize] as usize;
+                let a1 = cp.c.up_first_out[v.1 as usize + 1] as usize;
+                let heads = &cp.c.up_head[a0..a1];
+                let ws = &cp.w[sl][a0..a1];
+                let n = heads.len();
+                let mut i = 0usize;
+                let own_dist = if d == 0 { &cp.fwd } else { &cp.bwd };
+                while i < n {
+                    let yh = heads[i];
+                    if yh >= k_c {
+                        break;
+                    }
+                    let c = own_dist[yh as usize].saturating_add(ws[i][rev_d]);
+                    if c < best {
+                        best = c;
+                        by = (a0 + i) as u32;
+                    }
+                    i += 1;
+                }
+                if i < n {
+                    let boundary = &cp.c.boundary;
+                    let ancs = self.mf.piece_ancestors(pp_id);
+                    let voff = self.mf.piece_anc_voff(pp_id);
+                    let mut j = 0usize;
+                    while i < n {
+                        let ah0 = boundary[(heads[i] - k_c) as usize];
+                        while j + 1 < ancs.len() && ah0 >= voff[j + 1] {
+                            j += 1;
+                        }
+                        let yp = ancs[j] as usize;
+                        let base = voff[j];
+                        let limit_h = voff[j + 1];
+                        let dst_pp = self.piece(yp);
+                        let dst_dist = if d == 0 { &dst_pp.fwd } else { &dst_pp.bwd };
+                        while i < n {
+                            let ah = boundary[(heads[i] - k_c) as usize];
+                            if ah >= limit_h {
+                                break;
+                            }
+                            let c = dst_dist[(ah - base) as usize].saturating_add(ws[i][rev_d]);
+                            if c < best {
+                                best = c;
+                                by = (a0 + i) as u32;
+                            }
+                            i += 1;
+                        }
+                        j += 1;
+                    }
                 }
             }
             if by != INVALID {
-                let (dist, pred) = self.scratch(l.v, d);
-                (*dist, *pred) = (best, (l.v.0, by));
+                let (dist, pred) = self.scratch(v, d);
+                (*dist, *pred) = (best, (v.0, by));
             }
         }
         for i in 0..out.len() {
@@ -2224,6 +2319,7 @@ impl CellRouter {
         self.clear_needed();
         self.endpoints[slot] = None;
         self.search.clear();
+        self.alt_resume = None;
         if !(x.is_finite() && y.is_finite()) || max_dist.is_nan() || max_dist < 0.0 {
             return Ok(SnapResult::None);
         }
@@ -2741,6 +2837,39 @@ impl CellRouter {
         max: usize,
         limits: &Limits,
     ) -> Result<usize, CellError> {
+        let ep_key = self
+            .endpoints
+            .map(|e| e.map(|ep| (ep.part, ep.edge, ep.frac.to_bits())));
+        let lim_key = [
+            limits.stretch.to_bits(),
+            limits.shared.to_bits(),
+            limits.detour.to_bits(),
+            limits.local.to_bits(),
+            limits.tries as u64,
+        ];
+        let key = (k, max, ep_key, lim_key);
+        if self.alt_resume == Some(key) {
+            let mut search = core::mem::take(&mut self.search);
+            let r = search.resume(&mut Net { r: self, k }, max, limits);
+            match r {
+                Ok(()) => {
+                    self.alt_resume = None;
+                    self.search = search;
+                    return Ok(self.search.count);
+                }
+                Err(CellError::Need) => {
+                    self.search = search;
+                    return Err(CellError::Need);
+                }
+                Err(e) => {
+                    self.alt_resume = None;
+                    search.clear();
+                    self.search = search;
+                    return Err(e);
+                }
+            }
+        }
+        self.alt_resume = None;
         self.search.clear();
         self.searched = k;
         let (route, ways) = self.find(k, true)?;
@@ -2777,12 +2906,27 @@ impl CellRouter {
                 }
             }
         }
-        let r = search.run(&mut Net { r: self, k }, max, limits);
-        if r.is_err() {
-            search.clear();
+        let r = search
+            .prepare(&mut Net { r: self, k }, max, limits)
+            .and_then(|()| search.resume(&mut Net { r: self, k }, max, limits));
+        match r {
+            Ok(()) => {
+                self.alt_resume = None;
+                self.search = search;
+                Ok(self.search.count)
+            }
+            Err(CellError::Need) => {
+                self.alt_resume = Some(key);
+                self.search = search;
+                Err(CellError::Need)
+            }
+            Err(e) => {
+                self.alt_resume = None;
+                search.clear();
+                self.search = search;
+                Err(e)
+            }
         }
-        self.search = search;
-        r.map(|()| self.search.count)
     }
 
     /// Measures alternative `i` of the last [`CellRouter::alternatives`] and writes its
@@ -3446,7 +3590,7 @@ fn relax_cell_nodes(
             let (wz, wx) = w[zx + 1..].split_at_mut(z_end - zx - 1);
             let off = z_end;
             if down_zx != INF && up_zx != INF {
-                for (i, &y) in heads.iter().enumerate() {
+                for (&y, &[up_zy, down_zy]) in heads.iter().zip(wz.iter()) {
                     let xy = node_arc[y as usize];
                     if xy == INVALID {
                         result = Err(Error::Invalid(
@@ -3454,7 +3598,6 @@ fn relax_cell_nodes(
                         ));
                         break 'nodes;
                     }
-                    let [up_zy, down_zy] = wz[i];
                     let cu = down_zx.saturating_add(up_zy);
                     let cd = down_zy.saturating_add(up_zx);
                     let r = &mut wx[xy as usize - off];
@@ -3469,7 +3612,7 @@ fn relax_cell_nodes(
                     }
                 }
             } else if down_zx != INF {
-                for (i, &y) in heads.iter().enumerate() {
+                for (&y, &[up_zy, _]) in heads.iter().zip(wz.iter()) {
                     let xy = node_arc[y as usize];
                     if xy == INVALID {
                         result = Err(Error::Invalid(
@@ -3477,7 +3620,7 @@ fn relax_cell_nodes(
                         ));
                         break 'nodes;
                     }
-                    let cu = down_zx.saturating_add(wz[i][0]);
+                    let cu = down_zx.saturating_add(up_zy);
                     let r = &mut wx[xy as usize - off];
                     if cu < r[0] {
                         r[0] = cu;
@@ -3485,7 +3628,7 @@ fn relax_cell_nodes(
                     }
                 }
             } else {
-                for (i, &y) in heads.iter().enumerate() {
+                for (&y, &[_, down_zy]) in heads.iter().zip(wz.iter()) {
                     let xy = node_arc[y as usize];
                     if xy == INVALID {
                         result = Err(Error::Invalid(
@@ -3493,7 +3636,7 @@ fn relax_cell_nodes(
                         ));
                         break 'nodes;
                     }
-                    let cd = wz[i][1].saturating_add(up_zx);
+                    let cd = down_zy.saturating_add(up_zx);
                     let r = &mut wx[xy as usize - off];
                     if cd < r[1] {
                         r[1] = cd;

@@ -72,6 +72,12 @@ val time_ds_of_profile :
   profile ->
   int
 
+val foot_time_ds_of_profile :
+  backward:bool -> speed:int -> time:int -> profile -> int
+
+val bicycle_time_ds_of_profile :
+  backward:bool -> speed:int -> time:int -> profile -> int
+
 (** {1 Heights of the vertices on bridges and in tunnels} *)
 
 type bridge = {

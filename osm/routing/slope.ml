@@ -10,28 +10,60 @@ let steepest = 0.4
 
 (* ---- The profile of an edge ---- *)
 
+(* Per-domain scratch buffers for [sample] and [average] to avoid per-edge allocations. *)
+type scratch = {
+  mutable at : floatarray;
+  mutable heights : floatarray;
+  mutable off : floatarray;
+  mutable ext : floatarray;
+  mutable weights : floatarray;
+}
+
+let scratch_key =
+  Domain.DLS.new_key (fun () ->
+      {
+        at = Float.Array.make 64 0.;
+        heights = Float.Array.make 64 0.;
+        off = Float.Array.make 64 0.;
+        ext = Float.Array.make 128 0.;
+        weights = Float.Array.make 32 0.;
+      })
+
+let ensure_fa (a : floatarray) need =
+  if Float.Array.length a >= need then a
+  else
+    let cap = ref (max 64 (Float.Array.length a)) in
+    while !cap < need do
+      cap := !cap * 2
+    done;
+    Float.Array.make !cap 0.
+
 (* The heights from [a] to [b] averaged along the edge, with a Gaussian. Both ends keep
    theirs, and so does a constant slope: what is averaged is the distance to the straight
    line between the ends, continued beyond them with the opposite sign. *)
-let average (heights : floatarray) a b ~step =
+let average (sc : scratch) (heights : floatarray) a b ~step =
   let n = b - a in
   if n > 1 then begin
     let ha = Float.Array.unsafe_get heights a in
     let dh = Float.Array.unsafe_get heights b -. ha in
     let inv_n = 1. /. float n in
-    let off =
-      Float.Array.init (n + 1) (fun i ->
-          Float.Array.unsafe_get heights (a + i)
-          -. (ha +. (float i *. inv_n *. dh)))
-    in
+    let off = ensure_fa sc.off (n + 1) in
+    sc.off <- off;
+    for i = 0 to n do
+      Float.Array.unsafe_set off i
+        (Float.Array.unsafe_get heights (a + i)
+        -. (ha +. (float i *. inv_n *. dh)))
+    done;
     let r = Float.to_int (Float.ceil (3. *. along_m /. step)) in
-    let weights =
-      Float.Array.init (r + 1) (fun k ->
-          exp (-0.5 *. ((float k *. step /. along_m) ** 2.)))
-    in
+    let weights = ensure_fa sc.weights (r + 1) in
+    sc.weights <- weights;
+    let scale = step /. along_m in
     let sum_w = ref 0. in
     for k = 0 to r do
-      sum_w := !sum_w +. Float.Array.unsafe_get weights k
+      let x = float k *. scale in
+      let w = exp (-0.5 *. (x *. x)) in
+      Float.Array.unsafe_set weights k w;
+      sum_w := !sum_w +. w
     done;
     let total = (2. *. !sum_w) -. Float.Array.unsafe_get weights 0 in
     let inv_total = 1. /. total in
@@ -41,61 +73,83 @@ let average (heights : floatarray) a b ~step =
       if i <= n then Float.Array.unsafe_get off i
       else -.Float.Array.unsafe_get off (period - i)
     in
+    (* Pre-pad [ext] with [r] reflected samples on each side so the O(n*r)
+       convolution loop needs zero [mod] divisions or bounds checks. *)
+    let ext = ensure_fa sc.ext (n + (2 * r) + 1) in
+    sc.ext <- ext;
+    for i = 0 to n do
+      Float.Array.unsafe_set ext (r + i) (Float.Array.unsafe_get off i)
+    done;
+    for k = 1 to r do
+      Float.Array.unsafe_set ext (r - k) (at (-k));
+      Float.Array.unsafe_set ext (r + n + k) (at (n + k))
+    done;
     for i = 1 to n - 1 do
-      let sum = ref (at i) in
+      let c = r + i in
+      let sum = ref (Float.Array.unsafe_get ext c) in
       for k = 1 to r do
         sum :=
           !sum
-          +. (Float.Array.unsafe_get weights k *. (at (i - k) +. at (i + k)))
+          +. Float.Array.unsafe_get weights k
+             *. (Float.Array.unsafe_get ext (c - k)
+                +. Float.Array.unsafe_get ext (c + k))
       done;
       Float.Array.unsafe_set heights (a + i)
         (ha +. (float i *. inv_n *. dh) +. (!sum *. inv_total))
     done
   end
 
-let sample ~height ~lons ~lats ~source ~target ~count =
+let sample_into (sc : scratch) ~height ~lons ~lats ~source ~target ~count =
   let len = Array.length lons in
-  let at = Float.Array.make len 0. in
+  let at = ensure_fa sc.at len in
+  sc.at <- at;
+  Float.Array.unsafe_set at 0 0.;
   for i = 1 to len - 1 do
     Float.Array.unsafe_set at i
       (Float.Array.unsafe_get at (i - 1)
-      +. Geo.distance_m lons.(i - 1) lats.(i - 1) lons.(i) lats.(i))
+      +. Geo.distance_m
+           (Array.unsafe_get lons (i - 1))
+           (Array.unsafe_get lats (i - 1))
+           (Array.unsafe_get lons i) (Array.unsafe_get lats i))
   done;
   let total_d = Float.Array.unsafe_get at (len - 1) in
+  let heights = ensure_fa sc.heights (count + 1) in
+  sc.heights <- heights;
+  Float.Array.unsafe_set heights 0 source;
+  Float.Array.unsafe_set heights count target;
+  let inv_count = 1. /. float count in
   let k = ref 0 in
-  Float.Array.init (count + 1) (fun i ->
-      if i = 0 then source
-      else if i = count then target
-      else begin
-        let d = total_d *. float i /. float count in
-        while !k < len - 2 && Float.Array.unsafe_get at (!k + 1) <. d do
-          incr k
-        done;
-        let a = !k in
-        let seg =
-          Float.Array.unsafe_get at (a + 1) -. Float.Array.unsafe_get at a
-        in
-        let q =
-          if seg <=. 0. then 0. else (d -. Float.Array.unsafe_get at a) /. seg
-        in
-        let dlon = lons.(a + 1) - lons.(a) in
-        let dlon =
-          if dlon > 1_800_000_000 then dlon - 3_600_000_000
-          else if dlon < -1_800_000_000 then dlon + 3_600_000_000
-          else dlon
-        in
-        let lon = lons.(a) + Float.to_int (Float.round (q *. float dlon)) in
-        let lon =
-          if lon > 1_800_000_000 then lon - 3_600_000_000
-          else if lon < -1_800_000_000 then lon + 3_600_000_000
-          else lon
-        in
-        let lat =
-          lats.(a)
-          + Float.to_int (Float.round (q *. float (lats.(a + 1) - lats.(a))))
-        in
-        height ~lon ~lat
-      end)
+  for i = 1 to count - 1 do
+    let d = total_d *. float i *. inv_count in
+    while !k < len - 2 && Float.Array.unsafe_get at (!k + 1) <. d do
+      incr k
+    done;
+    let a = !k in
+    let at_a = Float.Array.unsafe_get at a in
+    let seg = Float.Array.unsafe_get at (a + 1) -. at_a in
+    let q = if seg <=. 0. then 0. else (d -. at_a) /. seg in
+    let la = Array.unsafe_get lons a in
+    let dlon = Array.unsafe_get lons (a + 1) - la in
+    let dlon =
+      if dlon > 1_800_000_000 then dlon - 3_600_000_000
+      else if dlon < -1_800_000_000 then dlon + 3_600_000_000
+      else dlon
+    in
+    let lon = la + Float.to_int (Float.round (q *. float dlon)) in
+    let lon =
+      if lon > 1_800_000_000 then lon - 3_600_000_000
+      else if lon < -1_800_000_000 then lon + 3_600_000_000
+      else lon
+    in
+    let lat_a = Array.unsafe_get lats a in
+    let lat =
+      lat_a
+      + Float.to_int
+          (Float.round (q *. float (Array.unsafe_get lats (a + 1) - lat_a)))
+    in
+    Float.Array.unsafe_set heights i (height ~lon ~lat)
+  done;
+  heights
 
 type profile = { metres : float; slopes : floatarray }
 
@@ -112,7 +166,8 @@ let profile_of_edge ~height (kind : Profile.slope) ~length_dm ~lons ~lats
   in
   if length_dm = 0 || count = 0 then empty_profile
   else begin
-    let heights = sample ~height ~lons ~lats ~source ~target ~count in
+    let sc = Domain.DLS.get scratch_key in
+    let heights = sample_into sc ~height ~lons ~lats ~source ~target ~count in
     let known i = not (Float.is_nan (Float.Array.unsafe_get heights i)) in
     let metres = length /. float count in
     let a = ref 0 in
@@ -122,19 +177,17 @@ let profile_of_edge ~height (kind : Profile.slope) ~length_dm ~lons ~lats
         while !b < count && known (!b + 1) do
           incr b
         done;
-        average heights !a !b ~step:metres;
+        average sc heights !a !b ~step:metres;
         a := !b
       end
       else incr a
     done;
     let slopes = Float.Array.make count 0. in
     for i = 0 to count - 1 do
-      if known i && known (i + 1) then begin
-        let s =
-          (Float.Array.unsafe_get heights (i + 1)
-          -. Float.Array.unsafe_get heights i)
-          /. metres
-        in
+      let h0 = Float.Array.unsafe_get heights i
+      and h1 = Float.Array.unsafe_get heights (i + 1) in
+      if (not (Float.is_nan h0)) && not (Float.is_nan h1) then begin
+        let s = (h1 -. h0) /. metres in
         Float.Array.unsafe_set slopes i
           (Float.max (-.steepest) (Float.min steepest s))
       end
@@ -159,28 +212,33 @@ let pieces ~height kind ~length_dm ~lons ~lats ~source ~target =
    440 here and 300 for DIN 33466 (1.83, 3.17 and 4.50), made for long walks in
    mountains. *)
 let swiss =
-  [|
-    14.271;
-    3.6992;
-    2.5922;
-    -1.4384;
-    0.32105;
-    0.81542;
-    -0.090261;
-    -0.20757;
-    0.010192;
-    0.028588;
-    -0.00057466;
-    -0.0021842;
-    1.5176e-5;
-    8.6894e-5;
-    -1.3584e-7;
-    -1.4026e-6;
-  |]
+  Float.Array.of_list
+    [
+      14.271;
+      3.6992;
+      2.5922;
+      -1.4384;
+      0.32105;
+      0.81542;
+      -0.090261;
+      -0.20757;
+      0.010192;
+      0.028588;
+      -0.00057466;
+      -0.0021842;
+      1.5176e-5;
+      8.6894e-5;
+      -1.3584e-7;
+      -1.4026e-6;
+    ]
 
-let foot_factor slope =
+let[@inline always] foot_factor slope =
   let s = 10. *. slope in
-  Array.fold_right (fun c acc -> (acc *. s) +. c) swiss 0. /. swiss.(0)
+  let acc = ref 0. in
+  for i = 15 downto 0 do
+    acc := (!acc *. s) +. Float.Array.unsafe_get swiss i
+  done;
+  !acc /. Float.Array.unsafe_get swiss 0
 
 (* 4.5 km/h: speeds are in tenths of km/h. *)
 let walk = 45
@@ -244,16 +302,17 @@ let bicycle_speed flat slope =
    whole. *)
 let bicycle_paces =
   Array.init 31 (fun kmh ->
-      Array.init 81 (fun i ->
+      Float.Array.init 81 (fun i ->
           if kmh = 0 then infinity
           else 1. /. bicycle_speed (float kmh /. 3.6) (float (i - 40) /. 100.)))
 
-let bicycle_pace ~speed slope =
-  let paces = bicycle_paces.(max 1 (min 30 (speed / 10))) in
+let[@inline always] bicycle_pace ~speed slope =
+  let paces = Array.unsafe_get bicycle_paces (max 1 (min 30 (speed / 10))) in
   let x = (100. *. slope) +. 40. in
   let i = max 0 (min 79 (Float.to_int x)) in
   let q = x -. float i in
-  paces.(i) +. (q *. (paces.(i + 1) -. paces.(i)))
+  let p0 = Float.Array.unsafe_get paces i in
+  p0 +. (q *. (Float.Array.unsafe_get paces (i + 1) -. p0))
 
 (* ---- Times ---- *)
 
@@ -280,6 +339,48 @@ let time_ds_of_profile pace ~backward ~speed ~time { metres; slopes } =
       let s = Float.Array.unsafe_get slopes i in
       let slope = if backward then -.s else s in
       extra := !extra +. (metres *. (pace ~speed slope -. flat))
+    done;
+    max (min 1 time)
+      (time + Float.to_int (Float.round ((10. *. !extra) +. 1e-6)))
+  end
+
+let foot_time_ds_of_profile ~backward ~speed ~time { metres; slopes } =
+  let count = Float.Array.length slopes in
+  if count = 0 then max (min 1 time) time
+  else begin
+    let flat = foot_pace ~speed 0. in
+    let base_walk = 36. /. float walk in
+    let inv_speed = 36. /. float speed in
+    let scale = float walk /. float speed in
+    let fast = speed >= walk in
+    let extra = ref 0. in
+    for i = 0 to count - 1 do
+      let s = Float.Array.unsafe_get slopes i in
+      let slope = if backward then -.s else s in
+      let pace = base_walk *. foot_factor slope in
+      let p = if fast then pace *. scale else Float.max pace inv_speed in
+      extra := !extra +. (metres *. (p -. flat))
+    done;
+    max (min 1 time)
+      (time + Float.to_int (Float.round ((10. *. !extra) +. 1e-6)))
+  end
+
+let bicycle_time_ds_of_profile ~backward ~speed ~time { metres; slopes } =
+  let count = Float.Array.length slopes in
+  if count = 0 then max (min 1 time) time
+  else begin
+    let paces = Array.unsafe_get bicycle_paces (max 1 (min 30 (speed / 10))) in
+    let flat = Float.Array.unsafe_get paces 40 in
+    let extra = ref 0. in
+    for i = 0 to count - 1 do
+      let s = Float.Array.unsafe_get slopes i in
+      let slope = if backward then -.s else s in
+      let x = (100. *. slope) +. 40. in
+      let idx = max 0 (min 79 (Float.to_int x)) in
+      let q = x -. float idx in
+      let p0 = Float.Array.unsafe_get paces idx in
+      let p = p0 +. (q *. (Float.Array.unsafe_get paces (idx + 1) -. p0)) in
+      extra := !extra +. (metres *. (p -. flat))
     done;
     max (min 1 time)
       (time + Float.to_int (Float.round ((10. *. !extra) +. 1e-6)))

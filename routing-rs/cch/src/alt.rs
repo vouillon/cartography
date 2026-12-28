@@ -201,6 +201,10 @@ pub(crate) struct Search<V, E> {
     pub shared: Vec<u32>,
     /// About the last search.
     pub stats: Stats,
+    /// Resume cursor inside `candidates` when `try_one` pauses on `Need`.
+    next_candidate: usize,
+    most_shared: u32,
+    local: u32,
 }
 
 impl<E> Default for Path<E> {
@@ -236,6 +240,9 @@ impl<V, E> Default for Search<V, E> {
             count: 0,
             shared: Vec::new(),
             stats: Stats::default(),
+            next_candidate: 0,
+            most_shared: 0,
+            local: 0,
         }
     }
 }
@@ -280,6 +287,9 @@ impl<V: Copy + PartialEq, E: Copy> Search<V, E> {
         self.count = 0;
         self.shared.clear();
         self.stats = Stats::default();
+        self.next_candidate = 0;
+        self.most_shared = 0;
+        self.local = 0;
     }
 
     /// The alternatives found.
@@ -294,17 +304,29 @@ impl<V: Copy + PartialEq, E: Copy> Search<V, E> {
         max: usize,
         limits: &Limits,
     ) -> Result<(), N::Error> {
+        self.prepare(net, max, limits)?;
+        self.resume(net, max, limits)
+    }
+
+    /// Runs the label sweeps and builds the sorted candidate list for [`Search::resume`].
+    pub fn prepare<N: Net<V = V, E = E>>(
+        &mut self,
+        net: &mut N,
+        max: usize,
+        limits: &Limits,
+    ) -> Result<(), N::Error> {
         self.clear();
         let max = max.min(MAX);
         if max == 0 {
+            self.candidates.clear();
             return Ok(());
         }
         let best = self.kept[0].cost;
         let share = |x: f64| (f64::from(best) * x) as u32;
         let limit = best.saturating_add(share(limits.stretch)).min(INF - 1);
         let (most_shared, local) = (share(limits.shared), share(limits.local).max(1));
-        // Whether a path that costs `cost` and shares `shared` with one that costs
-        // `other` replaces the rest at too high a price.
+        self.most_shared = most_shared;
+        self.local = local;
         let long = |cost: u32, shared: u32, other: u32| {
             let rest = |c: u32| f64::from(c.saturating_sub(shared));
             rest(cost) > rest(other) * (1.0 + limits.detour)
@@ -362,11 +384,33 @@ impl<V: Copy + PartialEq, E: Copy> Search<V, E> {
         // Those of one path have the same score: by rank then.
         self.candidates.sort_unstable_by_key(|c| (c.score, c.at[0]));
         self.done.clear();
-        for n in 0..self.candidates.len() {
+        self.next_candidate = 0;
+        Ok(())
+    }
+
+    /// Resumes candidate unpacking/testing from `next_candidate` (used across
+    /// lazy-fetch rounds without repeating label sweeps or earlier candidates).
+    pub fn resume<N: Net<V = V, E = E>>(
+        &mut self,
+        net: &mut N,
+        max: usize,
+        limits: &Limits,
+    ) -> Result<(), N::Error> {
+        let max = max.min(MAX);
+        if max == 0 || self.candidates.is_empty() {
+            return Ok(());
+        }
+        let most_shared = self.most_shared;
+        let local = self.local;
+        let long = |cost: u32, shared: u32, other: u32| {
+            let rest = |c: u32| f64::from(c.saturating_sub(shared));
+            rest(cost) > rest(other) * (1.0 + limits.detour)
+        };
+        while self.next_candidate < self.candidates.len() {
             if self.count == max || self.stats.tried as usize == limits.tries {
                 break;
             }
-            let c = self.candidates[n];
+            let c = self.candidates[self.next_candidate];
             // Against the alternatives found since.
             let near = (1..=self.count).any(|bit| {
                 let of = |e: usize| joined(&self.labels[e], &self.marks[e], c.at[e], bit);
@@ -375,16 +419,19 @@ impl<V: Copy + PartialEq, E: Copy> Search<V, E> {
             });
             if near {
                 self.stats.alike += 1;
+                self.next_candidate += 1;
                 continue;
             }
             let ends = [0, 1].map(|e| joined(&self.labels[e], &self.marks[e], c.at[e], 0));
             if self.done.contains(&(c.cost, ends)) {
                 self.stats.again += 1;
+                self.next_candidate += 1;
                 continue;
             }
+            self.try_one(net, c, most_shared, local, &long)?;
             self.done.push((c.cost, ends));
             self.stats.tried += 1;
-            self.try_one(net, c, most_shared, local, &long)?;
+            self.next_candidate += 1;
         }
         Ok(())
     }
