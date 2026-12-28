@@ -466,7 +466,7 @@ let shell_urls () =
   let f =
     Js.Unsafe.pure_js_expr
       {|(function () {
-          var data = /\.(map|mapidx|chunks|rcells|rchunks|routing|pack|dempack)(\?|$)/;
+          var data = /\.(map|mapidx|chunks|rcells|rcellsidx|rchunks|routing|pack|dempack)(\?|$)/;
           var urls = [location.href, new URL('index.html', location.href).href,
                       new URL('icon.svg', location.href).href, new URL('manifest.webmanifest', location.href).href,
                       new URL('store_worker.js', location.href).href, new URL('store_hash.js', location.href).href,
@@ -1917,7 +1917,17 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
             |> Promise.then_ (fun v_patches ->
                 find_routing
                 |> Promise.map (fun v_routing_patches ->
-                    { v with v_patches; v_routing_patches })))
+                    { v with v_patches; v_routing_patches }))
+            |> Promise.catch (fun e ->
+                (match v.v_routing with
+                | Some (_, _, _, r)
+                  when not
+                         (Option.fold ~none:false
+                            ~some:(fun own -> own == r)
+                            (routing ())) ->
+                    Routing.close r
+                | _ -> ());
+                Promise.reject e))
       in
       let close_version v =
         match v.v_routing with
@@ -2484,6 +2494,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
               Promise.resolve (Error (error_text e)))
         end
       and start_region_download (r : named_region) =
+        let opened : version option ref = ref None in
         let prepare () =
           (* Another tab may have updated the regions. *)
           sync_stats ()
@@ -2517,6 +2528,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                (* The regions are all of one version: the others are updated with it. *)
                newest_version ()
                |> Promise.then_ (fun v ->
+                   opened := Some v;
                    one v
                    |> Promise.then_ (fun p ->
                        plan_regions v others
@@ -2529,6 +2541,10 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
               Tr.f "Downloading %s · %s / %s MB" [ r.name; d; total ])
             ~finished:(Tr.f "%s saved for offline use" [ r.name ])
             prepare
+          |> Promise.map (fun res ->
+              Option.iter close_version !opened;
+              opened := None;
+              res)
         in
         ignore
           (match !automatic with
@@ -2583,7 +2599,10 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                   |> Promise.then_ (fun plans ->
                       to_fetch v plans
                       |> Promise.map (fun (_, _, bytes) ->
-                          found v (Some (v, plans, bytes)))))
+                          found v (Some (v, plans, bytes))))
+                  |> Promise.catch (fun e ->
+                      close_version v;
+                      Promise.reject e))
       and update_regions ~auto =
         transfer ~auto ~name:""
           ~preparing:(Tr.s "Preparing the update…")

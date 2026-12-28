@@ -184,13 +184,20 @@ fn forbidden(net: &Net, restrictions: &[Restriction]) -> Result<Forbidden, Strin
     if restrictions.is_empty() {
         return Ok(Forbidden::new());
     }
-    let max_d = restrictions
-        .iter()
-        .flat_map(|r| &r.edges)
-        .copied()
-        .max()
-        .unwrap_or(0) as usize;
-    let mut wanted = vec![0u64; (max_d + 1).div_ceil(64)];
+    let Some(max_arc_d) = net.arc_edge.iter().copied().max() else {
+        return Err("a restriction with a closed edge".into());
+    };
+    let mut max_d = 0u32;
+    for r in restrictions {
+        for &d in &r.edges {
+            if d > max_arc_d {
+                return Err("a restriction with a closed edge".into());
+            }
+            max_d = max_d.max(d);
+        }
+    }
+    let max_d = max_d as usize;
+    let mut wanted = vec![0u64; (max_d / 64) + 1];
     for r in restrictions {
         for &d in &r.edges {
             bit_set(&mut wanted, d as usize);
@@ -254,15 +261,28 @@ fn evading_u_turns(net: &Net, sequences: &Forbidden, limit: u32, threads: usize)
     let next = AtomicUsize::new(0);
     let all = Mutex::new(BTreeSet::new());
     let search = || {
-        // A state of the search: an arc, and how much of the sequence was just
-        // followed. Its cost and the state before.
-        type State = (u32, u32);
+        // A state of the search: (arc, matched_prefix_len, moved_past_start).
+        type State = (u32, u32, bool);
         let mut seen: FxHashMap<State, (u32, State)> = FxHashMap::default();
         let mut heap: BinaryHeap<Reverse<(u32, State)>> = BinaryHeap::new();
         let mut mine: Vec<u32> = Vec::new();
         let mut local_all: BTreeSet<u32> = BTreeSet::new();
+        let mut kmp: Vec<usize> = Vec::new();
         while let Some(sequence) = sequences.get(next.fetch_add(1, Ordering::Relaxed)) {
-            let (last, start) = (sequence[sequence.len() - 1], (sequence[0], 1));
+            let (last, start) = (sequence[sequence.len() - 1], (sequence[0], 1, false));
+            // Exact KMP prefix table for `sequence` (handles repeating via-way prefixes).
+            kmp.clear();
+            kmp.resize(sequence.len(), 0);
+            let mut k = 0usize;
+            for i in 1..sequence.len() {
+                while k > 0 && sequence[k] != sequence[i] {
+                    k = kmp[k - 1];
+                }
+                if sequence[k] == sequence[i] {
+                    k += 1;
+                }
+                kmp[i] = k;
+            }
             mine.clear();
             // Until the shortest detour has no U-turn to forbid.
             loop {
@@ -275,13 +295,20 @@ fn evading_u_turns(net: &Net, sequences: &Forbidden, limit: u32, threads: usize)
                     if seen[&state].0 < x {
                         continue;
                     }
-                    let (a, done) = state;
-                    if a == last && state != start {
+                    let (a, done, moved) = state;
+                    if a == last && moved {
                         end = Some(state);
                         break;
                     }
                     for b in net.out(net.head(a)) {
-                        let ends = done as usize == sequence.len() - 1 && b == last;
+                        let mut next_done = done as usize;
+                        while next_done > 0 && sequence[next_done] != b {
+                            next_done = kmp[next_done - 1];
+                        }
+                        if sequence[next_done] == b {
+                            next_done += 1;
+                        }
+                        let ends = next_done == sequence.len();
                         if !allowed(a, b) || ends || (net.back(a, b) && mine.contains(&a)) {
                             continue;
                         }
@@ -291,11 +318,7 @@ fn evading_u_turns(net: &Net, sequences: &Forbidden, limit: u32, threads: usize)
                         if y > limit {
                             continue;
                         }
-                        let to = if done > 0 && b == sequence[done as usize] {
-                            (b, done + 1)
-                        } else {
-                            (b, u32::from(b == sequence[0]))
-                        };
+                        let to = (b, next_done as u32, true);
                         if seen.get(&to).is_none_or(|s| y < s.0) {
                             seen.insert(to, (y, state));
                             heap.push(Reverse((y, to)));
@@ -321,6 +344,7 @@ fn evading_u_turns(net: &Net, sequences: &Forbidden, limit: u32, threads: usize)
             all.lock().unwrap().extend(local_all);
         }
     };
+    let threads = crate::resolve_threads(threads);
     if threads <= 1 {
         search();
     } else {
@@ -430,6 +454,7 @@ pub fn copies(
     if restrictions.is_empty() {
         return Ok(Turned::default());
     }
+    let threads = crate::resolve_threads(threads);
     let net = Net { g, arc_edge, w };
     let n = g.node_count();
     let mut sequences = forbidden(&net, restrictions)?;

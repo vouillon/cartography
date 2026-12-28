@@ -95,6 +95,8 @@ type app = {
   mutable show_route_btn : unit -> unit;
   mutable route_open_with : slot:int -> ?label:string -> float -> float -> unit;
       (** Slot 0: the origin; 1: the destination. *)
+  mutable route_open_stops : (float * float) list -> unit;
+  mutable relief_gen : int;
   mutable add_inspected_stop : unit -> unit;
   mutable route_add_stop : ?label:string -> float -> float -> unit;
   mutable route_alternative_at : touch:bool -> float * float -> int option;
@@ -1131,19 +1133,17 @@ let install_input app =
               Float.max !moved
                 (Float.hypot (x1 -. fst !down_at) (y1 -. snd !down_at));
             if !moved >. 12. then cancel_long_press ();
-            (match (!on_leg, app.route) with
-            | Some leg, Some r when !moved >. 4. ->
+            (match (!on_leg, !dragging, app.route) with
+            | Some leg, _, Some r when !moved >. 4. ->
                 let x, y = frame_point p1 in
                 on_leg := None;
                 on_marker := true;
                 dragging := Some (leg + 1);
                 Route_ui.insert_stop r (leg + 1) x y
-            | _ -> ());
-            (match (!dragging, app.route) with
-            | _ when Option.is_some !on_leg -> ()
-            | Some slot, Some _ ->
+            | None, Some slot, Some _ ->
                 let x, y = frame_point p1 in
                 app.route_on_drag slot x y
+            | Some _, _, _ -> ()
             | _ -> (
                 match
                   Int_tbl.fold
@@ -1738,7 +1738,10 @@ let install_panel app r =
         b##.className := Js.string "route-prof-btn";
         b##.title := Js.string label;
         b##setAttribute (Js.string "data-profile") (Js.string name);
-        b##.innerHTML := Js.string (icon ^ "<span>" ^ label ^ "</span>");
+        b##.innerHTML := Js.string icon;
+        let span = Dom_html.createSpan document in
+        span##.textContent := Js.some (Js.string label);
+        Dom.appendChild b span;
         Dom.appendChild prof_wrap b;
         (k, b))
   in
@@ -1842,6 +1845,30 @@ let install_panel app r =
     picking := None;
     Route_ui.move_earlier r i
   in
+  let make_clickable_slot (row : Dom_html.divElement Js.t) f =
+    row##setAttribute (Js.string "role") (Js.string "button");
+    row##setAttribute (Js.string "tabindex") (Js.string "0");
+    row##.onclick :=
+      Dom_html.handler (fun _ ->
+          f ();
+          Js._false);
+    ignore
+      (Dom_html.addEventListener row Dom_html.Event.keydown
+         (Dom_html.handler (fun e ->
+              let is_self =
+                Js.Opt.case e##.target
+                  (fun () -> false)
+                  (fun tgt ->
+                    Js.strict_equals tgt (row :> Dom_html.element Js.t))
+              in
+              if is_self && (e##.keyCode = 13 || e##.keyCode = 32) then begin
+                Dom.preventDefault e;
+                f ();
+                Js._false
+              end
+              else Js._true))
+         Js._false)
+  in
   let via_row i =
     let row = Dom_html.createDiv document in
     let dot = Dom_html.createSpan document in
@@ -1863,12 +1890,11 @@ let install_panel app r =
         (x :> Dom.node Js.t);
       ];
     let time = time_el row (up :> Dom.node Js.t) in
-    row##.onclick :=
-      Dom_html.handler (fun _ ->
-          (picking :=
-             match !picking with Some k when k = i -> None | _ -> Some i);
-          app.route_sync ();
-          Js._false);
+    make_clickable_slot row (fun () ->
+        legacy_pick := false;
+        (picking :=
+           match !picking with Some k when k = i -> None | _ -> Some i);
+        app.route_sync ());
     Dom.appendChild via_box row;
     (row, text, time)
   in
@@ -1954,6 +1980,9 @@ let install_panel app r =
   Dom.appendChild summary metrics_row;
   Dom.appendChild summary meta_row;
   let elevation = Elevation_profile.create app.cam app.marks in
+  let last_elev_key = ref None in
+  let last_elev_relief = ref (-1) in
+  let last_elev_prof = ref (-1) in
   Dom.appendChild summary (Elevation_profile.element elevation);
   app.put_profile <-
     (fun () -> Elevation_profile.put elevation ~visible:!panel_open);
@@ -1998,7 +2027,8 @@ let install_panel app r =
         b##setAttribute (Js.string "aria-pressed")
           (Js.string (string_of_bool active)))
       choice_btns;
-    panel##.className := Js.string (if !panel_open then "open" else "");
+    if !panel_open then panel##.classList##add (Js.string "open")
+    else panel##.classList##remove (Js.string "open");
     let has_any =
       Option.is_some (Route_ui.point r 0)
       || Option.is_some (Route_ui.point r (dest ()))
@@ -2138,13 +2168,30 @@ let install_panel app r =
           match app.relief with
           | None -> ""
           | Some rel -> (
-              Elevation_profile.set_route elevation
-                ~scale:(Route_ui.climb_scale r) ~key:(Route_ui.route_key r)
-                ~length_m:dist_m (fun () -> Route_ui.samples r);
+              let key = Route_ui.route_key r in
+              let same_key =
+                match !last_elev_key with
+                | Some (a, b, c) ->
+                    let a', b', c' = key in
+                    a = a' && b = b' && c =. c'
+                | None -> false
+              in
               if
-                Elevation_profile.sample elevation (fun ~fx ~fy ->
-                    Relief.elevation_level_at rel app.frame ~fx ~fy)
-              then Route_ui.set_climbs r (Elevation_profile.climbs elevation);
+                (not same_key)
+                || !last_elev_relief <> app.relief_gen
+                || !last_elev_prof <> cur_prof
+              then begin
+                last_elev_key := Some key;
+                last_elev_relief := app.relief_gen;
+                last_elev_prof := cur_prof;
+                Elevation_profile.set_route elevation
+                  ~scale:(Route_ui.climb_scale r) ~key ~length_m:dist_m
+                  (fun () -> Route_ui.samples r);
+                if
+                  Elevation_profile.sample elevation (fun ~fx ~fy ->
+                      Relief.elevation_level_at rel app.frame ~fx ~fy)
+                then Route_ui.set_climbs r (Elevation_profile.climbs elevation)
+              end;
               match Elevation_profile.climb elevation with
               | Some (up, dn) ->
                   Printf.sprintf "· ↑ %.0f m ↓ %.0f m" (Float.round up)
@@ -2161,6 +2208,7 @@ let install_panel app r =
         gpx_btn##.style##.display := Js.string "";
         clear_btn##.style##.display := Js.string ""
     | _ ->
+        last_elev_key := None;
         Elevation_profile.clear elevation;
         metrics_row##.style##.display := Js.string "none";
         meta_row##.style##.display := Js.string "none";
@@ -2284,12 +2332,10 @@ let install_panel app r =
         sync ();
         Js._false);
 
-  origin_row##.onclick :=
-    Dom_html.handler (fun _ ->
-        legacy_pick := false;
-        (picking := match !picking with Some 0 -> None | _ -> Some 0);
-        sync ();
-        Js._false);
+  make_clickable_slot origin_row (fun () ->
+      legacy_pick := false;
+      (picking := match !picking with Some 0 -> None | _ -> Some 0);
+      sync ());
 
   origin_gps_btn##.onclick :=
     Dom_html.handler (fun e ->
@@ -2299,15 +2345,13 @@ let install_panel app r =
         sync ();
         Js._false);
 
-  dest_row##.onclick :=
-    Dom_html.handler (fun _ ->
-        legacy_pick := false;
-        (picking :=
-           match !picking with
-           | Some k when k = dest () -> None
-           | _ -> Some (dest ()));
-        sync ();
-        Js._false);
+  make_clickable_slot dest_row (fun () ->
+      legacy_pick := false;
+      (picking :=
+         match !picking with
+         | Some k when k = dest () -> None
+         | _ -> Some (dest ()));
+      sync ());
 
   dest_clear_btn##.onclick :=
     Dom_html.handler (fun e ->
@@ -2363,7 +2407,11 @@ let install_panel app r =
        Js._false);
 
   (* Live GPS origin updates as the user moves. *)
+  let had_gps_fix = ref (Option.is_some (Location.position app.location)) in
   Location.on_fix app.location (fun ~fx ~fy ->
+      let first_fix = not !had_gps_fix in
+      had_gps_fix := true;
+      let changed = ref (first_fix && !origin_use_gps && !panel_open) in
       let should_track =
         !origin_use_gps
         && (!panel_open
@@ -2380,6 +2428,7 @@ let install_panel app r =
           if Option.is_none !last_gps_origin then Route_ui.set_point r 0 fx fy
           else Route_ui.follow r fx fy;
           last_gps_origin := Some (fx, fy);
+          changed := true;
           match !picking with
           | Some 0 ->
               picking :=
@@ -2389,7 +2438,7 @@ let install_panel app r =
           | _ -> ()
         end
       end;
-      sync ());
+      if !changed then sync ());
 
   app.route_sync <- sync;
   app.shrink_panels <-
@@ -2440,6 +2489,16 @@ let install_panel app r =
         else if Option.is_none (Route_ui.point r 0) then picking := Some 0
         else picking := None
       end;
+      sync ();
+      request app);
+  app.route_open_stops <-
+    (fun pts ->
+      legacy_pick := false;
+      panel_open := true;
+      origin_use_gps := false;
+      last_gps_origin := None;
+      picking := None;
+      Route_ui.set_stops r pts;
       sync ();
       request app);
   app.route_add_stop <-
@@ -2743,8 +2802,11 @@ let install_route_hook app =
       set "setRoute"
         (f
            (Js.wrap_callback (fun x0 y0 x1 y1 ->
-                Route_ui.set_point r 0 (Js.to_float x0) (Js.to_float y0);
-                Route_ui.set_point r 1 (Js.to_float x1) (Js.to_float y1);
+                Route_ui.set_stops r
+                  [
+                    (Js.to_float x0, Js.to_float y0);
+                    (Js.to_float x1, Js.to_float y1);
+                  ];
                 render app)));
       set "clearRoute"
         (f
@@ -4696,7 +4758,7 @@ let attach_route app overlays (r, routing_info) =
 let route_of_url app =
   let f = app.frame in
   match (app.route, start_route ()) with
-  | Some r, Some spec -> (
+  | Some _, Some spec -> (
       let point s =
         match List.map float_of_string_opt (String.split_on_char ',' s) with
         | [ Some lon; Some lat ] when Float.is_finite lon && Float.is_finite lat
@@ -4707,19 +4769,9 @@ let route_of_url app =
         | _ -> None
       in
       let points = List.map point (String.split_on_char ';' spec) in
-      match (List.filter_map Fun.id points, List.rev points) with
-      | (x0, y0) :: _ :: _, Some (x1, y1) :: _
-        when List.for_all Option.is_some points ->
-          app.route_open_with ~slot:0 x0 y0;
-          app.route_open_with ~slot:1 x1 y1;
-          List.iteri
-            (fun i p ->
-              Option.iter
-                (fun (x, y) ->
-                  if i > 0 && i < List.length points - 1 then
-                    Route_ui.insert_stop r i x y)
-                p)
-            points
+      match List.filter_map Fun.id points with
+      | _ :: _ :: _ as pts when List.for_all Option.is_some points ->
+          app.route_open_stops pts
       | _ -> Gl.report ("bad route parameter: " ^ spec))
   | _ -> ()
 
@@ -4828,6 +4880,8 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       attach_route = ignore;
       show_route_btn = ignore;
       route_open_with = (fun ~slot:_ ?label:_ _ _ -> ());
+      route_open_stops = ignore;
+      relief_gen = 0;
       add_inspected_stop = ignore;
       route_add_stop = (fun ?label:_ _ _ -> ());
       route_alternative_at = (fun ~touch:_ _ -> None);
@@ -5561,6 +5615,7 @@ let start_map hud url buf ~fetch_ms ~routing =
         let on_relief_change () =
           Option.iter
             (fun a ->
+              a.relief_gen <- a.relief_gen + 1;
               a.route_sync ();
               Option.iter Track.refresh a.track;
               a.refresh_inspect ();

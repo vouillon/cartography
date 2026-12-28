@@ -1116,7 +1116,7 @@ let synthetic_chunks n =
         ]
     in
     write
-      ~version:Route_pack.(if moved then cells_version else plain_version)
+      ~version:Route_pack.(if moved then v9_version else plain_version)
       (if cell then "OSMRCELL" else "OSMRSEPP")
       (head h
        :: packed (if cell then "boundary" else "rank") (ints listed some)

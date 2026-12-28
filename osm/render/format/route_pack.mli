@@ -91,8 +91,12 @@ val cells_magic : string
 val page_magic : string
 
 val cells_version : int
-(** 9: of the manifest of a pack with turn restrictions, named or not, and of
-    its chunks that list some. *)
+(** 10: of a manifest with Layer 1 shortcut summaries/prefetch and Layer 2
+    pre-unpacked transit chunks ([OSMRTRAN]), and of those chunks. *)
+
+val v9_version : int
+(** 9: of the manifest of a pack with turn restrictions (without transit), and
+    of chunks with moved arcs. *)
 
 val named_version : int
 (** 8: of a manifest without turn restrictions, with [data_file]. No page or
@@ -103,13 +107,13 @@ val plain_version : int
     pages, and of the chunks without turn restrictions in all the packs. *)
 
 val read_cells_container : magic:string -> Container.source -> Container.t
-(** A page or a chunk of the pack in cells, of format 9 or 7. *)
+(** A page or a chunk of the pack in cells, of format 10, 9 or 7. *)
 
 val hash_bytes : int
 
 type chunk_meta = {
   ck_kind : int;
-      (** 0: geometry, 1: separator piece, 2: piece metric, 3: cell. *)
+      (** 0: geometry, 1: separator piece, 2: piece metric, 3: cell, 4: transit. *)
   ck_arg0 : int;
   ck_arg1 : int;
   ck_offset : float;
@@ -138,6 +142,10 @@ type cell_info = {
   cl_boundary : int;
   cl_chunk : int;
   cl_geom_chunks : int array;
+  cl_tgeom_count : int;
+      (** Leading entries in [cl_geom_chunks] used by [OSMRTRAN] (format 10). *)
+  cl_transit_chunks : int array;
+      (** Per metric slot of this cell's group (-1 if none), or empty for format < 10. *)
 }
 
 type page_dir = {

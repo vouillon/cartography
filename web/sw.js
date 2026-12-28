@@ -24,7 +24,7 @@
 //   fetches them itself.
 'use strict';
 const CACHE = 'osm-ng-shell-v1';
-const DATA = /\.(map|mapidx|chunks|rcells|rchunks|routing|pack|dempack)$/;
+const DATA = /\.(map|mapidx|chunks|rcells|rcellsidx|rchunks|routing|pack|dempack)$/;
 
 // Files named after their contents (web/deploy.py for those of data/).
 const NAMED = /\.wasm\.assets\/|\/data\/\w+-[0-9a-f]{16}\.wasm$/;

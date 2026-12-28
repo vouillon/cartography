@@ -23,6 +23,7 @@ type t = {
   mutable climb : (float * float) option;
   mutable span : (float * float) option;  (** The lowest and highest. *)
   mutable at : int option;  (** The sample pointed at. *)
+  mutable drawn_width : float;  (** Width of the SVG viewBox currently drawn. *)
 }
 
 let document = Dom_html.document
@@ -84,24 +85,41 @@ let climb_scale ~profile =
   | _ -> [| 3.; 6.; 10. |]
 
 let climb_colour level =
-  if level <= 0 then None else Some climb_colours.(level - 1)
+  if level <= 0 || level > Array.length climb_colours then None
+  else Some climb_colours.(level - 1)
 
 (* A stretch of samples [first] to [last]; [slope] is nan where heights are unknown. *)
-type stretch = { first : int; last : int; slope : float }
+type stretch = {
+  first : int;
+  mutable last : int;
+  mutable slope : float;
+  mutable prev : int;
+  mutable next : int;
+  mutable alive : bool;
+}
 
 (* The climbs in blocks: stretches of one level, the shortest merged with its neighbour
    of the closest slope until none is too short to be seen as such. The level of a block
-   is that of its slope from end to end. *)
+   is that of its slope from end to end. Uses a doubly-linked array + binary min-heap
+   for O(N log N) merging without per-step array copies. *)
 let find_climbs t =
   let n = count t in
   let step = t.length_m /. float (max 1 (n - 1)) in
   let mean first last =
-    let a = max 0 (first - 1) in
-    let d = float (last - a) *. step in
-    if d >. 0. then 100. *. (t.heights.(last) -. t.heights.(a)) /. d else nan
-  in
-  let make first last known =
-    { first; last; slope = (if known then mean first last else nan) }
+    if first = 0 && last = 0 then Option.value ~default:nan (slope t 0)
+    else
+      let a = ref (max 0 (first - 1)) in
+      while !a < last && not (Float.is_finite t.heights.(!a)) do
+        incr a
+      done;
+      let b = ref last in
+      while !b > !a && not (Float.is_finite t.heights.(!b)) do
+        decr b
+      done;
+      let d = float (!b - !a) *. step in
+      if d >. 0. && Float.is_finite t.heights.(!a) && Float.is_finite t.heights.(!b)
+      then 100. *. (t.heights.(!b) -. t.heights.(!a)) /. d
+      else Option.value ~default:nan (slope t first)
   in
   let known i = Option.is_some (slope t i) in
   let level i = match slope t i with Some s -> level_of t s | None -> -1 in
@@ -109,53 +127,127 @@ let find_climbs t =
     let acc = ref [] and first = ref 0 in
     for i = 1 to n do
       if i = n || level i <> level !first then begin
-        acc := make !first (i - 1) (known !first) :: !acc;
+        let last = i - 1 in
+        acc :=
+          {
+            first = !first;
+            last;
+            slope = (if known !first then mean !first last else nan);
+            prev = -1;
+            next = -1;
+            alive = true;
+          }
+          :: !acc;
         first := i
       end
     done;
-    ref (Array.of_list (List.rev !acc))
+    Array.of_list (List.rev !acc)
   in
+  let m = Array.length runs in
+  for i = 0 to m - 1 do
+    runs.(i).prev <- i - 1;
+    runs.(i).next <- if i + 1 < m then i + 1 else -1
+  done;
   let least =
-    let m = Float.max 250. (Float.min 1000. (t.length_m /. 40.)) in
-    int_of_float (Float.ceil (m /. Float.max 0.1 step))
+    let dist_m = Float.max 250. (Float.min 1000. (t.length_m /. 40.)) in
+    int_of_float (Float.ceil (dist_m /. Float.max 0.1 step))
   in
-  let size r = r.last - r.first + 1 in
-  let rec merge () =
-    let a = !runs in
-    let far i k =
-      if k < 0 || k >= Array.length a || Float.is_nan a.(k).slope then infinity
-      else Float.abs (a.(k).slope -. a.(i).slope)
-    in
-    let best = ref (-1) in
-    Array.iteri
-      (fun i r ->
-        if
-          size r < least
-          && Float.is_finite (Float.min (far i (i - 1)) (far i (i + 1)))
-          && (!best < 0 || size r < size a.(!best))
-        then best := i)
-      a;
-    if !best >= 0 then begin
-      let i = !best in
-      let k = if far i (i - 1) <=. far i (i + 1) then i - 1 else i in
-      let one = make a.(k).first a.(k + 1).last true in
-      runs :=
-        Array.concat
-          [
-            Array.sub a 0 k;
-            [| one |];
-            Array.sub a (k + 2) (Array.length a - k - 2);
-          ];
-      merge ()
+  let size i = runs.(i).last - runs.(i).first + 1 in
+  let far i k =
+    if k < 0 || Float.is_nan runs.(k).slope then infinity
+    else Float.abs (runs.(k).slope -. runs.(i).slope)
+  in
+  (* Binary min-heap keyed by (size, index) to match the original tie-breaking. *)
+  let heap_sz = ref (Array.make (max 16 m) 0) in
+  let heap_id = ref (Array.make (max 16 m) 0) in
+  let hlen = ref 0 in
+  let less a b =
+    let sa = (!heap_sz).(a) and sb = (!heap_sz).(b) in
+    sa < sb || (sa = sb && (!heap_id).(a) < (!heap_id).(b))
+  in
+  let swap a b =
+    let ts = (!heap_sz).(a) and ti = (!heap_id).(a) in
+    (!heap_sz).(a) <- (!heap_sz).(b);
+    (!heap_id).(a) <- (!heap_id).(b);
+    (!heap_sz).(b) <- ts;
+    (!heap_id).(b) <- ti
+  in
+  let push sz id =
+    let cap = Array.length !heap_sz in
+    if !hlen >= cap then begin
+      let grow r =
+        let a = Array.make (2 * cap) 0 in
+        Array.blit !r 0 a 0 cap;
+        r := a
+      in
+      grow heap_sz;
+      grow heap_id
+    end;
+    let i = ref !hlen in
+    incr hlen;
+    (!heap_sz).(!i) <- sz;
+    (!heap_id).(!i) <- id;
+    while !i > 0 do
+      let p = (!i - 1) / 2 in
+      if less !i p then begin
+        swap !i p;
+        i := p
+      end
+      else i := 0
+    done
+  in
+  let pop () =
+    let sz = (!heap_sz).(0) and id = (!heap_id).(0) in
+    decr hlen;
+    let n = !hlen in
+    if n > 0 then begin
+      (!heap_sz).(0) <- (!heap_sz).(n);
+      (!heap_id).(0) <- (!heap_id).(n);
+      let i = ref 0 in
+      let go = ref true in
+      while !go do
+        let l = (2 * !i) + 1 in
+        let r = l + 1 in
+        let best = ref !i in
+        if l < n && less l !best then best := l;
+        if r < n && less r !best then best := r;
+        if !best <> !i then begin
+          swap !i !best;
+          i := !best
+        end
+        else go := false
+      done
+    end;
+    (sz, id)
+  in
+  for i = 0 to m - 1 do
+    let sz = size i in
+    if sz < least then push sz i
+  done;
+  while !hlen > 0 do
+    let sz, i = pop () in
+    if runs.(i).alive && size i = sz && sz < least then begin
+      let p = runs.(i).prev and nx = runs.(i).next in
+      let fp = far i p and fn = far i nx in
+      if Float.is_finite (Float.min fp fn) then begin
+        let left, right = if fp <=. fn then (p, i) else (i, nx) in
+        runs.(left).last <- runs.(right).last;
+        runs.(left).slope <- mean runs.(left).first runs.(left).last;
+        let after = runs.(right).next in
+        runs.(left).next <- after;
+        if after >= 0 then runs.(after).prev <- left;
+        runs.(right).alive <- false;
+        let new_sz = size left in
+        if new_sz < least then push new_sz left
+      end
     end
-  in
-  merge ();
+  done;
   let levels = Array.make n 0 in
   Array.iter
     (fun r ->
-      if Float.is_finite r.slope then
-        Array.fill levels r.first (size r) (level_of t r.slope))
-    !runs;
+      if r.alive && Float.is_finite r.slope then
+        Array.fill levels r.first (r.last - r.first + 1) (level_of t r.slope))
+    runs;
   levels
 
 let climbs t = t.climbs
@@ -228,7 +320,7 @@ let show_cursor t =
       match (t.at, t.span) with
       | Some i, Some span when Float.is_finite t.heights.(i) ->
           let _, _, y = scale span in
-          let x = x_of t (width t) i in
+          let x = x_of t t.drawn_width i in
           g##.innerHTML :=
             Js.string
               (Printf.sprintf
@@ -297,6 +389,7 @@ let draw t =
   | Some span ->
       t.chart##.style##.display := Js.string "";
       let w = width t and n = count t in
+      t.drawn_width <- w;
       let lo, hi, y = scale span in
       let b = Buffer.create 4096 in
       let add fmt = Printf.bprintf b fmt in
@@ -557,6 +650,7 @@ let create cam marks =
       climb = None;
       span = None;
       at = None;
+      drawn_width = 296.;
     }
   in
   let on typ f =
@@ -565,9 +659,11 @@ let create cam marks =
   let follow (e : Dom_html.pointerEvent Js.t) =
     let r = chart##getBoundingClientRect in
     let w = Js.to_float r##.right -. Js.to_float r##.left and n = count t in
-    if n >= 2 && Option.is_some t.span && w >. 0. then begin
+    let plot_w = w -. left -. 6. in
+    if n >= 2 && Option.is_some t.span && plot_w >. 0. then begin
+      if Float.abs (width t -. t.drawn_width) >. 0.5 then draw t;
       let x = Js.to_float e##.clientX -. Js.to_float r##.left in
-      let q = (x -. left) /. (w -. left -. 6.) *. float (n - 1) in
+      let q = (x -. left) /. plot_w *. float (n - 1) in
       let q = Float.max 0. (Float.min (float (n - 1)) q) in
       point t (Some (int_of_float (Float.round q)))
     end;
@@ -599,4 +695,19 @@ let create cam marks =
       | 36 -> move (-n)
       | 35 -> move n
       | _ -> Js._true);
+  ignore
+    (Js.Unsafe.fun_call
+       (Js.Unsafe.pure_js_expr
+          "(el, cb) => { if (typeof ResizeObserver !== 'undefined') new \
+           ResizeObserver(cb).observe(el); }")
+       [|
+         Js.Unsafe.inject chart;
+         Js.Unsafe.inject
+           (Js.wrap_callback (fun () ->
+                let w = float chart##.clientWidth in
+                if
+                  w >. 0. && Option.is_some t.span
+                  && Float.abs (w -. t.drawn_width) >. 0.5
+                then redraw t));
+       |]);
   t

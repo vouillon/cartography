@@ -137,8 +137,17 @@ fn load_cch<'a>(bytes: &'a [u8], path: &str) -> Cch<'a> {
 /// The order options: `--legacy 1` (the M7 order), `--leaf N`, `--fraction F`,
 /// `--cutter if|fc`, `--dirs K`, `--reduce 0|1`, `--balance B`, `--init F`,
 /// `--threads T`.
+fn flag01(o: &[(String, String)], k: &str, default: bool) -> bool {
+    match text(o, k) {
+        None => default,
+        Some("0") => false,
+        Some("1") => true,
+        Some(v) => die(&format!("bad --{k} {v:?} (expected 0 or 1)")),
+    }
+}
+
 fn order_config(o: &[(String, String)]) -> OrderConfig {
-    let base = if num(o, "legacy", 0u32) == 1 {
+    let base = if flag01(o, "legacy", false) {
         OrderConfig::legacy()
     } else {
         OrderConfig::default()
@@ -158,7 +167,7 @@ fn order_config(o: &[(String, String)]) -> OrderConfig {
             Some(_) => die("bad --cutter (if or fc)"),
         },
         directions: num(o, "dirs", base.directions),
-        reduce: num(o, "reduce", base.reduce as u32) == 1,
+        reduce: flag01(o, "reduce", base.reduce),
         min_balance: num(o, "balance", base.min_balance),
         init_fraction: num(o, "init", base.init_fraction),
         threads: num(o, "threads", base.threads),
@@ -493,6 +502,10 @@ fn cut_options(o: &[(String, String)]) -> cch_build::cells::CutOptions {
         page_cells: num(o, "page-cells", d.page_cells),
         boxes: num(o, "boxes", d.boxes),
         share_min: num(o, "share-min", d.share_min),
+        transit: !o.iter().any(|(k, _)| k == "no-transit"),
+        summaries: o.iter().any(|(k, _)| k == "summaries"),
+        transit_max_ratio: num(o, "transit-max-ratio", d.transit_max_ratio),
+        prefetch_depth: num(o, "prefetch-depth", d.prefetch_depth),
         estimate: Estimate {
             vertex: num(o, "est-vertex", e.vertex),
             arc: num(o, "est-arc", e.arc),
@@ -760,7 +773,7 @@ fn parse_groups(spec: &str, profiles: &[&str]) -> Vec<u32> {
 fn cmd_regroup(old: &str, out: &str, o: &[(String, String)]) {
     use cch_build::cch::flat::Container;
     use cch_build::cch::pack::{MAGIC, Parts, VERSION};
-    let bytes = read(old);
+    let bytes = map(old);
     let (old_version, c) = [VERSION, 4, 3, 1]
         .into_iter()
         .find_map(|v| Container::parse(&bytes, MAGIC, v).ok().map(|c| (v, c)))
@@ -771,9 +784,12 @@ fn cmd_regroup(old: &str, out: &str, o: &[(String, String)]) {
     let frame = c
         .f64s("frame", Some(8))
         .unwrap_or_else(|e| die(&format!("{old}: {e}")));
-    let names = std::str::from_utf8(c.u8s("profiles", None).unwrap())
-        .unwrap()
-        .to_string();
+    let names = std::str::from_utf8(
+        c.u8s("profiles", None)
+            .unwrap_or_else(|e| die(&format!("{old}: {e}"))),
+    )
+    .unwrap_or_else(|e| die(&format!("{old}: profiles UTF-8: {e}")))
+    .to_string();
     let profiles: Vec<&str> = names
         .strip_suffix('\n')
         .map_or_else(Vec::new, |b| b.split('\n').collect());
@@ -783,7 +799,14 @@ fn cmd_regroup(old: &str, out: &str, o: &[(String, String)]) {
     let g = load_graph(graph_bytes, old);
     let spec = match o.iter().rev().find(|(k, _)| k == "groups") {
         Some((_, v)) => v.clone(),
-        None => profiles.join(",").replacen("car,", "car;", 1),
+        None => {
+            let others: Vec<&str> = profiles.iter().copied().filter(|&p| p != "car").collect();
+            if profiles.contains(&"car") && !others.is_empty() {
+                format!("car;{}", others.join(","))
+            } else {
+                profiles.join(",")
+            }
+        }
     };
     let groups = parse_groups(&spec, &profiles);
     let old_time = match c.u32s("time_metric", None) {
@@ -1380,11 +1403,14 @@ fn cmd_perfect(graph_path: &str, cch_path: &str, o: &[(String, String)]) {
     let members: Vec<u32> = (0..g.node_count() as u32)
         .filter(|&u| cch.rank_of(u).is_some())
         .collect();
-    let names: Vec<String> = o
+    let mut names: Vec<String> = o
         .iter()
         .filter(|(k, _)| k == "metric")
         .map(|(_, v)| v.clone())
         .collect();
+    if names.is_empty() {
+        names = g.attrs.iter().map(|(n, _)| n.to_string()).collect();
+    }
     let n = cch.node_count();
     let m = cch.arc_count();
     println!("topology {cch_path}: {n} vertices, {m} arcs");
@@ -2101,20 +2127,24 @@ fn parse_queries(path: &str) -> Vec<(u32, [f64; 5])> {
         if line.trim().is_empty() {
             continue;
         }
-        let f: Vec<f64> = line
-            .split_whitespace()
-            .map(|w| {
-                w.parse()
-                    .unwrap_or_else(|_| die(&format!("{path}:{}: bad number {w}", i + 1)))
-            })
-            .collect();
-        if f.len() != 6 {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.len() != 6 {
             die(&format!(
                 "{path}:{}: expected metric x0 y0 x1 y1 max_dist",
                 i + 1
             ));
         }
-        qs.push((f[0] as u32, [f[1], f[2], f[3], f[4], f[5]]));
+        let metric: u32 = words[0]
+            .parse()
+            .unwrap_or_else(|_| die(&format!("{path}:{}: bad metric {}", i + 1, words[0])));
+        let f: Vec<f64> = words[1..]
+            .iter()
+            .map(|w| {
+                w.parse()
+                    .unwrap_or_else(|_| die(&format!("{path}:{}: bad number {w}", i + 1)))
+            })
+            .collect();
+        qs.push((metric, [f[0], f[1], f[2], f[3], f[4]]));
     }
     qs
 }
@@ -2419,9 +2449,13 @@ fn cmd_cell_route(prefix: &str, queries: &str, o: &[(String, String)]) {
             if items.is_empty() {
                 die("NEEDS_DATA without needed items");
             }
+            let mut progressed = false;
             for (kind, id) in items {
                 if kind == FFI_NEED_PAGE {
                     let pg = id as usize;
+                    if pg >= loaded_pages.len() {
+                        die(&format!("NEEDS_DATA requested out-of-range page {pg}"));
+                    }
                     if !loaded_pages[pg] {
                         let pd = mf.pages[pg];
                         let st = rt.load_page(
@@ -2433,19 +2467,31 @@ fn cmd_cell_route(prefix: &str, queries: &str, o: &[(String, String)]) {
                         }
                         loaded_pages[pg] = true;
                         *page_loads += 1;
+                        progressed = true;
                     }
-                } else {
+                } else if kind == FFI_NEED_CHUNK {
                     let ch = id as usize;
+                    if ch >= loaded_chunks.len() {
+                        die(&format!("NEEDS_DATA requested out-of-range chunk {ch}"));
+                    }
                     if !loaded_chunks[ch] {
-                        let (b, e) = mf.range(ch).unwrap();
+                        let (b, e) = mf
+                            .range(ch)
+                            .unwrap_or_else(|| die(&format!("chunk {ch} not in loaded pages")));
                         let st = rt.load(id, chunks.slice(b, e));
                         if st != OK {
                             die(&format!("load of chunk {ch}: status {st}"));
                         }
                         loaded_chunks[ch] = true;
                         *loads += 1;
+                        progressed = true;
                     }
+                } else {
+                    die(&format!("NEEDS_DATA unknown kind {kind}"));
                 }
+            }
+            if !progressed {
+                die("NEEDS_DATA made no progress (requested already-loaded items)");
             }
         };
         let (mut s0, mut s1, mut r);
@@ -2572,10 +2618,10 @@ fn cmd_queries(pack_path: &str, o: &[(String, String)]) {
     let mut rng = Rng::new(seed);
     let pt = |rng: &mut Rng| {
         let u = |r: &mut Rng| r.below_u32(1 << 20) as f64 / (1 << 20) as f64;
-        if rng.below_u32(2) == 0 {
+        if !pack.snap_seg.is_empty() && rng.below_u32(2) == 0 {
             let s = pack
                 .snap_seg
-                .get(rng.below_u32(pack.snap_seg.len() as u32) as usize);
+                .get(rng.below(pack.snap_seg.len() as u64) as usize);
             let ((ax, ay), (bx, by)) = (pack.point(s), pack.point(s + 1));
             let t = u(rng);
             return (

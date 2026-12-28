@@ -29,11 +29,6 @@ let version_of (src : Container.source) =
   if src.length < 12 then 0
   else Int32.to_int (String.get_int32_le (src.sub_string ~pos:8 ~len:4) 0)
 
-(* A container of format [version] or [previous], the one without turn restrictions. *)
-let read_container ?older ~previous ~magic ~version src =
-  let version = if version_of src = previous then previous else version in
-  Container.read ?older ~magic ~version src
-
 let older =
   "an older routing pack (format 1: one topology for every profile; 2: its \
    cells); rebuild it with osmq routing-pack (format 5: one topology per \
@@ -114,12 +109,14 @@ let groups_of c profiles =
   if metrics <> n && metrics <> n + 1 then
     fail "groups: %d values for %d profiles" metrics n;
   let g = Array.init metrics (fun i -> Container.to_u32 a.{i}) in
+  if Array.exists (fun x -> x < 0 || x >= n) (Array.sub g 0 n) then
+    fail "groups: group out of range";
   let ng = Array.fold_left max (-1) (Array.sub g 0 n) + 1 in
   for i = 0 to ng - 1 do
     if not (Array.exists (( = ) i) (Array.sub g 0 n)) then
       fail "groups: group %d has no profile" i
   done;
-  if metrics > n && g.(n) >= max ng 1 then
+  if metrics > n && (ng = 0 || g.(n) >= ng) then
     fail "groups: the length metric in no group";
   g
 
@@ -297,18 +294,19 @@ let parse_groups spec profiles =
     parts;
   if groups.(n) < 0 then Array.sub groups 0 n else groups
 
-(* ---- The pack in cells (format 9) ---- *)
+(* ---- The pack in cells (formats 7 to 10) ---- *)
 
 let cells_magic = "OSMRCMAN"
 let page_magic = "OSMRCPAG"
-let cells_version = 9
+let cells_version = 10
+let v9_version = 9
 let named_version = 8
 let plain_version = 7
 let hash_bytes = 16
 
 let cells_older =
   "an older routing pack in cells (formats 2 to 6); rebuild it with osmq \
-   routing-pack --cells, or osmq routing-pack then cch cells (format 9)"
+   routing-pack --cells, or osmq routing-pack then cch cells (format 10)"
 
 type chunk_meta = {
   ck_kind : int;
@@ -340,6 +338,8 @@ type cell_info = {
   cl_boundary : int;
   cl_chunk : int;
   cl_geom_chunks : int array;
+  cl_tgeom_count : int;
+  cl_transit_chunks : int array;
 }
 
 type page_dir = {
@@ -453,6 +453,16 @@ let parse_cells_sections c m ~total_chunks =
   let geom_chunks = get_u32 c "cell_geom_chunk" (-1) in
   if geom_first.(m) <> Array.length geom_chunks then
     fail "cell_geom_first: does not span cell_geom_chunk";
+  let transit_secs =
+    if Option.is_some (Container.find c "cell_transit_first") then begin
+      let tf = get_u32 c "cell_transit_first" (m + 1) in
+      let tc = get_u32_opt c "cell_transit_chunk" (-1) in
+      if tf.(m) <> Array.length tc then fail "cell_transit_first: wrong length";
+      let tgc = get_u32 c "cell_tgeom_count" m in
+      Some (tf, tc, tgc)
+    end
+    else None
+  in
   Array.init m (fun i ->
       let ch = cell_chunk.(i) in
       if ch < 0 || ch >= total_chunks then fail "cell_chunk %d out of range" ch;
@@ -466,6 +476,23 @@ let parse_cells_sections c m ~total_chunks =
           if gc < 0 || gc >= total_chunks then
             fail "cell_geom_chunk %d out of range" gc)
         gcs;
+      let cl_tgeom_count, cl_transit_chunks =
+        match transit_secs with
+        | None -> (0, [||])
+        | Some (tf, tc, tgc) ->
+            let cnt = tgc.(i) in
+            if cnt < 0 || cnt > Array.length gcs then
+              fail "cell_tgeom_count %d out of range" cnt;
+            let t0 = tf.(i) and t1 = tf.(i + 1) in
+            if t0 > t1 then fail "cell_transit_first: decreasing";
+            let tcs = Array.sub tc t0 (t1 - t0) in
+            Array.iter
+              (fun x ->
+                if x >= total_chunks then
+                  fail "cell_transit_chunk %d out of range" x)
+              tcs;
+            (cnt, tcs)
+      in
       {
         cl_rank_begin = ranks.(2 * i);
         cl_rank_end = ranks.((2 * i) + 1);
@@ -477,6 +504,8 @@ let parse_cells_sections c m ~total_chunks =
         cl_boundary = stats.((4 * i) + 1);
         cl_chunk = ch;
         cl_geom_chunks = gcs;
+        cl_tgeom_count;
+        cl_transit_chunks;
       })
 
 let data_ext = ".rchunks"
@@ -490,7 +519,7 @@ let is_data_name s =
 let read_cells_manifest (src : Container.source) =
   let version =
     match version_of src with
-    | v when v = plain_version || v = named_version -> v
+    | v when v = plain_version || v = named_version || v = v9_version -> v
     | _ -> cells_version
   in
   let c = Container.read ~older:cells_older ~magic:cells_magic ~version src in
@@ -677,7 +706,12 @@ let read_cells_manifest (src : Container.source) =
   }
 
 let read_cells_container ~magic src =
-  read_container ~previous:plain_version ~magic ~version:cells_version src
+  let version =
+    match version_of src with
+    | v when v = plain_version || v = v9_version || v = cells_version -> v
+    | _ -> cells_version
+  in
+  Container.read ~older:cells_older ~magic ~version src
 
 let cells_files m ~manifest =
   let index_ext = ".rcellsidx" in

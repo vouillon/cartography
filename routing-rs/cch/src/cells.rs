@@ -77,16 +77,17 @@ pub const PIECE_METRIC_MAGIC: &[u8; 8] = b"OSMRSEPM";
 pub const CELL_MAGIC: &[u8; 8] = b"OSMRCELL";
 /// Geometry chunk magic.
 pub const GEOM_MAGIC: &[u8; 8] = b"OSMRGEOM";
-/// Format version of a pack with turn restrictions: of its manifest, named or
-/// not, and of the chunks with moved arcs ([`Moved`]).
-pub const VERSION: u32 = 9;
+/// Pre-unpacked piece transit DAG magic.
+pub const TRANSIT_MAGIC: &[u8; 8] = b"OSMRTRAN";
+/// Format version with Layer 1 shortcut summaries/prefetch and Layer 2 transit chunks (`OSMRTRAN`).
+pub const VERSION: u32 = 10;
+/// Format version with turn restrictions (format 9, without Layer 1/2 transit).
+pub const VERSION_9: u32 = 9;
 /// Version of a manifest without turn restrictions that names its data
 /// (`data_file`): a reader from before refuses it, rather than look for the
 /// chunks where they are not. No page or chunk has it.
 pub const NAMED_VERSION: u32 = 8;
-/// The version without turn restrictions: still read. Pages and the chunks
-/// without moved arcs keep it: those that restrictions do not touch stay the
-/// same, bytes and hash, from one version to the next.
+/// The version without turn restrictions or `data_file` or transit.
 pub const VERSION_7: u32 = 7;
 /// Length of a `SHA-256/128` content hash in bytes.
 pub const HASH_BYTES: usize = 16;
@@ -170,11 +171,13 @@ pub const CHUNK_PIECE: u8 = 1;
 pub const CHUNK_PIECE_METRIC: u8 = 2;
 /// Chunk kind tag: cell (`OSMRCELL`).
 pub const CHUNK_CELL: u8 = 3;
+/// Chunk kind tag: pre-unpacked piece transit DAG (`OSMRTRAN`).
+pub const CHUNK_TRANSIT: u8 = 4;
 
-/// A page or a chunk, of format 7 or 9 (manifests: [`parse_manifest`]).
+/// A page or a chunk, of format 7, 9, or 10 (manifests: [`parse_manifest`]).
 fn parse_container<'a>(bytes: &'a [u8], magic: &[u8; 8]) -> Result<Container<'a>, Error> {
     match Container::parse(bytes, magic, VERSION) {
-        Err(Error::BadVersion(VERSION_7)) => Container::parse(bytes, magic, VERSION_7),
+        Err(Error::BadVersion(v @ (VERSION_7 | VERSION_9))) => Container::parse(bytes, magic, v),
         c => c,
     }
 }
@@ -190,6 +193,8 @@ pub enum Chunk {
     PieceMetric(u32, u32),
     /// A cell `c` (`OSMRCELL`).
     Cell(u32),
+    /// Pre-unpacked transit DAG of cell `c` for metric `k` (`OSMRTRAN`).
+    Transit(u32, u32),
 }
 
 /// Metadata for a single chunk in `NAME.rchunks`.
@@ -261,10 +266,19 @@ pub struct CellInfo {
     pub stats: [u32; 4],
     /// Global chunk id of `OSMRCELL`.
     pub chunk: u32,
-    /// Global geometry chunk ids (`0..Q`).
+    /// Global geometry chunk ids (`0..Q`). When `tgeom_count > 0`, the first
+    /// `tgeom_count` entries are this cell's transit geometry chunks (sorted),
+    /// followed by its local-only geometry chunks (sorted).
     pub geoms: Vec<u32>,
     /// Global chunk id holding each geometry in `geoms` (for this cell's group).
     pub geom_chunks: Vec<u32>,
+    /// Number of leading entries in `geoms`/`geom_chunks` used by `OSMRTRAN`.
+    pub tgeom_count: u32,
+    /// Total edges across `geoms[..tgeom_count]` (computed on install).
+    pub transit_edges: u32,
+    /// Global chunk id of `OSMRTRAN` for each metric slot of this cell's group
+    /// (`INVALID` if none; empty when format < 10 or cell has no transit).
+    pub transit_chunks: Vec<u32>,
 }
 
 /// Directory entry for one `OSMRCPAG` page in `NAME.rcellsidx`.
@@ -352,15 +366,22 @@ pub struct Manifest {
     /// Per geometry chunk `q` and group `g` (`q * G + g`): the part (`0..S`
     /// piece, `S..S+M` cell) needing it (sparse).
     pub geom_part: BTreeMap<u64, u32>,
-    /// Ancestor chains of pieces: `anc_chain_first[p]..anc_chain_first[p+1]`
+    /// Ancestor chains of pieces: `anc_first[p]..anc_first[p+1]`
     /// lists `[p, parent(p), ..., root]` for piece `p`.
     pub anc_first: Vec<u32>,
     /// Flattened ancestor piece ids.
     pub anc_pieces: Vec<u32>,
-    /// Cumulative vertex offsets along each piece's ancestor chain (parallel to
-    /// `anc_pieces`, plus total at `anc_first[p + 1]`? Stored per piece as
-    /// `anc_voff` of length `anc_pieces.len() + S`).
+    /// Cumulative vertex offsets along each piece's ancestor chain (stored per
+    /// piece as `anc_voff` of length `anc_pieces.len() + S`).
     pub anc_voff: Vec<u32>,
+    /// Root piece indices per group (`group_root_first[g]..group_root_first[g+1]`),
+    /// sorted by `PieceInfo::begin`.
+    group_root_first: Vec<u32>,
+    group_roots: Vec<u32>,
+    /// Direct child piece indices per piece (`piece_child_first[p]..piece_child_first[p+1]`),
+    /// sorted by `PieceInfo::begin`.
+    piece_child_first: Vec<u32>,
+    piece_children: Vec<u32>,
     /// Start index in `page_boxes` for each page (length `pages.len() + 1`).
     pub page_box_first: Vec<u32>,
     /// Tight k-d cover boxes for each manifest page (at most 4 per page).
@@ -392,13 +413,13 @@ pub fn is_data_name(s: &str) -> bool {
 pub fn parse_manifest(bytes: &[u8]) -> Result<(Container<'_>, Option<&str>), Error> {
     let parse = |version| Container::parse(bytes, MANIFEST_MAGIC, version);
     let (c, version) = match parse(VERSION) {
-        Err(Error::BadVersion(v @ (VERSION_7 | NAMED_VERSION))) => (parse(v)?, v),
+        Err(Error::BadVersion(v @ (VERSION_7 | NAMED_VERSION | VERSION_9))) => (parse(v)?, v),
         c => (c?, VERSION),
     };
     match (version, c.get("data_file").is_some()) {
         // A reader from before would not see it, and read other files.
         (VERSION_7, true) => return Err(Error::Invalid("data_file in an older version")),
-        (VERSION_7 | VERSION, false) => return Ok((c, None)),
+        (VERSION_7 | VERSION_9 | VERSION, false) => return Ok((c, None)),
         _ => {}
     }
     let name = core::str::from_utf8(c.u8s("data_file", None)?)
@@ -538,6 +559,12 @@ fn parse_chunk_table(
                 }
                 (Chunk::Cell(arg0[i]), 0)
             }
+            CHUNK_TRANSIT => {
+                if arg0[i] as usize >= total_cells || arg1[i] as usize >= total_metrics {
+                    return Err(Error::Invalid("transit chunk id"));
+                }
+                (Chunk::Transit(arg0[i], arg1[i]), 0)
+            }
             _ => return Err(Error::Invalid("unknown chunk kind")),
         };
         let mut hash = [0u8; HASH_BYTES];
@@ -583,6 +610,18 @@ fn parse_cells_sections(
     let geoms = c.u32s("cell_geom", None)?;
     let geom_chunks = c.u32s("cell_geom_chunk", Some(geoms.len()))?;
     check_first_out(&geom_first, m, geoms.len(), "cell_geom_first")?;
+    let has_transit = c.get("cell_transit_first").is_some()
+        || c.get("cell_transit_chunk").is_some()
+        || c.get("cell_tgeom_count").is_some();
+    let transit_secs = if has_transit {
+        let tf = c.u32s("cell_transit_first", Some(m + 1))?;
+        let tc = c.u32s("cell_transit_chunk", None)?;
+        check_first_out(&tf, m, tc.len(), "cell_transit_first")?;
+        let tgc = c.u32s("cell_tgeom_count", Some(m))?;
+        Some((tf, tc, tgc))
+    } else {
+        None
+    };
     let mut out = Vec::with_capacity(m);
     for i in 0..m {
         let pp = parent_piece[i];
@@ -619,8 +658,39 @@ fn parse_cells_sections(
         let (g0, g1) = (geom_first[i] as usize, geom_first[i + 1] as usize);
         let gs = &geoms[g0..g1];
         let gcs = &geom_chunks[g0..g1];
-        if gs.windows(2).any(|w| w[0] >= w[1])
-            || gs.last().is_some_and(|&q| q as usize >= total_geoms)
+        let (tgeom_count, transit_chunks) = if let Some((tf, tc, tgc)) = &transit_secs {
+            let cnt = tgc[i] as usize;
+            if cnt > gs.len() {
+                return Err(Error::Invalid("cell tgeom_count"));
+            }
+            let (t0, t1) = (tf[i] as usize, tf[i + 1] as usize);
+            let tcs = &tc[t0..t1];
+            if tcs.iter().any(|&x| x != INVALID && x as usize >= total_chunks) {
+                return Err(Error::Invalid("cell transit chunk"));
+            }
+            (cnt as u32, tcs.to_vec())
+        } else {
+            (0, Vec::new())
+        };
+        let tc = tgeom_count as usize;
+        let (g_tr, g_loc) = (&gs[..tc], &gs[tc..]);
+        let disjoint = |a: &[u32], b: &[u32]| {
+            let (mut i, mut j) = (0, 0);
+            while i < a.len() && j < b.len() {
+                if a[i] == b[j] {
+                    return false;
+                } else if a[i] < b[j] {
+                    i += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            true
+        };
+        if g_tr.windows(2).any(|w| w[0] >= w[1])
+            || g_loc.windows(2).any(|w| w[0] >= w[1])
+            || !disjoint(g_tr, g_loc)
+            || gs.iter().any(|&q| q as usize >= total_geoms)
             || gcs.iter().any(|&gc| gc as usize >= total_chunks)
         {
             return Err(Error::Invalid("cell geometry"));
@@ -641,6 +711,9 @@ fn parse_cells_sections(
             chunk: ch,
             geoms: gs.to_vec(),
             geom_chunks: gcs.to_vec(),
+            tgeom_count,
+            transit_edges: 0,
+            transit_chunks,
         });
     }
     Ok(out)
@@ -707,9 +780,15 @@ impl Manifest {
             {
                 return Err(Error::Invalid("groups"));
             }
-            piece_cur += gr[GROUP_PIECES];
-            cell_cur += gr[GROUP_CELLS];
-            page_cur += gr[GROUP_PAGES];
+            piece_cur = piece_cur
+                .checked_add(gr[GROUP_PIECES])
+                .ok_or(Error::Invalid("groups"))?;
+            cell_cur = cell_cur
+                .checked_add(gr[GROUP_CELLS])
+                .ok_or(Error::Invalid("groups"))?;
+            page_cur = page_cur
+                .checked_add(gr[GROUP_PAGES])
+                .ok_or(Error::Invalid("groups"))?;
         }
         if piece_cur as usize != ns || cell_cur as usize != nm || page_cur as usize != npg {
             return Err(Error::Invalid("groups"));
@@ -943,7 +1022,8 @@ impl Manifest {
             let opt_pbs = if let Some(ref pbf) = opt_pbf {
                 let nb = *pbf.last().unwrap_or(&0) as usize;
                 check_first_out(pbf, npg, nb, "page_box_first")?;
-                Some(c.f32s("page_boxes", Some(4 * nb))?)
+                let n4 = nb.checked_mul(4).ok_or(Error::Invalid("page_boxes"))?;
+                Some(c.f32s("page_boxes", Some(n4))?)
             } else {
                 None
             };
@@ -956,6 +1036,9 @@ impl Manifest {
                     gr[GROUP_CELLS],
                     gr[GROUP_RANKS],
                 );
+                let c_end = c0
+                    .checked_add(nc_g)
+                    .ok_or(Error::Invalid("page cell range"))?;
                 let mut cur_cell = c0;
                 let mut prev_rank = 0u32;
                 for i in p0..p0 + np {
@@ -963,7 +1046,10 @@ impl Manifest {
                         return Err(Error::Invalid("page group"));
                     }
                     let (fc, cc) = (pg_cells[2 * i], pg_cells[2 * i + 1]);
-                    if fc != cur_cell || cc == 0 || fc + cc > c0 + nc_g {
+                    if fc != cur_cell
+                        || cc == 0
+                        || fc.checked_add(cc).is_none_or(|e| e > c_end)
+                    {
                         return Err(Error::Invalid("page cell range"));
                     }
                     cur_cell += cc;
@@ -1024,6 +1110,67 @@ impl Manifest {
             }
         }
 
+        // Build per-group root index and per-piece child index for O(depth) owner_of_rank.
+        let mut group_root_counts = vec![0u32; ng];
+        let mut piece_child_counts = vec![0u32; ns];
+        for pi in &pieces {
+            if pi.parent == INVALID {
+                group_root_counts[pi.group as usize] += 1;
+            } else {
+                piece_child_counts[pi.parent as usize] += 1;
+            }
+        }
+        let mut group_root_first = Vec::with_capacity(ng + 1);
+        let mut acc = 0u32;
+        group_root_first.push(0);
+        for &cnt in &group_root_counts {
+            acc += cnt;
+            group_root_first.push(acc);
+        }
+        let mut group_roots = vec![0u32; acc as usize];
+        let mut rcur = group_root_first[..ng].to_vec();
+
+        let mut piece_child_first = Vec::with_capacity(ns + 1);
+        let mut cacc = 0u32;
+        piece_child_first.push(0);
+        for &cnt in &piece_child_counts {
+            cacc += cnt;
+            piece_child_first.push(cacc);
+        }
+        let mut piece_children = vec![0u32; cacc as usize];
+        let mut ccur = piece_child_first[..ns].to_vec();
+
+        for (p, pi) in pieces.iter().enumerate() {
+            if pi.parent == INVALID {
+                let g = pi.group as usize;
+                group_roots[rcur[g] as usize] = p as u32;
+                rcur[g] += 1;
+            } else {
+                let par = pi.parent as usize;
+                piece_children[ccur[par] as usize] = p as u32;
+                ccur[par] += 1;
+            }
+        }
+        for g in 0..ng {
+            let lo = group_root_first[g] as usize;
+            let hi = group_root_first[g + 1] as usize;
+            group_roots[lo..hi].sort_unstable_by_key(|&p| (pieces[p as usize].begin, p));
+        }
+        for p in 0..ns {
+            let lo = piece_child_first[p] as usize;
+            let hi = piece_child_first[p + 1] as usize;
+            let children = &mut piece_children[lo..hi];
+            children.sort_unstable_by_key(|&c| {
+                let ci = &pieces[c as usize];
+                (ci.begin, ci.end, c)
+            });
+            for w in children.windows(2) {
+                if pieces[w[0] as usize].end > pieces[w[1] as usize].begin {
+                    return Err(Error::Invalid("piece sibling overlap"));
+                }
+            }
+        }
+
         let mut mf = Manifest {
             frame: frame.into_owned(),
             profiles,
@@ -1042,6 +1189,10 @@ impl Manifest {
             anc_first,
             anc_pieces,
             anc_voff,
+            group_root_first,
+            group_roots,
+            piece_child_first,
+            piece_children,
             page_box_first,
             page_boxes,
             chunk_parts,
@@ -1087,7 +1238,7 @@ impl Manifest {
     ) -> Result<(), Error> {
         let ng = self.groups();
         let ns = self.pieces.len();
-        for (offset, ci) in cells.into_iter().enumerate() {
+        for (offset, mut ci) in cells.into_iter().enumerate() {
             let c_id = first_cell + offset;
             let g = self.cell_group(c_id);
             if let Some(expected_g) = group_check
@@ -1121,25 +1272,54 @@ impl Manifest {
                 Some(m) if m.kind == Chunk::Cell(c_id as u32) => {}
                 _ => return Err(Error::Invalid("cell chunk mismatch")),
             }
+            if !ci.transit_chunks.is_empty() {
+                let gm = self.group_info(g, GROUP_METRICS) as usize;
+                if ci.transit_chunks.len() != gm {
+                    return Err(Error::Invalid("cell transit count"));
+                }
+                let mut m_idx = 0usize;
+                for k in 0..self.metrics() {
+                    if self.metric_group[k] as usize == g {
+                        let tc = ci.transit_chunks[m_idx];
+                        if tc != INVALID {
+                            match self.chunks.get(&tc) {
+                                Some(m) if m.kind == Chunk::Transit(c_id as u32, k as u32) => {}
+                                _ => return Err(Error::Invalid("cell transit chunk mismatch")),
+                            }
+                        }
+                        m_idx += 1;
+                    }
+                }
+            }
             let mut edges_sum = 0u64;
-            for (&q, &gc) in ci.geoms.iter().zip(&ci.geom_chunks) {
+            let mut t_edges_sum = 0u64;
+            let expected = (ns + c_id) as u32;
+            let tgc = ci.tgeom_count as usize;
+            for (gi, (&q, &gc)) in ci.geoms.iter().zip(&ci.geom_chunks).enumerate() {
                 match self.chunks.get(&gc) {
                     Some(m) if m.kind == Chunk::Geom(q) => {
                         edges_sum += m.geom_edges as u64;
+                        if gi < tgc {
+                            t_edges_sum += m.geom_edges as u64;
+                        }
                     }
                     _ => return Err(Error::Invalid("cell geom chunk mismatch")),
                 }
                 let key = (q as u64) * (ng as u64) + (g as u64);
-                let expected = (ns + c_id) as u32;
                 if let Some(&prev) = self.geom_part.get(&key)
                     && prev != expected
                 {
                     return Err(Error::Invalid("geometry assigned to two parts in group"));
                 }
-                self.geom_part.insert(key, expected);
             }
             if edges_sum != ci.stats[3] as u64 {
                 return Err(Error::Invalid("cell edge count mismatch"));
+            }
+            ci.transit_edges =
+                u32::try_from(t_edges_sum).map_err(|_| Error::Invalid("cell transit edges"))?;
+            for &q in &ci.geoms {
+                let key = (q as u64) * (ng as u64) + (g as u64);
+                self.geom_part.insert(key, expected);
             }
             self.cells.insert(c_id as u32, ci);
         }
@@ -1193,22 +1373,27 @@ impl Manifest {
         {
             return Err(Error::Invalid("page rank bounds mismatch"));
         }
-        // Validate chunk table entries against any already-loaded entries.
+        // Validate chunk table entries against already-loaded entries and within this page.
+        let mut seen_chunks = BTreeMap::new();
+        let mut seen_geoms = BTreeMap::new();
         for &(id, meta) in &entries {
-            if let Some(&existing) = self.chunks.get(&id)
-                && (existing.kind != meta.kind
-                    || existing.offset != meta.offset
-                    || existing.length != meta.length
-                    || existing.hash != meta.hash
-                    || existing.geom_edges != meta.geom_edges)
+            if let Some(&prev) = seen_chunks.get(&id).or_else(|| self.chunks.get(&id))
+                && (prev.kind != meta.kind
+                    || prev.offset != meta.offset
+                    || prev.length != meta.length
+                    || prev.hash != meta.hash
+                    || prev.geom_edges != meta.geom_edges)
             {
                 return Err(Error::Invalid("conflicting chunk metadata across pages"));
             }
-            if let Chunk::Geom(q) = meta.kind
-                && let Some(&prev) = self.geom_edges.get(&q)
-                && prev != meta.geom_edges
-            {
-                return Err(Error::Invalid("conflicting geom_edges across pages"));
+            seen_chunks.insert(id, meta);
+            if let Chunk::Geom(q) = meta.kind {
+                if let Some(&prev) = seen_geoms.get(&q).or_else(|| self.geom_edges.get(&q))
+                    && prev != meta.geom_edges
+                {
+                    return Err(Error::Invalid("conflicting geom_edges across pages"));
+                }
+                seen_geoms.insert(q, meta.geom_edges);
             }
         }
         // Commit chunks (transactional: validate cells before marking page loaded).
@@ -1463,22 +1648,28 @@ impl Manifest {
     /// Owner of global rank `r` in group `g`: either a separator piece, a cell,
     /// or an unloaded manifest page that must be loaded to resolve `r`.
     pub fn owner_of_rank(&self, g: usize, r: u32) -> Result<RankOwner, Error> {
-        let p0 = self.group_info(g, GROUP_FIRST_PIECE) as usize;
-        let np = self.group_info(g, GROUP_PIECES) as usize;
-        // Find the deepest piece `p` in group `g` whose subtree `[begin, end)` contains `r`.
-        // Because pieces are stored in pre-order (parents before children), the LAST piece
-        // containing `r` is the deepest!
-        let mut deepest: Option<usize> = None;
-        for p in p0..p0 + np {
-            let pi = &self.pieces[p];
-            if pi.begin <= r && r < pi.end {
-                deepest = Some(p);
-            }
-        }
-        if let Some(p) = deepest {
-            let pi = &self.pieces[p];
-            if r >= pi.own_begin {
-                return Ok(RankOwner::Piece(p));
+        let find_in = |list: &[u32]| -> Option<usize> {
+            let idx = list.partition_point(|&c| self.pieces[c as usize].begin <= r);
+            let c = *list.get(idx.checked_sub(1)?)? as usize;
+            (r < self.pieces[c].end).then_some(c)
+        };
+        let roots = &self.group_roots
+            [self.group_root_first[g] as usize..self.group_root_first[g + 1] as usize];
+        let mut deepest = find_in(roots);
+        if let Some(mut p) = deepest {
+            loop {
+                if r >= self.pieces[p].own_begin {
+                    return Ok(RankOwner::Piece(p));
+                }
+                let ch = &self.piece_children
+                    [self.piece_child_first[p] as usize..self.piece_child_first[p + 1] as usize];
+                match find_in(ch) {
+                    Some(c) => {
+                        p = c;
+                        deepest = Some(c);
+                    }
+                    None => break,
+                }
             }
         }
         // `r` is either in a cell or in a leaf piece (above cells).
@@ -1519,6 +1710,30 @@ impl Manifest {
     pub fn piece_geoms(&self, p: usize) -> (&[u32], &[u32]) {
         let pi = &self.pieces[p];
         (&pi.geoms, &pi.geom_chunks)
+    }
+
+    /// Returns the `OSMRCPAG` page index containing global cell `c`, if paged.
+    pub fn page_of_cell(&self, c: usize) -> Option<usize> {
+        let g = self.cell_group(c);
+        let p0 = self.group_info(g, GROUP_FIRST_PAGE) as usize;
+        let np = self.group_info(g, GROUP_PAGES) as usize;
+        if np == 0 {
+            return None;
+        }
+        let c32 = c as u32;
+        let pages = &self.pages[p0..p0 + np];
+        let idx = pages.partition_point(|pd| pd.first_cell <= c32);
+        let i = idx.checked_sub(1)?;
+        let pd = pages[i];
+        (c32 < pd.first_cell + pd.cell_count).then_some(p0 + i)
+    }
+
+    /// Transit geometry chunks (`(geom_id, chunk_id)`) of cell `c` (if its page is loaded).
+    pub fn cell_tgeoms(&self, c: usize) -> Option<(&[u32], &[u32])> {
+        self.cell(c).map(|ci| {
+            let n = ci.tgeom_count as usize;
+            (&ci.geoms[..n], &ci.geom_chunks[..n])
+        })
     }
 
     /// Geometry chunks (`(geom_id, chunk_id)`) of cell `c` (if its page is loaded).
@@ -1960,10 +2175,11 @@ impl<'a> Geom<'a> {
             head[6] as i32,
             head[7] as i32,
         ];
+        let two_ne = ne.checked_mul(2).ok_or(Error::Invalid("geometry header"))?;
         if head[0] as usize != id
             || head[1] as usize != ne
             || head[3] != QUANTUM_MM
-            || np < 2 * ne
+            || np < two_ne
             || np >= (INVALID / 2) as usize
             || (ne > 0 && (grid_box[0] > grid_box[2] || grid_box[1] > grid_box[3]))
         {
@@ -1971,7 +2187,10 @@ impl<'a> Geom<'a> {
         }
         let bp = |name: &'static str| move |_| Error::BadSection(name);
         let mask_bytes = mask_bytes(mf.sizes[SIZE_METRICS] as usize);
-        let mask = c.u8s("e_mask", Some(ne * mask_bytes))?;
+        let mask_len = ne
+            .checked_mul(mask_bytes)
+            .ok_or(Error::Invalid("geometry header"))?;
+        let mask = c.u8s("e_mask", Some(mask_len))?;
         let len = bp32::decode(c.u8s("e_len", None)?, ne).map_err(bp("e_len"))?;
         let edge_id = bp32::decode_deltas(c.u8s("e_id", None)?, ne, mf.sizes[SIZE_EDGES])
             .map_err(bp("e_id"))?;
@@ -2314,6 +2533,24 @@ pub struct PieceMetric {
     how_up: Packed<'static>,
     /// Compressed `how` for downward direction (decoded lazily on unpack).
     how_down: Packed<'static>,
+    /// Optional exact shortcut length in decimetres (Layer 1; `None` for format < 10 or length metric).
+    /// `len_down_arc`/`len_down_val` store only arcs where `len_down != len_up`.
+    len_up: Option<Packed<'static>>,
+    len_down_arc: Vec<u32>,
+    len_down_val: Vec<u32>,
+    /// Optional exact shortcut travel time in deciseconds (`time.wrapping_add(1)`; `None` when `time_metric[k] == k` or format < 10).
+    /// `time_down_arc`/`time_down_val` store only arcs where `time_down != time_up`.
+    time_up: Option<Packed<'static>>,
+    time_down_arc: Vec<u32>,
+    time_down_val: Vec<u32>,
+    /// Optional 1-wave prefetch CSR per directed arc `2 * arc + dir` (`need_first.len() == 2 * a + 1` or `0`).
+    /// Each item in `need_items` is `2 * dp` (piece `dp`) or `2 * pg + 1` (manifest page `pg`).
+    need_first: Vec<u32>,
+    need_items: Vec<u32>,
+    /// Optional sorted mapping from directed arc `2 * arc + dir` entering a cell to `(cell_id, root_node)` in `OSMRTRAN`.
+    tref_arc: Vec<u32>,
+    tref_cell: Vec<u32>,
+    tref_root: Vec<u32>,
 }
 
 /// Encodes a [`How`] value for `OSMRSEPM` given the arc's tail global rank.
@@ -2327,6 +2564,25 @@ pub fn encode_piece_how(h: How, tail_rank: u32) -> u32 {
         debug_assert!(h < tail_rank);
         2 * (tail_rank - 1 - h) + 2
     }
+}
+
+/// Decodes sparse downward summary overrides (`[count: u32][arc_bytes: u32][bp gaps][bp vals]`).
+fn decode_sparse_down(
+    raw: &[u8],
+    n_arcs: usize,
+    name: &'static str,
+) -> Result<(Vec<u32>, Vec<u32>), Error> {
+    if raw.len() < 8 {
+        return Err(Error::BadSection(name));
+    }
+    let count = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+    let arc_len = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+    if count > n_arcs || 8usize.checked_add(arc_len).is_none_or(|e| e > raw.len()) {
+        return Err(Error::BadSection(name));
+    }
+    let arcs = from_gaps(&raw[8..8 + arc_len], count, 0, n_arcs as u32, name)?;
+    let vals = bp32::decode(&raw[8 + arc_len..], count).map_err(|_| Error::BadSection(name))?;
+    Ok((arcs, vals))
 }
 
 impl PieceMetric {
@@ -2356,10 +2612,103 @@ impl PieceMetric {
         }
         let how_up = Packed::new(c.u8s("how_up", None)?, a, "how_up")?.into_owned();
         let how_down = Packed::new(c.u8s("how_down", None)?, a, "how_down")?.into_owned();
+
+        let (len_up, len_down_arc, len_down_val) =
+            if c.get("len_up").is_some() || c.get("len_down").is_some() {
+                let lu = Packed::new(c.u8s("len_up", None)?, a, "len_up")?.into_owned();
+                let (da, dv) = decode_sparse_down(c.u8s("len_down", None)?, a, "len_down")?;
+                (Some(lu), da, dv)
+            } else {
+                (None, Vec::new(), Vec::new())
+            };
+        let (time_up, time_down_arc, time_down_val) =
+            if c.get("time_up").is_some() || c.get("time_down").is_some() {
+                let tu = Packed::new(c.u8s("time_up", None)?, a, "time_up")?.into_owned();
+                let (da, dv) = decode_sparse_down(c.u8s("time_down", None)?, a, "time_down")?;
+                (Some(tu), da, dv)
+            } else {
+                (None, Vec::new(), Vec::new())
+            };
+
+        let mut need_first = Vec::new();
+        let mut need_items = Vec::new();
+        let mut tref_arc = Vec::new();
+        let mut tref_cell = Vec::new();
+        let mut tref_root = Vec::new();
+        let ns = mf.pieces.len() as u32;
+        let npg = mf.pages.len() as u32;
+        let g = pi.group as usize;
+        let g_c0 = mf.group_info(g, GROUP_FIRST_CELL);
+        let g_nc = mf.group_info(g, GROUP_CELLS);
+        if c.get("ext_head").is_some() {
+            let eh = c.u32s("ext_head", Some(2))?;
+            let n_need = eh[0] as usize;
+            let n_tref = eh[1] as usize;
+            if n_need > 0 || c.get("need_deg").is_some() {
+                let da = a.checked_mul(2).ok_or(Error::BadSection("need_deg"))?;
+                let deg = bp32::decode(c.u8s("need_deg", None)?, da)
+                    .map_err(|_| Error::BadSection("need_deg"))?;
+                need_first.reserve(da + 1);
+                let mut acc = 0u32;
+                need_first.push(0);
+                for &d in &deg {
+                    acc = acc.checked_add(d).ok_or(Error::BadSection("need_deg"))?;
+                    need_first.push(acc);
+                }
+                if acc as usize != n_need {
+                    return Err(Error::BadSection("need_items"));
+                }
+                need_items = bp32::decode(c.u8s("need_items", None)?, n_need)
+                    .map_err(|_| Error::BadSection("need_items"))?;
+                for &x in &need_items {
+                    let id = x >> 1;
+                    if x & 1 == 0 {
+                        if id >= ns {
+                            return Err(Error::Invalid("need_items piece out of range"));
+                        }
+                    } else if id >= npg {
+                        return Err(Error::Invalid("need_items page out of range"));
+                    }
+                }
+            }
+            if n_tref > 0 {
+                let da = a.checked_mul(2).ok_or(Error::BadSection("tref_arc"))?;
+                tref_arc = from_gaps(
+                    c.u8s("tref_arc", None)?,
+                    n_tref,
+                    0,
+                    da as u32,
+                    "tref_arc",
+                )?;
+                let tref_local = bp32::decode(c.u8s("tref_cell", None)?, n_tref)
+                    .map_err(|_| Error::BadSection("tref_cell"))?;
+                tref_root = bp32::decode(c.u8s("tref_root", None)?, n_tref)
+                    .map_err(|_| Error::BadSection("tref_root"))?;
+                tref_cell.reserve(n_tref);
+                for &lc in &tref_local {
+                    if lc >= g_nc {
+                        return Err(Error::Invalid("tref_cell out of range"));
+                    }
+                    tref_cell.push(g_c0 + lc);
+                }
+            }
+        }
+
         Ok(PieceMetric {
             w,
             how_up,
             how_down,
+            len_up,
+            len_down_arc,
+            len_down_val,
+            time_up,
+            time_down_arc,
+            time_down_val,
+            need_first,
+            need_items,
+            tref_arc,
+            tref_cell,
+            tref_root,
         })
     }
 
@@ -2396,9 +2745,215 @@ impl PieceMetric {
         Ok(tail_rank - 1 - delta)
     }
 
+    /// Whether exact shortcut `(length_dm, time_ds)` summaries are available on this piece.
+    #[inline]
+    pub fn has_summary(&self, is_length_metric: bool, same_time_metric: bool) -> bool {
+        (is_length_metric || self.len_up.is_some())
+            && (same_time_metric || self.time_up.is_some())
+    }
+
+    /// Exact shortcut length in decimetres for `(arc, up)`, if summaries are present.
+    #[inline]
+    pub fn shortcut_len(&self, arc: usize, up: bool, is_length_metric: bool) -> Option<u32> {
+        if is_length_metric {
+            let w = self.w.get(arc)?[if up { 0 } else { 1 }];
+            return Some(if w == INF { 0 } else { w });
+        }
+        let lu = self.len_up.as_ref()?;
+        if !up && let Ok(i) = self.len_down_arc.binary_search(&(arc as u32)) {
+            return Some(self.len_down_val[i]);
+        }
+        lu.get(arc)
+    }
+
+    /// Exact shortcut travel time in deciseconds for `(arc, up)`, if summaries are present.
+    #[inline]
+    pub fn shortcut_time(&self, arc: usize, up: bool, same_time_metric: bool) -> Option<u32> {
+        if same_time_metric {
+            return Some(self.w.get(arc)?[if up { 0 } else { 1 }]);
+        }
+        let tu = self.time_up.as_ref()?;
+        let v = if !up && let Ok(i) = self.time_down_arc.binary_search(&(arc as u32)) {
+            self.time_down_val[i]
+        } else {
+            tu.get(arc)?
+        };
+        Some(v.wrapping_sub(1))
+    }
+
+    /// Encoded descendant needs for `(arc, up)` (`2 * dp` = piece, `2 * pg + 1` = manifest page).
+    #[inline]
+    pub fn needed_for(&self, arc: usize, up: bool) -> &[u32] {
+        if self.need_first.is_empty() {
+            return &[];
+        }
+        let idx = 2 * arc + if up { 0 } else { 1 };
+        let b = self.need_first[idx] as usize;
+        let e = self.need_first[idx + 1] as usize;
+        &self.need_items[b..e]
+    }
+
+    /// If `(arc, up)` enters a cell via Layer 2 transit, returns `(cell_id, root_node)`.
+    #[inline]
+    pub fn transit_ref(&self, arc: usize, up: bool) -> Option<(u32, u32)> {
+        if self.tref_arc.is_empty() {
+            return None;
+        }
+        let key = (2 * arc + if up { 0 } else { 1 }) as u32;
+        let idx = self.tref_arc.binary_search(&key).ok()?;
+        Some((self.tref_cell[idx], self.tref_root[idx]))
+    }
+
     /// Heap bytes held.
     pub fn heap_bytes(&self) -> usize {
-        8 * self.w.len() + self.how_up.heap_bytes() + self.how_down.heap_bytes()
+        8 * self.w.len()
+            + self.how_up.heap_bytes()
+            + self.how_down.heap_bytes()
+            + self.len_up.as_ref().map_or(0, Packed::heap_bytes)
+            + 4 * (self.len_down_arc.len() + self.len_down_val.len())
+            + self.time_up.as_ref().map_or(0, Packed::heap_bytes)
+            + 4 * (self.time_down_arc.len() + self.time_down_val.len())
+            + 4 * (self.need_first.len()
+                + self.need_items.len()
+                + self.tref_arc.len()
+                + self.tref_cell.len()
+                + self.tref_root.len())
+    }
+}
+
+// ---- Pre-unpacked cell transit DAG (`OSMRTRAN`) ----
+
+/// Pre-unpacked binary-tree transit DAG for cell `cell_id` and metric `metric` (`OSMRTRAN`).
+///
+/// Nodes `0..n_leaves` are directed transit original edges referencing the
+/// cell's leading `tgeom_count` transit geometry chunks; nodes
+/// `n_leaves..n_leaves + n_nodes` are internal shortcut expansions whose two
+/// children are strictly smaller node indices (acyclic by construction).
+#[derive(Clone, Debug)]
+pub struct Transit {
+    /// Global cell id.
+    pub cell_id: u32,
+    /// Global metric id.
+    pub metric: u32,
+    /// Per leaf: `2 * tgeom_edge_idx + (along as u32)`.
+    pub leaf_edge: Vec<u32>,
+    /// Per leaf: edge weight in `metric`.
+    pub leaf_w: Vec<u32>,
+    /// Per leaf: edge weight in `time_metric[metric]` (`None` when `time_metric[metric] == metric`).
+    pub leaf_time: Option<Vec<u32>>,
+    /// Per leaf: global rank of the destination vertex (for `alternatives` local-optimality tests).
+    pub leaf_head: Vec<u32>,
+    /// Per internal node `i` (id `n_leaves + i`): left child `< n_leaves + i`.
+    pub node_left: Vec<u32>,
+    /// Per internal node `i` (id `n_leaves + i`): right child `< n_leaves + i`.
+    pub node_right: Vec<u32>,
+}
+
+impl Transit {
+    /// Reads and validates `OSMRTRAN` for `(cell_id, metric)` (the cell's page must be loaded).
+    pub fn from_bytes(
+        bytes: &[u8],
+        cell_id: usize,
+        metric: usize,
+        mf: &Manifest,
+    ) -> Result<Self, Error> {
+        let c = parse_container(bytes, TRANSIT_MAGIC)?;
+        let head = c.u32s("head", Some(4))?;
+        let ci = mf
+            .cell(cell_id)
+            .ok_or(Error::Invalid("cell page not loaded"))?;
+        let g = mf.cell_group(cell_id);
+        if head[0] as usize != cell_id
+            || head[1] as usize != metric
+            || metric >= mf.metrics()
+            || mf.metric_group[metric] as usize != g
+        {
+            return Err(Error::Invalid("transit header"));
+        }
+        let n_leaves = head[2] as usize;
+        let n_nodes = head[3] as usize;
+        let total = n_leaves
+            .checked_add(n_nodes)
+            .ok_or(Error::Invalid("transit node count"))?;
+        if total >= INVALID as usize {
+            return Err(Error::Invalid("transit node count"));
+        }
+        let leaf_edge = bp32::decode(c.u8s("leaf_edge", None)?, n_leaves)
+            .map_err(|_| Error::BadSection("leaf_edge"))?;
+        let max_edge_code = (ci.transit_edges as u64) * 2;
+        if leaf_edge.iter().any(|&v| (v as u64) >= max_edge_code) {
+            return Err(Error::Invalid("transit leaf edge out of range"));
+        }
+        let mut leaf_w = bp32::decode(c.u8s("leaf_w", None)?, n_leaves)
+            .map_err(|_| Error::BadSection("leaf_w"))?;
+        for w in &mut leaf_w {
+            *w = w.wrapping_sub(1);
+        }
+        let same_time = mf.time_metric[metric] == metric;
+        let leaf_time = if same_time {
+            None
+        } else {
+            let mut lt = bp32::decode(c.u8s("leaf_time", None)?, n_leaves)
+                .map_err(|_| Error::BadSection("leaf_time"))?;
+            for w in &mut lt {
+                *w = w.wrapping_sub(1);
+            }
+            Some(lt)
+        };
+        let n_ranks = mf.group_info(g, GROUP_RANKS);
+        let head_zz = bp32::decode(c.u8s("leaf_head", None)?, n_leaves)
+            .map_err(|_| Error::BadSection("leaf_head"))?;
+        let mut leaf_head = Vec::with_capacity(n_leaves);
+        let base = ci.rank_begin as i64;
+        for &z in &head_zz {
+            let r = base + i64::from(bp32::unzigzag32(z));
+            if r < 0 || r >= i64::from(n_ranks) {
+                return Err(Error::Invalid("transit leaf head rank out of range"));
+            }
+            leaf_head.push(r as u32);
+        }
+        let left_d = bp32::decode(c.u8s("node_left", None)?, n_nodes)
+            .map_err(|_| Error::BadSection("node_left"))?;
+        let right_d = bp32::decode(c.u8s("node_right", None)?, n_nodes)
+            .map_err(|_| Error::BadSection("node_right"))?;
+        let mut node_left = Vec::with_capacity(n_nodes);
+        let mut node_right = Vec::with_capacity(n_nodes);
+        for i in 0..n_nodes {
+            let cur = (n_leaves + i) as u32;
+            let dl = left_d[i];
+            let dr = right_d[i];
+            if dl >= cur || dr >= cur {
+                return Err(Error::Invalid("transit node child out of range"));
+            }
+            node_left.push(cur - 1 - dl);
+            node_right.push(cur - 1 - dr);
+        }
+        Ok(Transit {
+            cell_id: cell_id as u32,
+            metric: metric as u32,
+            leaf_edge,
+            leaf_w,
+            leaf_time,
+            leaf_head,
+            node_left,
+            node_right,
+        })
+    }
+
+    /// Total nodes (`n_leaves + n_nodes`).
+    #[inline]
+    pub fn node_count(&self) -> usize {
+        self.leaf_edge.len() + self.node_left.len()
+    }
+
+    /// Heap bytes held.
+    pub fn heap_bytes(&self) -> usize {
+        4 * (self.leaf_edge.len()
+            + self.leaf_w.len()
+            + self.leaf_time.as_ref().map_or(0, Vec::len)
+            + self.leaf_head.len()
+            + self.node_left.len()
+            + self.node_right.len())
     }
 }
 

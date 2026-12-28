@@ -191,7 +191,8 @@ pub fn build_group_restricted<T>(
             let w = g.attr(profile);
             let w = w.ok_or_else(|| format!("no edge attribute {profile}"))?;
             let limit = crate::turns::EVASION_LIMIT;
-            let of = crate::turns::copies(g, t.arc_edge, w, t.restrictions, limit, cfg.threads)?;
+            let threads = crate::resolve_threads(cfg.threads);
+            let of = crate::turns::copies(g, t.arc_edge, w, t.restrictions, limit, threads)?;
             crate::memtrace("copies");
             Some((of, t.arc_edge, w))
         }

@@ -62,6 +62,7 @@ pub fn customize(
     weights: &[u32],
     threads: usize,
 ) -> Result<(), Error> {
+    let threads = crate::resolve_threads(threads);
     if threads <= 1 {
         return metric.customize(cch, weights);
     }

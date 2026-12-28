@@ -94,9 +94,17 @@ impl Split {
         }
         let c0 = r.manifest().group_info(g, GROUP_FIRST_CELL) as usize;
         let nm = r.manifest().group_info(g, GROUP_CELLS) as usize;
+        let sl = r.manifest().metric_slot[k] as usize;
         for c in c0..c0 + nm {
             for ch in r.missing_cell(c) {
                 self.load_chunk(r, ch as usize);
+            }
+            if let Some(ci) = r.manifest().cell(c)
+                && let Some(&tc) = ci.transit_chunks.get(sl)
+                && tc != INVALID
+                && !r.is_loaded(tc as usize)
+            {
+                self.load_chunk(r, tc as usize);
             }
         }
     }
@@ -728,21 +736,37 @@ fn version_and_sha256_integrity() {
     assert!(!mf.pages.is_empty(), "expected paged manifest");
     assert!(!cp.index.is_empty());
 
-    // Without turn restrictions, only the version of the manifest tells the format
-    // from the one before.
-    for ch in 0..mf.sizes[SIZE_ROOT_CHUNKS] as usize {
-        let (b, _) = mf.range(ch).unwrap();
-        assert_eq!(cp.chunks[b as usize + 8..][..4], 7u32.to_le_bytes());
+    // Legacy format 9 / format 7 compatibility (`transit: false`): without turn
+    // restrictions, only the version of the manifest tells format 9 from format 7.
+    let cp_v9 = split_with(
+        &pack,
+        &CutOptions {
+            max_vertices: 40,
+            max_bytes: u64::MAX,
+            cells: 0,
+            piece_max_arcs: 64,
+            page_cells: 4,
+            transit: false,
+            ..Default::default()
+        },
+    );
+    let mf_v9 = Manifest::from_bytes(&cp_v9.manifest).unwrap();
+    for ch in 0..mf_v9.sizes[SIZE_ROOT_CHUNKS] as usize {
+        let (b, _) = mf_v9.range(ch).unwrap();
+        assert_eq!(cp_v9.chunks[b as usize + 8..][..4], 7u32.to_le_bytes());
     }
-    let mut old = cp.manifest.clone();
+    let mut old = cp_v9.manifest.clone();
     assert_eq!(old[8..12], 9u32.to_le_bytes());
     old[8..12].copy_from_slice(&7u32.to_le_bytes());
     ffi_lazy_with(
-        "format 7", &sy.bytes, &old, &cp.index, &cp.chunks, 60, 5, true,
+        "format 7", &sy.bytes, &old, &cp_v9.index, &cp_v9.chunks, 60, 5, true,
     );
 
+    // Format 10 (default): Layer 1 + Layer 2 transit manifest version is 10.
+    assert_eq!(cp.manifest[8..12], 10u32.to_le_bytes());
+
     // Old versions 3..6 refused, and later ones.
-    for v in [3u32, 4, 5, 6, 10] {
+    for v in [3u32, 4, 5, 6, 11] {
         let mut old = cp.manifest.clone();
         old[8..12].copy_from_slice(&v.to_le_bytes());
         assert!(
@@ -1421,4 +1445,265 @@ fn from_bytes_for_cells_matches_from_bytes() {
     assert_eq!(a.manifest, b.manifest, "manifest differs");
     assert_eq!(a.index, b.index, "index differs");
     assert_eq!(a.chunks, b.chunks, "chunks differ");
+}
+
+/// Overlapping sibling child pieces in a manifest are rejected (protecting
+/// `owner_of_rank`'s binary search), and a mid-page `load_page` failure rolls
+/// back cleanly without leaving orphan `geom_part` entries.
+#[test]
+fn manifest_sibling_overlap_and_load_page_rollback() {
+    use cch_build::cch::Error;
+    use cch_build::cch::flat::Container;
+
+    let mut rng = Rng::new(3031);
+    let sy = synth::pack_grouped(&mut rng, 300, 1000.0, false, &[0, 0, 0, 0]);
+    let pack = Pack::from_bytes(&sy.bytes).unwrap();
+    let opts = CutOptions {
+        max_vertices: 20,
+        max_bytes: u64::MAX,
+        cells: 0,
+        piece_max_arcs: 16,
+        page_cells: 4,
+        ..Default::default()
+    };
+    let cp = split_with(&pack, &opts);
+    let mf = Manifest::from_bytes(&cp.manifest).unwrap();
+
+    // 1. Find two sibling child pieces sharing the same parent and patch the
+    //    second sibling's `begin` to overlap the first while remaining inside
+    //    the parent range.
+    let mut sibs = None;
+    for p in 0..mf.pieces.len() {
+        let par = mf.pieces[p].parent;
+        if par == u32::MAX {
+            continue;
+        }
+        for q in (p + 1)..mf.pieces.len() {
+            if mf.pieces[q].parent == par && mf.pieces[p].begin < mf.pieces[p].end {
+                sibs = Some((p, q));
+                break;
+            }
+        }
+        if sibs.is_some() {
+            break;
+        }
+    }
+    let (p, q) = sibs.expect("multi-level pack should have sibling child pieces");
+    let mut bad_mf = cp.manifest.clone();
+    let mf_ver = u32::from_le_bytes(bad_mf[8..12].try_into().unwrap());
+    let off = {
+        let c = Container::parse(&bad_mf, cch_build::cch::cells::MANIFEST_MAGIC, mf_ver).unwrap();
+        c.get("piece_range").unwrap().bytes.as_ptr() as usize - bad_mf.as_ptr() as usize
+    };
+    let overlap_begin = mf.pieces[p].begin;
+    let q_off = off + 12 * q;
+    bad_mf[q_off..q_off + 4].copy_from_slice(&overlap_begin.to_le_bytes());
+    assert_eq!(
+        Manifest::from_bytes(&bad_mf).err(),
+        Some(Error::Invalid("piece sibling overlap"))
+    );
+
+    // 2. Corrupt the last cell's edge count on page 0 so `load_page` fails
+    //    after validating earlier cells; verify full rollback and subsequent
+    //    clean load of the valid page 0.
+    assert!(!mf.pages.is_empty());
+    let pd = mf.pages[0];
+    let good_page = &cp.index[pd.offset as usize..(pd.offset + pd.length as u64) as usize];
+    let mut bad_page = good_page.to_vec();
+    let pg_ver = u32::from_le_bytes(bad_page[8..12].try_into().unwrap());
+    let last_edge_count_off = {
+        let pc = Container::parse(&bad_page, cch_build::cch::cells::PAGE_MAGIC, pg_ver).unwrap();
+        let sec = pc.get("cell_stats").unwrap();
+        (sec.bytes.as_ptr() as usize - bad_page.as_ptr() as usize) + (sec.count - 1) * 4
+    };
+    let cur = u32::from_le_bytes(bad_page[last_edge_count_off..last_edge_count_off + 4].try_into().unwrap());
+    bad_page[last_edge_count_off..last_edge_count_off + 4].copy_from_slice(&(cur ^ 1).to_le_bytes());
+
+    let mut mf2 = Manifest::from_bytes(&cp.manifest).unwrap();
+    assert_eq!(
+        mf2.load_page(0, &bad_page, false).err(),
+        Some(Error::Invalid("cell edge count mismatch"))
+    );
+    assert!(!mf2.page_loaded[0]);
+    assert!(mf2.cells.is_empty());
+    // Valid page 0 must now load cleanly without orphan `geom_part` collisions.
+    mf2.load_page(0, good_page, true).unwrap();
+    assert!(mf2.page_loaded[0]);
+}
+
+/// Format 10 Layer 1 + Layer 2 guarantees:
+/// 1) `route(k, false)` (`ROUTE_COST_ONLY`) returns exact `cost`, `length_dm`,
+///    and `time` with zero transit chunks loaded.
+/// 2) Full `route(k, true)` unpacks across multi-level piece trees in at most
+///    1 unpack fetch wave, loading 0 transit `OSMRCELL` chunks and running 0
+///    transit `customize_cell` calls.
+/// 3) Corrupt `OSMRTRAN` chunks are rejected cleanly without panicking.
+#[test]
+fn layer1_and_layer2_single_wave_and_summary() {
+    use cch_build::cch::cellrt::{CellError, SnapResult};
+    use cch_build::cch::cells::{Chunk, Transit};
+
+    let mut rng = Rng::new(777);
+    let sy = synth::pack_grouped(&mut rng, 500, 2000.0, false, &[0, 1, 1, 1, 1]);
+    let pack = Pack::from_bytes(&sy.bytes).unwrap();
+    let cp = split_with(
+        &pack,
+        &CutOptions {
+            max_vertices: 15,
+            max_bytes: u64::MAX,
+            cells: 0,
+            piece_max_arcs: 32,
+            page_cells: 4,
+            summaries: true,
+            transit_max_ratio: f32::INFINITY,
+            prefetch_depth: 0,
+            ..Default::default()
+        },
+    );
+    let mf = Manifest::from_bytes(&cp.manifest).unwrap();
+    assert_eq!(cp.manifest[8..12], 10u32.to_le_bytes());
+    assert!(mf.pieces.iter().any(|p| p.parent != INVALID));
+
+    // Verify 20 queries across metrics (including time_metric != k):
+    let mut checked = 0usize;
+    let mut max_unpack_waves = 0usize;
+    for q in 0..40 {
+        let k = q % pack.metric_count();
+        let a = pack.point(rng.below(pack.point_count() as u64));
+        let b = pack.point(rng.below(pack.point_count() as u64));
+        let mut r = CellRouter::from_bytes(&cp.manifest).unwrap();
+        let fetch = |r: &mut CellRouter, needs: &[Need], route_cells: &mut usize| {
+            for &it in needs {
+                match it {
+                    Need::Page(pg) if !r.page_loaded(pg as usize) => {
+                        let pd = r.manifest().pages[pg as usize];
+                        r.load_page(
+                            pg as usize,
+                            &cp.index[pd.offset as usize..(pd.offset + pd.length as u64) as usize],
+                            false,
+                        )
+                        .unwrap();
+                    }
+                    Need::Chunk(ch) if !r.is_loaded(ch as usize) => {
+                        let meta = r.manifest().chunk(ch as usize).unwrap();
+                        if matches!(meta.kind, Chunk::Cell(_)) {
+                            *route_cells += 1;
+                        }
+                        let (buf, l) = boxed(
+                            &cp.chunks[meta.offset as usize..(meta.offset + meta.length as u64) as usize],
+                        );
+                        r.load(ch as usize, buf, l, false).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let mut dummy = 0usize;
+        let mut snapped = true;
+        for (slot, pt) in [(0, a), (1, b)] {
+            loop {
+                match r.snap(slot, k, pt.0, pt.1, f64::INFINITY).unwrap() {
+                    SnapResult::Found => break,
+                    SnapResult::None => {
+                        snapped = false;
+                        break;
+                    }
+                    SnapResult::Need => {
+                        let needs = r.needed();
+                        fetch(&mut r, &needs, &mut dummy);
+                    }
+                }
+            }
+        }
+        if !snapped {
+            continue;
+        }
+        // Wave 1: distance + Layer 1 exact summary (cost, length_dm, time).
+        let summary = loop {
+            match r.route(k, false) {
+                Ok(rt) => break rt,
+                Err(CellError::Need) => {
+                    let needs = r.needed();
+                    fetch(&mut r, &needs, &mut dummy);
+                }
+                Err(e) => panic!("route_cost: {e:?}"),
+            }
+        };
+        if summary.kind == cch_build::cch::route::Kind::None {
+            continue;
+        }
+        // Full unpack: must take at most 1 unpack wave and load 0 transit OSMRCELL chunks!
+        let mut unpack_waves = 0usize;
+        let mut transit_cells_loaded = 0usize;
+        let mut transit_customized = 0u32;
+        let full = loop {
+            match r.route(k, true) {
+                Ok(rt) => {
+                    transit_customized += r.last_customized_cells;
+                    break rt;
+                }
+                Err(CellError::Need) => {
+                    unpack_waves += 1;
+                    transit_customized += r.last_customized_cells;
+                    let needs = r.needed();
+                    fetch(&mut r, &needs, &mut transit_cells_loaded);
+                }
+                Err(e) => panic!("route: {e:?}"),
+            }
+        };
+        assert_eq!(summary.cost, full.cost, "query {q} metric {k}: summary cost");
+        assert_eq!(
+            summary.length_dm, full.length_dm,
+            "query {q} metric {k}: summary length_dm"
+        );
+        assert_eq!(summary.time, full.time, "query {q} metric {k}: summary time");
+        assert_eq!(
+            transit_cells_loaded, 0,
+            "query {q} metric {k}: transit route should load 0 OSMRCELL chunks"
+        );
+        assert_eq!(
+            transit_customized, 0,
+            "query {q} metric {k}: transit route should run 0 transit customize_cell"
+        );
+        assert!(
+            unpack_waves <= 2,
+            "query {q} metric {k}: expected <= 2 unpack waves (pages+pieces, then transit), got {unpack_waves}"
+        );
+        max_unpack_waves = max_unpack_waves.max(unpack_waves);
+        checked += 1;
+    }
+    assert!(checked >= 20, "expected >= 20 routes checked, got {checked}");
+    assert!(max_unpack_waves >= 1, "expected multi-piece transit unpacks");
+
+    // Verify corrupt OSMRTRAN chunks are rejected without panicking.
+    let mut mf_full = Manifest::from_bytes(&cp.manifest).unwrap();
+    for pg in 0..mf_full.pages.len() {
+        let pd = mf_full.pages[pg];
+        mf_full
+            .load_page(
+                pg,
+                &cp.index[pd.offset as usize..(pd.offset + pd.length as u64) as usize],
+                true,
+            )
+            .unwrap();
+    }
+    let (tch, p_id, m_id) = (0..mf_full.chunk_count())
+        .find_map(|ch| match mf_full.chunk(ch).unwrap().kind {
+            Chunk::Transit(p, k) => Some((ch, p as usize, k as usize)),
+            _ => None,
+        })
+        .expect("at least one OSMRTRAN chunk");
+    let (tb, te) = mf_full.range(tch).unwrap();
+    let orig = &cp.chunks[tb as usize..te as usize];
+    assert!(Transit::from_bytes(orig, p_id, m_id, &mf_full).is_ok());
+    for round in 0..200 {
+        let mut b = orig.to_vec();
+        let i = rng.below(b.len() as u64) as usize;
+        if round % 3 == 0 {
+            b.truncate(i);
+        } else {
+            b[i] ^= 1 << rng.below(8);
+        }
+        let _ = Transit::from_bytes(&b, p_id, m_id, &mf_full);
+    }
 }

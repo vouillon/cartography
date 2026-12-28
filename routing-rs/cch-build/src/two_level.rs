@@ -289,7 +289,13 @@ fn build_top_tree(
     // fine induced subgraph because every supernode is connected).
     let comps = coarse_components(&cg);
     if comps.len() > 1 {
-        let mut children = Vec::new();
+        // Extract all component vertex lists and drop `cg` + `comps` before
+        // recursing on large continents so peak top-tree RAM stays bounded.
+        enum PendingComp {
+            Leaf(usize),
+            Large(Vec<u32>),
+        }
+        let mut pending = Vec::new();
         let mut packed: Vec<u32> = Vec::new();
         for comp in comps {
             let mut cverts: Vec<u32> = Vec::new();
@@ -302,17 +308,15 @@ fn build_top_tree(
                     packed.sort_unstable();
                     let id = leaves.len();
                     leaves.push(std::mem::take(&mut packed));
-                    children.push(TopNode::Leaf(id));
+                    pending.push(PendingComp::Leaf(id));
                 }
-                children.push(build_top_tree(
-                    g, lon, lat, cos_lat, cverts, cfg, threads, gscratch, leaves,
-                ));
+                pending.push(PendingComp::Large(cverts));
             } else {
                 if !packed.is_empty() && packed.len() + cverts.len() > cfg.region_size {
                     packed.sort_unstable();
                     let id = leaves.len();
                     leaves.push(std::mem::take(&mut packed));
-                    children.push(TopNode::Leaf(id));
+                    pending.push(PendingComp::Leaf(id));
                 }
                 packed.extend_from_slice(&cverts);
             }
@@ -321,7 +325,17 @@ fn build_top_tree(
             packed.sort_unstable();
             let id = leaves.len();
             leaves.push(packed);
-            children.push(TopNode::Leaf(id));
+            pending.push(PendingComp::Leaf(id));
+        }
+        drop((cg, verts));
+        let mut children = Vec::with_capacity(pending.len());
+        for item in pending {
+            match item {
+                PendingComp::Leaf(id) => children.push(TopNode::Leaf(id)),
+                PendingComp::Large(cverts) => children.push(build_top_tree(
+                    g, lon, lat, cos_lat, cverts, cfg, threads, gscratch, leaves,
+                )),
+            }
         }
         return TopNode::Branch {
             sep: Vec::new(),
@@ -329,9 +343,6 @@ fn build_top_tree(
         };
     }
 
-    // Connected part larger than `region_size`: evaluate all `directions` in
-    // parallel (coarse weighted FlowCutter + exact fine boundary-strip min-cut),
-    // and pick the cut with the best exact fine expansion.
     // Connected part larger than `region_size`: evaluate all `directions` in
     // parallel (coarse weighted FlowCutter + exact fine boundary-strip min-cut),
     // and pick the cut with the best exact fine expansion.
@@ -1009,7 +1020,7 @@ fn coarse_cut_dir(cg: &CoarseGraph, dir: usize, k: usize, cfg: &OrderConfig) -> 
             }
         }
         if let Some((bf, bs, _, _)) = best {
-            if total_flow as u128 * 2 * bs as u128 >= bf as u128 * total_w as u128 {
+            if total_flow as u128 * 2 * bs as u128 > bf as u128 * total_w as u128 {
                 break;
             }
         }

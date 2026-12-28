@@ -244,7 +244,7 @@ pub fn nested_dissection(
     } else {
         lat.iter().map(|&l| l as f64).sum::<f64>() / n as f64
     };
-    let k = (mean_lat * 1e-7).to_radians().cos();
+    let k = (mean_lat * 1e-7).to_radians().cos().max(1e-6);
     let xy: Vec<(f64, f64)> = red
         .core_nodes
         .iter()
@@ -344,6 +344,7 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
         heap: BinaryHeap<WorkItem>,
         active: usize,
         next_seq: u64,
+        panicked: bool,
     }
 
     struct Pool {
@@ -543,10 +544,27 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
             }]),
             active: 1,
             next_seq: 1,
+            panicked: false,
         }),
         cvar: Condvar::new(),
         nodes: Mutex::new(vec![ParNode::Pending]),
     };
+
+    struct PanicGuard<'a> {
+        pool: &'a Pool,
+        armed: bool,
+    }
+
+    impl Drop for PanicGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.panicked = true;
+                st.active = 0;
+                self.pool.cvar.notify_all();
+            }
+        }
+    }
 
     std::thread::scope(|s| {
         for _ in 0..threads {
@@ -554,18 +572,25 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
                 let mut ws = WorkerScratch::default();
                 loop {
                     let item = {
-                        let mut st = pool.state.lock().unwrap();
+                        let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
+                            if st.panicked {
+                                break None;
+                            }
                             if let Some(it) = st.heap.pop() {
                                 break Some(it);
                             }
                             if st.active == 0 {
                                 break None;
                             }
-                            st = pool.cvar.wait(st).unwrap();
+                            st = pool.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
                         }
                     };
                     let Some(item) = item else { break };
+                    let mut guard = PanicGuard {
+                        pool: &pool,
+                        armed: true,
+                    };
                     match item.task {
                         Task::Dissect { node_id, part } => {
                             let n = part.n();
@@ -642,9 +667,10 @@ fn dissect(ctx: &Ctx, part: Part, threads: usize) -> Tree {
                             push_single_part(&pool, node_id, part);
                         }
                     }
-                    let mut st = pool.state.lock().unwrap();
-                    st.active -= 1;
-                    if st.active == 0 {
+                    guard.armed = false;
+                    let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.active = st.active.saturating_sub(1);
+                    if st.active == 0 || st.panicked {
                         pool.cvar.notify_all();
                     }
                 }

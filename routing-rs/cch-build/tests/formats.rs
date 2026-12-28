@@ -337,3 +337,148 @@ fn random_corruption_never_panics() {
     b[32 + 32] = 1; // first section offset no longer 64-aligned
     assert!(Container::parse(&b, b"OSMGRAPH", 1).is_err());
 }
+
+#[test]
+fn safety_and_accuracy_regressions() {
+    use cch_build::cch::copies::Copies;
+    use cch_build::cch::pack::Pack;
+    use cch_build::cch::snap::nearest_brute;
+    use cch_build::cutter::{FlowCutter, LocalGraph};
+    use cch_build::dijkstra::Dijkstra;
+    use cch_build::partition::{GroupPartition, tree_of_sizes};
+    use cch_build::reuse::{self, Limits};
+    use cch_build::turns::{self, Restriction};
+    use cch_build::SymGraph;
+
+    // 1. Copies::new rejects duplicate unmoved arc_edge entries instead of panicking.
+    let (g, _) = Graph::from_edges(2, &[(0, 1), (0, 1)], vec![0, 10], vec![0, 0]).unwrap();
+    assert!(
+        Copies::new(&g, &[0, 0], 1, |_| true, Cow::Borrowed(&[]), Cow::Borrowed(&[])).is_err()
+    );
+
+    // 2. Pack::from_bytes rejects empty profiles + length metric without panicking.
+    let mut w = Writer::new(b"OSMROUTE", 5);
+    w.u32s("first_out", &[0, 0])
+        .u32s("head", &[])
+        .i32s("lon", &[0])
+        .i32s("lat", &[0])
+        .u32s("length_dm", &[])
+        .u8s("profiles", &[])
+        .u32s("groups", &[0])
+        .u32s("arc_edge", &[])
+        .u64s("shape_first", &[0])
+        .i32s("shape_xy", &[])
+        .u64s("snap_seg", &[])
+        .u32s("snap_edge", &[])
+        .u32s("snap_mask", &[]);
+    assert!(Pack::from_bytes(&w.finish()).is_err());
+
+    // 3. turns::copies rejects out-of-range restriction edge IDs (u32::MAX) immediately without OOM.
+    let (g2, _) = Graph::from_edges(2, &[(0, 1)], vec![0, 10], vec![0, 0]).unwrap();
+    let bad_r = Restriction {
+        only: false,
+        edges: vec![u32::MAX, 0],
+    };
+    assert!(turns::copies(&g2, &[0], &[10], &[bad_r], 100, 1).is_err());
+
+    // 4. reuse::reuse refuses an unrelated 1-vertex graph instead of accepting kept=0 < 1/2=0.
+    let (g1, _) = Graph::from_edges(1, &[], vec![0], vec![0]).unwrap();
+    let sg1 = SymGraph::from_graph(&g1);
+    let prev = GroupPartition {
+        nodes: vec![999_999],
+        tree: tree_of_sizes(vec![u32::MAX], &[1]),
+        base: vec![1],
+        ..Default::default()
+    };
+    assert!(
+        reuse::reuse(
+            &sg1,
+            &[1],
+            &[0],
+            &[0],
+            &prev,
+            &OrderConfig::default(),
+            &Limits::default(),
+        )
+        .is_err()
+    );
+
+    // 5. Rng::below(n) handles n > u32::MAX + 1 without u64 overflow.
+    let mut rng = Rng::new(123);
+    let big = u64::from(u32::MAX) + 100;
+    for _ in 0..64 {
+        assert!(rng.below(big) < big);
+    }
+
+    // 6. Dijkstra::run_multi returns immediately when targets is empty.
+    let mut dij = Dijkstra::new(g2.node_count());
+    dij.run_multi(&g2, &[10], &[(0, 0)], &[]);
+    assert_eq!(dij.settled, 0);
+
+    // 7. FlowCutter::min_node_cut handles duplicate terminals cleanly across repeated runs.
+    let lg = LocalGraph {
+        first_out: &[0, 1, 3, 5, 6],
+        head: &[1, 0, 2, 1, 3, 2],
+    };
+    let mut fc = FlowCutter::new(&lg);
+    let c1 = fc.min_node_cut(&[0, 0], &[3, 3], 0, 0).expect("cut 1");
+    let c2 = fc.min_node_cut(&[0, 0], &[3, 3], 0, 0).expect("cut 2");
+    assert_eq!(c1.sep.len(), 1);
+    assert_eq!(c2.sep.len(), 1);
+
+    // 8. nearest_brute with metric >= 32 returns None without shift overflow.
+    let mut rng = Rng::new(7);
+    let s = cch_build::synth::pack(&mut rng, 20, 100.0, false);
+    let pack = Pack::from_bytes(&s.bytes).unwrap();
+    assert!(nearest_brute(&pack, 32, 0.0, 0.0, f64::INFINITY).is_none());
+
+    // 9. turns::copies handles repeating-prefix KMP fallback and loop reentry
+    //    (sequence[0] == sequence[last]) accurately against turn_oracle.
+    {
+        // Two-way path 0-1-2-3-4 plus a triangle loop 0-1-2-0.
+        // Edges: e0=(0,1), e1=(1,2), e2=(2,0), e3=(2,3).
+        // Arcs (bidir): 2*e for forward, 2*e+1 for reverse.
+        let edges = [
+            (0, 1), (1, 0), // e0: 0, 1
+            (1, 2), (2, 1), // e1: 2, 3
+            (2, 0), (0, 2), // e2: 4, 5
+            (2, 3), (3, 2), // e3: 6, 7
+        ];
+        let (gt, ids) =
+            Graph::from_edges(4, &edges, vec![0, 10, 20, 30], vec![0, 0, 10, 10]).unwrap();
+        let mut arc_edge = vec![0u32; edges.len()];
+        for (i, &id) in ids.iter().enumerate() {
+            arc_edge[id as usize] = i as u32;
+        }
+        let w = vec![10u32; edges.len()];
+        // Loop restriction: e0 -> e1 -> e2 -> e0 (starts and ends on e0), plus
+        // repeating-prefix restriction: e0 -> e1 -> e2 -> e0 -> e1 -> e3 (KMP fallback).
+        let rs = vec![
+            Restriction {
+                only: false,
+                edges: vec![0, 2, 4, 0],
+            },
+            Restriction {
+                only: false,
+                edges: vec![0, 2, 4, 0, 2, 6],
+            },
+        ];
+        let turned = turns::copies(&gt, &arc_edge, &w, &rs, 100, 1).expect("copies");
+        let copies = Copies::new(
+            &gt,
+            &arc_edge,
+            4,
+            |_| true,
+            Cow::Borrowed(&turned.copy_of),
+            Cow::Borrowed(&turned.moved),
+        )
+        .expect("Copies::new");
+        // Verify shortest path 0->2->3 (cost 20) and 1->2->3 (cost 20) remain intact.
+        let cw: Vec<u32> = copies.base_arc.iter().map(|&a| w[a as usize]).collect();
+        let mut dij = Dijkstra::new(copies.graph.node_count());
+        dij.run_multi(&copies.graph, &cw, &[(0, 0)], &[3]);
+        assert_eq!(dij.distance(3), 20);
+        dij.run_multi(&copies.graph, &cw, &[(1, 0)], &[3]);
+        assert_eq!(dij.distance(3), 20);
+    }
+}

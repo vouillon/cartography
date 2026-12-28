@@ -50,6 +50,9 @@ val set_point :
     stop is set. Updates the overlays. [delay_ms]: how long before the
     alternatives are looked for. *)
 
+val set_stops : t -> (float * float) list -> unit
+(** Replaces all stops in one update (at least 2 points, capped at max stops). *)
+
 val follow : t -> float -> float -> unit
 (** Moves the origin to where the user now is. An alternative that was selected
     is kept as it is while they are near it or its start. The alternatives are

@@ -665,9 +665,23 @@ fn errors_are_codes() {
     assert_eq!(rt.route(m), ERR_METRIC);
     assert_eq!(rt.customize_weights(0, &[1, 2, 3]), ERR_ARG);
     assert_eq!(rt.snap(0, 0, f64::NAN, 0.0, f64::INFINITY), NOT_FOUND);
+    assert_eq!(rt.snap(0, 0, 0.0, f64::INFINITY, f64::INFINITY), NOT_FOUND);
+    assert_eq!(rt.snap(0, 0, 1.0, 1.0, -10.0), NOT_FOUND);
+    assert_eq!(rt.snap(0, 0, 1.0, 1.0, f64::NAN), NOT_FOUND);
+    assert_eq!(rt.snap(0, 0, 1.0, 1.0, f64::NEG_INFINITY), NOT_FOUND);
     assert_eq!(rt.snap(0, 0, 1e7, 1e7, 1.0), NOT_FOUND);
     assert_eq!(rt.out()[OUT_STATUS] as i32, NOT_FOUND);
     assert_eq!(rt.out()[OUT_SNAP + SNAP_FOUND], 0.0);
+    // ERR_METRIC in rt_snap must not overwrite an existing valid snap in `out`.
+    let p = query_point(&mut rng, &pack, s.extent);
+    assert_eq!(rt.snap(0, 0, p.0, p.1, f64::INFINITY), OK);
+    assert_eq!(rt.out()[OUT_SNAP + SNAP_FOUND], 1.0);
+    assert_eq!(rt.snap(0, m, p.0, p.1, f64::INFINITY), ERR_METRIC);
+    assert_eq!(rt.out()[OUT_SNAP + SNAP_FOUND], 1.0);
+    // Turn-restricted group returns ERR_ARG on wrong weight count.
+    let sr = synth::pack_restricted(&mut rng, 120, 500.0, false, &[0, 1, 1, 1, 1], 10);
+    let mut rtr = Runtime::open(&sr.bytes).unwrap();
+    assert_eq!(rtr.customize_weights(0, &[1, 2, 3]), ERR_ARG);
 }
 
 #[test]
@@ -911,10 +925,10 @@ fn cell_pack_snap_and_route_allocate_only_to_grow() {
         }
         for ch in 0..mf.chunk_count() {
             let meta = mf.chunk(ch).unwrap();
-            if let Chunk::Cell(c) = meta.kind
-                && c % 2 == 1
-            {
-                continue;
+            match meta.kind {
+                Chunk::Cell(c) if c % 2 == 1 => continue,
+                Chunk::Transit(_, k) if k % 2 == 1 => continue,
+                _ => {}
             }
             let (b, e) = (meta.offset, meta.offset + meta.length as u64);
             assert_eq!(rt.load(ch as u32, &cp.chunks[b as usize..e as usize]), OK);
@@ -973,6 +987,13 @@ fn cell_pack_snap_and_route_allocate_only_to_grow() {
                     for c in (1..mf.cell_count()).step_by(2) {
                         let ch = mf.cell(c).unwrap().chunk;
                         rt.unload(ch);
+                    }
+                    for ch in 0..mf.chunk_count() {
+                        if let Chunk::Transit(_, k) = mf.chunk(ch).unwrap().kind
+                            && k % 2 == 1
+                        {
+                            rt.unload(ch as u32);
+                        }
                     }
                 }
             }

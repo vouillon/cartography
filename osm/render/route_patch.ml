@@ -40,6 +40,7 @@ type pack = {
 let kind_geometry = 0
 let kind_piece = 1
 let kind_metric = 2
+let kind_transit = 4
 
 let meta m i =
   match R.chunk_meta m i with
@@ -338,6 +339,37 @@ let references { dx; dy; groups; near_geometry; near_cells; near_pieces } ~old
                   String.equal
                     (profile old (meta om i).ck_arg1)
                     (profile pack c.ck_arg1))
+        else if c.ck_kind = kind_transit then
+          let cell = c.ck_arg0 in
+          let g = group_of m.c_group_first_cell m.c_group_cells cell in
+          match (groups.(g), m.c_cells_arr.(cell)) with
+          | Some g, Some info ->
+              let all points ids =
+                ordered (Array.concat (List.map points (Array.to_list ids)))
+              in
+              let box = shift dx dy pack.cells.(cell) in
+              let cells i =
+                match om.c_cells_arr.(i) with
+                | Some c -> c
+                | None -> assert false
+              in
+              Box_index.nearest near_cells.(g) 8 box
+              |> most_common
+                   ~points:(fun i ->
+                     Array.concat
+                       (List.map old_points
+                          (Array.to_list (cells i).cl_geom_chunks))
+                     |> Array.to_list |> List.sort_uniq Int.compare
+                     |> Array.of_list)
+                   (all points info.cl_geom_chunks)
+              |> List.concat_map (fun i ->
+                  Array.to_list (cells i).cl_transit_chunks
+                  |> List.filter (fun ch ->
+                      ch >= 0
+                      && String.equal
+                           (profile old (meta om ch).ck_arg1)
+                           (profile pack c.ck_arg1)))
+          | _ -> []
         else
           let cell = c.ck_arg0 in
           let g = group_of m.c_group_first_cell m.c_group_cells cell in
@@ -379,7 +411,10 @@ let identity pack = pack.identity
 let write ?max_bytes ?steps ~old pack ~dir =
   let search = search ~old pack in
   let class_of item =
-    if item >= pack.chunks then 4 else min 3 (max 0 (meta pack.m item).ck_kind)
+    if item >= pack.chunks then 5
+    else
+      let k = (meta pack.m item).ck_kind in
+      if k >= 0 && k <= 4 then k else 3
   in
   Build.write ?max_bytes ?steps ~old:(side old) (side pack)
     ~name:
@@ -388,7 +423,8 @@ let write ?max_bytes ?steps ~old pack ~dir =
          ~identity:pack.identity)
     ~chain_name:(Filename.basename (chain_file pack ~dir))
     ~dir ~task_items:32
-    ~classes:[ "geometry"; "pieces"; "metrics"; "cells"; "index pages" ]
+    ~classes:
+      [ "geometry"; "pieces"; "metrics"; "cells"; "transit"; "index pages" ]
     ~class_of ~once:true
     ~references:(fun ~old:old_reader reader ->
       let references = references search ~old pack ~old_reader ~reader in

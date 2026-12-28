@@ -267,7 +267,11 @@ let climb_scale t =
 let set_climbs t levels =
   t.climbs_of <- t.version;
   let n = Array.length levels in
-  if t.status = 0 && n > 1 && Array.length (climb_scale t) > 0 then begin
+  if
+    t.status = 0 && n > 1
+    && Array.length (climb_scale t) > 0
+    && Array.exists (fun level -> level > 0) levels
+  then begin
     let a = new%js Typed_array.uint8Array (4 * n) in
     Array.iteri
       (fun i level ->
@@ -389,18 +393,21 @@ let drive ?(background = false) t gen step k =
   let failure = ref None in
   let count d = if not background then t.pending <- t.pending + d in
   let fail e =
-    if not background then begin
-      report_fetch_error e;
-      t.on_change ()
-    end
-    else if gen = t.gen then t.searching <- false
+    if gen = t.gen then
+      if not background then begin
+        report_fetch_error e;
+        t.status <- -1;
+        finish ~notify:true t
+      end
+      else t.searching <- false
   and give_up ~notify msg =
-    if not background then begin
-      Gl.report msg;
-      t.status <- -1;
-      finish ~notify t
-    end
-    else t.searching <- false
+    if gen = t.gen then
+      if not background then begin
+        Gl.report msg;
+        t.status <- -1;
+        finish ~notify t
+      end
+      else t.searching <- false
   in
   let rec loop async n loads =
     let t0 = now () in
@@ -420,10 +427,17 @@ let drive ?(background = false) t gen step k =
                Promise.resolve ())
              all);
         count 1;
+        let done_ = ref false in
+        let release () =
+          if not !done_ then begin
+            done_ := true;
+            count (-1)
+          end
+        in
         ignore
           (some
           |> Promise.map (fun () ->
-              count (-1);
+              release ();
               if gen = t.gen then
                 match !failure with
                 | Some e -> fail e
@@ -434,7 +448,7 @@ let drive ?(background = false) t gen step k =
                         loop true (if l > loads then 0 else n + 1) l
                     | exception Failure msg -> give_up ~notify:true msg))
           |> Promise.catch (fun e ->
-              count (-1);
+              release ();
               fail e;
               Promise.resolve ()))
   in
@@ -656,6 +670,7 @@ let update ?(delay_ms = search_delay_ms) t =
   let stops = Array.to_list t.stops |> List.filter_map Fun.id in
   t.legs <-
     List.filter (fun l -> List.memq l.a stops && List.memq l.b stops) t.legs;
+  let finished = ref false in
   let rec go async i =
     if i < last t then
       match (t.stops.(i), t.stops.(i + 1)) with
@@ -669,6 +684,7 @@ let update ?(delay_ms = search_delay_ms) t =
           drive t gen (snap_step t 1 p) (fun a -> go (async || a) (i + 1))
       | _ -> go async (i + 1)
     else begin
+      finished := true;
       Option.iter (assemble t) (all_legs t);
       finish ~notify:async t;
       search_later t ~delay_ms
@@ -676,7 +692,7 @@ let update ?(delay_ms = search_delay_ms) t =
   in
   go false 0;
   (* While async work is pending, clear any previous route and show the query point. *)
-  if t.status = 2 then begin
+  if (not !finished) && t.status = 2 then begin
     update_route t;
     update_markers t
   end;
@@ -700,6 +716,13 @@ let set_point ?label ?delay_ms t i x y =
   if i >= 0 && i <= last t then begin
     t.stops.(i) <- new_stop ?label x y;
     update ?delay_ms t
+  end
+
+let set_stops t pts =
+  let pts = List.filteri (fun i _ -> i < max_stops) pts in
+  if List.length pts >= 2 then begin
+    t.stops <- Array.of_list (List.map (fun (x, y) -> new_stop x y) pts);
+    update t
   end
 
 let click t x y =
@@ -971,7 +994,9 @@ let hud_lines t =
     | 1 -> Printf.sprintf "route %s: no route between these points" name
     | 2 when Option.is_none t.stops.(0) ->
         Printf.sprintf "route %s: click to set the origin" name
-    | 2 -> Printf.sprintf "route %s: click to set the destination" name
+    | 2 when Option.is_none t.stops.(last t) ->
+        Printf.sprintf "route %s: click to set the destination" name
+    | 2 -> Printf.sprintf "route %s: fetching routing data..." name
     | s -> Printf.sprintf "route %s: error %d" name s
   in
   (* performance.now() is coarse (0.1 ms in Chrome without cross-origin isolation). *)

@@ -94,6 +94,9 @@ impl Dijkstra {
                 self.heap.push(Reverse((d, s)));
             }
         }
+        if targets.is_empty() {
+            return;
+        }
         let mut left: Vec<u32> = targets.to_vec();
         left.sort_unstable();
         left.dedup();

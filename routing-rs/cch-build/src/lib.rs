@@ -35,6 +35,16 @@ pub use contract::contract;
 pub use order::{Cutter, NestedDissection, OrderConfig, nested_dissection};
 pub use undirected::SymGraph;
 
+/// Resolves a thread-count option: `0` means the machine's available
+/// parallelism (at least `1`).
+pub fn resolve_threads(threads: usize) -> usize {
+    if threads == 0 {
+        std::thread::available_parallelism().map_or(1, |p| p.get())
+    } else {
+        threads
+    }
+}
+
 use cch::{Cch, Graph};
 use std::time::Duration;
 
@@ -110,7 +120,12 @@ impl Mapped {
     pub fn open(path: &str) -> std::io::Result<Mapped> {
         use std::os::fd::AsRawFd;
         let f = std::fs::File::open(path)?;
-        let len = f.metadata()?.len() as usize;
+        let len = usize::try_from(f.metadata()?.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "file exceeds address space",
+            )
+        })?;
         if len == 0 {
             return Ok(Mapped {
                 ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(),

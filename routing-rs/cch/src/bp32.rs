@@ -130,6 +130,9 @@ impl<'a> Cursor<'a> {
     /// A cursor at value `i` (`i <= count`) of the stream of `count` values
     /// in `bytes`, whose block offsets are `offsets`.
     pub fn at(bytes: &'a [u8], offsets: &[u32], count: usize, i: usize) -> Result<Self, Error> {
+        if i > count {
+            return Err(Error::Varint);
+        }
         let b = i / 32;
         let mut c = Cursor {
             reader: Reader::new(&[], 0),
@@ -162,7 +165,7 @@ impl<'a> Cursor<'a> {
     /// The next value.
     #[inline]
     pub fn next_value(&mut self) -> Result<u32, Error> {
-        if self.next == self.len {
+        if self.next >= self.len {
             self.fill()?;
             if self.len == 0 {
                 return Err(Error::Mismatch);
@@ -319,6 +322,9 @@ mod tests {
                     assert!(c.next_value().is_err());
                 }
             }
+            // Start index past `count` (including inside the final partial block) must error.
+            assert!(Cursor::at(&s, &off, n, n + 1).is_err());
+            assert!(Cursor::at(&s, &off, n, n + 31).is_err());
         }
     }
 

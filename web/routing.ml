@@ -73,6 +73,41 @@ let int i = num (float_of_int i)
 let call (e : exports) name args : float =
   Js.float_of_number (Js.Unsafe.meth_call e name args : Js.number Js.t)
 
+(* WebAssembly i32 pointers arrive in JS as signed 32-bit numbers; normalise to
+   unsigned 32-bit floats so offsets >= 1 GiB (wasm_of_ocaml 31-bit int) or
+   >= 2 GiB (signed i32) stay valid byteOffsets. *)
+let call_ptr (e : exports) name args : float =
+  Js.float_of_number
+    (Js.Unsafe.fun_call
+       (Js.Unsafe.pure_js_expr "(x => x >>> 0)")
+       [| num (call e name args) |])
+
+let u8_view (buf : Typed_array.arrayBuffer Js.t) (off : float) (len : int) :
+    Typed_array.uint8Array Js.t =
+  Js.Unsafe.fun_call
+    (Js.Unsafe.pure_js_expr "(b, o, n) => new Uint8Array(b, o, n)")
+    [| Js.Unsafe.inject buf; num off; int len |]
+
+let u32_view (buf : Typed_array.arrayBuffer Js.t) (off : float) (len : int) :
+    Typed_array.uint32Array Js.t =
+  Js.Unsafe.fun_call
+    (Js.Unsafe.pure_js_expr "(b, o, n) => new Uint32Array(b, o, n)")
+    [| Js.Unsafe.inject buf; num off; int len |]
+
+let f32_view (buf : Typed_array.arrayBuffer Js.t) (off : float) (len : int) :
+    Typed_array.float32Array Js.t =
+  Js.Unsafe.fun_call
+    (Js.Unsafe.pure_js_expr "(b, o, n) => new Float32Array(b, o, n)")
+    [| Js.Unsafe.inject buf; num off; int len |]
+
+let f64_view (buf : Typed_array.arrayBuffer Js.t) (off : float) (len : int) :
+    Typed_array.float64Array Js.t =
+  Js.Unsafe.fun_call
+    (Js.Unsafe.pure_js_expr "(b, o, n) => new Float64Array(b, o, n)")
+    [| Js.Unsafe.inject buf; num off; int len |]
+
+let ensure_open t = if t.closed then invalid_arg "Routing: closed"
+
 let memory (e : exports) : Typed_array.arrayBuffer Js.t =
   Js.Unsafe.get (Js.Unsafe.get e "memory") "buffer"
 
@@ -84,22 +119,19 @@ let instantiate (bytes : Typed_array.arrayBuffer Js.t) : exports Promise.t =
   |> Promise.map (fun r -> Js.Unsafe.get (Js.Unsafe.get r "instance") "exports")
 
 let make_views t =
+  ensure_open t;
   let buf = memory t.exports in
-  let out_ptr = int_of_float (call t.exports "rt_out" [| num t.handle |]) in
-  let poly_ptr =
-    int_of_float (call t.exports "rt_polyline" [| num t.handle |])
-  in
-  let out = new%js Typed_array.float64Array_inBuffer buf out_ptr out_len in
+  let out_ptr = call_ptr t.exports "rt_out" [| num t.handle |] in
+  let poly_ptr = call_ptr t.exports "rt_polyline" [| num t.handle |] in
+  let out = f64_view buf out_ptr out_len in
   t.buffer <- buf;
   t.out <- Bigarray.array1_of_genarray (Typed_array.to_genarray out);
-  t.poly <-
-    new%js Typed_array.float32Array_inBuffer
-      buf poly_ptr
-      (2 * int_of_float t.out.{out_poly_capacity});
+  t.poly <- f32_view buf poly_ptr (2 * int_of_float t.out.{out_poly_capacity});
   t.poly_xy <- Bigarray.array1_of_genarray (Typed_array.to_genarray t.poly);
   t.views <- t.views + 1
 
 let check_views t =
+  ensure_open t;
   if
     (not (Js.strict_equals (memory t.exports) t.buffer))
     || t.poly##.length <> 2 * int_of_float t.out.{out_poly_capacity}
@@ -109,19 +141,16 @@ let now () = Js.to_float Performance.performance##now
 
 let copy_in exports (buf : Typed_array.arrayBuffer Js.t) =
   let len = buf##.byteLength in
-  let ptr = call exports "rt_alloc" [| int len |] in
+  let ptr = call_ptr exports "rt_alloc" [| int len |] in
   if ptr =. 0. then failwith "routing: rt_alloc failed";
-  let dst =
-    new%js Typed_array.uint8Array_inBuffer
-      (memory exports) (int_of_float ptr) len
-  in
+  let dst = u8_view (memory exports) ptr len in
   dst##set_fromTypedArray (new%js Typed_array.uint8Array_fromBuffer buf) 0;
   (ptr, len)
 
 let open_ exports (pack : Typed_array.arrayBuffer Js.t) =
   let header = Route_pack.read_header (Pack_source.of_array_buffer pack) in
   let ptr, len = copy_in exports pack in
-  let handle = call exports "rt_open" [| num ptr; int len |] in
+  let handle = call_ptr exports "rt_open" [| num ptr; int len |] in
   if handle =. 0. then
     failwith
       (Printf.sprintf "routing: rt_open rejected the pack (error %.0f)"
@@ -188,7 +217,7 @@ let open_cells ?store exports (manifest : Typed_array.arrayBuffer Js.t) ~url =
     }
   in
   let ptr, len = copy_in exports manifest in
-  let handle = call exports "rt_cells_open" [| num ptr; int len |] in
+  let handle = call_ptr exports "rt_cells_open" [| num ptr; int len |] in
   if handle =. 0. then
     failwith
       (Printf.sprintf
@@ -260,6 +289,7 @@ let note_load c =
   List.iter (fun f -> f ()) l
 
 let load_page_buf t pg (buf : Typed_array.arrayBuffer Js.t) ~verified =
+  ensure_open t;
   let c = cells_exn t in
   let ptr, len = copy_in t.exports buf in
   let s =
@@ -273,7 +303,7 @@ let load_page_buf t pg (buf : Typed_array.arrayBuffer Js.t) ~verified =
            int (if verified then 1 else 0);
          |])
   in
-  make_views t;
+  check_views t;
   if s <> 0 then failwith (Printf.sprintf "routing: page %d rejected (%d)" pg s);
   let ids =
     Route_pack.load_cells_page c.manifest pg (Pack_source.of_array_buffer buf)
@@ -290,6 +320,7 @@ let load_page_buf t pg (buf : Typed_array.arrayBuffer Js.t) ~verified =
   ids
 
 let load_chunk t chunk (buf : Typed_array.arrayBuffer Js.t) ~verified =
+  ensure_open t;
   let c = cells_exn t in
   let ptr, len = copy_in t.exports buf in
   let s =
@@ -303,7 +334,7 @@ let load_chunk t chunk (buf : Typed_array.arrayBuffer Js.t) ~verified =
            int (if verified then 1 else 0);
          |])
   in
-  make_views t;
+  check_views t;
   if s <> 0 then
     failwith (Printf.sprintf "routing: chunk %d rejected (%d)" chunk s);
   c.loaded.(chunk) <- true;
@@ -382,7 +413,14 @@ let runs ?(parts = [||]) ~gap ~range ids =
     (List.sort (fun a b -> Float.compare (fst (range a)) (fst (range b))) ids)
   |> List.rev_map (fun (a, b, l) -> (a, b, List.rev l))
 
+let wait_loaded loaded id p =
+  Promise.catch
+    (fun e -> if loaded.(id) then Promise.resolve () else Promise.reject e)
+    p
+
 let rec fetch_pages t pages =
+  if t.closed then reject_msg "routing: closed"
+  else
   let c = cells_exn t in
   let pages = List.sort_uniq compare pages in
   let todo =
@@ -391,7 +429,11 @@ let rec fetch_pages t pages =
       pages
   in
   let waits =
-    List.filter_map (fun pg -> Int_tbl.find_opt c.pending_pages pg) pages
+    List.filter_map
+      (fun pg ->
+        Option.map (wait_loaded c.page_loaded pg)
+          (Int_tbl.find_opt c.pending_pages pg))
+      pages
   in
   if List.is_empty todo then Promise.all waits |> Promise.map ignore
   else begin
@@ -482,6 +524,8 @@ let rec fetch_pages t pages =
           |> Promise.map (fun l -> found @ List.concat l))
       |> Promise.then_ (fun l -> Promise.all waits |> Promise.map (fun _ -> l))
       |> Promise.then_ (fun bufs ->
+          if t.closed then reject_msg "routing: closed"
+          else begin
           let retry = ref [] in
           let loaded_ids = ref [] in
           let error = ref None in
@@ -495,6 +539,8 @@ let rec fetch_pages t pages =
                     begin match load_page_buf t pg buf ~verified with
                     | ids -> loaded_ids := ids @ !loaded_ids
                     | exception Failure msg -> error := Some msg
+                    | exception Map_format.Container.Format_error msg ->
+                        error := Some msg
                     end
                   else
                     match load_page_buf t pg buf ~verified with
@@ -502,7 +548,7 @@ let rec fetch_pages t pages =
                         c.store_hits <- c.store_hits + 1;
                         c.store_bytes <- c.store_bytes +. float buf##.byteLength;
                         loaded_ids := ids @ !loaded_ids
-                    | exception Failure msg ->
+                    | exception (Failure msg | Map_format.Container.Format_error msg) ->
                         Console.console##warn
                           (Js.string
                              (Printf.sprintf
@@ -525,7 +571,8 @@ let rec fetch_pages t pages =
           | None ->
               notify ();
               if List.is_empty !retry then Promise.resolve ()
-              else fetch_pages t !retry)
+              else fetch_pages t !retry
+          end)
     in
     List.iter (fun pg -> Int_tbl.replace c.pending_pages pg p) todo;
     ignore
@@ -552,7 +599,7 @@ let chunk_key c ch =
 
 (* Whether a chunk can be loaded: the geometry of a piece or a cell comes first. *)
 let geometry_there c ch =
-  let there = Array.for_all (fun g -> not (Int_tbl.mem c.pending g)) in
+  let there = Array.for_all (fun g -> c.loaded.(g)) in
   match c.manifest.c_chunks.(ch) with
   | Some { ck_kind = 1; ck_arg0 = p; _ } ->
       there c.manifest.c_pieces_arr.(p).p_geom_chunks
@@ -560,9 +607,20 @@ let geometry_there c ch =
       match c.manifest.c_cells_arr.(cell) with
       | Some ci -> there ci.cl_geom_chunks
       | None -> false)
+  | Some { ck_kind = 4; ck_arg0 = cell; _ } -> (
+      match c.manifest.c_cells_arr.(cell) with
+      | Some ci ->
+          let ok = ref true in
+          for i = 0 to ci.cl_tgeom_count - 1 do
+            if not c.loaded.(ci.cl_geom_chunks.(i)) then ok := false
+          done;
+          !ok
+      | None -> false)
   | _ -> true
 
 let rec fetch_chunks t chunks =
+  if t.closed then reject_msg "routing: closed"
+  else
   let c = cells_exn t in
   let chunks = List.sort_uniq compare chunks in
   let todo =
@@ -571,9 +629,18 @@ let rec fetch_chunks t chunks =
       chunks
   in
   let waits =
-    List.filter_map (fun ch -> Int_tbl.find_opt c.pending ch) chunks
+    List.filter_map
+      (fun ch ->
+        Option.map (wait_loaded c.loaded ch) (Int_tbl.find_opt c.pending ch))
+      chunks
   in
   if List.is_empty todo then Promise.all waits |> Promise.map ignore
+  else if
+    Option.is_some c.store
+    && List.exists (fun ch -> Option.is_none c.keys.(ch)) todo
+  then
+    let ch = List.find (fun ch -> Option.is_none c.keys.(ch)) todo in
+    reject_msg (Printf.sprintf "routing: chunk %d key not loaded" ch)
   else begin
     let range = Route_pack.chunk_range c.manifest in
     let parts = c.manifest.c_chunk_parts in
@@ -662,6 +729,8 @@ let rec fetch_chunks t chunks =
        damaged) is left to [load_sorted], once everything is there. *)
     let waiting = ref [] in
     let arrived items =
+      if t.closed then ()
+      else
       waiting :=
         List.filter
           (fun (ch, buf, from_store, verified) ->
@@ -680,6 +749,8 @@ let rec fetch_chunks t chunks =
           (by_kind (items @ !waiting))
     in
     let rec load_sorted sorted =
+      if t.closed then reject_msg "routing: closed"
+      else begin
       let retry = ref [] in
       let deferred = ref [] in
       let failed_kind = ref max_int in
@@ -723,6 +794,7 @@ let rec fetch_chunks t chunks =
                 let rest = List.rev !deferred in
                 if List.is_empty rest then Promise.resolve ()
                 else load_sorted rest)
+      end
     in
     let from_net =
       Promise.all
@@ -790,17 +862,25 @@ let fetch_needed t items =
 
 let fetch_some t items ~after =
   let c = cells_exn t in
+  let done_ = ref false in
   let progress =
     Promise.make (fun ~resolve ~reject:_ ->
         c.on_load <-
           (fun () ->
-            ignore
-              (Dom_html.window##setTimeout
-                 (Js.wrap_callback (fun () -> resolve ()))
-                 (Js.float after)))
+            if not !done_ then
+              ignore
+                (Dom_html.window##setTimeout
+                   (Js.wrap_callback (fun () ->
+                        if not !done_ then resolve ()))
+                   (Js.float after)))
           :: c.on_load)
   in
   let all = fetch_needed t items in
+  let mark_done _ =
+    done_ := true;
+    Promise.resolve ()
+  in
+  ignore (Promise.then_ mark_done all |> Promise.catch mark_done);
   (all, Promise.race [ all; progress ])
 
 let loads t = match t.cells with Some c -> c.loads | None -> 0
@@ -813,16 +893,13 @@ let fetch_all t =
       fetch_chunks t (List.init (Route_pack.chunk_count c.manifest) Fun.id))
 
 let needed t =
+  ensure_open t;
   let n = int_of_float t.out.{out_need_count} in
   if n <= 0 then []
   else begin
-    let ptr =
-      int_of_float (call t.exports "rt_cells_needed" [| num t.handle |])
-    in
+    let ptr = call_ptr t.exports "rt_cells_needed" [| num t.handle |] in
     check_views t;
-    let a =
-      new%js Typed_array.uint32Array_inBuffer (memory t.exports) ptr (2 * n)
-    in
+    let a = u32_view (memory t.exports) ptr (2 * n) in
     List.init n (fun i ->
         let kind =
           int_of_float (Js.float_of_number (Typed_array.unsafe_get a (2 * i)))
@@ -878,6 +955,7 @@ let is_customized t k =
   | None -> k >= 0 && k < Array.length t.customized && t.customized.(k)
 
 let status t name args =
+  ensure_open t;
   let s = int_of_float (call t.exports name args) in
   check_views t;
   s
@@ -959,7 +1037,9 @@ let close t =
   if not t.closed then begin
     t.closed <- true;
     ignore (call t.exports "rt_close" [| num t.handle |]);
-    t.out <- Bigarray.Array1.create Bigarray.float64 Bigarray.c_layout 0
+    t.out <- Bigarray.Array1.create Bigarray.float64 Bigarray.c_layout 0;
+    t.poly <- new%js Typed_array.float32Array 0;
+    t.poly_xy <- Bigarray.Array1.create Bigarray.float32 Bigarray.c_layout 0
   end
 
 let open_any ?store exports (buf : Typed_array.arrayBuffer Js.t) ~url =

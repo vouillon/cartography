@@ -65,10 +65,14 @@ pub fn write(
     let table_end = HEADER_LEN + ENTRY_LEN * sections.len();
     let mut offsets = Vec::with_capacity(sections.len());
     let mut end = table_end;
-    for (name, p) in sections {
+    for (i, (name, p)) in sections.iter().enumerate() {
         assert!(
             !name.is_empty() && name.len() <= NAME_LEN && name.is_ascii() && !name.contains('\0'),
             "bad section name {name:?}"
+        );
+        assert!(
+            !sections[..i].iter().any(|(prev, _)| prev == name),
+            "duplicate section name {name:?}"
         );
         let off = align(end);
         offsets.push(off);

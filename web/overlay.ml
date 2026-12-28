@@ -193,6 +193,25 @@ let set_ramp t l colours =
   l.ramp <- None;
   Option.iter
     (fun (a : Typed_array.uint8Array Js.t) ->
+      let n = a##.length / 4 in
+      let max_tex = max 2 (gl##getParameter gl##._MAX_TEXTURE_SIZE_) in
+      let a, w =
+        if n <= max_tex then (a, n)
+        else begin
+          let b = new%js Typed_array.uint8Array (4 * max_tex) in
+          for j = 0 to max_tex - 1 do
+            let src =
+              int_of_float (float j *. float (n - 1) /. float (max_tex - 1))
+            in
+            for k = 0 to 3 do
+              Typed_array.set b
+                ((4 * j) + k)
+                (Typed_array.unsafe_get a ((4 * src) + k))
+            done
+          done;
+          (b, max_tex)
+        end
+      in
       let tex = gl##createTexture in
       gl##activeTexture gl##._TEXTURE4;
       gl##bindTexture gl##._TEXTURE_2D_ tex;
@@ -203,7 +222,7 @@ let set_ramp t l colours =
              i gl##._TEXTURE_2D_;
              i 0;
              i gl##._RGBA;
-             i (a##.length / 4);
+             i w;
              i 1;
              i 0;
              i gl##._RGBA;

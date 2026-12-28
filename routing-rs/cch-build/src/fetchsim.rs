@@ -28,8 +28,10 @@ pub struct Sim<'a> {
     pub requests: u64,
     /// Bytes fetched (the root manifest included, plus pages, chunks, and gaps).
     pub bytes: u64,
-    /// Bytes fetched by kind: `[geom, piece, piece_metric, cell, page, gaps]`.
+    /// Bytes fetched by kind: `[geom, piece, piece_metric+transit, cell, page, gaps]`.
     pub by_kind: [u64; 6],
+    /// Bytes fetched specifically for `OSMRTRAN` transit chunks (included in `by_kind[2]`).
+    pub transit_bytes: u64,
     /// Per cell (over all groups): why it was fetched, if it was.
     pub cause: Vec<Option<Cause>>,
     /// The last route found: cost, length (dm), polyline points, path arcs.
@@ -79,6 +81,7 @@ impl<'a> Sim<'a> {
             requests: 0,
             bytes: manifest.len() as u64,
             by_kind: [0; 6],
+            transit_bytes: 0,
             cause: vec![None; cells],
             last: None,
             route_s: 0.0,
@@ -140,6 +143,10 @@ impl<'a> Sim<'a> {
                 Chunk::Geom(_) => 0,
                 Chunk::Piece(_) => 1,
                 Chunk::PieceMetric(_, _) => 2,
+                Chunk::Transit(_, _) => {
+                    self.transit_bytes += e - b;
+                    2
+                }
                 Chunk::Cell(cell_id) => {
                     self.cause[cell_id as usize].get_or_insert(cause);
                     3
@@ -163,6 +170,7 @@ impl<'a> Sim<'a> {
             Chunk::Geom(_) => 0,
             Chunk::Piece(_) => 1,
             Chunk::PieceMetric(_, _) => 2,
+            Chunk::Transit(_, _) => 2,
             Chunk::Cell(_) => 3,
         };
         chs.sort_unstable_by_key(|&c| (load_order(self.r.manifest(), c), c));

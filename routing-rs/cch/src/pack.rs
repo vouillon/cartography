@@ -418,12 +418,18 @@ impl<'a> Pack<'a> {
         if !has_length && metric_group.len() != profiles.len() {
             return Err(Error::BadSection("groups"));
         }
+        if metric_group[..profiles.len()]
+            .iter()
+            .any(|&g| g >= profiles.len())
+        {
+            return Err(Error::Invalid("groups: each group needs a profile"));
+        }
         let ng = metric_group[..profiles.len()]
             .iter()
             .max()
             .map_or(0, |&g| g + 1);
         if (0..ng).any(|g| !metric_group[..profiles.len()].contains(&g))
-            || (has_length && metric_group[profiles.len()] >= ng.max(1))
+            || (has_length && (ng == 0 || metric_group[profiles.len()] >= ng))
         {
             return Err(Error::Invalid("groups: each group needs a profile"));
         }
@@ -681,7 +687,7 @@ fn check_topology(graph: &Graph, cch: &Cch, open: impl Fn(usize) -> bool) -> Res
             let ok = if !open(a) {
                 cch.edge_dir[a] == DIR_NONE
             } else if u == v {
-                cch.rank_of(u).is_some()
+                cch.rank_of(u).is_some() && cch.edge_dir[a] == DIR_NONE
             } else {
                 match (cch.rank_of(u), cch.rank_of(v), cch.edge_dir[a]) {
                     (Some(ru), Some(rv), d) if d != DIR_NONE => {

@@ -167,6 +167,8 @@ impl<'a> Copies<'a> {
                     head[i] = g.head[a];
                     base_arc[i] = a as u32;
                     dir_slot[d] = i as u32;
+                } else if slot & MOVED_FLAG == 0 {
+                    return Err(Error::Invalid("copies: duplicate arc for edge direction"));
                 } else {
                     let gi = (slot & !MOVED_FLAG) as usize;
                     let lo = moved_first[gi] as usize;

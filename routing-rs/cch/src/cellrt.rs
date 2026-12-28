@@ -19,9 +19,9 @@ use crate::alt::{self, Arc, Label, Limits, Search, Source};
 use crate::cells::{
     Cell, Chunk, E_SOURCE_LOW, Edges, GROUP_CELLS, GROUP_FIRST_CELL, GROUP_FIRST_PAGE,
     GROUP_FIRST_PIECE, GROUP_METRICS, GROUP_PAGES, GROUP_PIECES, Geom, Manifest, Piece,
-    PieceMetric, RankOwner,
+    PieceMetric, RankOwner, SIZE_EDGES, Transit,
 };
-use crate::customize::{EDGE, How, NO_HOW, Pair, Up, is_mid, relax};
+use crate::customize::{EDGE, How, NO_HOW, Pair, is_mid};
 use crate::route::{Kind, Route, RouteError, part};
 use crate::sha256::sha256_128;
 use crate::snap::{
@@ -33,11 +33,28 @@ use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// A parsed value borrowing from a buffer it owns. The value is declared
-/// first, so it is dropped before the buffer.
+/// A parsed value borrowing from a buffer it owns. The backing buffer is held
+/// as raw parts rather than `Box<[u64]>` so moving `Owned` never reasserts
+/// `Box` uniqueness over live shared references stored inside `value`.
 pub(crate) struct Owned<T> {
-    value: T,
-    _buf: Option<Box<[u64]>>,
+    value: core::mem::ManuallyDrop<T>,
+    buf: Option<(*mut u64, usize)>,
+}
+
+// SAFETY: `Owned<T>` exclusively owns its backing heap allocation (if any)
+// and drops `value` before freeing that allocation.
+unsafe impl<T: Send> Send for Owned<T> {}
+unsafe impl<T: Sync> Sync for Owned<T> {}
+
+impl<T> Drop for Owned<T> {
+    fn drop(&mut self) {
+        // SAFETY: `value` is dropped exactly once here, before `buf` is freed.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.value) };
+        if let Some((ptr, words)) = self.buf.take() {
+            // SAFETY: `(ptr, words)` came from `Box::into_raw` on a `Box<[u64]>`.
+            drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, words)) });
+        }
+    }
 }
 
 impl<T> Owned<T> {
@@ -47,28 +64,47 @@ impl<T> Owned<T> {
         parse: impl FnOnce(&'static [u8]) -> Result<T, Error>,
     ) -> Result<Self, Error> {
         Ok(Owned {
-            value: parse(bytes)?,
-            _buf: None,
+            value: core::mem::ManuallyDrop::new(parse(bytes)?),
+            buf: None,
         })
     }
 
     /// Parses `len` bytes of `buf` with `parse`.
+    ///
+    /// Crate-internal invariant: `T` may borrow from the `'static` slice passed
+    /// to `parse`, and callers of `Deref`/`DerefMut` must not copy `'static`
+    /// references out of `Owned<T>` or swap two `Owned<T>` values across
+    /// different backing allocations.
     pub(crate) fn new(
         buf: Box<[u64]>,
         len: usize,
         parse: impl FnOnce(&'static [u8]) -> Result<T, Error>,
     ) -> Result<Self, Error> {
-        if len > buf.len() * 8 {
+        struct BufGuard(Option<(*mut u64, usize)>);
+        impl Drop for BufGuard {
+            fn drop(&mut self) {
+                if let Some((ptr, words)) = self.0.take() {
+                    // SAFETY: `(ptr, words)` came from `Box::into_raw` on a `Box<[u64]>`.
+                    drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, words)) });
+                }
+            }
+        }
+        if len.div_ceil(8) > buf.len() {
             return Err(Error::Truncated);
         }
-        // SAFETY: `buf` is owned by this struct, never mutated or reallocated
-        // while `value` exists, and dropped after `value`. The `'static`
-        // lifetime never escapes `Owned`.
-        let bytes: &'static [u8] =
-            unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const u8, len) };
+        let words = buf.len();
+        let ptr = Box::into_raw(buf) as *mut u64;
+        let mut guard = BufGuard(Some((ptr, words)));
+        // SAFETY: `ptr` points to `words` initialized `u64`s (`words * 8 >= len`).
+        // The allocation is never mutated or reallocated while `value` exists,
+        // `BufGuard` frees `(ptr, words)` on error or panic, and `Owned::drop`
+        // drops `value` before freeing `(ptr, words)`.
+        let bytes: &'static [u8] = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
+        let value = parse(bytes)?;
+        let buf = guard.0.take();
         Ok(Owned {
-            value: parse(bytes)?,
-            _buf: Some(buf),
+            value: core::mem::ManuallyDrop::new(value),
+            buf,
         })
     }
 }
@@ -108,15 +144,17 @@ const NO_HANDLE: Handle = (INVALID, INVALID);
 const NO_PRED: (u32, u32) = (INVALID, INVALID);
 
 /// Reusable scratch buffers for cell customisation (avoids keeping per-cell
-/// downward indices, `node_arc`, and corridor-cell `w` arrays in RAM).
+/// downward indices and `node_arc` arrays in RAM).
 #[derive(Default)]
 struct CustScratch {
+    down_cell: Option<u32>,
     down_first: Vec<u32>,
     down_next: Vec<u32>,
     down_tail: Vec<u32>,
     down_arc: Vec<u32>,
     node_arc: Vec<u32>,
-    w_tmp: Vec<Pair>,
+    sub_stack: Vec<u32>,
+    sub_nodes: Vec<u32>,
     ws: Vec<u32>,
 }
 
@@ -127,8 +165,9 @@ impl CustScratch {
             + self.down_tail.capacity()
             + self.down_arc.capacity()
             + self.node_arc.capacity()
+            + self.sub_stack.capacity()
+            + self.sub_nodes.capacity()
             + self.ws.capacity())
-            + 8 * self.w_tmp.capacity()
     }
 }
 
@@ -157,10 +196,13 @@ struct CellPart {
     geom_first: Vec<u32>,
     edge_id: Vec<u32>,
     edge_len: Vec<u32>,
-    /// Per metric slot of the cell's group: customised weights (kept only for
-    /// endpoint / explicitly customised cells) and unpack ways.
+    /// Per metric slot of the cell's group: customised weights and unpack ways,
+    /// populated either incrementally per elimination-tree subtree (transit
+    /// unpack) or for the full cell (endpoint / query customisation).
     w: Vec<Vec<Pair>>,
     how: Vec<Vec<[How; 2]>>,
+    node_done: Vec<Vec<u8>>,
+    has_init: Vec<bool>,
     has_w: Vec<bool>,
     has_how: Vec<bool>,
     /// Query scratch (allocated lazily only when the cell is a query endpoint).
@@ -178,6 +220,22 @@ struct GeomPart {
     mask: u32,
     tree: Option<SnapTree>,
     bytes: usize,
+}
+
+/// A loaded pre-unpacked piece transit DAG (`OSMRTRAN`).
+struct TransitPart {
+    t: Transit,
+    geom: Vec<u32>,
+    geom_first: Vec<u32>,
+    bytes: usize,
+}
+
+impl TransitPart {
+    #[inline]
+    fn geom_of(&self, e: u32) -> (usize, u32) {
+        let i = self.geom_first.partition_point(|&f| f <= e) - 1;
+        (i, e - self.geom_first[i])
+    }
 }
 
 impl PiecePart {
@@ -226,6 +284,11 @@ impl CellPart {
     }
 
     #[inline]
+    fn is_node_done(&self, sl: usize, z: u32) -> bool {
+        self.has_how[sl] || (self.has_init[sl] && self.node_done[sl][z as usize] != 0)
+    }
+
+    #[inline]
     fn ensure_query_scratch(&mut self) {
         let k = self.c.k as usize;
         if self.fwd.len() != k {
@@ -241,6 +304,7 @@ impl CellPart {
         self.bytes
             + 8 * self.w.iter().map(Vec::len).sum::<usize>()
             + 8 * self.how.iter().map(Vec::len).sum::<usize>()
+            + self.node_done.iter().map(Vec::len).sum::<usize>()
             + 4 * (self.fwd.capacity() + self.bwd.capacity())
             + 8 * (self.fwd_pred.capacity() + self.bwd_pred.capacity())
     }
@@ -375,14 +439,20 @@ struct Step {
     up: bool,
 }
 
-/// An edge of an unpacked path: part (`0..ns` piece, `ns..` cell), local edge,
-/// along its shape.
+/// High bit on [`PathEdge::part`] marking a leaf edge from `OSMRTRAN`.
+const TRANSIT_PART: u32 = 1 << 31;
+
+/// Sentinel `Handle.0` carrying a global rank resolved lazily in [`Net::distance`].
+const RANK_HANDLE: u32 = INVALID - 1;
+
+/// An edge of an unpacked path: part (`0..ns` piece, `ns..` cell, or
+/// `TRANSIT_PART | pp_id` transit leaf), local edge, along its shape.
 #[derive(Clone, Copy, Debug, Default)]
 struct PathEdge {
     part: u32,
     edge: u32,
     along: bool,
-    /// The vertex where it arrives, local to `part`.
+    /// The vertex where it arrives, local to `part` (or global rank if `TRANSIT_PART`).
     to: u32,
 }
 
@@ -433,6 +503,8 @@ pub struct CellRouter {
     pieces: Vec<Option<PiecePart>>,
     /// Per piece `p`, per metric slot `0..GROUP_METRICS`: precomputed metric.
     piece_metrics: Vec<Vec<Option<PieceMetric>>>,
+    /// Per `(cell_id, metric_slot)`: pre-unpacked transit DAG (`OSMRTRAN`).
+    transits: BTreeMap<(u32, usize), TransitPart>,
     cells: BTreeMap<u32, CellPart>,
     geoms: BTreeMap<u32, GeomPart>,
     metrics: usize,
@@ -441,6 +513,8 @@ pub struct CellRouter {
     slot: Vec<usize>,
     /// Profile weight slot (`0..group_profiles.count`, or `group_profiles.count` for length).
     weight_slot: Vec<usize>,
+    /// Metric slot used by the last unpack (for `path_edges`).
+    last_slot: usize,
     /// Cells customised by the last [`CellRouter::customize`] or [`CellRouter::route`].
     pub last_customized_cells: u32,
     /// Snapped endpoints.
@@ -450,6 +524,7 @@ pub struct CellRouter {
     dist: u32,
     stack: Vec<Step>,
     top: Vec<Step>,
+    tstack: Vec<u32>,
     /// The vertices or copies where the last route could leave the origin's edge, along
     /// its shape and against it, and reach the target's.
     ends: [[Vec<Handle>; 2]; 2],
@@ -513,12 +588,14 @@ impl CellRouter {
         Ok(CellRouter {
             pieces: (0..ns).map(|_| None).collect(),
             piece_metrics,
+            transits: BTreeMap::new(),
             cells: BTreeMap::new(),
             geoms: BTreeMap::new(),
             metrics,
             group,
             slot,
             weight_slot,
+            last_slot: 0,
             last_customized_cells: 0,
             endpoints: [None, None],
             last: (NO_HANDLE, NO_HANDLE),
@@ -526,6 +603,7 @@ impl CellRouter {
             dist: INF,
             stack: Vec::new(),
             top: Vec::new(),
+            tstack: Vec::new(),
             ends: Default::default(),
             path: Vec::new(),
             polyline: Vec::new(),
@@ -585,6 +663,7 @@ impl CellRouter {
                 self.piece_metrics[p as usize][self.slot[k as usize]].is_some()
             }
             Chunk::Cell(c) => self.cells.contains_key(&c),
+            Chunk::Transit(c, k) => self.transits.contains_key(&(c, self.slot[k as usize])),
         }
     }
 
@@ -618,14 +697,16 @@ impl CellRouter {
             .flatten()
             .map(PieceMetric::heap_bytes)
             .sum();
+        let trs: usize = self.transits.values().map(|t| t.bytes).sum();
         let cells: usize = self.cells.values().map(CellPart::heap_bytes).sum();
         let geoms: usize = self.geoms.values().map(|g| g.bytes).sum();
         pieces
             + pms
+            + trs
             + cells
             + geoms
             + self.cust.heap_bytes()
-            + 4 * self.needed_flat.capacity()
+            + 4 * (self.needed_flat.capacity() + self.tstack.capacity())
             + 20 * (self.stack.capacity() + self.top.capacity())
             + 16 * self.path.capacity()
             + 4 * self.polyline.capacity()
@@ -666,7 +747,7 @@ impl CellRouter {
         if meta.length as usize != len {
             return Err(Error::Invalid("chunk length differs from the manifest"));
         }
-        if len > buf.len() * 8 {
+        if len.div_ceil(8) > buf.len() {
             return Err(Error::Truncated);
         }
         // SAFETY: `len <= 8 * buf.len()`.
@@ -774,6 +855,8 @@ impl CellRouter {
                         edge_len,
                         w: vec![Vec::new(); gm],
                         how: vec![Vec::new(); gm],
+                        node_done: vec![Vec::new(); gm],
+                        has_init: vec![false; gm],
                         has_w: vec![false; gm],
                         has_how: vec![false; gm],
                         fwd: Vec::new(),
@@ -783,7 +866,41 @@ impl CellRouter {
                         bytes: b_est,
                     },
                 );
+                if self.cust.down_cell == Some(c_u32) {
+                    self.cust.down_cell = None;
+                }
                 self.drop_endpoints((self.pieces.len() + c) as u32);
+                Ok(())
+            }
+            Chunk::Transit(c_u32, k) => {
+                let c = c_u32 as usize;
+                let k = k as usize;
+                let ci = self
+                    .mf
+                    .cell(c)
+                    .ok_or(Error::Invalid("cell page not loaded"))?;
+                let tgeoms: Vec<u32> = ci.geoms[..ci.tgeom_count as usize].to_vec();
+                if tgeoms.iter().any(|q| !self.geoms.contains_key(q)) {
+                    return Err(Error::Invalid("load the part's geometry first"));
+                }
+                let t = Transit::from_bytes(bytes, c, k, &self.mf)?;
+                let mut geom_first = vec![0u32];
+                let mut acc = 0u32;
+                for &q in &tgeoms {
+                    let gp = &self.geoms.get(&q).expect("geometry").g;
+                    acc += gp.count() as u32;
+                    geom_first.push(acc);
+                }
+                let b_est = t.heap_bytes() + 4 * (tgeoms.len() + geom_first.len());
+                self.transits.insert(
+                    (c_u32, self.slot[k]),
+                    TransitPart {
+                        t,
+                        geom: tgeoms,
+                        geom_first,
+                        bytes: b_est,
+                    },
+                );
                 Ok(())
             }
         }
@@ -805,8 +922,14 @@ impl CellRouter {
             Chunk::PieceMetric(p, k) => {
                 self.piece_metrics[p as usize][self.slot[k as usize]] = None;
             }
+            Chunk::Transit(c, k) => {
+                self.transits.remove(&(c, self.slot[k as usize]));
+            }
             Chunk::Cell(c) => {
                 self.cells.remove(&c);
+                if self.cust.down_cell == Some(c) {
+                    self.cust.down_cell = None;
+                }
                 self.drop_endpoints((ns + c as usize) as u32);
             }
             Chunk::Geom(q) => {
@@ -815,7 +938,12 @@ impl CellRouter {
                         if part < ns {
                             self.pieces[part] = None;
                         } else {
-                            self.cells.remove(&((part - ns) as u32));
+                            let c_u32 = (part - ns) as u32;
+                            self.cells.remove(&c_u32);
+                            if self.cust.down_cell == Some(c_u32) {
+                                self.cust.down_cell = None;
+                            }
+                            self.transits.retain(|&(tc, _), _| tc != c_u32);
                         }
                         self.drop_endpoints(part as u32);
                     }
@@ -876,6 +1004,59 @@ impl CellRouter {
         if !self.cells.contains_key(&(c as u32)) {
             push_need_flat(&mut self.needed_flat, NEED_CHUNK, ci.chunk);
         }
+    }
+
+    fn need_transit(&mut self, c: usize, k: usize) {
+        let Some(ci) = self.mf.cell(c) else {
+            if let Some(pg) = self.mf.page_of_cell(c) {
+                push_need_flat(&mut self.needed_flat, NEED_PAGE, pg as u32);
+            }
+            return;
+        };
+        let sl = self.slot[k];
+        let tc = ci.transit_chunks.get(sl).copied().unwrap_or(INVALID);
+        if tc == INVALID {
+            return;
+        }
+        let n = ci.tgeom_count as usize;
+        for i in 0..n {
+            let q = ci.geoms[i];
+            let gc = ci.geom_chunks[i];
+            if !self.geoms.contains_key(&q) {
+                push_need_flat(&mut self.needed_flat, NEED_CHUNK, gc);
+            }
+        }
+        if !self.transits.contains_key(&(c as u32, sl)) {
+            push_need_flat(&mut self.needed_flat, NEED_CHUNK, tc);
+        }
+    }
+
+    /// Pushes all precomputed descendant piece & transit-cell needs for internal
+    /// shortcut `(p, arc, up)` into `needed_flat` in a single wave.
+    fn push_prefetched_needs(&mut self, p: usize, arc: u32, up: bool, k: usize) -> bool {
+        let sl = self.slot[k];
+        let n = match self.piece_metrics[p][sl].as_ref() {
+            Some(pm) => pm.needed_for(arc as usize, up).len(),
+            None => return false,
+        };
+        if n == 0 {
+            return false;
+        }
+        for i in 0..n {
+            let code = self.piece_metrics[p][sl]
+                .as_ref()
+                .unwrap()
+                .needed_for(arc as usize, up)[i];
+            let id = (code >> 1) as usize;
+            if code & 1 == 0 {
+                if self.pieces[id].is_none() || self.piece_metrics[id][sl].is_none() {
+                    self.need_piece(id, Some(k));
+                }
+            } else if !self.mf.page_loaded[id] {
+                self.push_need(NEED_PAGE, id as u32);
+            }
+        }
+        true
     }
 
     fn need_ancestor_chain(&mut self, start_piece: u32, k: usize) {
@@ -960,10 +1141,10 @@ impl CellRouter {
         let c0 = self.mf.group_info(g, GROUP_FIRST_CELL);
         let nm = self.mf.group_info(g, GROUP_CELLS);
         let mut count = 0u32;
-        for (_, cp) in self.cells.range_mut(c0..c0 + nm) {
+        for (&c_id, cp) in self.cells.range_mut(c0..c0 + nm) {
             cp.ensure_query_scratch();
             if !cp.has_w[sl] {
-                customize_cell(cp, sl, wsl, &mut self.cust, true)
+                customize_cell(c_id, cp, sl, wsl, &mut self.cust)
                     .map_err(|_| CellError::Route(RouteError::Inconsistent))?;
                 count += 1;
             }
@@ -980,8 +1161,10 @@ impl CellRouter {
         {
             let sl = self.slot[k];
             if sl < cp.has_w.len() {
+                cp.has_init[sl] = false;
                 cp.has_w[sl] = false;
                 cp.has_how[sl] = false;
+                cp.node_done[sl].clear();
             }
         }
     }
@@ -996,6 +1179,11 @@ impl CellRouter {
     #[inline]
     fn cell(&self, c: usize) -> &CellPart {
         self.cells.get(&(c as u32)).expect("loaded cell")
+    }
+
+    #[inline]
+    fn transit(&self, c: u32, sl: usize) -> &TransitPart {
+        self.transits.get(&(c, sl)).expect("loaded transit")
     }
 
     #[inline]
@@ -1225,7 +1413,7 @@ impl CellRouter {
         let cp = self.cells.get_mut(&c).expect("loaded cell");
         cp.ensure_query_scratch();
         if !cp.has_w[sl] {
-            customize_cell(cp, sl, wsl, &mut self.cust, true)
+            customize_cell(c, cp, sl, wsl, &mut self.cust)
                 .map_err(|_| CellError::Route(RouteError::Inconsistent))?;
             self.last_customized_cells += 1;
         }
@@ -1397,9 +1585,8 @@ impl CellRouter {
         best
     }
 
-    /// Unpacks the last query's path into `self.path`; returns its length, or
-    /// `CellError::Need` with all needed pages/chunks in [`CellRouter::needed`].
-    fn unpack(&mut self, k: usize) -> Result<usize, CellError> {
+    /// Collects the top-level bidirectional query arcs into `self.top`.
+    fn collect_top(&mut self) -> Result<(), CellError> {
         if self.meet == NO_HANDLE || self.dist == INF {
             return Err(CellError::Route(RouteError::Inconsistent));
         }
@@ -1447,8 +1634,161 @@ impl CellRouter {
             }
         }
         self.top = top;
+        Ok(())
+    }
+
+    /// Unpacks the last query's path into `self.path`; returns its length, or
+    /// `CellError::Need` with all needed pages/chunks in [`CellRouter::needed`].
+    fn unpack(&mut self, k: usize) -> Result<usize, CellError> {
+        self.collect_top()?;
         self.expand_top(k, 0)?;
         Ok(self.path.len())
+    }
+
+    /// Computes exact `(length_dm, time)` for a `ROUTE_COST_ONLY` query using
+    /// Layer 1 `OSMRSEPM` summaries + already-loaded endpoint cells (zero
+    /// transit fetches). Returns `None` if any piece in `top` lacks summaries.
+    fn summarize_cost_only(
+        &mut self,
+        k: usize,
+        s: &CEndpoint,
+        t: &CEndpoint,
+        ways: [usize; 2],
+        cost: u32,
+    ) -> Result<Option<(u32, u32)>, CellError> {
+        self.collect_top()?;
+        let sl = self.slot[k];
+        let wsl = self.weight_slot[k];
+        let is_len = k >= self.mf.profiles.len();
+        let time_metric = self.mf.time_metric[k];
+        let same_time = time_metric == k;
+        let time_wsl = self.weight_slot[time_metric];
+        let ns = self.pieces.len() as u32;
+
+        // Check every piece step has summaries before doing any work.
+        for st in &self.top {
+            if st.part < ns {
+                let pm = self.piece_metrics[st.part as usize][sl]
+                    .as_ref()
+                    .expect("piece metric");
+                if !pm.has_summary(is_len, same_time) {
+                    return Ok(None);
+                }
+            }
+        }
+
+        let gs = self.geom(s.geom);
+        let gt = self.geom(t.geom);
+        let mut len_sum = u64::from(part(
+            gs.len[s.snap.edge as usize],
+            if ways[0] == 0 { 1.0 - s.frac } else { s.frac },
+        )) + u64::from(part(
+            gt.len[t.snap.edge as usize],
+            if ways[1] == 0 { t.frac } else { 1.0 - t.frac },
+        ));
+        let mut time_inf = false;
+        let mut time_sum = if same_time {
+            u64::from(cost)
+        } else {
+            let ws = part(
+                self.edge_weight(time_wsl, s.part, s.edge, ways[0] == 0),
+                if ways[0] == 0 { 1.0 - s.frac } else { s.frac },
+            );
+            let wt = part(
+                self.edge_weight(time_wsl, t.part, t.edge, ways[1] == 0),
+                if ways[1] == 0 { t.frac } else { 1.0 - t.frac },
+            );
+            if ws == INF || wt == INF {
+                time_inf = true;
+                0
+            } else {
+                u64::from(ws) + u64::from(wt)
+            }
+        };
+
+        let inconsistent = CellError::Route(RouteError::Inconsistent);
+        let top = core::mem::take(&mut self.top);
+        let mut stack = core::mem::take(&mut self.stack);
+        let mut result = Ok(());
+        'top: for &step0 in &top {
+            if step0.part < ns {
+                let pm = self.piece_metrics[step0.part as usize][sl]
+                    .as_ref()
+                    .expect("piece metric");
+                let Some(l) = pm.shortcut_len(step0.arc as usize, step0.up, is_len) else {
+                    result = Err(inconsistent);
+                    break 'top;
+                };
+                len_sum += u64::from(l);
+                if !same_time && !time_inf {
+                    let Some(tm) = pm.shortcut_time(step0.arc as usize, step0.up, false) else {
+                        result = Err(inconsistent);
+                        break 'top;
+                    };
+                    if tm == INF {
+                        time_inf = true;
+                    } else {
+                        time_sum += u64::from(tm);
+                    }
+                }
+                continue;
+            }
+            // Endpoint cell step: unpacks strictly within this already-loaded cell.
+            stack.clear();
+            stack.push(step0);
+            while let Some(st) = stack.pop() {
+                let c = (st.part - ns) as usize;
+                if !self.cell(c).is_node_done(sl, st.lo) {
+                    let cp = self.cells.get_mut(&(c as u32)).expect("loaded cell");
+                    if customize_cell_subtree(c as u32, cp, sl, wsl, &mut self.cust, st.lo).is_err()
+                    {
+                        result = Err(inconsistent);
+                        break 'top;
+                    }
+                    self.last_customized_cells += 1;
+                }
+                let cp = self.cell(c);
+                let h = cp.how[sl][st.arc as usize][if st.up { 0 } else { 1 }];
+                if h == NO_HOW {
+                    result = Err(inconsistent);
+                    break 'top;
+                }
+                if !is_mid(h) {
+                    let e = h & !EDGE;
+                    let elen = cp.edge_len[e as usize];
+                    len_sum += u64::from(elen);
+                    if !same_time && !time_inf {
+                        let along = cp.c.edges.goes_along(e, [st.lo, st.hi], st.up, wsl, elen);
+                        let tw = cp.c.edges.weight(time_wsl, e as usize, along, elen);
+                        if tw == INF {
+                            time_inf = true;
+                        } else {
+                            time_sum += u64::from(tw);
+                        }
+                    }
+                    continue;
+                }
+                let z = h;
+                let (Some(z_lo), Some(z_hi)) = (cp.find_arc(z, st.lo), cp.find_arc(z, st.hi))
+                else {
+                    result = Err(inconsistent);
+                    break 'top;
+                };
+                push_triangle(&mut stack, st.part, z, st.lo, st.hi, z_lo, z_hi, st.up);
+            }
+        }
+        self.stack = stack;
+        self.top = top;
+        result?;
+        let length_dm = len_sum.min(u64::from(INF - 1)) as u32;
+        let time = if same_time {
+            cost
+        } else if time_inf {
+            INF
+        } else {
+            time_sum.min(u64::from(INF - 1)) as u32
+        };
+        Ok(Some((length_dm, time)))
     }
 
     /// The ends of arc `arc` of a loaded part, local to it: the lower, the higher.
@@ -1475,9 +1815,12 @@ impl CellRouter {
         let ns = self.pieces.len() as u32;
         let top = core::mem::take(&mut self.top);
         let mut stack = core::mem::take(&mut self.stack);
+        let mut tstack = core::mem::take(&mut self.tstack);
         let mut result = Ok(());
+        self.last_slot = sl;
         self.clear_needed();
         self.path.clear();
+        let max_path = self.mf.sizes[SIZE_EDGES].max(1) as usize;
 
         let mut before = 0;
         'top: for (i, &step0) in top.iter().enumerate() {
@@ -1490,9 +1833,11 @@ impl CellRouter {
                 if st.part >= ns {
                     // Cell step: always unpacks strictly within this cell.
                     let c = (st.part - ns) as usize;
-                    if !self.cell(c).has_how[sl] {
+                    if !self.cell(c).is_node_done(sl, st.lo) {
                         let cp = self.cells.get_mut(&(c as u32)).expect("loaded cell");
-                        if customize_cell(cp, sl, wsl, &mut self.cust, false).is_err() {
+                        if customize_cell_subtree(c as u32, cp, sl, wsl, &mut self.cust, st.lo)
+                            .is_err()
+                        {
                             result = Err(inconsistent);
                             break 'top;
                         }
@@ -1578,6 +1923,48 @@ impl CellRouter {
                     continue;
                 }
 
+                // Layer 2: if this shortcut enters a cell covered by a pre-unpacked
+                // `OSMRTRAN` chunk, unpack directly without loading `OSMRCELL` or customizing.
+                let tref = self.piece_metrics[p][sl]
+                    .as_ref()
+                    .expect("piece metric")
+                    .transit_ref(st.arc as usize, st.up);
+                if let Some((cell_id, root_node)) = tref {
+                    if !self.transits.contains_key(&(cell_id, sl)) {
+                        self.need_transit(cell_id as usize, k);
+                        self.push_prefetched_needs(p, st.arc, st.up, k);
+                        continue;
+                    }
+                    tstack.clear();
+                    tstack.push(root_node);
+                    while let Some(node) = tstack.pop() {
+                        let tp = self.transit(cell_id, sl);
+                        let nl = tp.t.leaf_edge.len() as u32;
+                        if node < nl {
+                            if self.path.len() >= max_path {
+                                result = Err(inconsistent);
+                                break 'top;
+                            }
+                            let code = tp.t.leaf_edge[node as usize];
+                            self.path.push(PathEdge {
+                                part: TRANSIT_PART | cell_id,
+                                edge: node,
+                                along: (code & 1) != 0,
+                                to: tp.t.leaf_head[node as usize],
+                            });
+                        } else {
+                            let idx = (node - nl) as usize;
+                            if idx >= tp.t.node_left.len() {
+                                result = Err(inconsistent);
+                                break 'top;
+                            }
+                            tstack.push(tp.t.node_right[idx]);
+                            tstack.push(tp.t.node_left[idx]);
+                        }
+                    }
+                    continue;
+                }
+
                 let owner = match self.mf.owner_of_rank(g, mid_rank) {
                     Ok(o) => o,
                     Err(_) => {
@@ -1588,11 +1975,13 @@ impl CellRouter {
                 match owner {
                     RankOwner::NeedPage(pg) => {
                         self.push_need(NEED_PAGE, pg as u32);
+                        self.push_prefetched_needs(p, st.arc, st.up, k);
                         continue;
                     }
                     RankOwner::Piece(zp) => {
                         if self.pieces[zp].is_none() || self.piece_metrics[zp][sl].is_none() {
                             self.need_piece(zp, Some(k));
+                            self.push_prefetched_needs(p, st.arc, st.up, k);
                             continue;
                         }
                         let (hi_p, hi_l) = self.mf.resolve_anc(p, st.hi);
@@ -1621,15 +2010,22 @@ impl CellRouter {
                             self.need_cell(zc);
                             continue;
                         }
-                        if !self.cell(zc).has_how[sl] {
+                        let z = mid_rank - self.cell(zc).c.rank_begin;
+                        if !self.cell(zc).is_node_done(sl, z) {
                             let cp = self.cells.get_mut(&(zc as u32)).expect("loaded cell");
-                            if customize_cell(cp, sl, wsl, &mut self.cust, false).is_err() {
+                            if customize_cell_subtree(zc as u32, cp, sl, wsl, &mut self.cust, z)
+                                .is_err()
+                            {
                                 result = Err(inconsistent);
                                 break 'top;
                             }
                             self.last_customized_cells += 1;
                         }
                         let cp = self.cell(zc);
+                        if cp.parent_piece == INVALID {
+                            result = Err(inconsistent);
+                            break 'top;
+                        }
                         let pp_id = cp.parent_piece as usize;
                         let (hi_p, hi_l) = self.mf.resolve_anc(p, st.hi);
                         let (Some(lo_anc), Some(hi_anc)) = (
@@ -1646,7 +2042,6 @@ impl CellRouter {
                             result = Err(inconsistent);
                             break 'top;
                         };
-                        let z = mid_rank - cp.c.rank_begin;
                         let (z_lo_h, z_hi_h) = (cp.c.k + bl as u32, cp.c.k + bh as u32);
                         let (Some(z_lo), Some(z_hi)) =
                             (cp.find_arc(z, z_lo_h), cp.find_arc(z, z_hi_h))
@@ -1669,6 +2064,7 @@ impl CellRouter {
             }
         }
 
+        self.tstack = tstack;
         self.stack = stack;
         let top_len = top.len();
         self.top = top;
@@ -1687,7 +2083,13 @@ impl CellRouter {
         &self.geoms.get(&q).expect("loaded geometry").g
     }
 
-    fn edge_geom(&self, part: u32, e: u32) -> (&Geom<'static>, u32) {
+    fn edge_geom(&self, part: u32, e: u32, sl: usize) -> (&Geom<'static>, u32) {
+        if part & TRANSIT_PART != 0 {
+            let tp = self.transit(part & !TRANSIT_PART, sl);
+            let te = tp.t.leaf_edge[e as usize] >> 1;
+            let (i, local) = tp.geom_of(te);
+            return (self.geom(tp.geom[i]), local);
+        }
         let ns = self.pieces.len() as u32;
         if part < ns {
             let pp = self.piece(part as usize);
@@ -1701,6 +2103,9 @@ impl CellRouter {
     }
 
     fn fraction(ps: &[[f32; 2]], seg: u32, t: f64) -> f64 {
+        if ps.len() < 2 {
+            return 0.0;
+        }
         let (mut before, mut at, mut total) = (0.0, 0.0, 0.0);
         for k in 0..ps.len() as u32 - 1 {
             let (ax, ay) = (ps[k as usize][0] as f64, ps[k as usize][1] as f64);
@@ -1742,7 +2147,7 @@ impl CellRouter {
         self.clear_needed();
         self.endpoints[slot] = None;
         self.search.clear();
-        if !(x.is_finite() && y.is_finite()) {
+        if !(x.is_finite() && y.is_finite()) || max_dist.is_nan() || max_dist < 0.0 {
             return Ok(SnapResult::None);
         }
         let g = self.group[k];
@@ -1898,8 +2303,17 @@ impl CellRouter {
             let i = pp.geom.binary_search(&best_geom).expect("geom of piece");
             pp.geom_first[i] + snap.edge
         } else {
-            let cp = self.cell(part - ns);
-            let i = cp.geom.binary_search(&best_geom).expect("geom of cell");
+            let c = part - ns;
+            let cp = self.cell(c);
+            let t = self
+                .mf
+                .cell(c)
+                .map_or(0, |ci| ci.tgeom_count as usize)
+                .min(cp.geom.len());
+            let i = cp.geom[..t]
+                .binary_search(&best_geom)
+                .or_else(|_| cp.geom[t..].binary_search(&best_geom).map(|j| t + j))
+                .expect("geom of cell");
             cp.geom_first[i] + snap.edge
         };
         let mut pts = core::mem::take(&mut self.pts);
@@ -1907,9 +2321,9 @@ impl CellRouter {
         let r = self
             .geom(best_geom)
             .edges_xy(snap.edge, snap.edge + 1, &mut pts);
-        let frac = Self::fraction(&pts, snap.seg as u32, snap.t);
         self.pts = pts;
         r.map_err(|_| CellError::Route(RouteError::Inconsistent))?;
+        let frac = Self::fraction(&self.pts, snap.seg as u32, snap.t);
         self.endpoints[slot] = Some(CEndpoint {
             qx: x,
             qy: y,
@@ -2102,14 +2516,39 @@ impl CellRouter {
             return Ok((Route { kind, ..route }, [0; 2]));
         }
         route.cost = best.0 as u32;
-        if with_path && route.kind == Kind::Graph {
-            let (x, y) = chosen;
-            if last != chosen {
-                self.distance(k, x, y);
-                route.queries += 1;
-                route.visited += self.visited;
+        if route.kind == Kind::Graph {
+            if with_path {
+                let (x, y) = chosen;
+                if last != chosen {
+                    self.distance(k, x, y);
+                    route.queries += 1;
+                    route.visited += self.visited;
+                }
+                route.arcs = self.unpack(k)? as u32;
+            } else {
+                let (x, y) = chosen;
+                if last != chosen {
+                    self.distance(k, x, y);
+                    route.queries += 1;
+                    route.visited += self.visited;
+                }
+                if let Some((len_dm, tm)) =
+                    self.summarize_cost_only(k, &s, &t, [best.1, best.2], route.cost)?
+                {
+                    route.length_dm = len_dm;
+                    route.time = tm;
+                }
             }
-            route.arcs = self.unpack(k)? as u32;
+        } else if !with_path && route.kind == Kind::Direct {
+            let gs = self.geom(s.geom);
+            route.length_dm = part(gs.len[s.snap.edge as usize], (t.frac - s.frac).abs());
+            let time_metric = self.mf.time_metric[k];
+            route.time = if time_metric == k {
+                route.cost
+            } else {
+                let tw = self.edge_weight(self.weight_slot[time_metric], s.part, s.edge, best.1 == 0);
+                part(tw, (t.frac - s.frac).abs())
+            };
         }
         Ok((route, [best.1, best.2]))
     }
@@ -2131,6 +2570,7 @@ impl CellRouter {
         let r = self.write_polyline(
             &mut out,
             &mut pts,
+            self.slot[k],
             &s,
             &t,
             route.kind,
@@ -2146,7 +2586,8 @@ impl CellRouter {
         route.time = if time_metric == k {
             route.cost
         } else {
-            let time = self.time(
+            match self.time(
+                self.slot[k],
                 self.weight_slot[time_metric],
                 &s,
                 &t,
@@ -2154,8 +2595,10 @@ impl CellRouter {
                 ways[0],
                 ways[1],
                 route.arcs as usize,
-            );
-            time.min(u64::from(INF - 1)) as u32
+            ) {
+                Some(time) => time.min(u64::from(INF - 1)) as u32,
+                None => INF,
+            }
         };
         Ok(())
     }
@@ -2178,7 +2621,6 @@ impl CellRouter {
         self.search.clear();
         self.searched = k;
         let (route, ways) = self.find(k, true)?;
-        let customized = self.last_customized_cells;
         let (Some(s), Some(t)) = (self.endpoints[0], self.endpoints[1]) else {
             return Err(CellError::Route(RouteError::NoSnap));
         };
@@ -2213,7 +2655,6 @@ impl CellRouter {
             }
         }
         let r = search.run(&mut Net { r: self, k }, max, limits);
-        self.last_customized_cells += customized;
         if r.is_err() {
             search.clear();
         }
@@ -2268,6 +2709,7 @@ impl CellRouter {
     #[allow(clippy::too_many_arguments)]
     fn time(
         &self,
+        metric_slot: usize,
         slot: usize,
         s: &CEndpoint,
         t: &CEndpoint,
@@ -2275,22 +2717,36 @@ impl CellRouter {
         exit: usize,
         entry: usize,
         arcs: usize,
-    ) -> u64 {
+    ) -> Option<u64> {
         let along = |e: &CEndpoint, fwd: bool, x: f64| {
-            u64::from(part(self.edge_weight(slot, e.part, e.edge, fwd), x))
+            let w = part(self.edge_weight(slot, e.part, e.edge, fwd), x);
+            (w != INF).then_some(u64::from(w))
         };
         if kind == Kind::Direct {
             return along(s, exit == 0, (t.frac - s.frac).abs());
         }
-        let start = along(s, exit == 0, if exit == 0 { 1.0 - s.frac } else { s.frac });
-        let end = along(
-            t,
-            entry == 0,
-            if entry == 0 { t.frac } else { 1.0 - t.frac },
-        );
-        self.path[..arcs].iter().fold(start + end, |sum, pe| {
-            sum + u64::from(self.edge_weight(slot, pe.part, pe.edge, pe.along))
-        })
+        let mut sum = along(s, exit == 0, if exit == 0 { 1.0 - s.frac } else { s.frac })?
+            + along(
+                t,
+                entry == 0,
+                if entry == 0 { t.frac } else { 1.0 - t.frac },
+            )?;
+        for pe in &self.path[..arcs] {
+            let w = if pe.part & TRANSIT_PART != 0 {
+                let tp = self.transit(pe.part & !TRANSIT_PART, metric_slot);
+                match &tp.t.leaf_time {
+                    Some(lt) => lt[pe.edge as usize],
+                    None => tp.t.leaf_w[pe.edge as usize],
+                }
+            } else {
+                self.edge_weight(slot, pe.part, pe.edge, pe.along)
+            };
+            if w == INF {
+                return None;
+            }
+            sum += u64::from(w);
+        }
+        Some(sum)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2298,6 +2754,7 @@ impl CellRouter {
         &self,
         out: &mut Poly,
         pts: &mut Vec<[f32; 2]>,
+        sl: usize,
         s: &CEndpoint,
         t: &CEndpoint,
         kind: Kind,
@@ -2345,7 +2802,7 @@ impl CellRouter {
             }
         }
         for pe in &self.path[..arcs] {
-            let (g, e) = self.edge_geom(pe.part, pe.edge);
+            let (g, e) = self.edge_geom(pe.part, pe.edge, sl);
             length += u64::from(g.len[e as usize]);
             pts.clear();
             g.edges_xy(e, e + 1, pts).map_err(inconsistent)?;
@@ -2384,8 +2841,12 @@ impl CellRouter {
     /// Global edge ids and directions of the last unpacked path.
     pub fn path_edges(&self, n: usize) -> impl Iterator<Item = (u32, bool)> + '_ {
         let ns = self.pieces.len() as u32;
+        let sl = self.last_slot;
         self.path[..n].iter().map(move |pe| {
-            let id = if pe.part < ns {
+            let id = if pe.part & TRANSIT_PART != 0 {
+                let (g, local) = self.edge_geom(pe.part, pe.edge, sl);
+                g.edge_id[local as usize]
+            } else if pe.part < ns {
                 self.piece(pe.part as usize).edge_id[pe.edge as usize]
             } else {
                 self.cell((pe.part - ns) as usize).edge_id[pe.edge as usize]
@@ -2471,6 +2932,12 @@ impl alt::Net for Net<'_> {
 
     fn road(&self, e: PathEdge) -> (u32, u32) {
         let r = &self.r;
+        if e.part & TRANSIT_PART != 0 {
+            let sl = r.slot[self.k];
+            let tp = r.transit(e.part & !TRANSIT_PART, sl);
+            let (g, local) = r.edge_geom(e.part, e.edge, sl);
+            return (g.edge_id[local as usize], tp.t.leaf_w[e.edge as usize]);
+        }
         let ns = r.pieces.len() as u32;
         let id = if e.part < ns {
             r.piece(e.part as usize).edge_id[e.edge as usize]
@@ -2482,7 +2949,11 @@ impl alt::Net for Net<'_> {
     }
 
     fn head(&self, e: PathEdge) -> Handle {
-        self.r.resolve(e.part, e.to)
+        if e.part & TRANSIT_PART != 0 {
+            (RANK_HANDLE, e.to)
+        } else {
+            self.r.resolve(e.part, e.to)
+        }
     }
 
     fn distance(
@@ -2493,7 +2964,70 @@ impl alt::Net for Net<'_> {
         // The search spaces of the ends are there; that of a vertex along the way may not be.
         let r = &mut *self.r;
         let ns = r.pieces.len() as u32;
+        let g = r.group[self.k];
         r.clear_needed();
+
+        let mut resolve_src = |src: &[Source<Handle>], buf: &mut [Source<Handle>; 16]| -> Result<usize, CellError> {
+            let n = src.len();
+            if n > buf.len() {
+                return Err(CellError::Route(RouteError::Overflow));
+            }
+            for (i, &s) in src.iter().enumerate() {
+                let h = if s.v.0 == RANK_HANDLE {
+                    let rank = s.v.1;
+                    match r.mf.owner_of_rank(g, rank) {
+                        Ok(RankOwner::NeedPage(pg)) => {
+                            r.push_need(NEED_PAGE, pg as u32);
+                            NO_HANDLE
+                        }
+                        Ok(RankOwner::Piece(p)) => {
+                            if r.pieces[p].is_none() || r.piece_metrics[p][r.slot[self.k]].is_none() {
+                                r.need_piece(p, Some(self.k));
+                                NO_HANDLE
+                            } else {
+                                let Some(local) = r.piece(p).p.local_of_rank(rank) else {
+                                    return Err(CellError::Route(RouteError::Inconsistent));
+                                };
+                                (p as u32, local)
+                            }
+                        }
+                        Ok(RankOwner::Cell(c)) => {
+                            if !r.cells.contains_key(&(c as u32)) {
+                                r.need_cell(c);
+                                NO_HANDLE
+                            } else {
+                                let cp = r.cell(c);
+                                (ns + c as u32, rank - cp.c.rank_begin)
+                            }
+                        }
+                        Err(_) => return Err(CellError::Route(RouteError::Inconsistent)),
+                    }
+                } else {
+                    s.v
+                };
+                buf[i] = Source {
+                    v: h,
+                    cost: s.cost,
+                    way: s.way,
+                };
+            }
+            Ok(n)
+        };
+
+        let mut fbuf = [Source {
+            v: NO_HANDLE,
+            cost: 0,
+            way: 0,
+        }; 16];
+        let mut tbuf = fbuf;
+        let nf = resolve_src(from, &mut fbuf)?;
+        let nt = resolve_src(to, &mut tbuf)?;
+        if !r.needed_flat.is_empty() {
+            return Err(CellError::Need);
+        }
+        let from = &fbuf[..nf];
+        let to = &tbuf[..nt];
+
         for x in from.iter().chain(to) {
             let piece = match x.v.0.checked_sub(ns) {
                 None => x.v.0,
@@ -2669,103 +3203,277 @@ fn init_from_edges(
     Ok(())
 }
 
-/// Customises a self-contained cell for metric slot `sl` (weight slot `wsl`).
-/// When `keep_w` is false (corridor cell loaded solely for unpacking), `w` is
-/// computed in `scratch.w_tmp` and discarded afterward, saving 8 B/arc.
-#[inline(never)]
-fn customize_cell(
+/// Ensures `scratch`'s downward index holds cell `c_id`.
+#[inline]
+fn ensure_cell_down(c_id: u32, cp: &CellPart, scratch: &mut CustScratch) {
+    if scratch.down_cell != Some(c_id) {
+        build_down_index(&cp.c.up_first_out, &cp.c.up_head, scratch);
+        scratch.down_cell = Some(c_id);
+    }
+    let need = cp.c.k as usize + cp.c.b as usize;
+    if scratch.node_arc.len() < need {
+        scratch.node_arc.resize(need, INVALID);
+    }
+}
+
+/// Ensures `cp.w[sl]`, `cp.how[sl]`, and `cp.node_done[sl]` are initialised from
+/// original cell edges for metric slot `sl`.
+fn ensure_cell_init(
     cp: &mut CellPart,
     sl: usize,
     wsl: usize,
     scratch: &mut CustScratch,
-    keep_w: bool,
 ) -> Result<(), Error> {
+    if cp.has_init[sl] {
+        return Ok(());
+    }
     let n_arcs = cp.c.up_head.len();
-    let k = cp.c.k;
-    let nb = cp.c.b as usize;
-    build_down_index(&cp.c.up_first_out, &cp.c.up_head, scratch);
-    scratch.node_arc.resize(k as usize + nb, INVALID);
-
+    let k = cp.c.k as usize;
+    if cp.w[sl].len() != n_arcs {
+        cp.w[sl] = vec![[INF; 2]; n_arcs];
+    } else {
+        cp.w[sl].fill([INF; 2]);
+    }
     if cp.how[sl].len() != n_arcs {
         cp.how[sl] = vec![[NO_HOW; 2]; n_arcs];
     } else {
         cp.how[sl].fill([NO_HOW; 2]);
     }
-
-    let r = if keep_w {
-        if cp.w[sl].len() != n_arcs {
-            cp.w[sl] = vec![[INF; 2]; n_arcs];
-        } else {
-            cp.w[sl].fill([INF; 2]);
-        }
-        let (mut w, mut how) = (
-            core::mem::take(&mut cp.w[sl]),
-            core::mem::take(&mut cp.how[sl]),
-        );
-        let res = init_from_edges(
-            &cp.c.edges,
-            wsl,
-            &cp.edge_id,
-            &cp.edge_len,
-            &mut scratch.ws,
-            &mut w,
-            &mut how,
-        )
-        .and_then(|()| {
-            let up = Up {
-                first_out: &cp.c.up_first_out,
-                head: &cp.c.up_head,
-                head_extra: &[],
-                own_arcs: n_arcs,
-                down_first_out: &scratch.down_first,
-                down_tail: &scratch.down_tail,
-                down_arc: &scratch.down_arc,
-            };
-            relax::<false>(&up, 0..k, 0, &mut w, &mut how, &mut scratch.node_arc, |z| z)
-        });
-        cp.w[sl] = w;
-        cp.how[sl] = how;
-        res
+    if cp.node_done[sl].len() != k {
+        cp.node_done[sl] = vec![0u8; k];
     } else {
-        scratch.w_tmp.resize(n_arcs, [INF; 2]);
-        scratch.w_tmp.fill([INF; 2]);
-        let mut how = core::mem::take(&mut cp.how[sl]);
-        let res = init_from_edges(
-            &cp.c.edges,
-            wsl,
-            &cp.edge_id,
-            &cp.edge_len,
-            &mut scratch.ws,
-            &mut scratch.w_tmp,
-            &mut how,
-        )
-        .and_then(|()| {
-            let up = Up {
-                first_out: &cp.c.up_first_out,
-                head: &cp.c.up_head,
-                head_extra: &[],
-                own_arcs: n_arcs,
-                down_first_out: &scratch.down_first,
-                down_tail: &scratch.down_tail,
-                down_arc: &scratch.down_arc,
-            };
-            relax::<false>(
-                &up,
-                0..k,
-                0,
-                &mut scratch.w_tmp,
-                &mut how,
-                &mut scratch.node_arc,
-                |z| z,
-            )
-        });
-        cp.how[sl] = how;
-        res
-    };
-    r?;
-    cp.has_how[sl] = true;
-    if keep_w {
-        cp.has_w[sl] = true;
+        cp.node_done[sl].fill(0);
     }
+    let (mut w, mut how) = (
+        core::mem::take(&mut cp.w[sl]),
+        core::mem::take(&mut cp.how[sl]),
+    );
+    let res = init_from_edges(
+        &cp.c.edges,
+        wsl,
+        &cp.edge_id,
+        &cp.edge_len,
+        &mut scratch.ws,
+        &mut w,
+        &mut how,
+    );
+    cp.w[sl] = w;
+    cp.how[sl] = how;
+    res?;
+    cp.has_init[sl] = true;
+    Ok(())
+}
+
+/// Specialised lower-triangle relaxation for a cell over an ascending list of
+/// internal vertices `nodes`: skips unreachable `(INF, INF)` arcs (large win on
+/// multi-profile groups like bicycle/foot) and uses direct `node_arc` indexing.
+fn relax_cell_nodes(
+    up_first_out: &[u32],
+    up_head: &[u32],
+    down_first: &[u32],
+    down_tail: &[u32],
+    down_arc: &[u32],
+    nodes: &[u32],
+    w: &mut [Pair],
+    how: &mut [[How; 2]],
+    node_arc: &mut [u32],
+) -> Result<(), Error> {
+    let mut result = Ok(());
+    'nodes: for &x in nodes {
+        let (xb, xe) = (
+            up_first_out[x as usize] as usize,
+            up_first_out[x as usize + 1] as usize,
+        );
+        for a in xb..xe {
+            node_arc[up_head[a] as usize] = a as u32;
+        }
+        let (db, de) = (
+            down_first[x as usize] as usize,
+            down_first[x as usize + 1] as usize,
+        );
+        for idx in db..de {
+            let z = down_tail[idx];
+            let zx = down_arc[idx] as usize;
+            let [up_zx, down_zx] = w[zx];
+            if up_zx == INF && down_zx == INF {
+                continue;
+            }
+            let z_end = up_first_out[z as usize + 1] as usize;
+            let heads = &up_head[zx + 1..z_end];
+            let (wz, wx) = w[zx + 1..].split_at_mut(z_end - zx - 1);
+            let off = z_end;
+            if down_zx != INF && up_zx != INF {
+                for (i, &y) in heads.iter().enumerate() {
+                    let xy = node_arc[y as usize];
+                    if xy == INVALID {
+                        result = Err(Error::Invalid(
+                            "upper triangle not closed: not a chordal completion",
+                        ));
+                        break 'nodes;
+                    }
+                    let [up_zy, down_zy] = wz[i];
+                    let cu = down_zx.saturating_add(up_zy);
+                    let cd = down_zy.saturating_add(up_zx);
+                    let r = &mut wx[xy as usize - off];
+                    let h = &mut how[xy as usize];
+                    if cu < r[0] {
+                        r[0] = cu;
+                        h[0] = z;
+                    }
+                    if cd < r[1] {
+                        r[1] = cd;
+                        h[1] = z;
+                    }
+                }
+            } else if down_zx != INF {
+                for (i, &y) in heads.iter().enumerate() {
+                    let xy = node_arc[y as usize];
+                    if xy == INVALID {
+                        result = Err(Error::Invalid(
+                            "upper triangle not closed: not a chordal completion",
+                        ));
+                        break 'nodes;
+                    }
+                    let cu = down_zx.saturating_add(wz[i][0]);
+                    let r = &mut wx[xy as usize - off];
+                    if cu < r[0] {
+                        r[0] = cu;
+                        how[xy as usize][0] = z;
+                    }
+                }
+            } else {
+                for (i, &y) in heads.iter().enumerate() {
+                    let xy = node_arc[y as usize];
+                    if xy == INVALID {
+                        result = Err(Error::Invalid(
+                            "upper triangle not closed: not a chordal completion",
+                        ));
+                        break 'nodes;
+                    }
+                    let cd = wz[i][1].saturating_add(up_zx);
+                    let r = &mut wx[xy as usize - off];
+                    if cd < r[1] {
+                        r[1] = cd;
+                        how[xy as usize][1] = z;
+                    }
+                }
+            }
+        }
+        for a in xb..xe {
+            node_arc[up_head[a] as usize] = INVALID;
+        }
+    }
+    if result.is_err() {
+        node_arc.fill(INVALID);
+    }
+    result
+}
+
+/// Incrementally customises only the un-customised elimination-tree subtree of
+/// internal vertex `root` inside cell `c_id`, leaving `cp.w[sl]` and `cp.how[sl]`
+/// exact for `root` and every descendant vertex unpacked from it.
+fn customize_cell_subtree(
+    c_id: u32,
+    cp: &mut CellPart,
+    sl: usize,
+    wsl: usize,
+    scratch: &mut CustScratch,
+    root: u32,
+) -> Result<(), Error> {
+    if cp.is_node_done(sl, root) {
+        return Ok(());
+    }
+    ensure_cell_init(cp, sl, wsl, scratch)?;
+    ensure_cell_down(c_id, cp, scratch);
+
+    scratch.sub_stack.clear();
+    scratch.sub_nodes.clear();
+    {
+        let done = &mut cp.node_done[sl];
+        done[root as usize] = 2;
+        scratch.sub_stack.push(root);
+        scratch.sub_nodes.push(root);
+        while let Some(u) = scratch.sub_stack.pop() {
+            let db = scratch.down_first[u as usize] as usize;
+            let de = scratch.down_first[u as usize + 1] as usize;
+            for idx in db..de {
+                let w = scratch.down_tail[idx];
+                if done[w as usize] == 0 {
+                    done[w as usize] = 2;
+                    scratch.sub_stack.push(w);
+                    scratch.sub_nodes.push(w);
+                }
+            }
+        }
+    }
+    scratch.sub_nodes.sort_unstable();
+
+    let (mut w, mut how) = (
+        core::mem::take(&mut cp.w[sl]),
+        core::mem::take(&mut cp.how[sl]),
+    );
+    let res = relax_cell_nodes(
+        &cp.c.up_first_out,
+        &cp.c.up_head,
+        &scratch.down_first,
+        &scratch.down_tail,
+        &scratch.down_arc,
+        &scratch.sub_nodes,
+        &mut w,
+        &mut how,
+        &mut scratch.node_arc,
+    );
+    cp.w[sl] = w;
+    cp.how[sl] = how;
+    let mark = if res.is_ok() { 1u8 } else { 0u8 };
+    for &x in &scratch.sub_nodes {
+        cp.node_done[sl][x as usize] = mark;
+    }
+    res
+}
+
+/// Customises all remaining un-customised vertices of cell `c_id` for metric
+/// slot `sl`, keeping both `cp.w[sl]` and `cp.how[sl]`.
+fn customize_cell(
+    c_id: u32,
+    cp: &mut CellPart,
+    sl: usize,
+    wsl: usize,
+    scratch: &mut CustScratch,
+) -> Result<(), Error> {
+    if cp.has_w[sl] {
+        return Ok(());
+    }
+    ensure_cell_init(cp, sl, wsl, scratch)?;
+    ensure_cell_down(c_id, cp, scratch);
+
+    scratch.sub_nodes.clear();
+    let k = cp.c.k as usize;
+    for x in 0..k {
+        if cp.node_done[sl][x] == 0 {
+            scratch.sub_nodes.push(x as u32);
+        }
+    }
+    let (mut w, mut how) = (
+        core::mem::take(&mut cp.w[sl]),
+        core::mem::take(&mut cp.how[sl]),
+    );
+    let res = relax_cell_nodes(
+        &cp.c.up_first_out,
+        &cp.c.up_head,
+        &scratch.down_first,
+        &scratch.down_tail,
+        &scratch.down_arc,
+        &scratch.sub_nodes,
+        &mut w,
+        &mut how,
+        &mut scratch.node_arc,
+    );
+    cp.w[sl] = w;
+    cp.how[sl] = how;
+    res?;
+    cp.node_done[sl].fill(1);
+    cp.has_how[sl] = true;
+    cp.has_w[sl] = true;
     Ok(())
 }

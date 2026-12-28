@@ -365,7 +365,7 @@ pub unsafe extern "C" fn rt_cells_load_page(
     let s = match cells(h) {
         None => ERR_ARG,
         Some(r) => {
-            if len > buf.len() * 8 {
+            if len.div_ceil(8) > buf.len() {
                 ERR_FORMAT
             } else {
                 // SAFETY: `len <= 8 * buf.len()`.
@@ -521,7 +521,9 @@ fn customize_status(r: Result<(), Error>) -> i32 {
     match r {
         Ok(()) => OK,
         Err(Error::Invalid("metric index")) => ERR_METRIC,
-        Err(Error::Invalid("metric length differs from edge count")) => ERR_ARG,
+        Err(Error::Invalid(
+            "metric length differs from edge count" | "weights: not one per arc",
+        )) => ERR_ARG,
         Err(_) => ERR_INVALID,
     }
 }
@@ -565,7 +567,10 @@ pub unsafe extern "C" fn rt_customize_weights(
     let Some(h) = (unsafe { handle(h) }) else {
         return ERR_ARG;
     };
-    if weights.is_null() || !weights.is_aligned() {
+    if weights.is_null()
+        || !weights.is_aligned()
+        || count > (isize::MAX as usize) / core::mem::size_of::<u32>()
+    {
         return status(h, ERR_ARG);
     }
     // SAFETY: by contract.
@@ -676,36 +681,40 @@ pub unsafe extern "C" fn rt_snap(
             Err(e) => Err(cell_error(e)),
         },
     };
-    let rec = &mut h.out[base..base + SNAP_LEN];
-    rec.fill(0.0);
-    let s = match r {
-        Ok(Some(v)) => {
-            rec[SNAP_FOUND] = v[0];
-            rec[SNAP_QX] = v[1];
-            rec[SNAP_QY] = v[2];
-            rec[SNAP_METRIC] = v[3];
-            rec[SNAP_EDGE] = v[4];
-            rec[SNAP_SEG] = v[5];
-            rec[SNAP_T] = v[6];
-            rec[SNAP_X] = v[7];
-            rec[SNAP_Y] = v[8];
-            rec[SNAP_DIST] = v[9].sqrt();
-            rec[SNAP_FRAC] = v[10];
-            rec[SNAP_U] = v[11];
-            rec[SNAP_V] = v[12];
-            OK
-        }
-        Ok(None) => {
-            rec[SNAP_METRIC] = metric as f64;
-            rec[SNAP_QX] = x;
-            rec[SNAP_QY] = y;
-            NOT_FOUND
-        }
-        Err(e) => {
-            rec[SNAP_METRIC] = metric as f64;
-            rec[SNAP_QX] = x;
-            rec[SNAP_QY] = y;
-            e
+    let s = if let Err(ERR_METRIC) = r {
+        ERR_METRIC
+    } else {
+        let rec = &mut h.out[base..base + SNAP_LEN];
+        rec.fill(0.0);
+        match r {
+            Ok(Some(v)) => {
+                rec[SNAP_FOUND] = v[0];
+                rec[SNAP_QX] = v[1];
+                rec[SNAP_QY] = v[2];
+                rec[SNAP_METRIC] = v[3];
+                rec[SNAP_EDGE] = v[4];
+                rec[SNAP_SEG] = v[5];
+                rec[SNAP_T] = v[6];
+                rec[SNAP_X] = v[7];
+                rec[SNAP_Y] = v[8];
+                rec[SNAP_DIST] = v[9].sqrt();
+                rec[SNAP_FRAC] = v[10];
+                rec[SNAP_U] = v[11];
+                rec[SNAP_V] = v[12];
+                OK
+            }
+            Ok(None) => {
+                rec[SNAP_METRIC] = metric as f64;
+                rec[SNAP_QX] = x;
+                rec[SNAP_QY] = y;
+                NOT_FOUND
+            }
+            Err(e) => {
+                rec[SNAP_METRIC] = metric as f64;
+                rec[SNAP_QX] = x;
+                rec[SNAP_QY] = y;
+                e
+            }
         }
     };
     if s == NEEDS_DATA {

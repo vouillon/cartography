@@ -201,6 +201,9 @@ pub fn nearest_brute<S: Segments + ?Sized>(
     py: f64,
     max_d2: f64,
 ) -> Option<Snap> {
+    if metric >= 32 {
+        return None;
+    }
     let mut best = None;
     for i in 0..segs.count() {
         consider(segs, i, 1 << metric, px, py, max_d2, &mut best);

@@ -221,7 +221,7 @@ pub fn reuse(
             },
         });
     }
-    let old = match_ids(ids, &prev.nodes, cfg.threads);
+    let old = match_ids(ids, &prev.nodes, crate::resolve_threads(cfg.threads));
     let kept = old.iter().filter(|&&r| r != INVALID).count();
     let mut stats = Stats {
         kept,
@@ -229,7 +229,7 @@ pub fn reuse(
         gone: prev.nodes.len() - kept,
         ..Stats::default()
     };
-    if kept < n / 2 {
+    if kept * 2 < n {
         return Err(format!(
             "the previous partition knows {kept} of the {n} vertices: it is not the one of an \
              earlier version of this map"

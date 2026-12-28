@@ -25,11 +25,10 @@ impl Rng {
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
-    /// Uniform in `0..n` (`n > 0`), by multiply-shift (bias below 2^-32 for
-    /// the sizes used here).
+    /// Uniform in `0..n` (`n > 0`), by 128-bit multiply-shift.
     pub fn below(&mut self, n: u64) -> u64 {
         assert!(n > 0);
-        (((self.next_u64() >> 32) * n) >> 32).min(n - 1)
+        (((self.next_u64() as u128) * (n as u128)) >> 64) as u64
     }
 
     /// Uniform `u32` in `0..n`.

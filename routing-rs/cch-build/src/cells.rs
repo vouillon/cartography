@@ -9,20 +9,20 @@
 use crate::partition::tree_cells;
 use cch::bp32::{self, zigzag32};
 use cch::cells::{
-    CELL_MAGIC, CHUNK_CELL, CHUNK_GEOM, CHUNK_PIECE, CHUNK_PIECE_METRIC, E_BWD, E_FWD,
-    E_SOURCE_LOW, GEOM_MAGIC, HASH_BYTES, MANIFEST_MAGIC, NAMED_VERSION, PAGE_MAGIC, PIECE_LEAF,
-    PIECE_MAGIC, PIECE_METRIC_MAGIC, QUANTUM_MM, SIZE_CELLS, SIZE_CHUNKS, SIZE_CHUNKS_BYTES_HI,
-    SIZE_CHUNKS_BYTES_LO, SIZE_EDGES, SIZE_GEOMS, SIZE_GROUPS, SIZE_INDEX_BYTES_HI,
-    SIZE_INDEX_BYTES_LO, SIZE_MAX_EDGE_POINTS, SIZE_METRICS, SIZE_PAGES, SIZE_PIECES, SIZE_POINTS,
-    SIZE_ROOT_CHUNKS, SIZE_SEGMENTS, SIZES, VERSION, VERSION_7, encode_piece_how, gaps, gaps_from,
-    grid_of, up_deltas,
+    CELL_MAGIC, CHUNK_CELL, CHUNK_GEOM, CHUNK_PIECE, CHUNK_PIECE_METRIC, CHUNK_TRANSIT, E_BWD,
+    E_FWD, E_SOURCE_LOW, GEOM_MAGIC, HASH_BYTES, MANIFEST_MAGIC, NAMED_VERSION, PAGE_MAGIC,
+    PIECE_LEAF, PIECE_MAGIC, PIECE_METRIC_MAGIC, QUANTUM_MM, SIZE_CELLS, SIZE_CHUNKS,
+    SIZE_CHUNKS_BYTES_HI, SIZE_CHUNKS_BYTES_LO, SIZE_EDGES, SIZE_GEOMS, SIZE_GROUPS,
+    SIZE_INDEX_BYTES_HI, SIZE_INDEX_BYTES_LO, SIZE_MAX_EDGE_POINTS, SIZE_METRICS, SIZE_PAGES,
+    SIZE_PIECES, SIZE_POINTS, SIZE_ROOT_CHUNKS, SIZE_SEGMENTS, SIZES, TRANSIT_MAGIC, VERSION,
+    VERSION_7, VERSION_9, encode_piece_how, gaps, gaps_from, grid_of, up_deltas,
 };
 use cch::customize::{EDGE, NO_HOW};
 use cch::flat::Writer;
 use cch::pack::Pack;
 use cch::sha256::sha256_128;
 use cch::{Cch, INF, INVALID, Metric, SeparatorTree};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 
 /// Default maximum upward arcs coalesced into a leaf separator piece.
@@ -194,6 +194,8 @@ pub struct GroupStats {
     pub piece_geom_bytes: usize,
     /// Total `OSMRSEPM` bytes across all pieces and metrics of the group.
     pub piece_metric_bytes: usize,
+    /// Total `OSMRTRAN` bytes across all pieces and metrics of the group.
+    pub transit_bytes: usize,
     /// Cell boxes.
     pub boxes: usize,
     /// The rank range of each cell.
@@ -317,7 +319,7 @@ impl EdgeData {
         if self.m_dir.is_empty() {
             VERSION_7
         } else {
-            VERSION
+            VERSION_9
         }
     }
 }
@@ -831,6 +833,24 @@ pub struct CutOptions {
     /// from this size up; smaller ones get a copy next to each part needing
     /// them (default [`SHARE_MIN`]).
     pub share_min: usize,
+    /// Emit Layer 1 bounded-depth prefetch in `OSMRSEPM` and sparsity-gated
+    /// Layer 2 pre-unpacked `OSMRTRAN` transit chunks with transit/local
+    /// geometry split (format 10; default `true`). Set `false` for legacy
+    /// format 9/7 output.
+    pub transit: bool,
+    /// Emit exact `(length_dm, time_ds)` shortcut summaries in `OSMRSEPM` so
+    /// `ROUTE_COST_ONLY` returns exact length/time with 0 transit fetches
+    /// (format 10; default `false` to save ~10–12% pack size and per-query
+    /// `OSMRSEPM` bandwidth).
+    pub summaries: bool,
+    /// Sparsity gate for per-group Layer 2 `OSMRTRAN` + transit-geometry split:
+    /// a group receives `OSMRTRAN` iff `(transit_edges / cell_edges) * metrics <= transit_max_ratio`
+    /// (default `0.75`). Set `f32::INFINITY` to force all groups, or `0.0` to
+    /// disable `OSMRTRAN` while keeping Layer 1 prefetch.
+    pub transit_max_ratio: f32,
+    /// Maximum piece-tree lookahead depth for Layer 1 `need_items` prefetch
+    /// (default `3`, strictly O(1) items per arc at Planet scale; `0` = unbounded).
+    pub prefetch_depth: usize,
     /// The byte estimate of the cut.
     pub estimate: Estimate,
 }
@@ -845,6 +865,10 @@ impl Default for CutOptions {
             page_cells: DEFAULT_PAGE_CELLS,
             boxes: 16,
             share_min: SHARE_MIN,
+            transit: true,
+            summaries: false,
+            transit_max_ratio: 0.75,
+            prefetch_depth: 3,
             estimate: Estimate::default(),
         }
     }
@@ -1077,6 +1101,9 @@ struct CellMetaArrays {
     chunk: Vec<u32>,
     geoms: Vec<Vec<u32>>,
     geom_chunks: Vec<Vec<u32>>,
+    tgeom_count: Vec<u32>,
+    transit_chunks: Vec<Vec<u32>>,
+    use_transit: bool,
 }
 
 /// Writes the cell sections for cells `range` (rebasing `cell_box_first` and
@@ -1094,8 +1121,12 @@ fn write_cells_sections(w: &mut Writer, cm: &CellMetaArrays, range: std::ops::Ra
     let mut geom_first = Vec::with_capacity(m + 1);
     let mut geoms = Vec::new();
     let mut geom_chunks = Vec::new();
+    let mut tgeom_count = Vec::with_capacity(m);
+    let mut transit_first = Vec::with_capacity(m + 1);
+    let mut transit_chunks = Vec::new();
     box_first.push(0u32);
     geom_first.push(0u32);
+    transit_first.push(0u32);
     for c in range {
         ranks.extend_from_slice(&cm.rank[c]);
         parent_piece.push(cm.parent_piece[c]);
@@ -1111,6 +1142,13 @@ fn write_cells_sections(w: &mut Writer, cm: &CellMetaArrays, range: std::ops::Ra
         geoms.extend_from_slice(&cm.geoms[c]);
         geom_chunks.extend_from_slice(&cm.geom_chunks[c]);
         geom_first.push(geoms.len() as u32);
+        if cm.use_transit {
+            tgeom_count.push(cm.tgeom_count[c]);
+            if cm.transit_chunks[c].iter().any(|&x| x != INVALID) {
+                transit_chunks.extend_from_slice(&cm.transit_chunks[c]);
+            }
+            transit_first.push(transit_chunks.len() as u32);
+        }
     }
     w.u32s("cell_rank", &ranks)
         .u32s("cell_parent_piece", &parent_piece)
@@ -1123,6 +1161,11 @@ fn write_cells_sections(w: &mut Writer, cm: &CellMetaArrays, range: std::ops::Ra
         .u32s("cell_geom_first", &geom_first)
         .u32s("cell_geom", &geoms)
         .u32s("cell_geom_chunk", &geom_chunks);
+    if cm.use_transit {
+        w.u32s("cell_tgeom_count", &tgeom_count)
+            .u32s("cell_transit_first", &transit_first)
+            .u32s("cell_transit_chunk", &transit_chunks);
+    }
 }
 
 /// [`split_with`], the chunks file written to `out` as the chunks are made;
@@ -1308,9 +1351,118 @@ pub fn split_into_keeping<W: Write>(
     let key_of = |e: usize| &keys_flat[e * ng..(e + 1) * ng];
     crate::memtrace("keys");
 
+    // Pre-scan transit edges per group when Layer 2 transit is enabled so cell
+    // `OSMRGEOM` chunks can be cleanly partitioned into transit vs local (0% geom
+    // duplication).
+    let n_threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    let use_transit = opt.transit && total_pieces > 0;
+    let use_summaries = use_transit && opt.summaries;
+    let mut group_has_transit = vec![false; ng];
+    let mut edge_transit_mask: Vec<u32> = vec![0; ne];
+    if use_transit && opt.transit_max_ratio > 0.0 {
+        for g in 0..ng {
+            let cutg = &cuts[g];
+            let ns_g = cutg.pieces.len();
+            if ns_g == 0 || cutg.cells.is_empty() {
+                continue;
+            }
+            let cch = cutg.cch;
+            let n_ranks = cch.node_count();
+            let mut is_cell_rank = vec![false; n_ranks];
+            for &(b, e) in &cutg.cells {
+                is_cell_rank[b as usize..e as usize].fill(true);
+            }
+            let mut arc_tail = vec![0u32; cch.arc_count()];
+            for r in 0..n_ranks {
+                for a in cch.up_arcs(r as u32) {
+                    arc_tail[a] = r as u32;
+                }
+            }
+            let mut metric = Metric::new(cch);
+            let mut visited = vec![[false; 2]; cch.arc_count()];
+            let mut stack: Vec<(u32, usize)> = Vec::new();
+            let gbit = 1u32 << g;
+            for &k in &group_metrics[g] {
+                crate::parallel::customize(cch, &mut metric, pack.weights(k), n_threads)
+                    .expect("customisation of the pack");
+                for v in &mut visited {
+                    *v = [false; 2];
+                }
+                stack.clear();
+                for r in 0..n_ranks {
+                    if is_cell_rank[r] {
+                        continue;
+                    }
+                    for a in cch.up_arcs(r as u32) {
+                        for d in 0..2 {
+                            if metric.how[a][d] != NO_HOW && !visited[a][d] {
+                                visited[a][d] = true;
+                                stack.push((a as u32, d));
+                            }
+                        }
+                    }
+                }
+                while let Some((a, d)) = stack.pop() {
+                    let au = a as usize;
+                    let tr = arc_tail[au] as usize;
+                    let h = metric.how[au][d];
+                    if h == NO_HOW {
+                        continue;
+                    }
+                    if h & EDGE != 0 {
+                        if is_cell_rank[tr] {
+                            let orig_a = h & !EDGE;
+                            let orig_e = (pack.edge_of_arc(g, orig_a) >> 1) as usize;
+                            edge_transit_mask[orig_e] |= gbit;
+                        }
+                    } else {
+                        let z = h;
+                        let u = tr as u32;
+                        let v = cch.up_head[au];
+                        let zu = cch.find_arc(z, u).expect("triangle arc zu");
+                        let zv = cch.find_arc(z, v).expect("triangle arc zv");
+                        let (d1, d2) = if d == 0 { (1, 0) } else { (0, 1) };
+                        for (na, nd) in [(zu, d1), (zv, d2)] {
+                            if !visited[na as usize][nd] {
+                                visited[na as usize][nd] = true;
+                                stack.push((na, nd));
+                            }
+                        }
+                    }
+                }
+            }
+            // Sparsity gate: only emit Layer 2 OSMRTRAN + transit-geom split for
+            // groups where `(transit_edges / cell_edges) * metrics <= transit_max_ratio`.
+            let cell_part_lo = first_part[g] + ns_g as u32;
+            let mut cell_edges_g = 0usize;
+            let mut transit_edges_g = 0usize;
+            for e in 0..ne {
+                let p = key_of(e)[g];
+                if p != INVALID && p >= cell_part_lo {
+                    cell_edges_g += 1;
+                    if edge_transit_mask[e] & gbit != 0 {
+                        transit_edges_g += 1;
+                    }
+                }
+            }
+            let ratio = (transit_edges_g as f64 / cell_edges_g.max(1) as f64)
+                * (group_metrics[g].len() as f64);
+            if ratio <= f64::from(opt.transit_max_ratio) {
+                group_has_transit[g] = true;
+            } else {
+                for m in &mut edge_transit_mask {
+                    *m &= !gbit;
+                }
+            }
+        }
+    }
+
     // Geometry chunks: first one dedicated chunk per piece that owns edges,
-    // then one per unique cell-part edge key ordered by the first cell needing it.
+    // then one per unique (cell-part key, transit_mask) ordered by the first cell needing it.
     let mut geom_edges: Vec<Vec<u32>> = Vec::new();
+    let mut geom_tmask: Vec<u32> = Vec::new();
     let mut part_geom: Vec<Vec<u32>> = vec![Vec::new(); np as usize];
     for g in 0..ng {
         let ns_g = cuts[g].pieces.len();
@@ -1320,31 +1472,60 @@ pub fn split_into_keeping<W: Write>(
             if !es.is_empty() {
                 let q = geom_edges.len() as u32;
                 geom_edges.push(es);
+                geom_tmask.push(0);
                 part_geom[first_part[g] as usize + lp].push(q);
             }
         }
     }
     drop(piece_edge_lists);
 
-    let mut by_key: BTreeMap<(u32, &[u32]), Vec<u32>> = BTreeMap::new();
+    let mut cell_tgeom_count: Vec<u32> = vec![0; total_cells];
+    let mut by_key: BTreeMap<(u32, &[u32], u32), Vec<u32>> = BTreeMap::new();
     for e in 0..ne {
         let key = key_of(e);
         if let Some(first) = key.iter().copied().filter(|&p| p != INVALID).min() {
-            by_key.entry((first, key)).or_default().push(e as u32);
+            let tm = if use_transit { edge_transit_mask[e] } else { 0 };
+            by_key.entry((first, key, tm)).or_default().push(e as u32);
         }
     }
-    for ((_, key), es) in by_key {
+    for ((_, key, tm), es) in by_key {
         let q = geom_edges.len() as u32;
         geom_edges.push(es);
+        geom_tmask.push(tm);
         for &p in key.iter().filter(|&&p| p != INVALID) {
             part_geom[p as usize].push(q);
         }
     }
+    // For each cell, partition its `part_geom` into `[transit_geoms (sorted), local_geoms (sorted)]`
+    // and record `cell_tgeom_count[c_global]`.
+    if use_transit {
+        for g in 0..ng {
+            let ns_g = cuts[g].pieces.len();
+            let nm_g = cuts[g].cells.len();
+            let gbit = 1u32 << g;
+            for lc in 0..nm_g {
+                let c_global = first_cell[g] + lc;
+                let part = first_part[g] as usize + ns_g + lc;
+                let mut tr = Vec::new();
+                let mut loc = Vec::new();
+                for &q in &part_geom[part] {
+                    if geom_tmask[q as usize] & gbit != 0 {
+                        tr.push(q);
+                    } else {
+                        loc.push(q);
+                    }
+                }
+                tr.sort_unstable();
+                loc.sort_unstable();
+                cell_tgeom_count[c_global] = tr.len() as u32;
+                tr.extend_from_slice(&loc);
+                part_geom[part] = tr;
+            }
+        }
+    }
     drop(keys_flat);
+    drop(edge_transit_mask);
     let nq = geom_edges.len();
-    let n_threads = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1);
     if n_threads > 1 && nq >= 64 {
         let chunk = nq.div_ceil(n_threads);
         std::thread::scope(|sc| {
@@ -1691,10 +1872,40 @@ pub fn split_into_keeping<W: Write>(
     let mut piece_geom_chunks: Vec<Vec<u32>> = vec![Vec::new(); total_pieces];
     let mut cell_chunk = vec![0u32; total_cells];
     let mut cell_geom_chunks: Vec<Vec<u32>> = vec![Vec::new(); total_cells];
+    let mut cell_transit_chunks: Vec<Vec<u32>> = vec![Vec::new(); total_cells];
     let mut cell_stats = vec![[0u32; 4]; total_cells];
 
-    // Reusable map from global edge id -> piece-local edge index for OSMRSEPM.
+    // Reusable map from global edge id -> piece-local edge index for OSMRSEPM,
+    // and global edge id -> cell transit-geom edge index for OSMRTRAN.
     let mut edge_local = vec![INVALID; ne];
+    let mut tgeom_edge_local = vec![INVALID; ne];
+    let paged = opt.page_cells > 0 && total_cells > opt.page_cells;
+    let mut group_first_page = vec![0u32; ng];
+    if paged {
+        let mut acc = 0u32;
+        for g in 0..ng {
+            group_first_page[g] = acc;
+            acc += cuts[g].cells.len().div_ceil(opt.page_cells) as u32;
+        }
+    }
+    let encode_sparse_down = |up: &[u32], down: &[u32]| -> Vec<u8> {
+        let mut arcs = Vec::new();
+        let mut vals = Vec::new();
+        for (i, (&u, &d)) in up.iter().zip(down).enumerate() {
+            if d != u {
+                arcs.push(i as u32);
+                vals.push(d);
+            }
+        }
+        let ab = bp(&gaps(&arcs));
+        let vb = bp(&vals);
+        let mut out = Vec::with_capacity(8 + ab.len() + vb.len());
+        out.extend_from_slice(&(arcs.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(ab.len() as u32).to_le_bytes());
+        out.extend_from_slice(&ab);
+        out.extend_from_slice(&vb);
+        out
+    };
 
     for g in 0..ng {
         let cutg = &cuts[g];
@@ -1763,15 +1974,411 @@ pub fn split_into_keeping<W: Write>(
             piece_chunk[p_global] = chunks.push(CHUNK_PIECE, p_global as u32, 0, &p_bytes)?;
             piece_metric_chunks[p_global] = vec![0u32; gmetrics.len()];
         }
+        let g_transit = group_has_transit[g];
+        let mut pending_transit: Vec<Vec<Option<Vec<u8>>>> = if use_transit {
+            for lc in 0..nm_g {
+                cell_transit_chunks[first_cell[g] + lc] = vec![INVALID; gmetrics.len()];
+            }
+            if g_transit {
+                vec![vec![None; gmetrics.len()]; nm_g]
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
 
-        // Pass 2: emit `OSMRSEPM` grouped by metric (in BFS piece order) so
-        // root-path piece metrics coalesce per profile and only one monolithic
-        // `Metric` needs to live in RAM at a time.
+        // Pass 2: emit `OSMRSEPM` (and per-cell `OSMRTRAN` when `g_transit`) grouped
+        // by metric so root-path piece metrics coalesce per profile and only one
+        // monolithic `Metric` needs to live in RAM at a time.
         if ns_g > 0 {
+            let n_ranks = cch.node_count();
+            let mut rank_owner = vec![INVALID; n_ranks];
+            let mut arc_tail = vec![0u32; cch.arc_count()];
+            let mut sep_arc_idx = vec![INVALID; cch.arc_count()];
+            let mut total_sep_arcs = 0usize;
+            let mut piece_depth = vec![0u16; ns_g];
+            if use_transit {
+                for (lp, pb) in cutg.pieces.iter().enumerate() {
+                    for &r in &pb.ranks {
+                        rank_owner[r as usize] = lp as u32;
+                    }
+                    for &ga in &pb.global_arc {
+                        sep_arc_idx[ga as usize] = total_sep_arcs as u32;
+                        total_sep_arcs += 1;
+                    }
+                    let mut d = 0u16;
+                    let mut cur = pb.parent;
+                    while cur != INVALID {
+                        d = d.saturating_add(1);
+                        cur = cutg.pieces[cur as usize].parent;
+                    }
+                    piece_depth[lp] = d;
+                }
+                for (lc, &(b, e)) in cutg.cells.iter().enumerate() {
+                    rank_owner[b as usize..e as usize].fill((ns_g + lc) as u32);
+                }
+                for r in 0..n_ranks {
+                    for a in cch.up_arcs(r as u32) {
+                        arc_tail[a] = r as u32;
+                    }
+                }
+                // Populate `tgeom_edge_local` per cell when this group emits OSMRTRAN.
+                if g_transit {
+                    for lc in 0..nm_g {
+                        let c_global = first_cell[g] + lc;
+                        let part = first_part[g] as usize + ns_g + lc;
+                        let tcnt = cell_tgeom_count[c_global] as usize;
+                        let mut le = 0u32;
+                        for &q in &part_geom[part][..tcnt] {
+                            for &e in &geom_edges[q as usize] {
+                                tgeom_edge_local[e as usize] = le;
+                                le += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let max_d = opt.prefetch_depth;
             let mut metric = Metric::new(cch);
             for (mi, &k) in gmetrics.iter().enumerate() {
                 crate::parallel::customize(cch, &mut metric, pack.weights(k), n_threads)
                     .expect("customisation of the pack");
+
+                let is_len_metric = k >= profiles.len();
+                let time_k = pack.time_metric[k];
+                let same_time = time_k == k;
+                let time_w = pack.weights(time_k);
+                let kw = pack.weights(k);
+
+                // Layer 1 + Layer 2 precomputation for `(g, k)`.
+                let mut arc_len: Vec<[u32; 2]> = Vec::new();
+                let mut arc_time: Vec<[u32; 2]> = Vec::new();
+                let mut sep_needs: Vec<Vec<(u32, u16)>> = Vec::new();
+                struct TransitBuild {
+                    leaf_map: HashMap<(u32, u32), u32>,
+                    node_map: HashMap<(u32, u32), u32>,
+                    leaf_edge: Vec<u32>,
+                    leaf_w: Vec<u32>,
+                    leaf_time: Vec<u32>,
+                    leaf_head: Vec<u32>,
+                    nodes: Vec<(u32, u32)>, // tagged with LEAF_TAG for leaves
+                }
+                const LEAF_TAG: u32 = 1 << 31;
+                let mut transit_builders: Vec<TransitBuild> = Vec::new();
+                let mut sep_tref: Vec<(u32, u32)> = Vec::new(); // (lc, tagged_root) per sep_arc*2+d
+
+                if use_transit {
+                    // 1) Optional bottom-up exact (len_dm, time_ds) for all CCH arcs.
+                    if use_summaries {
+                        if !is_len_metric {
+                            arc_len = vec![[0; 2]; cch.arc_count()];
+                        }
+                        if !same_time {
+                            arc_time = vec![[INF; 2]; cch.arc_count()];
+                        }
+                        if !is_len_metric || !same_time {
+                            for r in 0..n_ranks {
+                                for a in cch.up_arcs(r as u32) {
+                                    let v = cch.up_head[a];
+                                    for d in 0..2 {
+                                        let h = metric.how[a][d];
+                                        if h == NO_HOW {
+                                            continue;
+                                        }
+                                        if h & EDGE != 0 {
+                                            let orig_a = h & !EDGE;
+                                            if !is_len_metric {
+                                                let orig_e =
+                                                    (pack.edge_of_arc(g, orig_a) >> 1) as usize;
+                                                arc_len[a][d] = pack.edge_length[orig_e];
+                                            }
+                                            if !same_time {
+                                                arc_time[a][d] = time_w[orig_a as usize];
+                                            }
+                                        } else {
+                                            let z = h;
+                                            let zu = cch.find_arc(z, r as u32).unwrap() as usize;
+                                            let zv = cch.find_arc(z, v).unwrap() as usize;
+                                            let (d1, d2) = if d == 0 { (1, 0) } else { (0, 1) };
+                                            if !is_len_metric {
+                                                arc_len[a][d] = arc_len[zu][d1]
+                                                    .saturating_add(arc_len[zv][d2])
+                                                    .min(INF - 1);
+                                            }
+                                            if !same_time {
+                                                let t1 = arc_time[zu][d1];
+                                                let t2 = arc_time[zv][d2];
+                                                arc_time[a][d] = if t1 == INF || t2 == INF {
+                                                    INF
+                                                } else {
+                                                    t1.saturating_add(t2).min(INF - 1)
+                                                };
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 2) Per-cell Transit DAG builders (when `g_transit`), plus bounded-depth
+                    // Layer 1 `sep_needs` for all groups.
+                    if g_transit {
+                        transit_builders = (0..nm_g)
+                            .map(|_| TransitBuild {
+                                leaf_map: HashMap::new(),
+                                node_map: HashMap::new(),
+                                leaf_edge: Vec::new(),
+                                leaf_w: Vec::new(),
+                                leaf_time: Vec::new(),
+                                leaf_head: Vec::new(),
+                                nodes: Vec::new(),
+                            })
+                            .collect();
+                        sep_tref = vec![(INVALID, INVALID); total_sep_arcs * 2];
+                    }
+                    let mut cell_node_memo = if g_transit {
+                        vec![[INVALID; 2]; cch.arc_count()]
+                    } else {
+                        Vec::new()
+                    };
+                    sep_needs = vec![Vec::new(); total_sep_arcs * 2];
+
+                    let push_node = |tb: &mut TransitBuild, l: u32, r: u32| -> u32 {
+                        *tb.node_map.entry((l, r)).or_insert_with(|| {
+                            let nid = tb.nodes.len() as u32;
+                            tb.nodes.push((l, r));
+                            nid
+                        })
+                    };
+
+                    // Iterative post-order builder for a cell arc `(a0, d0)` in cell `lc`.
+                    let mut pstack: Vec<(u32, usize, bool)> = Vec::new();
+                    let build_cell_dag = |a0: u32,
+                                          d0: usize,
+                                          lc: usize,
+                                          memo: &mut [[u32; 2]],
+                                          tb: &mut TransitBuild,
+                                          pstack: &mut Vec<(u32, usize, bool)>|
+                     -> u32 {
+                        if memo[a0 as usize][d0] != INVALID {
+                            return memo[a0 as usize][d0];
+                        }
+                        pstack.clear();
+                        pstack.push((a0, d0, false));
+                        while let Some((a, d, done)) = pstack.pop() {
+                            let au = a as usize;
+                            if memo[au][d] != INVALID {
+                                continue;
+                            }
+                            let h = metric.how[au][d];
+                            assert!(h != NO_HOW, "transit arc has NO_HOW");
+                            if h & EDGE != 0 {
+                                let orig_a = h & !EDGE;
+                                let ed = pack.edge_of_arc(g, orig_a);
+                                let orig_e = (ed >> 1) as usize;
+                                let along = (ed & 1) == 0;
+                                let head_rank = if d == 0 {
+                                    cch.up_head[au]
+                                } else {
+                                    arc_tail[au]
+                                };
+                                let id = *tb.leaf_map.entry((orig_a, head_rank)).or_insert_with(
+                                    || {
+                                        let idx = tb.leaf_edge.len() as u32;
+                                        let te = tgeom_edge_local[orig_e];
+                                        assert!(
+                                            te != INVALID,
+                                            "transit edge {orig_e} missing from cell {lc} tgeoms"
+                                        );
+                                        tb.leaf_edge.push(2 * te + u32::from(along));
+                                        tb.leaf_w.push(kw[orig_a as usize]);
+                                        if !same_time {
+                                            tb.leaf_time.push(time_w[orig_a as usize]);
+                                        }
+                                        tb.leaf_head.push(head_rank);
+                                        LEAF_TAG | idx
+                                    },
+                                );
+                                memo[au][d] = id;
+                            } else {
+                                let z = h;
+                                let u = arc_tail[au];
+                                let v = cch.up_head[au];
+                                let zu = cch.find_arc(z, u).unwrap();
+                                let zv = cch.find_arc(z, v).unwrap();
+                                let (left_a, left_d, right_a, right_d) = if d == 0 {
+                                    (zu, 1, zv, 0)
+                                } else {
+                                    (zv, 1, zu, 0)
+                                };
+                                if !done {
+                                    pstack.push((a, d, true));
+                                    if memo[right_a as usize][right_d] == INVALID {
+                                        pstack.push((right_a, right_d, false));
+                                    }
+                                    if memo[left_a as usize][left_d] == INVALID {
+                                        pstack.push((left_a, left_d, false));
+                                    }
+                                } else {
+                                    let l = memo[left_a as usize][left_d];
+                                    let r = memo[right_a as usize][right_d];
+                                    assert!(l != INVALID && r != INVALID);
+                                    memo[au][d] = push_node(tb, l, r);
+                                }
+                            }
+                        }
+                        memo[a0 as usize][d0]
+                    };
+
+                    // Walk separator ranks in ascending order to populate `sep_tref` and
+                    // bounded-depth `sep_needs`.
+                    for r in 0..n_ranks {
+                        let owner = rank_owner[r];
+                        if owner >= ns_g as u32 {
+                            continue;
+                        }
+                        let lp = owner as usize;
+                        let d_lp = piece_depth[lp] as usize;
+                        let max_item_depth = if max_d == 0 {
+                            usize::MAX
+                        } else {
+                            d_lp + max_d
+                        };
+                        for a in cch.up_arcs(r as u32) {
+                            let sa = sep_arc_idx[a] as usize;
+                            let v = cch.up_head[a];
+                            for d in 0..2 {
+                                let h = metric.how[a][d];
+                                if h == NO_HOW || h & EDGE != 0 {
+                                    continue;
+                                }
+                                let z = h;
+                                let zu = cch.find_arc(z, r as u32).unwrap();
+                                let zv = cch.find_arc(z, v).unwrap();
+                                let (left_a, left_d, right_a, right_d) = if d == 0 {
+                                    (zu, 1, zv, 0)
+                                } else {
+                                    (zv, 1, zu, 0)
+                                };
+                                let z_own = rank_owner[z as usize];
+                                if z_own >= ns_g as u32 {
+                                    let lc = (z_own as usize) - ns_g;
+                                    if g_transit {
+                                        let tb = &mut transit_builders[lc];
+                                        let l = build_cell_dag(
+                                            left_a,
+                                            left_d,
+                                            lc,
+                                            &mut cell_node_memo,
+                                            tb,
+                                            &mut pstack,
+                                        );
+                                        let rnode = build_cell_dag(
+                                            right_a,
+                                            right_d,
+                                            lc,
+                                            &mut cell_node_memo,
+                                            tb,
+                                            &mut pstack,
+                                        );
+                                        let root_nid = push_node(tb, l, rnode);
+                                        sep_tref[2 * sa + d] = (lc as u32, root_nid);
+                                    }
+                                    if paged {
+                                        let pg =
+                                            group_first_page[g] + (lc / opt.page_cells) as u32;
+                                        sep_needs[2 * sa + d]
+                                            .push((2 * pg + 1, piece_depth[lp]));
+                                    }
+                                } else {
+                                    let zp = z_own as usize;
+                                    let sl1 = sep_arc_idx[left_a as usize] as usize;
+                                    let sl2 = sep_arc_idx[right_a as usize] as usize;
+                                    let mut merged = Vec::new();
+                                    if zp != lp && (piece_depth[zp] as usize) <= max_item_depth {
+                                        merged.push((
+                                            2 * (first_piece[g] + zp) as u32,
+                                            piece_depth[zp],
+                                        ));
+                                    }
+                                    for &(code, dep) in &sep_needs[2 * sl1 + left_d] {
+                                        if (dep as usize) <= max_item_depth {
+                                            merged.push((code, dep));
+                                        }
+                                    }
+                                    for &(code, dep) in &sep_needs[2 * sl2 + right_d] {
+                                        if (dep as usize) <= max_item_depth {
+                                            merged.push((code, dep));
+                                        }
+                                    }
+                                    merged.sort_unstable();
+                                    merged.dedup_by_key(|x| x.0);
+                                    sep_needs[2 * sa + d] = merged;
+                                }
+                            }
+                        }
+                    }
+
+                    // Build per-cell `OSMRTRAN` chunks (emitted in Pass 3 next to transit geoms).
+                    if g_transit {
+                        for lc in 0..nm_g {
+                            let c_global = first_cell[g] + lc;
+                            let tb = &transit_builders[lc];
+                            if tb.leaf_edge.is_empty() && tb.nodes.is_empty() {
+                                continue;
+                            }
+                            let nl = tb.leaf_edge.len() as u32;
+                            let nn = tb.nodes.len();
+                            let remap = |x: u32| -> u32 {
+                                if x & LEAF_TAG != 0 {
+                                    x & !LEAF_TAG
+                                } else {
+                                    nl + x
+                                }
+                            };
+                            let mut lw = Vec::with_capacity(tb.leaf_w.len());
+                            for &w in &tb.leaf_w {
+                                lw.push(w.wrapping_add(1));
+                            }
+                            let base = cutg.cells[lc].0 as i64;
+                            let mut lhead_zz = Vec::with_capacity(tb.leaf_head.len());
+                            for &hr in &tb.leaf_head {
+                                lhead_zz.push(zigzag32((hr as i64 - base) as i32));
+                            }
+                            let mut node_left_d = Vec::with_capacity(nn);
+                            let mut node_right_d = Vec::with_capacity(nn);
+                            for (i, &(l, r)) in tb.nodes.iter().enumerate() {
+                                let cur = nl + i as u32;
+                                let rl = remap(l);
+                                let rr = remap(r);
+                                debug_assert!(rl < cur && rr < cur);
+                                node_left_d.push(cur - 1 - rl);
+                                node_right_d.push(cur - 1 - rr);
+                            }
+                            let mut tw = Writer::new(TRANSIT_MAGIC, VERSION);
+                            tw.u32s("head", &[c_global as u32, k as u32, nl, nn as u32])
+                                .u8s("leaf_edge", &bp(&tb.leaf_edge))
+                                .u8s("leaf_w", &bp(&lw))
+                                .u8s("leaf_head", &bp(&lhead_zz))
+                                .u8s("node_left", &bp(&node_left_d))
+                                .u8s("node_right", &bp(&node_right_d));
+                            if !same_time {
+                                let mut lt = Vec::with_capacity(tb.leaf_time.len());
+                                for &t in &tb.leaf_time {
+                                    lt.push(t.wrapping_add(1));
+                                }
+                                tw.u8s("leaf_time", &bp(&lt));
+                            }
+                            let tbytes = tw.finish();
+                            gs.transit_bytes += tbytes.len();
+                            pending_transit[lc][mi] = Some(tbytes);
+                        }
+                    }
+                }
+
                 for lp in 0..ns_g {
                     let p_global = first_piece[g] + lp;
                     let part = first_part[g] as usize + lp;
@@ -1790,6 +2397,37 @@ pub fn split_into_keeping<W: Write>(
                     let mut w_down = Vec::with_capacity(a_p);
                     let mut how_up = Vec::with_capacity(a_p);
                     let mut how_down = Vec::with_capacity(a_p);
+                    let mut len_up = if use_summaries && !is_len_metric {
+                        Vec::with_capacity(a_p)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut len_down = if use_summaries && !is_len_metric {
+                        Vec::with_capacity(a_p)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut time_up = if use_summaries && !same_time {
+                        Vec::with_capacity(a_p)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut time_down = if use_summaries && !same_time {
+                        Vec::with_capacity(a_p)
+                    } else {
+                        Vec::new()
+                    };
+                    let is_internal = pb.flags & PIECE_LEAF == 0;
+                    let mut need_deg = if use_transit && is_internal {
+                        Vec::with_capacity(2 * a_p)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut need_items = Vec::new();
+                    let mut tref_arc = Vec::new();
+                    let mut tref_cell = Vec::new();
+                    let mut tref_root = Vec::new();
+
                     for (u, &tail_rank) in pb.ranks.iter().enumerate() {
                         let arcs = pb.first[u] as usize..pb.first[u + 1] as usize;
                         for la in arcs {
@@ -1817,14 +2455,77 @@ pub fn split_into_keeping<W: Write>(
                             };
                             how_up.push(encode_piece_how(map_how(hu), tail_rank));
                             how_down.push(encode_piece_how(map_how(hd), tail_rank));
+                            if use_transit {
+                                if use_summaries {
+                                    if !is_len_metric {
+                                        len_up.push(arc_len[ga][0]);
+                                        len_down.push(arc_len[ga][1]);
+                                    }
+                                    if !same_time {
+                                        time_up.push(arc_time[ga][0].wrapping_add(1));
+                                        time_down.push(arc_time[ga][1].wrapping_add(1));
+                                    }
+                                }
+                                let sa = sep_arc_idx[ga] as usize;
+                                for d in 0..2 {
+                                    if is_internal {
+                                        let ns_list = &sep_needs[2 * sa + d];
+                                        need_deg.push(ns_list.len() as u32);
+                                        need_items.extend(ns_list.iter().map(|&(code, _)| code));
+                                    }
+                                    if g_transit {
+                                        let (lc_ref, raw_root) = sep_tref[2 * sa + d];
+                                        if lc_ref != INVALID {
+                                            let nl = transit_builders[lc_ref as usize]
+                                                .leaf_edge
+                                                .len()
+                                                as u32;
+                                            let root = if raw_root & LEAF_TAG != 0 {
+                                                raw_root & !LEAF_TAG
+                                            } else {
+                                                nl + raw_root
+                                            };
+                                            tref_arc.push((2 * la + d) as u32);
+                                            tref_cell.push(lc_ref);
+                                            tref_root.push(root);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                    let mut mw = Writer::new(PIECE_METRIC_MAGIC, VERSION_7);
+                    let has_ext = use_summaries || !need_items.is_empty() || !tref_arc.is_empty();
+                    let pm_ver = if has_ext { VERSION } else { VERSION_7 };
+                    let mut mw = Writer::new(PIECE_METRIC_MAGIC, pm_ver);
                     mw.u32s("head", &[p_global as u32, k as u32, a_p as u32])
                         .u8s("w_up", &bp(&w_up))
                         .u8s("w_down", &bp(&w_down))
                         .u8s("how_up", &bp(&how_up))
                         .u8s("how_down", &bp(&how_down));
+                    if use_transit {
+                        if use_summaries {
+                            if !is_len_metric {
+                                mw.u8s("len_up", &bp(&len_up))
+                                    .u8s("len_down", &encode_sparse_down(&len_up, &len_down));
+                            }
+                            if !same_time {
+                                mw.u8s("time_up", &bp(&time_up))
+                                    .u8s("time_down", &encode_sparse_down(&time_up, &time_down));
+                            }
+                        }
+                        if !need_items.is_empty() || !tref_arc.is_empty() {
+                            mw.u32s("ext_head", &[need_items.len() as u32, tref_arc.len() as u32]);
+                            if !need_items.is_empty() {
+                                mw.u8s("need_deg", &bp(&need_deg))
+                                    .u8s("need_items", &bp(&need_items));
+                            }
+                            if !tref_arc.is_empty() {
+                                mw.u8s("tref_arc", &bp(&gaps(&tref_arc)))
+                                    .u8s("tref_cell", &bp(&tref_cell))
+                                    .u8s("tref_root", &bp(&tref_root));
+                            }
+                        }
+                    }
                     let mb = mw.finish();
                     gs.piece_metric_bytes += mb.len();
                     piece_metric_chunks[p_global][mi] =
@@ -1837,15 +2538,41 @@ pub fn split_into_keeping<W: Write>(
                     }
                 }
             }
+            if g_transit {
+                for lc in 0..nm_g {
+                    let c_global = first_cell[g] + lc;
+                    let part = first_part[g] as usize + ns_g + lc;
+                    let tcnt = cell_tgeom_count[c_global] as usize;
+                    for &q in &part_geom[part][..tcnt] {
+                        for &e in &geom_edges[q as usize] {
+                            tgeom_edge_local[e as usize] = INVALID;
+                        }
+                    }
+                }
+            }
         }
 
-        // Emit cells.
+        // Emit cells: per cell, transit geoms -> OSMRTRANs -> local geoms -> OSMRCELL
+        // so transit geoms coalesce with OSMRTRAN and every chunk follows its geoms.
         for lc in 0..nm_g {
             let c_global = first_cell[g] + lc;
             let part = first_part[g] as usize + ns_g + lc;
+            let tcnt = if g_transit {
+                cell_tgeom_count[c_global] as usize
+            } else {
+                0
+            };
             let mut gcs = Vec::with_capacity(part_geom[part].len());
             let mut geom_all = 0usize;
-            for &q in &part_geom[part] {
+            for (gi, &q) in part_geom[part].iter().enumerate() {
+                if g_transit && gi == tcnt {
+                    for (mi, &k) in gmetrics.iter().enumerate() {
+                        if let Some(tbytes) = pending_transit[lc][mi].take() {
+                            cell_transit_chunks[c_global][mi] =
+                                chunks.push(CHUNK_TRANSIT, c_global as u32, k as u32, &tbytes)?;
+                        }
+                    }
+                }
                 let q_idx = q as usize;
                 let ch = if geom_written[q_idx] == INVALID {
                     let b = geom_bytes(q_idx);
@@ -1864,6 +2591,14 @@ pub fn split_into_keeping<W: Write>(
                 };
                 geom_all += geom_size[q_idx];
                 gcs.push(ch);
+            }
+            if g_transit && tcnt == part_geom[part].len() {
+                for (mi, &k) in gmetrics.iter().enumerate() {
+                    if let Some(tbytes) = pending_transit[lc][mi].take() {
+                        cell_transit_chunks[c_global][mi] =
+                            chunks.push(CHUNK_TRANSIT, c_global as u32, k as u32, &tbytes)?;
+                    }
+                }
             }
             cell_geom_chunks[c_global] = gcs;
 
@@ -1940,6 +2675,9 @@ pub fn split_into_keeping<W: Write>(
         chunk: cell_chunk,
         geoms: cm_geoms,
         geom_chunks: cell_geom_chunks,
+        tgeom_count: cell_tgeom_count,
+        transit_chunks: cell_transit_chunks,
+        use_transit,
     };
 
     // Build optional manifest index pages (`OSMRCPAG` in `NAME.rcellsidx`).
@@ -1975,6 +2713,14 @@ pub fn split_into_keeping<W: Write>(
                 for ci in c..c + cc {
                     ch_ids.push(cm.chunk[ci]);
                     ch_ids.extend_from_slice(&cm.geom_chunks[ci]);
+                    if cm.use_transit {
+                        ch_ids.extend(
+                            cm.transit_chunks[ci]
+                                .iter()
+                                .copied()
+                                .filter(|&x| x != INVALID),
+                        );
+                    }
                     let cb = cm.bbox[ci];
                     if cb[0].is_finite() {
                         bb = [
@@ -2117,7 +2863,8 @@ pub fn split_into_keeping<W: Write>(
     }
     let p_bbox_flat: Vec<f32> = piece_bbox.iter().flatten().copied().collect();
 
-    let mut w = Writer::new(MANIFEST_MAGIC, VERSION);
+    let mf_ver = if use_transit { VERSION } else { VERSION_9 };
+    let mut w = Writer::new(MANIFEST_MAGIC, mf_ver);
     w.f64s("frame", &pack.frame)
         .u8s("profiles", &names)
         .u32s("sizes", &sizes)
@@ -2239,6 +2986,8 @@ pub fn rewrite_manifest_with_parts(
     let (c, _) = cch::cells::parse_manifest(manifest)?;
     let version = if manifest[8..12] == VERSION.to_le_bytes() {
         VERSION
+    } else if manifest[8..12] == VERSION_9.to_le_bytes() {
+        VERSION_9
     } else if data.is_some() {
         NAMED_VERSION
     } else {

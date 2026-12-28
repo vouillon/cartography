@@ -1109,7 +1109,7 @@ impl<'g> FlowCutter<'g> {
             }
             // No later cut can do better than flow / ((n - flow) / 2).
             if let Some(bb) = best
-                && (flow as u64) * 2 * (bb.small as u64) >= (bb.flow as u64) * ((n - flow) as u64)
+                && (flow as u64) * 2 * (bb.small as u64) > (bb.flow as u64) * ((n - flow) as u64)
             {
                 break;
             }
@@ -1214,17 +1214,30 @@ impl<'g> FlowCutter<'g> {
             return None;
         }
         self.reset();
+        self.pos.fill(0);
+        let mut src_count = 0usize;
         for &v in sources {
             let vi = v as usize;
             if vi >= n {
                 return None;
             }
-            self.flags[vi] = 1;
+            if (self.flags[vi] & SIDE_MASK) == FREE {
+                self.flags[vi] = 1;
+                src_count += 1;
+            }
         }
+        let mut snk_count = 0usize;
         for &v in sinks {
             let vi = v as usize;
-            if vi >= n || (self.flags[vi] & SIDE_MASK) != FREE {
+            if vi >= n {
                 return None;
+            }
+            let side = self.flags[vi] & SIDE_MASK;
+            if side == 1 {
+                return None;
+            }
+            if side == 2 {
+                continue;
             }
             for &w in self.g.nb(v) {
                 if (self.flags[w as usize] & SIDE_MASK) == 1 {
@@ -1232,25 +1245,26 @@ impl<'g> FlowCutter<'g> {
                 }
             }
             self.flags[vi] = 2;
+            snk_count += 1;
         }
-        self.act.term_count = sources.len();
-        self.oth.term_count = sinks.len();
-        for &v in sources {
-            if self
-                .g
-                .nb(v)
-                .iter()
-                .any(|&w| (self.flags[w as usize] & SIDE_MASK) != 1)
+        self.act.term_count = src_count;
+        self.oth.term_count = snk_count;
+        for v in 0..n as u32 {
+            let side = self.flags[v as usize] & SIDE_MASK;
+            if side == 1
+                && self
+                    .g
+                    .nb(v)
+                    .iter()
+                    .any(|&w| (self.flags[w as usize] & SIDE_MASK) != 1)
             {
                 self.act.boundary.push(v);
-            }
-        }
-        for &v in sinks {
-            if self
-                .g
-                .nb(v)
-                .iter()
-                .any(|&w| (self.flags[w as usize] & SIDE_MASK) != 2)
+            } else if side == 2
+                && self
+                    .g
+                    .nb(v)
+                    .iter()
+                    .any(|&w| (self.flags[w as usize] & SIDE_MASK) != 2)
             {
                 self.oth.boundary.push(v);
             }

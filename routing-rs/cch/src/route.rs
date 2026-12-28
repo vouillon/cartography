@@ -186,7 +186,7 @@ impl<'a> Router<'a> {
         Router {
             customized: vec![false; pack.metric_count()],
             weights: vec![Vec::new(); pack.metric_count()],
-            path: vec![0; max_arcs(&pack) + 1],
+            path: Vec::new(),
             polyline: vec![0.0; 2 * poly_cap],
             tree,
             metrics,
@@ -198,7 +198,7 @@ impl<'a> Router<'a> {
         }
     }
 
-    /// Allocates metric `k`'s arrays if [`Router::new_lazy`] left them out.
+    /// Allocates metric `k`'s arrays (and `path` scratch) if [`Router::new_lazy`] left them out.
     fn allocate(&mut self, k: usize) {
         if !self.metrics[k].allocated() {
             self.metrics[k] = Metric::new(self.pack.cch(k));
@@ -206,6 +206,9 @@ impl<'a> Router<'a> {
         let arcs = self.pack.weights(k).len();
         if self.weights[k].len() != arcs {
             self.weights[k] = vec![INF; arcs];
+        }
+        if self.path.is_empty() {
+            self.path.resize(max_arcs(&self.pack) + 1, 0);
         }
     }
 
@@ -228,7 +231,13 @@ impl<'a> Router<'a> {
     /// Bytes allocated by the router beyond the pack's own arrays (estimate).
     pub fn bytes(&self) -> usize {
         (0..self.metrics.len())
-            .map(|k| 16 * self.pack.cch(k).arc_count() + 4 * self.pack.weights(k).len())
+            .map(|k| {
+                (if self.metrics[k].allocated() {
+                    16 * self.pack.cch(k).arc_count()
+                } else {
+                    0
+                }) + 4 * self.weights[k].len()
+            })
             .sum::<usize>()
             + self
                 .pack
@@ -340,6 +349,9 @@ impl<'a> Router<'a> {
         }
         self.endpoints[slot] = None;
         self.search.clear();
+        if !(x.is_finite() && y.is_finite()) || max_dist.is_nan() || max_dist < 0.0 {
+            return Ok(false);
+        }
         let max_d2 = if max_dist.is_finite() {
             max_dist * max_dist
         } else {
@@ -475,7 +487,10 @@ impl<'a> Router<'a> {
                 route.queries += 1;
                 route.visited += query.visited;
             }
-            route.arcs = query.path_into(cch, metric, &mut self.path)? as u32;
+            if self.path.is_empty() {
+                self.path.resize(max_arcs(&self.pack) + 1, 0);
+            }
+            route.arcs = self.query[g].path_into(cch, metric, &mut self.path)? as u32;
         }
         Ok((route, [exit, entry]))
     }
@@ -665,12 +680,20 @@ fn trace(
         t => pack.weights(t),
     };
     let time_of = |a: u32, x: f64| match tw.get(a as usize) {
-        Some(&w) => u64::from(part(w, x)),
+        Some(&w) => part(w, x),
         None => 0,
     };
     let part_time = |e: usize, r: usize, x: f64| arcs(e, r).first().map_or(0, |&a| time_of(a, x));
     let mut length: u64;
-    let mut time: u64;
+    let mut time: u64 = 0;
+    let mut time_inf = false;
+    let mut add_time = |v: u32| {
+        if v == INF {
+            time_inf = true;
+        } else {
+            time += u64::from(v);
+        }
+    };
     let mut out = Poly {
         buf: polyline,
         n: 0,
@@ -679,7 +702,7 @@ fn trace(
         Kind::Direct => {
             let forward = exit == 0;
             length = len(es, (t.frac - s.frac).abs());
-            time = part_time(es, exit, (t.frac - s.frac).abs());
+            add_time(part_time(es, exit, (t.frac - s.frac).abs()));
             out.push(s.snap.x, s.snap.y)?;
             if forward {
                 for p in s.snap.seg + 1..=t.snap.seg {
@@ -700,13 +723,13 @@ fn trace(
             let rs = pack.points(es as u32);
             if exit == 0 {
                 length = len(es, 1.0 - s.frac);
-                time = part_time(es, 0, 1.0 - s.frac);
+                add_time(part_time(es, 0, 1.0 - s.frac));
                 for p in s.snap.seg + 1..rs.end {
                     out.point(pack, p)?;
                 }
             } else {
                 length = len(es, s.frac);
-                time = part_time(es, 1, s.frac);
+                add_time(part_time(es, 1, s.frac));
                 let mut p = s.snap.seg + 1;
                 while p > rs.start {
                     p -= 1;
@@ -719,7 +742,7 @@ fn trace(
                 let ae = pack.edge_of_arc(g, a);
                 let e = ae / 2;
                 length += u64::from(pack.edge_length[e as usize]);
-                time += time_of(a, 1.0);
+                add_time(time_of(a, 1.0));
                 let r = pack.points(e);
                 if ae.is_multiple_of(2) {
                     for p in r.start + 1..r.end {
@@ -737,13 +760,13 @@ fn trace(
             let rt = pack.points(et as u32);
             if entry == 0 {
                 length += len(et, t.frac);
-                time += part_time(et, 0, t.frac);
+                add_time(part_time(et, 0, t.frac));
                 for p in rt.start + 1..=t.snap.seg {
                     out.point(pack, p)?;
                 }
             } else {
                 length += len(et, 1.0 - t.frac);
-                time += part_time(et, 1, 1.0 - t.frac);
+                add_time(part_time(et, 1, 1.0 - t.frac));
                 let mut p = rt.end - 1;
                 while p > t.snap.seg + 1 {
                     p -= 1;
@@ -757,6 +780,8 @@ fn trace(
     route.length_dm = length.min(u64::from(INF - 1)) as u32;
     route.time = if tw.is_empty() {
         route.cost
+    } else if time_inf {
+        INF
     } else {
         time.min(u64::from(INF - 1)) as u32
     };

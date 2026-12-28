@@ -36,7 +36,8 @@ let zigzag64 b v = Bp32.put_uleb128 b (Bp32.zigzag64 v)
 
 (* ---- The sections ---- *)
 
-let magic_of_kind = [| "OSMRGEOM"; "OSMRSEPP"; "OSMRSEPM"; "OSMRCELL" |]
+let magic_of_kind =
+  [| "OSMRGEOM"; "OSMRSEPP"; "OSMRSEPM"; "OSMRCELL"; "OSMRTRAN" |]
 
 let head c n =
   let a = Container.u32s c "head" in
@@ -556,7 +557,7 @@ let repack_part ~restricted kind r =
   in
   let moved = if restricted then repack_moved r else [] in
   let version =
-    if restricted then Route_pack.cells_version else Route_pack.plain_version
+    if restricted then Route_pack.v9_version else Route_pack.plain_version
   in
   to_string ~version kind h
     (packed_u32 (list_name kind) list
@@ -600,7 +601,71 @@ let unpack_metric b c =
     down;
   Buffer.add_buffer b values
 
-let repack_metric r =
+let metric_ext_names =
+  [
+    "len_up";
+    "len_down";
+    "time_up";
+    "time_down";
+    "ext_head";
+    "need_deg";
+    "need_items";
+    "tref_arc";
+    "tref_cell";
+    "tref_root";
+  ]
+
+let unpack_metric_ext b c =
+  let present =
+    List.filter_map
+      (fun name ->
+        Option.map (fun (e : Container.entry) -> (name, e)) (Container.find c name))
+      metric_ext_names
+  in
+  uleb b (List.length present);
+  List.iter
+    (fun (name, (e : Container.entry)) ->
+      uleb b (String.length name);
+      Buffer.add_string b name;
+      let is_u32 =
+        Container.dtype_code e.dtype = Container.dtype_code Container.U32
+      in
+      Buffer.add_uint8 b (if is_u32 then 1 else 0);
+      if is_u32 then begin
+        let a = Container.u32s c name in
+        let n = Array1.dim a in
+        uleb b n;
+        for i = 0 to n - 1 do
+          uleb64 b (Int64.logand (Int64.of_int32 a.{i}) max_u32)
+        done
+      end
+      else begin
+        let s = Container.bytes c name in
+        uleb b (String.length s);
+        Buffer.add_string b s
+      end)
+    present
+
+let repack_metric_ext r =
+  let count = get r in
+  List.init count (fun _ ->
+      let nlen = get r in
+      let name = String.init nlen (fun _ -> Char.chr (byte r)) in
+      let kind = byte r in
+      if kind = 1 then begin
+        let n = get r in
+        let a =
+          Array1.init int32 c_layout n (fun _ -> Int64.to_int32 (get_u32 r))
+        in
+        (name, Container.U32 a)
+      end
+      else begin
+        let blen = get r in
+        let s = String.init blen (fun _ -> Char.chr (byte r)) in
+        (name, Container.Bytes s)
+      end)
+
+let repack_metric ~extended r =
   let h = values r 3 get in
   let n = h.(2) in
   let w_up = values r n get_u32 in
@@ -644,19 +709,66 @@ let repack_metric r =
   in
   let how_up = hows ~first:0 ~same:(fun _ -> 0L) in
   let how_down = hows ~first:1 ~same:(fun i -> how_up.(i)) in
-  to_string 2 h
-    [
-      packed_u32 "w_up" w_up;
-      packed_u32 "w_down" w_down;
-      packed_u32 "how_up" how_up;
-      packed_u32 "how_down" how_down;
-    ]
+  let ext = if extended then repack_metric_ext r else [] in
+  let version =
+    if extended then Route_pack.cells_version else Route_pack.plain_version
+  in
+  to_string ~version 2 h
+    ([
+       packed_u32 "w_up" w_up;
+       packed_u32 "w_down" w_down;
+       packed_u32 "how_up" how_up;
+       packed_u32 "how_down" how_down;
+     ]
+    @ ext)
+
+(* ---- Pre-unpacked transit DAG (`OSMRTRAN`, format 10) ---- *)
+
+let unpack_transit b c =
+  let h = head c 4 in
+  let nl = h.(2) and nn = h.(3) in
+  ulebs b h;
+  ulebs64 b (bp32_u32 c "leaf_edge" nl);
+  ulebs64 b (bp32_u32 c "leaf_w" nl);
+  ulebs64 b (bp32_u32 c "leaf_head" nl);
+  ulebs64 b (bp32_u32 c "node_left" nn);
+  ulebs64 b (bp32_u32 c "node_right" nn);
+  match Container.find c "leaf_time" with
+  | None -> Buffer.add_uint8 b 0
+  | Some _ ->
+      Buffer.add_uint8 b 1;
+      ulebs64 b (bp32_u32 c "leaf_time" nl)
+
+let repack_transit r =
+  let h = values r 4 get in
+  let nl = h.(2) and nn = h.(3) in
+  let leaf_edge = values r nl get_u32 in
+  let leaf_w = values r nl get_u32 in
+  let leaf_head = values r nl get_u32 in
+  let node_left = values r nn get_u32 in
+  let node_right = values r nn get_u32 in
+  let has_time = byte r in
+  let time_sec =
+    if has_time = 0 then []
+    else if has_time = 1 then [ packed_u32 "leaf_time" (values r nl get_u32) ]
+    else fail "unpacked chunk: transit leaf_time flag %d" has_time
+  in
+  to_string ~version:Route_pack.cells_version 4 h
+    ([
+       packed_u32 "leaf_edge" leaf_edge;
+       packed_u32 "leaf_w" leaf_w;
+       packed_u32 "leaf_head" leaf_head;
+       packed_u32 "node_left" node_left;
+       packed_u32 "node_right" node_right;
+     ]
+    @ time_sec)
 
 (* ---- *)
 
-(* Added to the kind of a piece or a cell that has arcs moved; the unpacked form of the
-   others is that of format 7. *)
+(* Added to the kind of a piece or a cell that has arcs moved (or a metric with
+   format 10 extensions); the unpacked form of the others is that of format 7. *)
 let with_moved = 4
+let kind_transit_tag = 8
 
 let unpack s =
   let kind =
@@ -672,13 +784,24 @@ let unpack s =
     Route_pack.read_cells_container ~magic:magic_of_kind.(kind)
       (Container.source_of_string s)
   in
-  let restricted = Option.is_some (Container.find c moved) in
   let b = Buffer.create (2 * String.length s) in
-  Buffer.add_uint8 b (if restricted then kind + with_moved else kind);
   (match kind with
-  | 0 -> unpack_geometry b c
-  | 2 -> unpack_metric b c
+  | 0 ->
+      Buffer.add_uint8 b 0;
+      unpack_geometry b c
+  | 2 ->
+      let extended =
+        List.exists (fun name -> Option.is_some (Container.find c name)) metric_ext_names
+      in
+      Buffer.add_uint8 b (if extended then kind + with_moved else kind);
+      unpack_metric b c;
+      if extended then unpack_metric_ext b c
+  | 4 ->
+      Buffer.add_uint8 b kind_transit_tag;
+      unpack_transit b c
   | _ ->
+      let restricted = Option.is_some (Container.find c moved) in
+      Buffer.add_uint8 b (if restricted then kind + with_moved else kind);
       unpack_part kind b c;
       if restricted then unpack_moved b c);
   Buffer.contents b
@@ -688,7 +811,9 @@ let repack s =
   let s =
     match byte r with
     | 0 -> repack_geometry r
-    | 2 -> repack_metric r
+    | 2 -> repack_metric ~extended:false r
+    | 6 -> repack_metric ~extended:true r
+    | 8 -> repack_transit r
     | (1 | 3) as kind -> repack_part ~restricted:false kind r
     | (5 | 7) as kind -> repack_part ~restricted:true (kind - with_moved) r
     | k -> fail "unpacked chunk: a routing chunk of kind %d" k

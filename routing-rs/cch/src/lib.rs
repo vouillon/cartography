@@ -24,12 +24,14 @@
 //! - [`route`]: routing between snapped positions (mid-edge endpoints),
 //!   distance, time and polyline, with no allocation after load.
 //! - [`alt`]: alternatives to a route.
-//! - [`cells`]: the routing pack in cells (version 3, M8): manifest, and per
-//!   profile group a skeleton T and cells; geometry chunks shared between
-//!   groups; each chunk loadable from a byte range.
-//! - [`cellrt`]: routing on any set of loaded chunks: decomposed customisation
-//!   (incremental on the skeleton), strict and hybrid modes, queries and
-//!   unpacking that name a missing cell.
+//! - [`cells`]: the routing pack in cells (formats 7 to 9): root manifest
+//!   (`NAME.rcells`), optional paged spatial index (`NAME.rcellsidx`),
+//!   path-wise precomputed separator pieces (`OSMRSEPP`/`OSMRSEPM`),
+//!   self-contained cells (`OSMRCELL`), shared Hilbert geometry chunks
+//!   (`OSMRGEOM`), and unified `SHA-256/128` content hashing.
+//! - [`cellrt`]: demand-paged routing over any loaded subset of pages and
+//!   chunks: lazy per-cell customisation, snapping, queries, path unpacking,
+//!   and alternative routes that report missing pages/chunks via `NEEDS_DATA`.
 //! - [`ffi`]: the C-style export table of the wasm module (and of the native
 //!   tests and tools), with its memory protocol.
 //!

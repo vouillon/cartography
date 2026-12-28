@@ -253,7 +253,7 @@ impl Reduced {
             }
             w as u32
         };
-        let nthreads = threads.max(1).min(64);
+        let nthreads = crate::resolve_threads(threads).min(64);
         if nthreads > 1 && nc >= 32_768 {
             let chunk_nodes = (nc + nthreads - 1) / nthreads;
             let raw_off_ref: &[u32] = &raw_off;
