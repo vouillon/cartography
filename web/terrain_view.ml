@@ -1309,8 +1309,8 @@ let update (t : t) (cam : Camera.t) (v : views) ~moving ~version ~chunk_stamp
       let dt = time -. t0 in
       if dt >. 2. && dt <. 100. && Float.abs (cam.zoom -. z0) <. 0.05 then begin
         let vx = (cam.cx -. cx0) /. dt and vy = (cam.cy -. cy0) /. dt in
-        t.vel_x <- (0.65 *. t.vel_x) +. (0.35 *. vx);
-        t.vel_y <- (0.65 *. t.vel_y) +. (0.35 *. vy)
+        t.vel_x <- (0.4 *. t.vel_x) +. (0.6 *. vx);
+        t.vel_y <- (0.4 *. t.vel_y) +. (0.6 *. vy)
       end
       else begin
         t.vel_x <- 0.;
@@ -1326,7 +1326,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~moving ~version ~chunk_stamp
   let lead_cam i (c : Camera.t) =
     if (not moving) || (t.vel_x =. 0. && t.vel_y =. 0.) then c
     else
-      let lead_ms = if i = 0 then 55. else if i = 1 then 75. else 90. in
+      let lead_ms = if i = 0 then 40. else if i = 1 then 55. else 65. in
       let s = Camera.pixels_per_unit c in
       let px, py =
         Camera.turn c (t.vel_x *. lead_ms *. s) (t.vel_y *. lead_ms *. s)
@@ -1665,9 +1665,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~moving ~version ~chunk_stamp
   let all = List.filter can (List.init n (fun i -> n - 1 - i)) in
   (* Keep height layers synced with the camera independently of picture redraw
      slack/splitting, so [u_middle_at] never hits its ±0.05 clamp and snaps. *)
-  let t_heights = Js.to_float Performance.performance##now in
   List.iter ensure_heights all;
-  let heights_ms = Js.to_float Performance.performance##now -. t_heights in
   let missed_all = List.filter missed all in
   let missing, stale =
     List.partition (fun i -> Option.is_none t.pictures.(i).drawn) missed_all
@@ -1681,9 +1679,9 @@ let update (t : t) (cam : Camera.t) (v : views) ~moving ~version ~chunk_stamp
       t.job <- None;
       List.iter draw_sync missing;
       stepped := true
-  | [], _ when moving && !heights_drawn && heights_ms >=. 2.0 ->
-      (* During motion, skip stepping the ground bake only when DEM height
-         layers actually took significant frame time. *)
+  | [], _ when moving && !heights_drawn ->
+      (* During motion, DEM height layers already consumed this frame's offscreen
+         GPU budget; avoid stacking slopes or ground-picture draws on the same frame. *)
       stepped := true
   | [], Some job ->
       if

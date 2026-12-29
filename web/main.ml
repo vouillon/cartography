@@ -43,6 +43,10 @@ type tilt = {
   mutable in_motion : bool;
       (** Updated each frame so in-progress split redraws step up their frame
           budget immediately once the camera stops moving. *)
+  mutable last_cam : (float * float * float * float * float) option;
+      (** [(cx, cy, zoom, bearing, pitch)] of the previous tilted frame. *)
+  mutable last_cam_ms : float;
+      (** Timestamp when the tilted camera last changed. *)
 }
 
 type app = {
@@ -456,21 +460,34 @@ let tilted_views app =
 let wide_camera app =
   if Camera.tilted app.cam then (tilted_views app).pictures.(1) else app.cam
 
-let draw_tilted app tilt r l ~h0 =
+let draw_tilted app tilt r l ~h0 ~pitch_moving =
   let cam = app.cam in
   let v = tilted_views app in
-  let in_motion = Motion.active app.motion || app.turning || app.gesturing in
+  let t_now = now () in
+  (match tilt.last_cam with
+  | Some (cx, cy, z, b, p)
+    when cx =. cam.cx && cy =. cam.cy && z =. cam.zoom && b =. cam.bearing
+         && p =. cam.pitch ->
+      ()
+  | _ ->
+      tilt.last_cam <- Some (cam.cx, cam.cy, cam.zoom, cam.bearing, cam.pitch);
+      tilt.last_cam_ms <- t_now);
+  let drag_moving =
+    (app.gesturing || app.turning) && t_now -. tilt.last_cam_ms <. 80.
+  in
+  let in_motion = Motion.active app.motion || pitch_moving || drag_moving in
   tilt.in_motion <- in_motion;
   let cap_budget cap =
     match app.chunk_budget with
     | Some b -> Some (Float.min b cap)
     | None -> Some cap
   in
-  let motion_budget = if in_motion then cap_budget 3. else app.chunk_budget in
+  let near_budget = if in_motion then cap_budget 3. else app.chunk_budget in
+  let distant_budget = if in_motion then cap_budget 1.5 else app.chunk_budget in
   (* Over a relief the zoom changes as the view moves: the levels stay for longer. The
      relief of each picture but the first is a level coarser, as its pixels are. *)
   Chunk_loader.set_hysteresis l 0.7;
-  Chunk_loader.set_budget l motion_budget;
+  Chunk_loader.set_budget l near_budget;
   Chunk_loader.update l v.pictures.(1);
   let relief i =
     if not app.relief_enabled then None
@@ -481,7 +498,7 @@ let draw_tilted app tilt r l ~h0 =
   let loader i = if i < 2 then l else fst (Lazy.force tilt.distant.(i - 2)) in
   for i = 2 to Array.length v.pictures - 1 do
     let l' = loader i in
-    Chunk_loader.set_budget l' motion_budget;
+    Chunk_loader.set_budget l' distant_budget;
     Chunk_loader.update ~keep_spent:true l' v.pictures.(i)
   done;
   let update_relief () =
@@ -542,15 +559,18 @@ let draw_tilted app tilt r l ~h0 =
     cam.ground x y /. (Tree_layer.ground app.frame cam.cy *. Camera.rise cam)
   in
   let redrew = ref false in
-  let run_terrain_update () =
+  let run_terrain_update ~steep () =
     let bridge_ground_v =
       Bridge_layer.ground_version (Chunk_renderer.bridges r)
     in
     Terrain_view.update tilt.view cam v ~moving:in_motion
       ~version:(fun i ->
-        if i < 2 && cam.zoom >=. Bridge_layer.from_zoom then
-          app.version + (bridge_ground_v * 100_003)
-        else app.version)
+        let v =
+          if i < 2 && cam.zoom >=. Bridge_layer.from_zoom then
+            app.version + (bridge_ground_v * 100_003)
+          else app.version
+        in
+        if (i = 1 || i = 2) && steep then v lxor 0x2000_0000 else v)
       ~chunk_stamp:(fun i -> Chunk_loader.touched (loader i))
       ~tree_stamp:(fun i ->
         if i < 2 && Tree_layer.opacity ~zoom:v.pictures.(i).zoom >. 0. then
@@ -595,15 +615,9 @@ let draw_tilted app tilt r l ~h0 =
             Relief.draw ~slopes:true d app.frame ~dark:false c > 0)
           (relief i))
       ~kinds:(fun i ~fbo ~size c ->
-        let has_steep =
-          app.relief_enabled
-          && Option.fold ~none:false
-               ~some:(fun d -> Relief.has_steep d app.frame c)
-               (relief i)
-        in
         count
           (Chunk_renderer.draw ~fbo ~size
-             ~stage:(if has_steep then Kinds else Kinds_water)
+             ~stage:(if steep then Kinds else Kinds_water)
              r c
              (Chunk_loader.passes (loader i)));
         true)
@@ -668,7 +682,19 @@ let draw_tilted app tilt r l ~h0 =
   end
   else
     Option.iter (fun ll -> tree_stamp := fst (Label_layer.trees ll)) app.labels;
-  let pending = run_terrain_update () in
+  (* Of all the pictures, the furthest too: shared by [Kinds] and [Terrain_view.draw]
+     so cliff landcover textures stay in sync across relief levels. *)
+  let steep =
+    let rec go i =
+      i < Array.length v.pictures
+      && (Option.fold ~none:false
+            ~some:(fun d -> Relief.has_steep d app.frame cam)
+            (relief i)
+         || go (i + 1))
+    in
+    go 0
+  in
+  let pending = run_terrain_update ~steep () in
   let near_stamp, distant_stamp, ground_stamp = compute_stamps () in
   let px_per_metre =
     Tree_layer.ground app.frame cam.cy *. Camera.pixels_per_unit cam
@@ -684,17 +710,6 @@ let draw_tilted app tilt r l ~h0 =
   in
   let has_tall = cam.zoom >=. Extrude.from_zoom && Chunk_renderer.tall r in
   if not has_tall then tilt.dense_buildings <- false;
-  (* Of all the pictures, the furthest too. *)
-  let steep =
-    let rec go i =
-      i < Array.length v.pictures
-      && (Option.fold ~none:false
-            ~some:(fun d -> Relief.has_steep d app.frame cam)
-            (relief i)
-         || go (i + 1))
-    in
-    go 0
-  in
   (* Conservative elevation bounds across loaded DEM levels for terrain mesh
      frustum culling; [(0., 0.)] when flat so the mesh uses a coarse plane. *)
   let elev_range =
@@ -917,15 +932,15 @@ let draw_scene app =
     when (app.pitch >. 0. || Camera.tilted app.cam) && Option.is_some app.tilt
     ->
       let tilt = Option.get app.tilt in
-      let h0, moving = set_ground app tilt in
+      let h0, pitch_moving = set_ground app tilt in
       if not (Camera.tilted app.cam) then draw_2d r l
       else begin
         sync_label_bearing app;
-        let s, post_tilted = draw_tilted app tilt r l ~h0 in
+        let s, post_tilted = draw_tilted app tilt r l ~h0 ~pitch_moving in
         ( s,
           fun () ->
             let pending = post_tilted () in
-            app.tilting <- moving || pending;
+            app.tilting <- pitch_moving || pending;
             false )
       end
   | Pack (r, _) ->
@@ -5816,6 +5831,8 @@ let start_map hud url buf ~fetch_ms ~routing =
                              ~urls ~capacity:128 ~on_change )));
                 dense_buildings = false;
                 in_motion = false;
+                last_cam = None;
+                last_cam_ms = 0.;
               })
             (Terrain_view.create gl));
   (match Option.bind (param "pitch") float_of_string_opt with
