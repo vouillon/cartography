@@ -2888,6 +2888,18 @@ let contour_gaps t (cam : Camera.t) =
     t.gaps
   end
 
+let prepare_layout t (cam : Camera.t) =
+  if not t.enabled then false
+  else if needs_layout t cam then begin
+    layout t cam;
+    t.tilt_behind <- behind_tilted t cam;
+    true
+  end
+  else begin
+    t.tilt_behind <- behind_tilted t cam;
+    false
+  end
+
 let draw ?tilt ?(h0 = 0.) ?(defer_layout = false) t (cam : Camera.t) =
   let t_start = now () in
   t.draw_ms <- 0.;

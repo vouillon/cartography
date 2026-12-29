@@ -139,6 +139,11 @@ val draw :
     1). When [defer_layout] is true, defers tilt layout/declutter to the next
     frame so it does not collide with a terrain picture redraw. *)
 
+val prepare_layout : t -> Camera.t -> bool
+(** Rebuilds the label vertex buffer after {!update} when needed so the next
+    frame's {!draw} can submit immediately; returns [true] if a new layout was
+    built. *)
+
 val animating : t -> bool
 (** Fades in progress, a placement pending, or a change not yet laid out (by
     {!draw}): draw another frame. *)

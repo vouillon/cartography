@@ -481,30 +481,34 @@ let draw_tilted app tilt r l ~h0 =
     else Some (snd (Lazy.force tilt.distant.(i - 2)))
   in
   let loader i = if i < 2 then l else fst (Lazy.force tilt.distant.(i - 2)) in
-  for i = 0 to Array.length v.pictures - 1 do
-    if i >= 2 then begin
-      let l' = loader i in
-      Chunk_loader.set_budget l' distant_budget;
-      Chunk_loader.update l' v.pictures.(i)
-    end;
-    Option.iter
-      (fun d ->
-        Relief.update ~reserve:true
-          ~shift:(if i = 0 || i = 2 then 0 else 1)
-          d app.frame
-          (if i = 0 then v.pictures.(1) else v.pictures.(i));
-        if i = 0 then Relief.set_gaps d [])
-      (relief i)
+  for i = 2 to Array.length v.pictures - 1 do
+    let l' = loader i in
+    Chunk_loader.set_budget l' distant_budget;
+    Chunk_loader.update l' v.pictures.(i)
   done;
+  let update_relief () =
+    for i = 0 to Array.length v.pictures - 1 do
+      Option.iter
+        (fun d ->
+          Relief.update ~reserve:true
+            ~shift:(if i = 0 || i = 2 then 0 else 1)
+            d app.frame
+            (if i = 0 then v.pictures.(1) else v.pictures.(i));
+          if i = 0 then Relief.set_gaps d [])
+        (relief i)
+    done
+  in
   let tree_stamp = ref 0 in
-  Option.iter
-    (fun ll ->
-      Label_layer.update ll cam (Chunk_loader.labels l);
-      let version, trees = Label_layer.trees ll in
-      tree_stamp := version;
-      Tree_layer.set_trees (Chunk_renderer.trees r) ~version trees;
-      Label_layer.set_contours ll cam ~step:0 (Some []))
-    app.labels;
+  let update_labels () =
+    Option.iter
+      (fun ll ->
+        Label_layer.update ll cam (Chunk_loader.labels l);
+        let version, trees = Label_layer.trees ll in
+        tree_stamp := version;
+        Tree_layer.set_trees (Chunk_renderer.trees r) ~version trees;
+        Label_layer.set_contours ll cam ~step:0 (Some []))
+      app.labels
+  in
   let stats = ref Renderer.{ draw_calls = 0; triangles = 0; segments = 0 } in
   let count (b : Renderer.stats) =
     let a = !stats in
@@ -515,36 +519,35 @@ let draw_tilted app tilt r l ~h0 =
         segments = a.segments + b.segments;
       }
   in
-  let ground_stamp =
-    if not app.relief_enabled then 0
-    else
-      let s = ref (Option.fold ~none:0 ~some:Relief.stamp app.relief) in
-      if Lazy.is_val tilt.middle then
-        s := !s + Relief.stamp (Lazy.force tilt.middle);
-      !s + 1
-  in
-  let distant_stamp =
-    Array.fold_left
-      (fun s d ->
-        if Lazy.is_val d then s + Relief.stamp (snd (Lazy.force d)) else s)
-      0 tilt.distant
-  in
-  (* The ends of a bridge, a cable or a row of buildings may be out of the two finest
-     reliefs; the tunnels follow the others on their own. *)
-  let near_stamp = ground_stamp in
-  let ground_stamp =
-    if app.relief_enabled then ground_stamp + distant_stamp else ground_stamp
+  let compute_stamps () =
+    let ground_stamp =
+      if not app.relief_enabled then 0
+      else
+        let s = ref (Option.fold ~none:0 ~some:Relief.stamp app.relief) in
+        if Lazy.is_val tilt.middle then
+          s := !s + Relief.stamp (Lazy.force tilt.middle);
+        !s + 1
+    in
+    let distant_stamp =
+      Array.fold_left
+        (fun s d ->
+          if Lazy.is_val d then s + Relief.stamp (snd (Lazy.force d)) else s)
+        0 tilt.distant
+    in
+    let near_stamp = ground_stamp in
+    let ground_stamp =
+      if app.relief_enabled then ground_stamp + distant_stamp else ground_stamp
+    in
+    (near_stamp, distant_stamp, ground_stamp)
   in
   let ground_fn x y =
     cam.ground x y /. (Tree_layer.ground app.frame cam.cy *. Camera.rise cam)
   in
-  Chunk_renderer.prepare_bridges ~fast:in_motion r v.pictures.(1) ~h0
-    ~ground:ground_fn ~ground_stamp (Chunk_loader.passes l);
-  let bridge_ground_v =
-    Bridge_layer.ground_version (Chunk_renderer.bridges r)
-  in
   let redrew = ref false in
-  let pending =
+  let run_terrain_update () =
+    let bridge_ground_v =
+      Bridge_layer.ground_version (Chunk_renderer.bridges r)
+    in
     Terrain_view.update tilt.view cam v
       ~version:(app.version + (bridge_ground_v * 100_003))
       ~chunk_stamp:(fun i -> Chunk_loader.touched (loader i))
@@ -643,6 +646,18 @@ let draw_tilted app tilt r l ~h0 =
         in
         (interval, step_opt))
   in
+  let pipeline = in_motion in
+  if not pipeline then begin
+    update_relief ();
+    update_labels ();
+    let _, _, ground_stamp = compute_stamps () in
+    Chunk_renderer.prepare_bridges ~fast:in_motion r v.pictures.(1) ~h0
+      ~ground:ground_fn ~ground_stamp (Chunk_loader.passes l)
+  end
+  else
+    Option.iter (fun ll -> tree_stamp := fst (Label_layer.trees ll)) app.labels;
+  let pending = run_terrain_update () in
+  let near_stamp, distant_stamp, ground_stamp = compute_stamps () in
   let px_per_metre =
     Tree_layer.ground app.frame cam.cy *. Camera.pixels_per_unit cam
   in
@@ -726,39 +741,72 @@ let draw_tilted app tilt r l ~h0 =
     count st
   end
   else Cable_layer.hide (Chunk_renderer.cables r);
+  let sync_label_masks ll =
+    let br = Chunk_renderer.bridges r
+    and tun = Chunk_renderer.tunnels r
+    and cab = Chunk_renderer.cables r in
+    Label_layer.set_bridge_height ll
+      ~version:(Bridge_layer.version br + (Tunnel_layer.version tun * 1009))
+      (fun ~x ~y ~tx ~ty ->
+        match Bridge_layer.deck_height_at br ~x ~y ~tx ~ty with
+        | Some _ as h -> h
+        | None -> Tunnel_layer.deep_height_at tun ~x ~y ~tx ~ty);
+    Label_layer.set_pylon_mask ll ~version:(Cable_layer.version cab)
+      (fun ~x ~y ->
+        (* From almost above, a pylon is a point; further, the line is flat. *)
+        cam.pitch >. 15.
+        && Cable_layer.has_pylon cab ~x ~y
+        && Terrain_view.covers cover v x y)
+  in
   let n =
     match app.labels with
     | None -> 0
     | Some ll ->
-        let br = Chunk_renderer.bridges r
-        and tun = Chunk_renderer.tunnels r
-        and cab = Chunk_renderer.cables r in
-        Label_layer.set_bridge_height ll
-          ~version:(Bridge_layer.version br + (Tunnel_layer.version tun * 1009))
-          (fun ~x ~y ~tx ~ty ->
-            match Bridge_layer.deck_height_at br ~x ~y ~tx ~ty with
-            | Some _ as h -> h
-            | None -> Tunnel_layer.deep_height_at tun ~x ~y ~tx ~ty);
-        Label_layer.set_pylon_mask ll ~version:(Cable_layer.version cab)
-          (fun ~x ~y ->
-            (* From almost above, a pylon is a point; further, the line is flat. *)
-            cam.pitch >. 15.
-            && Cable_layer.has_pylon cab ~x ~y
-            && Terrain_view.covers cover v x y);
+        if not pipeline then sync_label_masks ll;
         app.gl##disable app.gl##._DEPTH_TEST_;
-        Label_layer.draw ~defer_layout:(in_motion && !redrew) ~h0
+        Label_layer.draw
+          ~defer_layout:(pipeline || (in_motion && !redrew))
+          ~h0
           ~tilt:(place (cam.width /. 2., cam.height /. 2., 0.))
           ll cam
   in
-  (* Bridges and tunnels whose build was put off, as the view moved: they are built once
-     it is still. *)
-  let late =
-    Bridge_layer.stale (Chunk_renderer.bridges r)
-    || raised
-       && (Tunnel_layer.stale (Chunk_renderer.tunnels r)
-          || Cable_layer.stale (Chunk_renderer.cables r))
+  let post_draw () =
+    if pipeline then begin
+      let old_trees =
+        Option.fold ~none:0
+          ~some:(fun ll -> fst (Label_layer.trees ll))
+          app.labels
+      in
+      update_relief ();
+      update_labels ();
+      let _, _, gs = compute_stamps () in
+      Chunk_renderer.prepare_bridges ~fast:in_motion r v.pictures.(1) ~h0
+        ~ground:ground_fn ~ground_stamp:gs (Chunk_loader.passes l);
+      let laid =
+        Option.fold ~none:false
+          ~some:(fun ll ->
+            sync_label_masks ll;
+            Label_layer.prepare_layout ll cam)
+          app.labels
+      in
+      let late =
+        Bridge_layer.stale (Chunk_renderer.bridges r)
+        || raised
+           && (Tunnel_layer.stale (Chunk_renderer.tunnels r)
+              || Cable_layer.stale (Chunk_renderer.cables r))
+      in
+      pending || late || laid || !tree_stamp <> old_trees
+    end
+    else
+      let late =
+        Bridge_layer.stale (Chunk_renderer.bridges r)
+        || raised
+           && (Tunnel_layer.stale (Chunk_renderer.tunnels r)
+              || Cable_layer.stale (Chunk_renderer.cables r))
+      in
+      pending || late
   in
-  ({ !stats with draw_calls = !stats.draw_calls + n + 1 }, pending || late)
+  ({ !stats with draw_calls = !stats.draw_calls + n + 1 }, post_draw)
 
 let draw_scene app =
   if app.pitch >. 0. && Option.is_none app.tilt then begin
@@ -773,17 +821,20 @@ let draw_scene app =
     Chunk_loader.update l app.cam;
     let active_relief = if app.relief_enabled then app.relief else None in
     app.tilting <- false;
-    Option.iter (fun d -> Relief.update d app.frame app.cam) active_relief;
-    let labels =
-      Option.map
-        (fun ll ->
+    let passes = Chunk_loader.passes l in
+    let pipeline = Motion.active app.motion && not (List.is_empty passes) in
+    let run_prep () =
+      Option.iter (fun d -> Relief.update d app.frame app.cam) active_relief;
+      Option.fold ~none:false
+        ~some:(fun ll ->
+          let old_trees = fst (Label_layer.trees ll) in
           Label_layer.set_bridge_height ll ~version:0
             (fun ~x:_ ~y:_ ~tx:_ ~ty:_ -> None);
           Label_layer.set_pylon_mask ll ~version:0 (fun ~x:_ ~y:_ -> false);
           let chunks = Chunk_loader.labels l in
           Label_layer.update ll app.cam chunks;
-          (let version, trees = Label_layer.trees ll in
-           Tree_layer.set_trees (Chunk_renderer.trees r) ~version trees);
+          let version, trees = Label_layer.trees ll in
+          Tree_layer.set_trees (Chunk_renderer.trees r) ~version trees;
           (match active_relief with
           | Some d ->
               let t0 = now () in
@@ -804,12 +855,24 @@ let draw_scene app =
           | None ->
               if Option.is_some app.relief then
                 Label_layer.set_contours ll app.cam ~step:0 (Some []));
-          fun () -> Label_layer.draw ll app.cam)
+          let laid =
+            if pipeline then Label_layer.prepare_layout ll app.cam else false
+          in
+          laid || version <> old_trees)
         app.labels
     in
-    Chunk_renderer.draw
-      ~fast:(Motion.flinging app.motion)
-      ?labels ?relief:active_relief r app.cam (Chunk_loader.passes l)
+    if not pipeline then ignore (run_prep ());
+    let labels =
+      Option.map
+        (fun ll () -> Label_layer.draw ~defer_layout:pipeline ll app.cam)
+        app.labels
+    in
+    let stats =
+      Chunk_renderer.draw
+        ~fast:(Motion.flinging app.motion)
+        ?labels ?relief:active_relief r app.cam passes
+    in
+    (stats, if pipeline then run_prep else fun () -> false)
   in
   match app.scene with
   | Chunked (r, l)
@@ -820,13 +883,16 @@ let draw_scene app =
       if not (Camera.tilted app.cam) then draw_2d r l
       else begin
         sync_label_bearing app;
-        let s, pending = draw_tilted app tilt r l ~h0 in
-        app.tilting <- moving || pending;
-        s
+        let s, post_tilted = draw_tilted app tilt r l ~h0 in
+        ( s,
+          fun () ->
+            let pending = post_tilted () in
+            app.tilting <- moving || pending;
+            false )
       end
   | Pack (r, _) ->
       sync_label_bearing app;
-      Renderer.draw r app.cam
+      (Renderer.draw r app.cam, fun () -> false)
   | Chunked (r, l) -> draw_2d r l
 
 let rec render ?(changed = true) app =
@@ -836,14 +902,11 @@ let rec render ?(changed = true) app =
     resize app;
     let t0 = now () in
     Option.iter (fun r -> Region_overlay.prepare r app.cam) app.regions;
-    app.stats <- draw_scene app;
+    let stats, post_draw = draw_scene app in
+    app.stats <- stats;
     (* It lies flat. *)
     if not (Camera.tilted app.cam) then
       Option.iter (Region_overlay.draw ~dark:(Marks.dark ())) app.regions;
-    app.update_scale ();
-    app.update_offline_cta ();
-    app.update_compass ();
-    app.update_tilt ();
     (* The last above the others. *)
     Option.iter (fun l -> Transit_layer.update l app.marks) app.transit;
     Favourites.put app.favourites app.marks;
@@ -852,6 +915,14 @@ let rec render ?(changed = true) app =
     Location.put app.location app.marks;
     app.put_pin ();
     Marks.draw app.marks;
+    (* Kick the WebGL command buffer to the GPU before running post-draw CPU
+       prep and DOM updates so CPU work overlaps with GPU rasterization. *)
+    app.gl##flush;
+    let post_dirty = post_draw () in
+    app.update_scale ();
+    app.update_offline_cta ();
+    app.update_compass ();
+    app.update_tilt ();
     let t1 = now () in
     Hud.record_frame app.hud (t1 -. t0);
     let label_anim =
@@ -870,7 +941,7 @@ let rec render ?(changed = true) app =
       end
     end;
     (* Label fades, or runnable time-sliced placement/raster work: another frame. *)
-    if label_anim || app.tilting then request_frame app
+    if label_anim || app.tilting || post_dirty then request_frame app
     else
       match Option.bind app.labels Label_layer.next_tilt_ms with
       | Some ms when ms <=. 0. -> request_frame app
