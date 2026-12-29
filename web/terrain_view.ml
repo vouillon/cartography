@@ -121,8 +121,6 @@ type t = {
       (** Since when each waits for its heights, or [nan]. *)
   mutable cell : float;
   stamps : int array;  (** Of what each layer of the heights shows. *)
-  mutable last : Camera.t option;
-  mutable moved : float;  (** When the view did last. *)
   drawn_h0 : float array;  (** Of the heights, drawn with their picture. *)
   anisotropy : (int * float) option;
 }
@@ -793,8 +791,6 @@ let create (gl : Gl.ctx) =
             cell = 0.;
             drawn_h0 = Array.make 4 0.;
             stamps = Array.make 4 (-1);
-            last = None;
-            moved = 0.;
             waiting = Array.make 5 Float.nan;
             anisotropy;
           }
@@ -1261,7 +1257,7 @@ let heights_from_above t (cam : Camera.t) layer =
 (* The pictures lie on the ground: they stay right as the view moves, as far as they
    reach. So at most one is drawn a frame, the near one every other time, but for those
    that would be missed. *)
-let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
+let update (t : t) (cam : Camera.t) (v : views) ~moving ~version ~chunk_stamp
     ~tree_stamp ~contents ~h0 ~exaggeration ~ready ~stamp ~heights ~slopes
     ~kinds ~picture ~start_picture =
   let wanted = v.pictures in
@@ -1283,29 +1279,23 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
         if i <> 1 then t.height_views.(max 0 (i - 1)) <- None
     | _ -> ()
   done;
-  (* The farthest are drawn again only for a visible change. *)
+  (* Pictures are sampled in world-locked coordinates via [affine], so small
+     world-space shifts stay well inside the 0.90 blend region at full
+     sharpness and do not need a redundant re-bake once motion stops. *)
   let close i (c : Camera.t) (w : Camera.t) =
     let x, y = Camera.offset w (c.cx, c.cy) in
     let reach, zoom, turn =
-      if i < 3 then (0., 0., 0.) else (0.02 *. w.width, 0.04, 4.)
+      if i = 0 then (0.03, 0.015, 2.)
+      else if i = 1 then (0.06, 0.03, 5.)
+      else if i = 2 then (0.10, 0.05, 8.)
+      else (0.12, 0.06, 10.)
     in
-    Float.abs x <=. reach
-    && Float.abs y <=. reach
+    Float.abs x <=. reach *. w.width
+    && Float.abs y <=. reach *. w.height
     && Float.abs (c.zoom -. w.zoom) <=. zoom
     && Float.abs (Camera.difference c.bearing w.bearing) <=. turn
   in
   let time = Js.to_float Performance.performance##now in
-  (match t.last with
-  | Some c
-    when c.cx =. cam.cx && c.cy =. cam.cy && c.zoom =. cam.zoom
-         && c.bearing =. cam.bearing && c.pitch =. cam.pitch ->
-      ()
-  | _ ->
-      t.last <- Some { cam with cx = cam.cx };
-      t.moved <- time);
-  (* As the view moves, a picture drawn a little before will do; they are all as they
-     should be shortly after it stops. *)
-  let moving = time -. t.moved <. 80. in
   (* When the map turns, a wider picture under it fills the corners, a little less sharp.
      Nothing is under the last one. *)
   let slack i =
@@ -1323,17 +1313,17 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
     && Float.abs (Camera.difference c.bearing w.bearing) <=. turn
   in
   let same i c n =
-    if n <> version then false
+    let ver = version i and ts = tree_stamp i in
+    if n <> ver then false
     else
       let p = t.pictures.(i) in
       let sc = chunk_stamp i and st = stamp i in
-      if sc = p.src_chunks && st = p.src_tiles && tree_stamp = p.src_trees then
-        true
+      if sc = p.src_chunks && st = p.src_tiles && ts = p.src_trees then true
       else if news (contents i c) p.contents then false
       else begin
         p.src_chunks <- sc;
         p.src_tiles <- st;
-        p.src_trees <- tree_stamp;
+        p.src_trees <- ts;
         true
       end
   in
@@ -1365,7 +1355,9 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
            >. if i = 0 then 60. else if i = n - 1 then 22. else 35.
   in
   (* Drawn without its relief, the ground would be flat for a moment: rather what was drawn
-     before, or what is under it. Not for ever, should the heights never come. *)
+     before, or what is under it. When a near picture has scrolled off-edge ([missed]),
+     allow an interim draw after 250 ms using resident chunks/fallback so the screen does
+     not stay stale for 4 seconds waiting on a slow chunk. *)
   let can i =
     if ready i then begin
       t.waiting.(i) <- Float.nan;
@@ -1374,6 +1366,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
     else begin
       if Float.is_nan t.waiting.(i) then t.waiting.(i) <- time;
       (i < 3 && Option.is_none t.pictures.(i).drawn)
+      || (i < 3 && missed i && time -. t.waiting.(i) >. 250.)
       || time -. t.waiting.(i) >. 4000.
     end
   in
@@ -1459,8 +1452,8 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
     p.contents <- contents i c;
     p.src_chunks <- chunk_stamp i;
     p.src_tiles <- stamp i;
-    p.src_trees <- tree_stamp;
-    p.drawn <- Some ({ c with cx = c.cx }, version)
+    p.src_trees <- tree_stamp i;
+    p.drawn <- Some ({ c with cx = c.cx }, version i)
   in
   let commit_stage ~idx ~cam ~version ~src_chunks ~src_tiles ~src_trees
       ~contents ~tex ~interval =
@@ -1553,7 +1546,10 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
     in
     let snap_cam = { c with cx = c.cx } in
     let snap_contents = contents i c in
-    let sc = chunk_stamp i and st = stamp i in
+    let sc = chunk_stamp i
+    and st = stamp i
+    and ver = version i
+    and ts = tree_stamp i in
     if moving then begin
       (* While moving, Frame 0 already rendered slopes and (for i=1,2) kinds;
          defer starting Chunk_renderer until the next frame so FBO passes
@@ -1563,10 +1559,10 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
         {
           idx = i;
           cam = snap_cam;
-          version;
+          version = ver;
           src_chunks = sc;
           src_tiles = st;
-          src_trees = tree_stamp;
+          src_trees = ts;
           contents = snap_contents;
           fbo;
           tex = stex;
@@ -1602,19 +1598,19 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
       detach_colour gl fbo;
       match step_opt with
       | None ->
-          commit_stage ~idx:i ~cam:snap_cam ~version ~src_chunks:sc
-            ~src_tiles:st ~src_trees:tree_stamp ~contents:snap_contents
-            ~tex:stex ~interval
+          commit_stage ~idx:i ~cam:snap_cam ~version:ver ~src_chunks:sc
+            ~src_tiles:st ~src_trees:ts ~contents:snap_contents ~tex:stex
+            ~interval
       | Some step ->
           t.job <-
             Some
               {
                 idx = i;
                 cam = snap_cam;
-                version;
+                version = ver;
                 src_chunks = sc;
                 src_tiles = st;
-                src_trees = tree_stamp;
+                src_trees = ts;
                 contents = snap_contents;
                 fbo;
                 tex = stex;
@@ -1647,7 +1643,8 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
       stepped := true
   | [], Some job ->
       if
-        job.idx >= n || job.version <> version
+        job.idx >= n
+        || job.version <> version job.idx
         || (not (overlaps job.cam wanted.(job.idx)))
         || not (List.memq job.idx all)
       then t.job <- None
@@ -1681,21 +1678,31 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
             end
       end
   | [], None -> ());
+  let idle_pack ~limit () =
+    (* When idle, pack up to [limit] consecutive quick pictures into one frame
+       within 8 ms so foreground pictures settle immediately without dumping
+       thousands of distant draws into a single GPU frame. *)
+    let rec go i left =
+      if
+        i < n && left > 0 && Option.is_none t.job
+        && Js.to_float Performance.performance##now -. time <. 8.
+      then
+        if fresh i || not (List.memq i all) then go (i + 1) left
+        else begin
+          start_split i;
+          go (i + 1) (left - 1)
+        end
+    in
+    go 0 limit
+  in
   if not !stepped then
     begin match stale with
     | i :: _ ->
         (* Start an incremental split redraw for one stale picture. *)
-        start_split i
+        start_split i;
+        if not moving then idle_pack ~limit:1 ()
     | [] ->
-        if not moving then begin
-          (* When idle, converge strictly nearest-first so foreground finishes first. *)
-          let rec next_near i =
-            if i < n then
-              if fresh i || not (List.memq i all) then next_near (i + 1)
-              else start_split i
-          in
-          next_near 0
-        end
+        if not moving then idle_pack ~limit:2 ()
         else begin
           let order = [| 0; 1; 0; 2; 0; 1; 3; 2; 0; 1; 4; 2 |] in
           let len = Array.length order in
@@ -1710,12 +1717,12 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
           in
           next 0
         end
-    end;
+    end
+  else if (not moving) && Option.is_none t.job then idle_pack ~limit:1 ();
   Option.is_some t.job || not (List.for_all exact all)
 
 (* The textures a picture is drawn with are shared with the flat view. *)
 let abandon (t : t) = t.job <- None
-let moving (t : t) = Js.to_float Performance.performance##now -. t.moved <. 80.
 
 let draw ?(fine = true) ?(steep = true) ?elev_range (t : t) (cam : Camera.t)
     (v : views) tilt ~h0 ~px_per_metre ~contrast ~dark

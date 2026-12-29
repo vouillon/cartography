@@ -116,6 +116,7 @@ type app = {
   mutable put_pin : unit -> unit;
   mutable update_compass : unit -> unit;
   mutable turning : bool;  (** By a gesture in progress. *)
+  mutable gesturing : bool;  (** Active pointer pan/pinch on the map. *)
   mutable pitch : float;  (** Wanted; the camera's follows. *)
   mutable pitch_speed : float;  (** Degrees per second. *)
   mutable pitch_time : float;
@@ -458,9 +459,7 @@ let wide_camera app =
 let draw_tilted app tilt r l ~h0 =
   let cam = app.cam in
   let v = tilted_views app in
-  let in_motion =
-    Motion.active app.motion || app.turning || Terrain_view.moving tilt.view
-  in
+  let in_motion = Motion.active app.motion || app.turning || app.gesturing in
   tilt.in_motion <- in_motion;
   let cap_budget cap =
     match app.chunk_budget with
@@ -548,19 +547,28 @@ let draw_tilted app tilt r l ~h0 =
     let bridge_ground_v =
       Bridge_layer.ground_version (Chunk_renderer.bridges r)
     in
-    Terrain_view.update tilt.view cam v
-      ~version:(app.version + (bridge_ground_v * 100_003))
+    Terrain_view.update tilt.view cam v ~moving:in_motion
+      ~version:(fun i ->
+        if i < 2 && cam.zoom >=. Bridge_layer.from_zoom then
+          app.version + (bridge_ground_v * 100_003)
+        else app.version)
       ~chunk_stamp:(fun i -> Chunk_loader.touched (loader i))
-      ~tree_stamp:!tree_stamp
+      ~tree_stamp:(fun i ->
+        if i < 2 && Tree_layer.opacity ~zoom:v.pictures.(i).zoom >. 0. then
+          !tree_stamp
+        else 0)
       ~contents:(fun i c ->
         let l' = loader i in
         {
           chunks =
-            Chunk_loader.drawn_in l' c
-            @ Option.fold ~none:[]
+            (Chunk_loader.drawn_in l' c
+            @
+            if i < 2 && Tree_layer.opacity ~zoom:c.zoom >. 0. then
+              Option.fold ~none:[]
                 ~some:(fun ll ->
                   Chunk_loader.sees l c (Label_layer.tree_chunks ll))
-                app.labels;
+                app.labels
+            else []);
           tiles =
             Option.fold ~none:[]
               ~some:(fun d -> Relief.shown_in d app.frame c)
@@ -598,8 +606,8 @@ let draw_tilted app tilt r l ~h0 =
         let lod_bias =
           if i = 0 then 0.
           else if i = 1 then if tilt.dense_buildings then 0.5 else 0.
-          else if i = 2 then if tilt.dense_buildings then 0.8 else 0.35
-          else 0.8
+          else if i = 2 then 0.8
+          else 1.2
         in
         count
           (Chunk_renderer.draw ?relief ?sides ?fbo ?size ~stage:Ground ~lod_bias
@@ -612,12 +620,11 @@ let draw_tilted app tilt r l ~h0 =
         let lod_bias =
           if i = 0 then 0.
           else if i = 1 then if tilt.dense_buildings then 0.5 else 0.
-          else if i = 2 then if tilt.dense_buildings then 0.8 else 0.35
-          else 0.8
+          else if i = 2 then 0.8
+          else 1.2
         in
         let budget_calls, budget_ms =
-          if tilt.in_motion || Terrain_view.moving tilt.view then (250, 2.5)
-          else (4000, 12.)
+          if tilt.in_motion then (250, 2.5) else (4000, 12.)
         in
         let stats0, job_opt =
           Chunk_renderer.start_ground ?relief ?sides ~fbo ~size ~lod_bias
@@ -633,9 +640,7 @@ let draw_tilted app tilt r l ~h0 =
             (fun job () ->
               redrew := true;
               let budget_calls, budget_ms =
-                if tilt.in_motion || Terrain_view.moving tilt.view then
-                  (250, 2.5)
-                else (4000, 12.)
+                if tilt.in_motion then (250, 2.5) else (4000, 12.)
               in
               match Chunk_renderer.step_ground job ~budget_calls ~budget_ms with
               | None -> None
@@ -748,8 +753,7 @@ let draw_tilted app tilt r l ~h0 =
              (* All flat, at sea level. *)
              fun _ _ -> 0.)
         ~cover ~ground_stamp ~tunnel_context ~h0 ~view_zoom:cam.zoom
-        ~fast:(in_motion || Terrain_view.moving tilt.view)
-        r v.pictures.(1) (Chunk_loader.passes l)
+        ~fast:in_motion r v.pictures.(1) (Chunk_loader.passes l)
     in
     if has_tall then
       begin if st.triangles > 60_000 then tilt.dense_buildings <- true
@@ -1198,6 +1202,7 @@ let install_input app =
                  (Js.float long_press_ms))
         end;
         Int_tbl.replace pointers e##.pointerId p;
+        app.gesturing <- Int_tbl.length pointers > 0 && not !on_marker;
         restart (time e);
         Js._false
       end);
@@ -1424,7 +1429,9 @@ let install_input app =
     let id = e##.pointerId in
     if Int_tbl.mem pointers id then begin
       let before = Int_tbl.length pointers in
+      let was_gesturing = app.gesturing in
       Int_tbl.remove pointers id;
+      app.gesturing <- Int_tbl.length pointers > 0 && not !on_marker;
       let t = time e in
       if before = 2 && Int_tbl.length pointers = 1 then
         pinch_end :=
@@ -1479,22 +1486,33 @@ let install_input app =
         Inertia.Velocity.clear samples;
         on_leg := None;
         dragging := None;
-        settle_north ()
+        settle_north ();
+        if was_gesturing && not app.gesturing then
+          match app.tilt with
+          | Some tilt when tilt.in_motion -> request_frame app
+          | _ -> ()
       end
     end;
     Js._false
   in
   let clear_pointers () =
+    let was_turning = app.turning and was_gesturing = app.gesturing in
     cancel_long_press ();
     turn_drag := None;
     twist := 0.;
     app.turning <- false;
     Int_tbl.clear pointers;
+    app.gesturing <- false;
     Inertia.Velocity.clear samples;
     on_leg := None;
     dragging := None;
     pinch_end := None;
-    one_hand := None
+    one_hand := None;
+    if was_turning then request_frame app
+    else if was_gesturing then
+      match app.tilt with
+      | Some tilt when tilt.in_motion -> request_frame app
+      | _ -> ()
   in
   on Dom_html.Event.pointerup (fun e ->
       cancel_long_press ();
@@ -5031,6 +5049,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       make_tilt = (fun () -> None);
       update_tilt = ignore;
       turning = false;
+      gesturing = false;
       schedule_save = (fun () -> ());
       inspect_at = (fun _ -> false);
       inspect_point = ignore;

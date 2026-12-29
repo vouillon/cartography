@@ -10,9 +10,6 @@ val abandon : t -> unit
 (** Forgets the picture being drawn, if any: something else is drawn meanwhile.
 *)
 
-val moving : t -> bool
-(** [true] while the camera has moved within the last 120 ms. *)
-
 type views = {
   pictures : Camera.t array;
   middle_box : float * float * float;
@@ -50,9 +47,10 @@ val update :
   t ->
   Camera.t ->
   views ->
-  version:int ->
+  moving:bool ->
+  version:(int -> int) ->
   chunk_stamp:(int -> int) ->
-  tree_stamp:int ->
+  tree_stamp:(int -> int) ->
   contents:(int -> Camera.t -> contents) ->
   h0:float ->
   exaggeration:(int -> float) ->
