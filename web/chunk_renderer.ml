@@ -3873,7 +3873,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
             (* The sunlit edge of the roofs, as that of the flat ones: what the same roofs
          moved away from the light (in screen pixels, tested against the roof depths)
          do not cover. Uses ungrained [Bevel] once for both stencil and highlight. *)
-            if stage == All && part 'r' && cam.zoom >=. 16.2 then begin
+            if stage == All && (not fast) && part 'r' && cam.zoom >=. 16.2 then begin
               let bf = Float.min 1. ((cam.zoom -. 16.2) /. 0.8) in
               let b = 1.6 *. cam.dpr in
               let bx = 2. *. 0.85 *. b /. w and by = -2. *. b /. h in
@@ -5846,9 +5846,16 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     let finish_tail () =
       if not !bg_drawn then draw_bg_grain ~use_depth:false;
       (* The stencil at 1 where there is a building, for the shadows of the trees. Not by the
-       order of the layers: the roads, that have them too, are over the buildings. *)
+         order of the layers: the roads, that have them too, are over the buildings.
+         When opaque full-grown 2.5D [raised_buildings] will draw right after the trees,
+         their walls and roofs already cover every building footprint so the stencil pass
+         can be skipped. *)
       let mask_buildings () =
-        t.depth && first_bldg_r >= 0
+        (not
+           (stage == All
+           && Option.is_some raised_buildings
+           && Extrude.grown ~zoom:cam.zoom >=. 0.999))
+        && t.depth && first_bldg_r >= 0
         && List.memq Map_pack.Triangles t.kinds
         && begin
           gl##clearStencil 0;

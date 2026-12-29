@@ -808,8 +808,9 @@ let draw_scene app =
           fun () -> Label_layer.draw ll app.cam)
         app.labels
     in
-    Chunk_renderer.draw ?labels ?relief:active_relief r app.cam
-      (Chunk_loader.passes l)
+    Chunk_renderer.draw
+      ~fast:(Motion.flinging app.motion)
+      ?labels ?relief:active_relief r app.cam (Chunk_loader.passes l)
   in
   match app.scene with
   | Chunked (r, l)
