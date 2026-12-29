@@ -95,6 +95,7 @@ val update :
 val draw :
   ?fine:bool ->
   ?steep:bool ->
+  ?elev_range:float * float ->
   t ->
   Camera.t ->
   views ->
@@ -110,4 +111,6 @@ val draw :
     perspective: of [afar]. What is not drawn yet has the colour of the
     [background], under the haze. When [fine] is true (default), uses the finer
     [128x128] clipmap mesh; when false, uses [96x96] to save vertex work under
-    dense 3D buildings. *)
+    dense 3D buildings. [elev_range] gives conservative [(min_m, max_m)] DEM
+    bounds for block frustum culling (default [(-500., 9000.)]); passing
+    [(0., 0.)] selects a coarse [32x32] flat-plane mesh. *)

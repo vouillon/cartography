@@ -683,8 +683,25 @@ let draw_tilted app tilt r l ~h0 =
     in
     go 0
   in
-  Terrain_view.draw ~fine:(not tilt.dense_buildings) ~steep tilt.view cam v
-    (place v.afar_box) ~h0 ~px_per_metre
+  (* Conservative elevation bounds across loaded DEM levels for terrain mesh
+     frustum culling; [(0., 0.)] when flat so the mesh uses a coarse plane. *)
+  let elev_range =
+    if cam.flat_ground || not app.relief_enabled then (0., 0.)
+    else
+      let lo = ref Float.infinity and hi = ref Float.neg_infinity in
+      for i = 0 to Array.length v.pictures - 1 do
+        Option.iter
+          (fun d ->
+            let mn = Relief.min_elevation d and mx = Relief.max_elevation d in
+            if mn <. !lo then lo := mn;
+            if mx >. !hi then hi := mx)
+          (relief i)
+      done;
+      if !hi =. Float.neg_infinity then (-500., 9000.)
+      else (Float.min 0. !lo -. 50., Float.max 0. !hi +. 50.)
+  in
+  Terrain_view.draw ~fine:(not tilt.dense_buildings) ~steep ~elev_range
+    tilt.view cam v (place v.afar_box) ~h0 ~px_per_metre
     ~contrast:
       (if app.relief_enabled then
          Option.fold ~none:1. ~some:(Relief.contrast ~zoom:cam.zoom) app.relief

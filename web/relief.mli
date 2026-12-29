@@ -138,6 +138,10 @@ val max_elevation : t -> float
 (** Maximum elevation in metres across currently resident DEM tiles, or
     [Float.neg_infinity] when none are resident. *)
 
+val min_elevation : t -> float
+(** Minimum elevation in metres across currently resident DEM tiles, or
+    [Float.infinity] when none are resident. *)
+
 val has_steep : t -> Map_format.Map_pack.frame -> Camera.t -> bool
 (** Whether any visible resident tile may have a slope steep enough for cliff
     contours, side textures, or cast mountain shadows. *)

@@ -399,6 +399,7 @@ type layer = {
           a frame. *)
   mutable places_at : int;  (** [Dem_stack.changes] then. *)
   mutable max_h : float;
+  mutable min_h : float;
   mutable max_z : int;
   mutable max_h_dirty : bool;
   interior : prog;
@@ -547,6 +548,7 @@ let make_layer (gl : Gl.ctx) source capacity =
     places = Array.make (places_side * places_side) Unknown;
     places_at = Dem_stack.changes source;
     max_h = Float.neg_infinity;
+    min_h = Float.infinity;
     max_z = 0;
     max_h_dirty = true;
     reserve = [];
@@ -1570,16 +1572,18 @@ let covered_in t (frame : Map_pack.frame) (cam : Camera.t) =
 
 let ensure_stats l =
   if l.max_h_dirty then begin
-    let m = ref Float.neg_infinity and mz = ref 0 in
+    let m = ref Float.neg_infinity and lo = ref Float.infinity and mz = ref 0 in
     Int_tbl.iter
       (fun _ st ->
         match st with
         | Resident r ->
             if r.max_h >. !m then m := r.max_h;
+            if r.base <. !lo then lo := r.base;
             if r.z > !mz then mz := r.z
         | _ -> ())
       l.states;
     l.max_h <- !m;
+    l.min_h <- !lo;
     l.max_z <- !mz;
     l.max_h_dirty <- false
   end
@@ -1684,6 +1688,13 @@ let max_elevation t =
       ensure_stats l;
       l.max_h
   | _ -> Float.neg_infinity
+
+let min_elevation t =
+  match t.state with
+  | Loaded l ->
+      ensure_stats l;
+      l.min_h
+  | _ -> Float.infinity
 
 let has_steep t (_frame : Map_pack.frame) (_cam : Camera.t) =
   match t.state with

@@ -85,6 +85,7 @@ type t = {
   prog_flat : prog;
   prog_5_flat : prog;
   vao : WebGL2.vertexArrayObject Js.t;
+  meshes_flat : (WebGL.buffer Js.t * block array) array;
   meshes_coarse : (WebGL.buffer Js.t * block array) array;
   meshes_fine : (WebGL.buffer Js.t * block array) array;
       (** Whole, then with the hole of the square inside, at its four places;
@@ -130,6 +131,7 @@ type t = {
    view, it would meet other points of the ridges at every frame, that would tremble. It
    is made of squares of [cells] cells a side around each other, each of cells twice as
    large; near its edge, a square takes the shape of the next one. *)
+let cells_flat = 32
 let cells_coarse = 96
 let cells_fine = 128
 let squares = 7 (* Two more for each picture further. *)
@@ -208,8 +210,10 @@ highp float fast_ground(highp vec2 p, out float ok) {
 |}
   ^ (if cast_shadow then
        {|  // Soft cast mountain shadows marched along the sun vector in u_heights.
+  // Skip beyond the haze horizon (shadow contribution < 0.25% of a pixel).
+  // Keep the 6-step loop break-free so Mali pipelines the textureLod fetches.
   float cs = 0.0;
-  if (u_cast_shadow > 0.01) {
+  if (u_cast_shadow > 0.01 && v_haze < 0.99) {
     highp vec2 sun_p = vec2(-0.65, 0.76) / u_far.xy;
     const float tan_alt = 0.58;
     const float steps[6] = float[6](22.0, 52.0, 110.0, 220.0, 440.0, 860.0);
@@ -382,8 +386,11 @@ float look(sampler2D s, highp sampler2D slopes, highp vec3 vx, highp vec3 vy) {
   if (inside > 0.0) {
     highp vec2 dx = 0.5 * vec2(dot(ax, vx.xy), dot(ax, vy.xy));
     highp vec2 dy = 0.5 * vec2(dot(ay, vx.xy), dot(ay, vy.xy));
-    sum += left * inside * textureGrad(s, 0.5 + 0.5 * q, dx, dy);
-    down += left * inside * textureGrad(slopes, 0.5 + 0.5 * q, dx, dy).rg;
+    float w = left * inside;
+    vec4 t = textureGrad(s, 0.5 + 0.5 * q, dx, dy);
+    sum += w * t;
+    if (t.a > 0.004)
+      down += (w * t.a) * textureGrad(slopes, 0.5 + 0.5 * q, dx, dy).rg;
     left *= 1.0 - inside;
   }
   return inside;
@@ -417,7 +424,7 @@ void main() {
   float light = 0.0;
   if (shade_mask > 0.01) {
     // The light stays at the top left of the screen, however old the pictures.
-    down /= seen;
+    down /= sum.a;
     down = vec2(down.x * u_turn.x - down.y * u_turn.y, down.x * u_turn.y + down.y * u_turn.x);
     lit = shade(normalize(vec3(down, 1.0)), float(u_shade.x + v_height), float(u_shade.y), light);
 |}
@@ -672,7 +679,8 @@ let create (gl : Gl.ctx) =
           Array.map mesh
             [| None; Some (0, 0); Some (1, 0); Some (0, 1); Some (1, 1) |]
         in
-        let meshes_coarse = make_meshes cells_coarse
+        let meshes_flat = make_meshes cells_flat
+        and meshes_coarse = make_meshes cells_coarse
         and meshes_fine = make_meshes cells_fine in
         gl##bindVertexArray_ Js.null;
         let heights = gl##createTexture in
@@ -753,6 +761,7 @@ let create (gl : Gl.ctx) =
             prog_flat;
             prog_5_flat;
             vao;
+            meshes_flat;
             meshes_coarse;
             meshes_fine;
             heights;
@@ -1708,8 +1717,8 @@ let update (t : t) (cam : Camera.t) (v : views) ~version ~chunk_stamp
 let abandon (t : t) = t.job <- None
 let moving (t : t) = Js.to_float Performance.performance##now -. t.moved <. 80.
 
-let draw ?(fine = true) ?(steep = true) (t : t) (cam : Camera.t) (v : views)
-    tilt ~h0 ~px_per_metre ~contrast ~dark
+let draw ?(fine = true) ?(steep = true) ?elev_range (t : t) (cam : Camera.t)
+    (v : views) tilt ~h0 ~px_per_metre ~contrast ~dark
     ~(background : Map_format.Map_pack.colour) ~haze:(r, g, b) =
   let gl = t.gl in
   let rise = Camera.rise cam in
@@ -1829,8 +1838,12 @@ let draw ?(fine = true) ?(steep = true) (t : t) (cam : Camera.t) (v : views)
     let step = 2. *. first *. Float.pow 2. (float k) in
     (step *. Float.floor (mx /. step), step *. Float.floor (my /. step))
   in
-  let max_up = Float.max 0. ((9000. -. h0) *. px_per_metre *. rise) in
-  let max_down = Float.max 0. ((h0 +. 500.) *. px_per_metre *. rise) in
+  let min_elev, max_elev =
+    match elev_range with Some r -> r | None -> (-500., 9000.)
+  in
+  let truly_flat = min_elev =. 0. && max_elev =. 0. && h0 =. 0. in
+  let max_up = Float.max 0. ((max_elev -. h0) *. px_per_metre *. rise) in
+  let max_down = Float.max 0. ((h0 -. min_elev) *. px_per_metre *. rise) in
   let sx = d /. (cam.width /. 2.) and sy = d /. (cam.height /. 2.) in
   let near = 0.05 *. d in
   let ccos = cam.cos
@@ -1857,7 +1870,7 @@ let draw ?(fine = true) ?(steep = true) (t : t) (cam : Camera.t) (v : views)
     test x1 y0 (-.max_down);
     test x0 y1 (-.max_down);
     test x1 y1 (-.max_down);
-    if !mask <> 0 then begin
+    if !mask <> 0 && (max_up >. 0. || max_down >. 0.) then begin
       test x0 y0 max_up;
       test x1 y0 max_up;
       test x0 y1 max_up;
@@ -1865,8 +1878,11 @@ let draw ?(fine = true) ?(steep = true) (t : t) (cam : Camera.t) (v : views)
     end;
     !mask = 0
   in
-  let cells = if fine then cells_fine else cells_coarse
-  and meshes = if fine then t.meshes_fine else t.meshes_coarse in
+  let cells, meshes =
+    if truly_flat then (cells_flat, t.meshes_flat)
+    else if fine then (cells_fine, t.meshes_fine)
+    else (cells_coarse, t.meshes_coarse)
+  in
   gl##uniform1i locs.u_cells cells;
   let q_f = float (cells / 4) and half_f = float (cells / 2) in
   for k = 0 to squares + (2 * (n - 3)) - 1 do
