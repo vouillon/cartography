@@ -1273,6 +1273,11 @@ impl<'g> FlowCutter<'g> {
         }
         self.act.term_count = src_count;
         self.oth.term_count = snk_count;
+        // Guide `saturate_from` straight across the graph toward `sinks` by
+        // setting `pos[v] = u32::MAX - dist_to_sinks(v)` (strictly larger closer
+        // to sinks; 0 if unreachable). Preserves the exact minimum cut by
+        // Picard-Queyranne while avoiding unguided DFS snaking along the strip.
+        self.queue.clear();
         for v in 0..n as u32 {
             let f = self.flags[v as usize];
             if f == TERM1
@@ -1291,6 +1296,24 @@ impl<'g> FlowCutter<'g> {
                     .any(|&w| self.flags[w as usize] != TERM2)
             {
                 self.oth.boundary.push(v);
+                self.pos[v as usize] = u32::MAX;
+                self.queue.push(v);
+            }
+        }
+        let mut qi = 0;
+        while qi < self.queue.len() {
+            let u = self.queue[qi];
+            qi += 1;
+            let next_p = self.pos[u as usize].saturating_sub(1);
+            if next_p == 0 {
+                continue;
+            }
+            for &w in self.g.nb(u) {
+                let wi = w as usize;
+                if self.pos[wi] == 0 && (self.flags[wi] & IS_TERM) == 0 {
+                    self.pos[wi] = next_p;
+                    self.queue.push(w);
+                }
             }
         }
         self.act.dirty = true;

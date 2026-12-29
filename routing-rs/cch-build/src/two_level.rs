@@ -32,7 +32,7 @@ use crate::order::{NestedDissection, OrderConfig, nested_dissection};
 use crate::undirected::SymGraph;
 use cch::{INVALID, SeparatorTree};
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering as AtomicOrdering};
 
 /// A coarse weighted undirected graph whose supernodes partition a fine vertex
 /// subset `verts`, with every supernode connected in the induced fine graph.
@@ -52,6 +52,8 @@ struct CoarseGraph {
     head: Vec<u32>,
     /// Exact count of fine edges crossing between the two supernodes.
     edge_weight: Vec<u32>,
+    /// Reverse arc index for each arc in `head`.
+    twin: Vec<u32>,
 }
 
 impl CoarseGraph {
@@ -100,22 +102,12 @@ pub fn nested_dissection_two_level(
 
     let t_top0 = std::time::Instant::now();
     let all_verts: Vec<u32> = (0..n as u32).collect();
-    // Single reusable global scratch array (4 B/node) for KD-tree cell / strip
-    // local indexing across top-level splits.
-    let mut gscratch = vec![INVALID; n];
-    let mut leaves: Vec<Vec<u32>> = Vec::new();
-    let top = build_top_tree(
-        g,
-        lon,
-        lat,
-        cos_lat,
-        all_verts,
-        cfg,
-        threads,
-        &mut gscratch,
-        &mut leaves,
-    );
-    drop(gscratch);
+    // Single reusable global scratch array (4 B/node) for KD-tree cell, winning
+    // cut materialization, and O(1) leaf subgraph extraction. All concurrent
+    // subtrees and leaf regions are strictly vertex-disjoint with zero crossing
+    // edges, so Relaxed atomic accesses are race-free and compile to plain loads/stores.
+    let gscratch: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(INVALID)).collect();
+    let (top, leaves) = build_top_tree(g, lon, lat, cos_lat, all_verts, cfg, threads, &gscratch);
     let t_top = t_top0.elapsed();
     if std::env::var_os("CCH_MEMTRACE").is_some() {
         eprintln!(
@@ -130,6 +122,7 @@ pub fn nested_dissection_two_level(
 
     // If top-level could not split into multiple leaves, fall back to monolithic.
     if leaves.len() <= 1 && matches!(top, TopNode::Leaf(_)) {
+        drop(gscratch);
         let mut mono = cfg.clone();
         mono.region_size = 0;
         mono.threads = threads;
@@ -168,6 +161,7 @@ pub fn nested_dissection_two_level(
     // (when fewer than `conc` remain) scale up to use all available threads
     // instead of leaving half the machine idle.
     let active_regions = AtomicUsize::new(0);
+    let gscratch_ref = &gscratch;
 
     std::thread::scope(|s| {
         for _ in 0..conc {
@@ -184,13 +178,14 @@ pub fn nested_dissection_two_level(
                     job_cfg.threads = (threads / eff_conc).max(sub_threads).min(threads);
                     let leaf_id = job_order[idx];
                     let verts = &leaves[leaf_id];
-                    let nd = order_leaf_region(g, lon, lat, verts, &job_cfg);
+                    let nd = order_leaf_region(g, lon, lat, verts, gscratch_ref, &job_cfg);
                     active_regions.fetch_sub(1, AtomicOrdering::AcqRel);
                     results_mu.lock().unwrap()[leaf_id] = Some(nd);
                 }
             });
         }
     });
+    drop(gscratch);
     drop(leaves);
     crate::trim();
 
@@ -201,13 +196,14 @@ pub fn nested_dissection_two_level(
     stitch_top_tree(&top, &leaf_nds, n)
 }
 
-/// Extracts the induced subgraph of `verts` (ascending global ids), runs
-/// monolithic [`nested_dissection`], and remaps `order` back to global ids.
+/// Extracts the induced subgraph of `verts` (ascending global ids) in O(|verts| + |E|),
+/// runs monolithic [`nested_dissection`], and remaps `order` back to global ids.
 fn order_leaf_region(
     g: &SymGraph,
     lon: &[i32],
     lat: &[i32],
     verts: &[u32],
+    gscratch: &[AtomicU32],
     sub_cfg: &OrderConfig,
 ) -> NestedDissection {
     let m = verts.len();
@@ -217,26 +213,23 @@ fn order_leaf_region(
             tree: SeparatorTree::default(),
         };
     }
-    // Extract induced SymGraph using binary search on `verts` if small relative
-    // to `g.node_count()`, or direct lookup? Binary search on `verts` avoids an
-    // O(N) array per concurrent worker (crucial at Planet scale where N = 300M
-    // and m = 8M!). Let's verify cost: m = 2M, avg deg 3 -> 6M binary searches
-    // in a 2M u32 array (~8 MB, L3-resident) = ~0.12 s! Even faster: check
-    // bounds [verts[0], verts[m-1]] first.
-    let min_v = verts[0];
-    let max_v = verts[m - 1];
+    for (i, &u) in verts.iter().enumerate() {
+        gscratch[u as usize].store(i as u32, AtomicOrdering::Relaxed);
+    }
     let mut first_out = Vec::with_capacity(m + 1);
     first_out.push(0u32);
     let mut adj = Vec::with_capacity(m * 3);
     for &u in verts {
         for &v in g.neighbors(u) {
-            if v >= min_v && v <= max_v {
-                if let Ok(lv) = verts.binary_search(&v) {
-                    adj.push(lv as u32);
-                }
+            let lv = gscratch[v as usize].load(AtomicOrdering::Relaxed);
+            if lv != INVALID {
+                adj.push(lv);
             }
         }
         first_out.push(adj.len() as u32);
+    }
+    for &u in verts {
+        gscratch[u as usize].store(INVALID, AtomicOrdering::Relaxed);
     }
     let sym = SymGraph { first_out, adj };
     let sub_lon: Vec<i32> = verts.iter().map(|&u| lon[u as usize]).collect();
@@ -251,8 +244,24 @@ fn order_leaf_region(
     nd
 }
 
+fn offset_top_node(node: &mut TopNode, off: usize) {
+    if off == 0 {
+        return;
+    }
+    match node {
+        TopNode::Leaf(id) => *id += off,
+        TopNode::Branch { children, .. } => {
+            for ch in children {
+                offset_top_node(ch, off);
+            }
+        }
+    }
+}
+
 /// Recursively builds the top-level separator tree until every leaf has at most
-/// `cfg.region_size` vertices.
+/// `cfg.region_size` vertices, recursing in parallel across vertex-disjoint
+/// child subtrees and disconnected components while preserving deterministic
+/// leaf numbering.
 #[allow(clippy::too_many_arguments)]
 fn build_top_tree(
     g: &SymGraph,
@@ -262,13 +271,10 @@ fn build_top_tree(
     verts: Vec<u32>,
     cfg: &OrderConfig,
     threads: usize,
-    gscratch: &mut [u32],
-    leaves: &mut Vec<Vec<u32>>,
-) -> TopNode {
+    gscratch: &[AtomicU32],
+) -> (TopNode, Vec<Vec<u32>>) {
     if verts.len() <= cfg.region_size {
-        let id = leaves.len();
-        leaves.push(verts);
-        return TopNode::Leaf(id);
+        return (TopNode::Leaf(0), vec![verts]);
     }
 
     let t_c0 = std::time::Instant::now();
@@ -292,7 +298,7 @@ fn build_top_tree(
         // Extract all component vertex lists and drop `cg` + `comps` before
         // recursing on large continents so peak top-tree RAM stays bounded.
         enum PendingComp {
-            Leaf(usize),
+            Leaf(Vec<u32>),
             Large(Vec<u32>),
         }
         let mut pending = Vec::new();
@@ -306,41 +312,86 @@ fn build_top_tree(
             if cverts.len() > cfg.region_size {
                 if !packed.is_empty() {
                     packed.sort_unstable();
-                    let id = leaves.len();
-                    leaves.push(std::mem::take(&mut packed));
-                    pending.push(PendingComp::Leaf(id));
+                    pending.push(PendingComp::Leaf(std::mem::take(&mut packed)));
                 }
                 pending.push(PendingComp::Large(cverts));
             } else {
                 if !packed.is_empty() && packed.len() + cverts.len() > cfg.region_size {
                     packed.sort_unstable();
-                    let id = leaves.len();
-                    leaves.push(std::mem::take(&mut packed));
-                    pending.push(PendingComp::Leaf(id));
+                    pending.push(PendingComp::Leaf(std::mem::take(&mut packed)));
                 }
                 packed.extend_from_slice(&cverts);
             }
         }
         if !packed.is_empty() {
             packed.sort_unstable();
-            let id = leaves.len();
-            leaves.push(packed);
-            pending.push(PendingComp::Leaf(id));
+            pending.push(PendingComp::Leaf(packed));
         }
         drop((cg, verts));
-        let mut children = Vec::with_capacity(pending.len());
-        for item in pending {
-            match item {
-                PendingComp::Leaf(id) => children.push(TopNode::Leaf(id)),
-                PendingComp::Large(cverts) => children.push(build_top_tree(
-                    g, lon, lat, cos_lat, cverts, cfg, threads, gscratch, leaves,
-                )),
-            }
-        }
-        return TopNode::Branch {
-            sep: Vec::new(),
-            children,
+        let large_count = pending
+            .iter()
+            .filter(|p| matches!(p, PendingComp::Large(_)))
+            .count();
+        let sub_results: Vec<(TopNode, Vec<Vec<u32>>)> = if threads >= 2 && large_count >= 2 {
+            let large_total: usize = pending
+                .iter()
+                .map(|p| match p {
+                    PendingComp::Large(v) => v.len(),
+                    PendingComp::Leaf(_) => 0,
+                })
+                .sum();
+            std::thread::scope(|scope| {
+                enum Slot<'a> {
+                    Done((TopNode, Vec<Vec<u32>>)),
+                    Spawned(std::thread::ScopedJoinHandle<'a, (TopNode, Vec<Vec<u32>>)>),
+                }
+                let mut slots = Vec::with_capacity(pending.len());
+                for item in pending {
+                    match item {
+                        PendingComp::Leaf(v) => slots.push(Slot::Done((TopNode::Leaf(0), vec![v]))),
+                        PendingComp::Large(cverts) => {
+                            let t_sub = ((threads * cverts.len() + large_total / 2)
+                                / large_total.max(1))
+                            .clamp(1, threads);
+                            slots.push(Slot::Spawned(scope.spawn(move || {
+                                build_top_tree(g, lon, lat, cos_lat, cverts, cfg, t_sub, gscratch)
+                            })));
+                        }
+                    }
+                }
+                slots
+                    .into_iter()
+                    .map(|s| match s {
+                        Slot::Done(r) => r,
+                        Slot::Spawned(h) => h.join().unwrap(),
+                    })
+                    .collect()
+            })
+        } else {
+            pending
+                .into_iter()
+                .map(|item| match item {
+                    PendingComp::Leaf(v) => (TopNode::Leaf(0), vec![v]),
+                    PendingComp::Large(cverts) => {
+                        build_top_tree(g, lon, lat, cos_lat, cverts, cfg, threads, gscratch)
+                    }
+                })
+                .collect()
         };
+        let mut children = Vec::with_capacity(sub_results.len());
+        let mut leaves = Vec::new();
+        for (mut node, sub_leaves) in sub_results {
+            offset_top_node(&mut node, leaves.len());
+            leaves.extend(sub_leaves);
+            children.push(node);
+        }
+        return (
+            TopNode::Branch {
+                sep: Vec::new(),
+                children,
+            },
+            leaves,
+        );
     }
 
     // Connected part larger than `region_size`: evaluate all `directions` in
@@ -348,14 +399,14 @@ fn build_top_tree(
     // and pick the cut with the best exact fine expansion.
     let k = cfg.directions.clamp(1, 16);
     let t_cut0 = std::time::Instant::now();
-    let fine_cuts: Vec<Option<(Vec<u32>, Vec<u32>, Vec<u32>)>> = if threads > 1 && k > 1 {
+    let fine_cuts: Vec<Option<RefineCut>> = if threads > 1 && k > 1 {
         std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(k);
             for dir in 0..k {
                 let cg_ref = &cg;
                 handles.push(s.spawn(move || {
                     coarse_cut_dir(cg_ref, dir, k, cfg)
-                        .and_then(|side_a| refine_cut_fine(g, cg_ref, &side_a))
+                        .and_then(|side_a| refine_cut_fine(g, cg_ref, side_a))
                 }));
             }
             handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -363,7 +414,7 @@ fn build_top_tree(
     } else {
         (0..k)
             .map(|dir| {
-                coarse_cut_dir(&cg, dir, k, cfg).and_then(|side_a| refine_cut_fine(g, &cg, &side_a))
+                coarse_cut_dir(&cg, dir, k, cfg).and_then(|side_a| refine_cut_fine(g, &cg, side_a))
             })
             .collect()
     };
@@ -378,24 +429,41 @@ fn build_top_tree(
         );
     }
 
-    drop(cg);
-
     let best = pick_best_fine_cut(fine_cuts, verts.len(), cfg.min_balance);
-    let Some((sep, a, b)) = best else {
-        let id = leaves.len();
-        leaves.push(verts);
-        return TopNode::Leaf(id);
+    let Some(best_cut) = best else {
+        drop(cg);
+        return (TopNode::Leaf(0), vec![verts]);
     };
-    drop(verts);
+    let (sep, a, b) = materialize_cut(best_cut, &cg, &verts, gscratch);
+    drop((cg, verts));
 
     debug_assert_valid_separator(g, &sep, &a, &b, gscratch);
 
-    let child_a = build_top_tree(g, lon, lat, cos_lat, a, cfg, threads, gscratch, leaves);
-    let child_b = build_top_tree(g, lon, lat, cos_lat, b, cfg, threads, gscratch, leaves);
-    TopNode::Branch {
-        sep,
-        children: vec![child_a, child_b],
-    }
+    let ((child_a, mut leaves), (mut child_b, leaves_b)) =
+        if threads >= 2 && a.len() > cfg.region_size && b.len() > cfg.region_size {
+            let total_ab = a.len() + b.len();
+            let t_a = ((threads * a.len() + total_ab / 2) / total_ab).clamp(1, threads - 1);
+            let t_b = threads - t_a;
+            std::thread::scope(|s| {
+                let h = s.spawn(|| build_top_tree(g, lon, lat, cos_lat, a, cfg, t_a, gscratch));
+                let res_b = build_top_tree(g, lon, lat, cos_lat, b, cfg, t_b, gscratch);
+                (h.join().unwrap(), res_b)
+            })
+        } else {
+            (
+                build_top_tree(g, lon, lat, cos_lat, a, cfg, threads, gscratch),
+                build_top_tree(g, lon, lat, cos_lat, b, cfg, threads, gscratch),
+            )
+        };
+    offset_top_node(&mut child_b, leaves.len());
+    leaves.extend(leaves_b);
+    (
+        TopNode::Branch {
+            sep,
+            children: vec![child_a, child_b],
+        },
+        leaves,
+    )
 }
 
 /// Coarsens `verts` (ascending global ids) into spatially compact connected
@@ -410,7 +478,7 @@ fn coarsen_subset(
     verts: &[u32],
     target_supernodes: usize,
     threads: usize,
-    gscratch: &mut [u32],
+    gscratch: &[AtomicU32],
 ) -> CoarseGraph {
     let m = verts.len();
     let leaf_cap = (m / target_supernodes.max(1)).max(2);
@@ -422,7 +490,7 @@ fn coarsen_subset(
     for (cid, &(lo, hi)) in ranges.iter().enumerate() {
         let c = cid as u32;
         for &u in &perm[lo..hi] {
-            gscratch[u as usize] = c;
+            gscratch[u as usize].store(c, AtomicOrdering::Relaxed);
         }
     }
 
@@ -444,10 +512,10 @@ fn coarsen_subset(
         perm[lo..hi].sort_unstable();
         for i in lo..hi {
             let start = perm[i];
-            if gscratch[start as usize] != c {
+            if gscratch[start as usize].load(AtomicOrdering::Relaxed) != c {
                 continue;
             }
-            gscratch[start as usize] = cv;
+            gscratch[start as usize].store(cv, AtomicOrdering::Relaxed);
             queue.clear();
             queue.push(start);
             let mut qi = 0;
@@ -455,8 +523,8 @@ fn coarsen_subset(
                 let u = queue[qi];
                 qi += 1;
                 for &v in g.neighbors(u) {
-                    if gscratch[v as usize] == c {
-                        gscratch[v as usize] = cv;
+                    if gscratch[v as usize].load(AtomicOrdering::Relaxed) == c {
+                        gscratch[v as usize].store(cv, AtomicOrdering::Relaxed);
                         queue.push(v);
                     }
                 }
@@ -471,7 +539,7 @@ fn coarsen_subset(
     for s in 0..raw_nc {
         let su = s as u32;
         for &u in &raw_members[raw_first[s] as usize..raw_first[s + 1] as usize] {
-            gscratch[u as usize] = su;
+            gscratch[u as usize].store(su, AtomicOrdering::Relaxed);
         }
     }
 
@@ -502,7 +570,7 @@ fn coarsen_subset(
             nb_roots.clear();
             for &u in &raw_members[raw_first[s] as usize..raw_first[s + 1] as usize] {
                 for &v in g.neighbors(u) {
-                    let gv = gscratch[v as usize];
+                    let gv = gscratch[v as usize].load(AtomicOrdering::Relaxed);
                     if gv != INVALID {
                         let rv = uf_find(&mut uf, gv);
                         if rv != rs {
@@ -583,7 +651,7 @@ fn coarsen_subset(
             let pos = next_m[fid] as usize;
             next_m[fid] += 1;
             members[pos] = u;
-            gscratch[u as usize] = fid32;
+            gscratch[u as usize].store(fid32, AtomicOrdering::Relaxed);
             sx += lon[u as usize] as f64 * cos_lat;
             sy += lat[u as usize] as f64;
         }
@@ -602,61 +670,67 @@ fn coarsen_subset(
     let mut cx = Vec::with_capacity(nc);
     let mut cy = Vec::with_capacity(nc);
     for s in 0..nc {
-        let mb = first_member[s] as usize;
-        let me = first_member[s + 1] as usize;
-        members[mb..me].sort_unstable();
         let w = weight[s] as f64;
         cx.push(sum_x[s] / w);
         cy.push(sum_y[s] / w);
     }
     drop((sum_x, sum_y));
 
-    // Build weighted symmetric coarse adjacency CSR (parallelizable per
-    // supernode since `gscratch` is read-only here!).
-    let build_range = |s_lo: usize, s_hi: usize| -> (Vec<u32>, Vec<u32>, Vec<u32>) {
-        let mut counts = Vec::with_capacity(s_hi - s_lo);
-        let mut heads = Vec::new();
-        let mut weights = Vec::new();
-        let mut nb_buf: Vec<u32> = Vec::new();
-        for s in s_lo..s_hi {
-            let su = s as u32;
-            nb_buf.clear();
-            let mb = first_member[s] as usize;
-            let me = first_member[s + 1] as usize;
-            for &u in &members[mb..me] {
-                for &v in g.neighbors(u) {
-                    let sv = gscratch[v as usize];
-                    if sv != INVALID && sv != su {
-                        nb_buf.push(sv);
+    // Sort each supernode's member list ascending and build weighted symmetric
+    // coarse adjacency CSR in parallel (`gscratch` is read-only here).
+    let build_slice =
+        |s_lo: usize, s_hi: usize, mem_slice: &mut [u32]| -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+            let base_m = first_member[s_lo] as usize;
+            let mut counts = Vec::with_capacity(s_hi - s_lo);
+            let mut heads = Vec::new();
+            let mut weights = Vec::new();
+            let mut nb_buf: Vec<u32> = Vec::new();
+            for s in s_lo..s_hi {
+                let su = s as u32;
+                let mb = first_member[s] as usize - base_m;
+                let me = first_member[s + 1] as usize - base_m;
+                mem_slice[mb..me].sort_unstable();
+                nb_buf.clear();
+                for &u in &mem_slice[mb..me] {
+                    for &v in g.neighbors(u) {
+                        let sv = gscratch[v as usize].load(AtomicOrdering::Relaxed);
+                        if sv != INVALID && sv != su {
+                            nb_buf.push(sv);
+                        }
                     }
                 }
-            }
-            nb_buf.sort_unstable();
-            let before = heads.len();
-            let mut i = 0;
-            while i < nb_buf.len() {
-                let t = nb_buf[i];
-                let mut j = i + 1;
-                while j < nb_buf.len() && nb_buf[j] == t {
-                    j += 1;
+                nb_buf.sort_unstable();
+                let before = heads.len();
+                let mut i = 0;
+                while i < nb_buf.len() {
+                    let t = nb_buf[i];
+                    let mut j = i + 1;
+                    while j < nb_buf.len() && nb_buf[j] == t {
+                        j += 1;
+                    }
+                    heads.push(t);
+                    weights.push((j - i) as u32);
+                    i = j;
                 }
-                heads.push(t);
-                weights.push((j - i) as u32);
-                i = j;
+                counts.push((heads.len() - before) as u32);
             }
-            counts.push((heads.len() - before) as u32);
-        }
-        (counts, heads, weights)
-    };
+            (counts, heads, weights)
+        };
 
-    let (first_out, head, edge_weight) = if threads > 1 && nc >= 2048 {
-        let chunks = threads.min(nc / 512).max(1);
+    let (first_out, head, edge_weight) = if threads > 1 && nc >= 1024 {
+        let chunks = threads.min(nc / 256).max(1);
         let parts: Vec<(Vec<u32>, Vec<u32>, Vec<u32>)> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(chunks);
+            let mut rest = members.as_mut_slice();
+            let mut prev_m = 0usize;
             for t in 0..chunks {
                 let lo = t * nc / chunks;
                 let hi = (t + 1) * nc / chunks;
-                handles.push(scope.spawn(move || build_range(lo, hi)));
+                let end_m = first_member[hi] as usize;
+                let (chunk_mem, tail) = rest.split_at_mut(end_m - prev_m);
+                rest = tail;
+                prev_m = end_m;
+                handles.push(scope.spawn(move || build_slice(lo, hi, chunk_mem)));
             }
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
@@ -674,7 +748,7 @@ fn coarsen_subset(
         }
         (first_out, head, edge_weight)
     } else {
-        let (counts, head, edge_weight) = build_range(0, nc);
+        let (counts, head, edge_weight) = build_slice(0, nc, &mut members);
         let mut first_out = Vec::with_capacity(nc + 1);
         first_out.push(0u32);
         for c in counts {
@@ -683,9 +757,26 @@ fn coarsen_subset(
         (first_out, head, edge_weight)
     };
 
+    // Precompute reverse arc indices once (shared across all `k` coarse cut directions).
+    let mc = head.len();
+    let mut twin = vec![0u32; mc];
+    for u in 0..nc as u32 {
+        let b = first_out[u as usize] as usize;
+        let e = first_out[u as usize + 1] as usize;
+        for a in b..e {
+            let v = head[a] as usize;
+            let rb = first_out[v] as usize;
+            let re = first_out[v + 1] as usize;
+            let i = head[rb..re]
+                .binary_search(&u)
+                .expect("coarse graph is not symmetric");
+            twin[a] = (rb + i) as u32;
+        }
+    }
+
     // Clean `gscratch` back to INVALID for every vertex in `verts`.
     for &u in verts {
-        gscratch[u as usize] = INVALID;
+        gscratch[u as usize].store(INVALID, AtomicOrdering::Relaxed);
     }
 
     CoarseGraph {
@@ -698,6 +789,7 @@ fn coarsen_subset(
         first_out,
         head,
         edge_weight,
+        twin,
     }
 }
 
@@ -856,48 +948,36 @@ fn coarse_cut_dir(cg: &CoarseGraph, dir: usize, k: usize, cfg: &OrderConfig) -> 
         pos[u as usize] = i as u32;
     }
 
-    // Compute twin arc indices for residual flow.
     let m = cg.head.len();
-    let mut twin = vec![0u32; m];
-    for u in 0..nc as u32 {
-        for a in cg.arcs(u as usize) {
-            let v = cg.head[a] as usize;
-            let r = cg.arcs(v);
-            let i = cg.head[r.clone()]
-                .binary_search(&u)
-                .expect("coarse graph is not symmetric");
-            twin[a] = (r.start + i) as u32;
-        }
-    }
 
     // Initial terminals: prefix and suffix of inertial order covering
     // `init_fraction` of fine vertex weight on each end.
     let target_init = ((total_w as f64 * cfg.init_fraction) as u64).max(1);
     let mut side = vec![0u8; nc]; // 0 = FREE, 1 = SOURCE, 2 = SINK
     let mut join = vec![0u32; nc];
-    let mut w_src = 0u64;
+    let mut term_w_a = 0u64;
     let mut src_end = 0usize;
-    while src_end + 1 < nc && (src_end == 0 || w_src < target_init) {
+    while src_end + 1 < nc && (src_end == 0 || term_w_a < target_init) {
         let u = order[src_end] as usize;
-        if w_src + cg.weight[u] as u64 > total_w / 2 && src_end > 0 {
+        if term_w_a + cg.weight[u] as u64 > total_w / 2 && src_end > 0 {
             break;
         }
         side[u] = 1;
-        w_src += cg.weight[u] as u64;
+        term_w_a += cg.weight[u] as u64;
         src_end += 1;
     }
-    let mut w_snk = 0u64;
+    let mut term_w_b = 0u64;
     let mut snk_cnt = 0usize;
     for &u32_id in order[src_end..].iter().rev() {
         let u = u32_id as usize;
-        if snk_cnt > 0 && w_snk >= target_init {
+        if snk_cnt > 0 && term_w_b >= target_init {
             break;
         }
-        if snk_cnt > 0 && w_snk + cg.weight[u] as u64 > total_w / 2 {
+        if snk_cnt > 0 && term_w_b + cg.weight[u] as u64 > total_w / 2 {
             break;
         }
         side[u] = 2;
-        w_snk += cg.weight[u] as u64;
+        term_w_b += cg.weight[u] as u64;
         snk_cnt += 1;
     }
     if snk_cnt == 0 {
@@ -912,32 +992,48 @@ fn coarse_cut_dir(cg: &CoarseGraph, dir: usize, k: usize, cfg: &OrderConfig) -> 
     let mut path: Vec<u32> = Vec::new();
     let mut in_a = vec![false; nc];
     let mut in_b = vec![false; nc];
+    let mut reached_a: Vec<u32> = Vec::new();
+    let mut reached_b: Vec<u32> = Vec::new();
+    let mut bound_a: Vec<u32> = Vec::new();
+    let mut bound_b: Vec<u32> = Vec::new();
     let mut front_a: Vec<u32> = Vec::new();
     let mut front_b: Vec<u32> = Vec::new();
     // Bit 0: in front_a, Bit 1: in front_b.
     let mut front_flag = vec![0u8; nc];
-    let push_front =
-        |u: usize, s_id: u8, side: &[u8], front: &mut Vec<u32>, front_flag: &mut [u8]| {
-            let bit = if s_id == 1 { 1u8 } else { 2u8 };
-            for a in cg.arcs(u) {
-                let v = cg.head[a] as usize;
-                if side[v] == 0 && (front_flag[v] & bit) == 0 {
+    let push_front_and_bound = |u: usize,
+                                s_id: u8,
+                                side: &[u8],
+                                front: &mut Vec<u32>,
+                                front_flag: &mut [u8],
+                                bound: &mut Vec<u32>| {
+        let bit = if s_id == 1 { 1u8 } else { 2u8 };
+        let mut is_bound = false;
+        for a in cg.arcs(u) {
+            let v = cg.head[a] as usize;
+            let sv = side[v];
+            if sv != s_id {
+                is_bound = true;
+                if sv == 0 && (front_flag[v] & bit) == 0 {
                     front_flag[v] |= bit;
                     front.push(v as u32);
                 }
             }
-        };
+        }
+        if is_bound {
+            bound.push(u as u32);
+        }
+    };
     for u in 0..nc {
         if side[u] == 1 {
-            push_front(u, 1, &side, &mut front_a, &mut front_flag);
+            push_front_and_bound(u, 1, &side, &mut front_a, &mut front_flag, &mut bound_a);
         } else if side[u] == 2 {
-            push_front(u, 2, &side, &mut front_b, &mut front_flag);
+            push_front_and_bound(u, 2, &side, &mut front_b, &mut front_flag, &mut bound_b);
         }
     }
 
-    // Saturate initial max-flow using Dinic.
-    total_flow += dinic_saturate(
-        cg, &twin, &side, &mut flow, &mut level, &mut cur, &mut queue, &mut path,
+    // Saturate initial max-flow from boundary sources only.
+    total_flow += dinic_saturate_from::<true>(
+        cg, &bound_a, &side, &mut flow, &mut level, &mut cur, &mut queue, &mut path,
     );
 
     let mut best: Option<(u64, u64, u8, u32)> = None; // (flow, small, side_id, time)
@@ -959,7 +1055,10 @@ fn coarse_cut_dir(cg: &CoarseGraph, dir: usize, k: usize, cfg: &OrderConfig) -> 
                 &side,
                 1,
                 true,
+                term_w_a,
+                &mut bound_a,
                 &mut in_a,
+                &mut reached_a,
                 &mut queue,
                 &mut newly_a,
             );
@@ -973,7 +1072,10 @@ fn coarse_cut_dir(cg: &CoarseGraph, dir: usize, k: usize, cfg: &OrderConfig) -> 
                 &side,
                 2,
                 false,
+                term_w_b,
+                &mut bound_b,
                 &mut in_b,
+                &mut reached_b,
                 &mut queue,
                 &mut newly_b,
             );
@@ -990,7 +1092,8 @@ fn coarse_cut_dir(cg: &CoarseGraph, dir: usize, k: usize, cfg: &OrderConfig) -> 
                 if side[ui] == 0 {
                     side[ui] = 1;
                     join[ui] = time;
-                    push_front(ui, 1, &side, &mut front_a, &mut front_flag);
+                    term_w_a += cg.weight[ui] as u64;
+                    push_front_and_bound(ui, 1, &side, &mut front_a, &mut front_flag, &mut bound_a);
                 }
             }
             newly_a.clear();
@@ -1000,7 +1103,8 @@ fn coarse_cut_dir(cg: &CoarseGraph, dir: usize, k: usize, cfg: &OrderConfig) -> 
                 if side[ui] == 0 {
                     side[ui] = 2;
                     join[ui] = time;
-                    push_front(ui, 2, &side, &mut front_b, &mut front_flag);
+                    term_w_b += cg.weight[ui] as u64;
+                    push_front_and_bound(ui, 2, &side, &mut front_b, &mut front_flag, &mut bound_b);
                 }
             }
             newly_b.clear();
@@ -1077,21 +1181,89 @@ fn coarse_cut_dir(cg: &CoarseGraph, dir: usize, k: usize, cfg: &OrderConfig) -> 
         side[xi] = pierce_side;
         join[xi] = time + 1;
         if pierce_side == 1 {
-            push_front(xi, 1, &side, &mut front_a, &mut front_flag);
+            term_w_a += cg.weight[xi] as u64;
+            push_front_and_bound(xi, 1, &side, &mut front_a, &mut front_flag, &mut bound_a);
         } else {
-            push_front(xi, 2, &side, &mut front_b, &mut front_flag);
+            term_w_b += cg.weight[xi] as u64;
+            push_front_and_bound(xi, 2, &side, &mut front_b, &mut front_flag, &mut bound_b);
         }
         if may_aug {
-            let delta = dinic_saturate(
-                cg, &twin, &side, &mut flow, &mut level, &mut cur, &mut queue, &mut path,
-            );
+            let delta = if pierce_side == 1 {
+                dinic_saturate_from::<true>(
+                    cg,
+                    &[x],
+                    &side,
+                    &mut flow,
+                    &mut level,
+                    &mut cur,
+                    &mut queue,
+                    &mut path,
+                )
+            } else {
+                dinic_saturate_from::<false>(
+                    cg,
+                    &[x],
+                    &side,
+                    &mut flow,
+                    &mut level,
+                    &mut cur,
+                    &mut queue,
+                    &mut path,
+                )
+            };
             total_flow += delta;
-            need_recompute_a = true;
-            need_recompute_b = true;
+            if delta > 0 {
+                need_recompute_a = true;
+                need_recompute_b = true;
+            } else if pierce_side == 1 {
+                w_a += extend_reach(
+                    cg,
+                    &flow,
+                    &side,
+                    true,
+                    x,
+                    &mut in_a,
+                    &mut reached_a,
+                    &mut queue,
+                    &mut newly_a,
+                );
+            } else {
+                w_b += extend_reach(
+                    cg,
+                    &flow,
+                    &side,
+                    false,
+                    x,
+                    &mut in_b,
+                    &mut reached_b,
+                    &mut queue,
+                    &mut newly_b,
+                );
+            }
         } else if pierce_side == 1 {
-            w_a += extend_reach(cg, &flow, true, x, &mut in_a, &mut queue, &mut newly_a);
+            w_a += extend_reach(
+                cg,
+                &flow,
+                &side,
+                true,
+                x,
+                &mut in_a,
+                &mut reached_a,
+                &mut queue,
+                &mut newly_a,
+            );
         } else {
-            w_b += extend_reach(cg, &flow, false, x, &mut in_b, &mut queue, &mut newly_b);
+            w_b += extend_reach(
+                cg,
+                &flow,
+                &side,
+                false,
+                x,
+                &mut in_b,
+                &mut reached_b,
+                &mut queue,
+                &mut newly_b,
+            );
         }
     }
 
@@ -1127,9 +1299,9 @@ fn coarse_cut_dir(cg: &CoarseGraph, dir: usize, k: usize, cfg: &OrderConfig) -> 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn dinic_saturate(
+fn dinic_saturate_from<const FORWARD: bool>(
     cg: &CoarseGraph,
-    twin: &[u32],
+    starts: &[u32],
     side: &[u8],
     flow: &mut [i32],
     level: &mut [u32],
@@ -1137,15 +1309,17 @@ fn dinic_saturate(
     queue: &mut Vec<u32>,
     path: &mut Vec<u32>,
 ) -> u64 {
-    let nc = cg.nc;
+    let source_side = if FORWARD { 1u8 } else { 2u8 };
+    let target_side = if FORWARD { 2u8 } else { 1u8 };
     let mut pushed_total = 0u64;
     loop {
-        level.fill(INVALID);
         queue.clear();
-        for u in 0..nc {
-            if side[u] == 1 {
-                level[u] = 0;
-                queue.push(u as u32);
+        for &s in starts {
+            let si = s as usize;
+            if level[si] == INVALID {
+                level[si] = 0;
+                cur[si] = cg.first_out[si];
+                queue.push(s);
             }
         }
         let mut sink_level = INVALID;
@@ -1154,7 +1328,7 @@ fn dinic_saturate(
             let u = queue[qi] as usize;
             qi += 1;
             let lu = level[u];
-            if side[u] == 2 {
+            if side[u] == target_side {
                 sink_level = sink_level.min(lu);
                 continue;
             }
@@ -1162,53 +1336,79 @@ fn dinic_saturate(
                 continue;
             }
             for a in cg.arcs(u) {
-                let cap = cg.edge_weight[a] as i32;
-                if cap - flow[a] > 0 {
-                    let v = cg.head[a] as usize;
-                    if level[v] == INVALID {
-                        level[v] = lu + 1;
-                        queue.push(v as u32);
-                    }
+                let v = cg.head[a] as usize;
+                if side[v] == source_side || level[v] != INVALID {
+                    continue;
+                }
+                let res = if FORWARD {
+                    cg.edge_weight[a] as i32 - flow[a]
+                } else {
+                    cg.edge_weight[a] as i32 + flow[a]
+                };
+                if res > 0 {
+                    level[v] = lu + 1;
+                    cur[v] = cg.first_out[v];
+                    queue.push(v as u32);
                 }
             }
         }
         if sink_level == INVALID {
+            for &v in queue.iter() {
+                level[v as usize] = INVALID;
+            }
             break;
         }
-        cur.copy_from_slice(&cg.first_out[..nc]);
-        for s in 0..nc {
-            if side[s] != 1 {
+        for &s_u32 in starts {
+            let s = s_u32 as usize;
+            if level[s] != 0 {
                 continue;
             }
             let mut u = s;
             path.clear();
             loop {
-                if side[u] == 2 {
+                if side[u] == target_side {
                     let mut bn = i32::MAX;
                     for &a in path.iter() {
                         let ai = a as usize;
-                        let r = cg.edge_weight[ai] as i32 - flow[ai];
+                        let r = if FORWARD {
+                            cg.edge_weight[ai] as i32 - flow[ai]
+                        } else {
+                            cg.edge_weight[ai] as i32 + flow[ai]
+                        };
                         if r < bn {
                             bn = r;
                         }
                     }
-                    for &a in path.iter() {
-                        let ai = a as usize;
-                        flow[ai] += bn;
-                        flow[twin[ai] as usize] -= bn;
+                    if FORWARD {
+                        for &a in path.iter() {
+                            let ai = a as usize;
+                            flow[ai] += bn;
+                            flow[cg.twin[ai] as usize] -= bn;
+                        }
+                    } else {
+                        for &a in path.iter() {
+                            let ai = a as usize;
+                            flow[ai] -= bn;
+                            flow[cg.twin[ai] as usize] += bn;
+                        }
                     }
                     pushed_total += bn as u64;
                     // Backtrack to the earliest saturated arc on `path`.
                     let mut cut_at = 0usize;
                     for (idx, &a) in path.iter().enumerate() {
                         let ai = a as usize;
-                        if cg.edge_weight[ai] as i32 - flow[ai] == 0 {
+                        let r = if FORWARD {
+                            cg.edge_weight[ai] as i32 - flow[ai]
+                        } else {
+                            cg.edge_weight[ai] as i32 + flow[ai]
+                        };
+                        if r == 0 {
                             cut_at = idx;
                             break;
                         }
                     }
                     let first_sat = path[cut_at] as usize;
-                    u = cg.head[twin[first_sat] as usize] as usize;
+                    u = cg.head[cg.twin[first_sat] as usize] as usize;
                     path.truncate(cut_at);
                     cur[u] += 1;
                     continue;
@@ -1218,11 +1418,18 @@ fn dinic_saturate(
                 while cur[u] < end {
                     let a = cur[u] as usize;
                     let v = cg.head[a] as usize;
-                    if level[v] == level[u] + 1 && cg.edge_weight[a] as i32 - flow[a] > 0 {
-                        path.push(a as u32);
-                        u = v;
-                        advanced = true;
-                        break;
+                    if level[v] == level[u] + 1 {
+                        let r = if FORWARD {
+                            cg.edge_weight[a] as i32 - flow[a]
+                        } else {
+                            cg.edge_weight[a] as i32 + flow[a]
+                        };
+                        if r > 0 {
+                            path.push(a as u32);
+                            u = v;
+                            advanced = true;
+                            break;
+                        }
                     }
                     cur[u] += 1;
                 }
@@ -1231,12 +1438,15 @@ fn dinic_saturate(
                     match path.pop() {
                         None => break,
                         Some(a) => {
-                            u = cg.head[twin[a as usize] as usize] as usize;
+                            u = cg.head[cg.twin[a as usize] as usize] as usize;
                             cur[u] += 1;
                         }
                     }
                 }
             }
+        }
+        for &v in queue.iter() {
+            level[v as usize] = INVALID;
         }
     }
     pushed_total
@@ -1249,25 +1459,39 @@ fn recompute_reach(
     side: &[u8],
     s_id: u8,
     forward: bool,
+    term_w: u64,
+    bound: &mut Vec<u32>,
     reached: &mut [bool],
+    reached_list: &mut Vec<u32>,
     queue: &mut Vec<u32>,
     newly_free: &mut Vec<u32>,
 ) -> u64 {
-    reached.fill(false);
+    for &u in reached_list.iter() {
+        reached[u as usize] = false;
+    }
+    reached_list.clear();
     queue.clear();
-    let mut w = 0u64;
-    for u in 0..cg.nc {
-        if side[u] == s_id {
-            reached[u] = true;
-            w += cg.weight[u] as u64;
-            queue.push(u as u32);
+    let mut keep = 0usize;
+    for i in 0..bound.len() {
+        let u = bound[i];
+        let ui = u as usize;
+        if cg.arcs(ui).any(|a| side[cg.head[a] as usize] != s_id) {
+            bound[keep] = u;
+            keep += 1;
+            queue.push(u);
         }
     }
+    bound.truncate(keep);
+    let mut w = term_w;
     let mut qi = 0;
     while qi < queue.len() {
         let u = queue[qi] as usize;
         qi += 1;
         for a in cg.arcs(u) {
+            let v = cg.head[a] as usize;
+            if side[v] != 0 || reached[v] {
+                continue;
+            }
             let res = if forward {
                 cg.edge_weight[a] as i32 - flow[a]
             } else {
@@ -1275,27 +1499,26 @@ fn recompute_reach(
                 cg.edge_weight[a] as i32 + flow[a]
             };
             if res > 0 {
-                let v = cg.head[a] as usize;
-                if !reached[v] {
-                    reached[v] = true;
-                    w += cg.weight[v] as u64;
-                    queue.push(v as u32);
-                    if side[v] == 0 {
-                        newly_free.push(v as u32);
-                    }
-                }
+                reached[v] = true;
+                reached_list.push(v as u32);
+                w += cg.weight[v] as u64;
+                queue.push(v as u32);
+                newly_free.push(v as u32);
             }
         }
     }
     w
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extend_reach(
     cg: &CoarseGraph,
     flow: &[i32],
+    side: &[u8],
     forward: bool,
     start: u32,
     reached: &mut [bool],
+    reached_list: &mut Vec<u32>,
     queue: &mut Vec<u32>,
     newly_free: &mut Vec<u32>,
 ) -> u64 {
@@ -1304,6 +1527,7 @@ fn extend_reach(
         return 0;
     }
     reached[si] = true;
+    reached_list.push(start);
     let mut added = cg.weight[si] as u64;
     queue.clear();
     queue.push(start);
@@ -1312,19 +1536,21 @@ fn extend_reach(
         let u = queue[qi] as usize;
         qi += 1;
         for a in cg.arcs(u) {
+            let v = cg.head[a] as usize;
+            if side[v] != 0 || reached[v] {
+                continue;
+            }
             let res = if forward {
                 cg.edge_weight[a] as i32 - flow[a]
             } else {
                 cg.edge_weight[a] as i32 + flow[a]
             };
             if res > 0 {
-                let v = cg.head[a] as usize;
-                if !reached[v] {
-                    reached[v] = true;
-                    added += cg.weight[v] as u64;
-                    queue.push(v as u32);
-                    newly_free.push(v as u32);
-                }
+                reached[v] = true;
+                reached_list.push(v as u32);
+                added += cg.weight[v] as u64;
+                queue.push(v as u32);
+                newly_free.push(v as u32);
             }
         }
     }
@@ -1385,14 +1611,52 @@ impl U32Map {
     }
 }
 
-/// Refines a coarse cut `side_a` into an exact fine vertex separator `(sep, a, b)`
-/// (global ids, ascending) by solving exact unit-node-capacity min-cut on a
-/// narrow $h$-hop fine boundary strip around the coarse cut.
-fn refine_cut_fine(
-    g: &SymGraph,
-    cg: &CoarseGraph,
-    side_a: &[bool],
-) -> Option<(Vec<u32>, Vec<u32>, Vec<u32>)> {
+/// Compact result of refining one coarse cut direction: stores only the
+/// `O(|strip|)` min-cut output so `O(n)` exterior vertex lists are materialized
+/// (in linear ascending order, zero sorting) only for the single winning direction.
+enum RefineCut {
+    Strip {
+        sep: Vec<u32>,
+        strip_a: Vec<u32>,
+        strip_b: Vec<u32>,
+        side_a: Vec<bool>,
+        dist: Vec<u32>,
+        h_a: u32,
+        h_b: u32,
+        a_len: usize,
+        b_len: usize,
+    },
+    Full {
+        sep: Vec<u32>,
+        a: Vec<u32>,
+        b: Vec<u32>,
+    },
+}
+
+impl RefineCut {
+    fn sep_len(&self) -> usize {
+        match self {
+            RefineCut::Strip { sep, .. } | RefineCut::Full { sep, .. } => sep.len(),
+        }
+    }
+    fn a_len(&self) -> usize {
+        match self {
+            RefineCut::Strip { a_len, .. } => *a_len,
+            RefineCut::Full { a, .. } => a.len(),
+        }
+    }
+    fn b_len(&self) -> usize {
+        match self {
+            RefineCut::Strip { b_len, .. } => *b_len,
+            RefineCut::Full { b, .. } => b.len(),
+        }
+    }
+}
+
+/// Refines a coarse cut `side_a` into an exact fine vertex separator by solving
+/// exact unit-node-capacity min-cut on a narrow $h$-hop fine boundary strip
+/// around the coarse cut.
+fn refine_cut_fine(g: &SymGraph, cg: &CoarseGraph, side_a: Vec<bool>) -> Option<RefineCut> {
     const MAX_HOPS: u32 = 4;
     let nc = cg.nc;
     let total_w: usize = cg.weight.iter().map(|&w| w as usize).sum();
@@ -1548,6 +1812,7 @@ fn refine_cut_fine(
                 head[start..].sort_unstable();
                 first_out.push(head.len() as u32);
             }
+            drop(local_id);
 
             let total_a_w: usize = (0..nc)
                 .filter(|&s| side_a[s])
@@ -1565,39 +1830,26 @@ fn refine_cut_fine(
             let cut_opt = fc.min_node_cut(&sources, &sinks, ext_a, ext_b);
 
             if let Some(cut) = cut_opt {
-                let mut sep: Vec<u32> = cut.sep.iter().map(|&l| strip_verts[l as usize]).collect();
-                let mut a_verts: Vec<u32> = Vec::with_capacity(ext_a + cut.a.len());
-                let mut b_verts: Vec<u32> = Vec::with_capacity(ext_b + cut.b.len());
-                for &l in &cut.a {
-                    a_verts.push(strip_verts[l as usize]);
-                }
-                for &l in &cut.b {
-                    b_verts.push(strip_verts[l as usize]);
-                }
-                // Add exterior vertices (those in `cg` absent from `local_id`).
-                for s in 0..nc {
-                    if side_a[s] {
-                        if dist[s] >= h_a {
-                            for &u in cg.members_of(s) {
-                                if local_id.get(u) == INVALID {
-                                    a_verts.push(u);
-                                }
-                            }
-                        }
-                    } else if dist[s] >= h_b {
-                        for &u in cg.members_of(s) {
-                            if local_id.get(u) == INVALID {
-                                b_verts.push(u);
-                            }
-                        }
-                    }
-                }
-                sep.sort_unstable();
-                a_verts.sort_unstable();
-                b_verts.sort_unstable();
-                debug_assert_eq!(a_verts.len() + sep.len() + b_verts.len(), total_w);
-                if !a_verts.is_empty() && !b_verts.is_empty() {
-                    return Some((sep, a_verts, b_verts));
+                let a_len = ext_a + cut.a.len();
+                let b_len = ext_b + cut.b.len();
+                debug_assert_eq!(a_len + cut.sep.len() + b_len, total_w);
+                if a_len > 0 && b_len > 0 {
+                    let sep: Vec<u32> = cut.sep.iter().map(|&l| strip_verts[l as usize]).collect();
+                    let strip_a: Vec<u32> =
+                        cut.a.iter().map(|&l| strip_verts[l as usize]).collect();
+                    let strip_b: Vec<u32> =
+                        cut.b.iter().map(|&l| strip_verts[l as usize]).collect();
+                    return Some(RefineCut::Strip {
+                        sep,
+                        strip_a,
+                        strip_b,
+                        side_a,
+                        dist,
+                        h_a,
+                        h_b,
+                        a_len,
+                        b_len,
+                    });
                 }
                 return None;
             }
@@ -1606,7 +1858,74 @@ fn refine_cut_fine(
 
     // Fallback: exact minimum vertex cover of the fine edges crossing the
     // coarse cut (guaranteed valid even for tiny/1-hop coarse partitions).
-    fallback_crossing_cover(g, cg, side_a)
+    fallback_crossing_cover(g, cg, &side_a).map(|(sep, a, b)| RefineCut::Full { sep, a, b })
+}
+
+/// Materializes the winning [`RefineCut`] into strictly ascending `(sep, a, b)`
+/// global vertex lists in O(|verts|) with zero sorting.
+fn materialize_cut(
+    cut: RefineCut,
+    cg: &CoarseGraph,
+    verts: &[u32],
+    gscratch: &[AtomicU32],
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    match cut {
+        RefineCut::Full { sep, a, b } => (sep, a, b),
+        RefineCut::Strip {
+            sep,
+            strip_a,
+            strip_b,
+            side_a,
+            dist,
+            h_a,
+            h_b,
+            a_len,
+            b_len,
+        } => {
+            // Tag all exterior supernodes first, then overwrite strip vertices
+            // (including boundary shell vertices at dist == h_a / h_b).
+            for s in 0..cg.nc {
+                if side_a[s] {
+                    if dist[s] >= h_a {
+                        for &u in cg.members_of(s) {
+                            gscratch[u as usize].store(1, AtomicOrdering::Relaxed);
+                        }
+                    }
+                } else if dist[s] >= h_b {
+                    for &u in cg.members_of(s) {
+                        gscratch[u as usize].store(2, AtomicOrdering::Relaxed);
+                    }
+                }
+            }
+            for &u in &strip_a {
+                gscratch[u as usize].store(1, AtomicOrdering::Relaxed);
+            }
+            for &u in &strip_b {
+                gscratch[u as usize].store(2, AtomicOrdering::Relaxed);
+            }
+            for &u in &sep {
+                gscratch[u as usize].store(3, AtomicOrdering::Relaxed);
+            }
+            let mut a = Vec::with_capacity(a_len);
+            let mut b = Vec::with_capacity(b_len);
+            let mut sep_out = Vec::with_capacity(sep.len());
+            for &u in verts {
+                let ui = u as usize;
+                let tag = gscratch[ui].load(AtomicOrdering::Relaxed);
+                gscratch[ui].store(INVALID, AtomicOrdering::Relaxed);
+                match tag {
+                    1 => a.push(u),
+                    2 => b.push(u),
+                    3 => sep_out.push(u),
+                    _ => unreachable!("vertex missing from materialized cut"),
+                }
+            }
+            debug_assert_eq!(a.len(), a_len);
+            debug_assert_eq!(b.len(), b_len);
+            debug_assert_eq!(sep_out.len(), sep.len());
+            (sep_out, a, b)
+        }
+    }
 }
 
 /// Exact minimum vertex cover (König via [`crate::flow::cut_cover`]) of the
@@ -1732,26 +2051,28 @@ fn fallback_crossing_cover(
 /// (preferring cuts meeting `min_balance`, and breaking ties by larger smaller
 /// side, then earlier direction).
 fn pick_best_fine_cut(
-    cuts: Vec<Option<(Vec<u32>, Vec<u32>, Vec<u32>)>>,
+    cuts: Vec<Option<RefineCut>>,
     total_n: usize,
     min_balance: f64,
-) -> Option<(Vec<u32>, Vec<u32>, Vec<u32>)> {
-    let mut best_bal: Option<(Vec<u32>, Vec<u32>, Vec<u32>)> = None;
-    let mut best_any: Option<(Vec<u32>, Vec<u32>, Vec<u32>)> = None;
-    let better =
-        |cand: &(Vec<u32>, Vec<u32>, Vec<u32>), cur: &(Vec<u32>, Vec<u32>, Vec<u32>)| -> bool {
-            let (fs, ss) = (cand.0.len() as u128, cand.1.len().min(cand.2.len()) as u128);
-            let (bf, bs) = (cur.0.len() as u128, cur.1.len().min(cur.2.len()) as u128);
-            let lhs = fs * bs;
-            let rhs = bf * ss;
-            lhs < rhs || (lhs == rhs && ss > bs)
-        };
+) -> Option<RefineCut> {
+    let mut best_bal: Option<RefineCut> = None;
+    let mut best_any: Option<RefineCut> = None;
+    let better = |cand: &RefineCut, cur: &RefineCut| -> bool {
+        let (fs, ss) = (
+            cand.sep_len() as u128,
+            cand.a_len().min(cand.b_len()) as u128,
+        );
+        let (bf, bs) = (cur.sep_len() as u128, cur.a_len().min(cur.b_len()) as u128);
+        let lhs = fs * bs;
+        let rhs = bf * ss;
+        lhs < rhs || (lhs == rhs && ss > bs)
+    };
     for c in cuts.into_iter().flatten() {
-        let small = c.1.len().min(c.2.len());
+        let small = c.a_len().min(c.b_len());
         if small == 0 {
             continue;
         }
-        let non_sep = total_n.saturating_sub(c.0.len());
+        let non_sep = total_n.saturating_sub(c.sep_len());
         if small as f64 >= min_balance * non_sep as f64 {
             if best_bal.as_ref().is_none_or(|b| better(&c, b)) {
                 best_bal = Some(c);
@@ -1769,27 +2090,28 @@ fn debug_assert_valid_separator(
     sep: &[u32],
     a: &[u32],
     b: &[u32],
-    gscratch: &mut [u32],
+    gscratch: &[AtomicU32],
 ) {
     for &u in a {
-        gscratch[u as usize] = 1;
+        gscratch[u as usize].store(1, AtomicOrdering::Relaxed);
     }
     for &u in b {
-        gscratch[u as usize] = 2;
+        gscratch[u as usize].store(2, AtomicOrdering::Relaxed);
     }
     for &u in sep {
-        gscratch[u as usize] = 3;
+        gscratch[u as usize].store(3, AtomicOrdering::Relaxed);
     }
     for &u in a {
         for &v in g.neighbors(u) {
             debug_assert_ne!(
-                gscratch[v as usize], 2,
+                gscratch[v as usize].load(AtomicOrdering::Relaxed),
+                2,
                 "invalid two-level separator: edge ({u}, {v}) crosses A to B"
             );
         }
     }
     for &u in a.iter().chain(b.iter()).chain(sep.iter()) {
-        gscratch[u as usize] = INVALID;
+        gscratch[u as usize].store(INVALID, AtomicOrdering::Relaxed);
     }
 }
 
@@ -1799,7 +2121,7 @@ fn debug_assert_valid_separator(
     _sep: &[u32],
     _a: &[u32],
     _b: &[u32],
-    _gscratch: &mut [u32],
+    _gscratch: &[AtomicU32],
 ) {
 }
 
