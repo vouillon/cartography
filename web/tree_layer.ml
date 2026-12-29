@@ -698,7 +698,17 @@ type t = {
   mutable bush_reach : float;  (** How far they could. *)
   mutable cull_gen : int;
   mutable cull_key :
-    (int * float * float * float * float * float * float * float) option;
+    (int
+    * float
+    * float
+    * float
+    * float
+    * float
+    * float
+    * float
+    * float
+    * float)
+    option;
   mutable vis_broad_near : int;
   mutable vis_broad_far : int;
   mutable vis_conifer : int;
@@ -1138,8 +1148,11 @@ let draw_3d ?(z_range = (-400., 600.)) t (cam : Camera.t)
       and raise_up = fst tilt.raise_ in
       let same_cull =
         match t.cull_key with
-        | Some (cg, cx, cy, zm, br, k5, kz_lo, kz_hi) ->
+        | Some (cg, cx, cy, zm, br, kw, kh, k5, kz_lo, kz_hi) ->
             cg = t.cull_gen
+            (* Of the same size, the view has the same m0. *)
+            && cam.width =. kw
+            && cam.height =. kh
             && Float.abs (cam.cx -. cx) *. cam_ppu <=. 0.08 *. cam.width
             && Float.abs (cam.cy -. cy) *. cam_ppu <=. 0.08 *. cam.height
             && Float.abs (cam.zoom -. zm) <=. 0.10
@@ -1152,7 +1165,16 @@ let draw_3d ?(z_range = (-400., 600.)) t (cam : Camera.t)
         let cz_lo = z_lo -. 20. and cz_hi = z_hi +. 20. in
         t.cull_key <-
           Some
-            (t.cull_gen, cam.cx, cam.cy, cam.zoom, cam.bearing, m5, cz_lo, cz_hi);
+            ( t.cull_gen,
+              cam.cx,
+              cam.cy,
+              cam.zoom,
+              cam.bearing,
+              cam.width,
+              cam.height,
+              m5,
+              cz_lo,
+              cz_hi );
         let abs_m0 = Float.abs m0
         and abs_m57 = Float.abs m5 +. Float.abs m7
         and ccos = cam.cos

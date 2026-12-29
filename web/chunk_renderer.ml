@@ -6312,6 +6312,10 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                   gl##enable gl##._DEPTH_TEST_;
                   gl##depthMask Js._false;
                   gl##depthFunc gl##._LESS
+                end
+                else begin
+                  gl##disable gl##._DEPTH_TEST_;
+                  gl##depthMask Js._true
                 end;
                 finish_chunks ();
                 done_ := true

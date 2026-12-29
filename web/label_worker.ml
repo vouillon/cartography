@@ -951,7 +951,7 @@ and is_high st (l : Map_labels.label) =
 and decode st ~pass i (ch : Map_labels.t) =
   let m = st.m in
   let nstyles = Array.length st.styles in
-  let count = ref 0 in
+  let count = ref 0 and n_high = ref 0 in
   Array.iter
     (fun (l : Map_labels.label) ->
       if
@@ -959,12 +959,12 @@ and decode st ~pass i (ch : Map_labels.t) =
         && Map_manifest.class_pass m l.cls = pass
         && Map_theme.shows_label st.routes st.styles.(l.cls).name
         && not (Trees.is_plain st.styles l)
-      then incr count)
+      then begin
+        incr count;
+        if pass = 1 && is_high st l then incr n_high
+      end)
     ch.labels;
   let n = !count in
-  let n_high = ref 0 in
-  if pass = 1 then
-    Array.iter (fun l -> if is_high st l then incr n_high) ch.labels;
   let n_low = n - !n_high in
   let dummy_cand =
     {

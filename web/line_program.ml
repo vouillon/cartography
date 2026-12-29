@@ -1197,9 +1197,13 @@ let draw ?(butt = false) ?(wrapped = false) ?arrows ?(double_arrows = false)
       Quads.draw t.quads (count - 1)
     end
     else if
-      Option.is_none arrows && Option.is_none chevrons && Option.is_none portals
-      && Option.is_none bridge_shadow
-      && (not hedge) && (not ramp) && Option.is_none crossing
+      (* The decorations are only drawn on the line itself: beside it, or on a ring
+         wrapped, a plain stroke at the right place. *)
+      wrapped || offset <>. 0.
+      || Option.is_none arrows && Option.is_none chevrons
+         && Option.is_none portals
+         && Option.is_none bridge_shadow
+         && (not hedge) && (not ramp) && Option.is_none crossing
     then begin
       let dp = t.dashed in
       if t.active_prog != `Dashed then begin

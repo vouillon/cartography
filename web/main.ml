@@ -657,17 +657,16 @@ let draw_tilted app tilt r l ~h0 =
   in
   let has_tall = cam.zoom >=. Extrude.from_zoom && Chunk_renderer.tall r in
   if not has_tall then tilt.dense_buildings <- false;
+  (* Of all the pictures, the furthest too. *)
   let steep =
-    app.relief_enabled
-    && (Option.fold ~none:false
-          ~some:(fun d -> Relief.has_steep d app.frame cam)
-          app.relief
-       || Lazy.is_val tilt.middle
-          && Relief.has_steep (Lazy.force tilt.middle) app.frame cam
-       || Array.length tilt.distant > 0
-          && Lazy.is_val tilt.distant.(0)
-          && Relief.has_steep (snd (Lazy.force tilt.distant.(0))) app.frame cam
-       )
+    let rec go i =
+      i < Array.length v.pictures
+      && (Option.fold ~none:false
+            ~some:(fun d -> Relief.has_steep d app.frame cam)
+            (relief i)
+         || go (i + 1))
+    in
+    go 0
   in
   Terrain_view.draw ~fine:(not tilt.dense_buildings) ~steep tilt.view cam v
     (place v.afar_box) ~h0 ~px_per_metre
