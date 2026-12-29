@@ -118,6 +118,9 @@ val ornament : layer -> bool
     pattern ([Map_pack.paint.pattern]) or a stroke beside its line
     ([Map_pack.paint.offset]: drawn on it, it would be misplaced). *)
 
+val cycleway_z : int
+(** The [z] of the cycleways: over the roads. *)
+
 val undashed : layer list -> layer list
 (** The layers of a class as drawn without dashes, patterns nor offsets (map
     packs, format-2 chunked maps: their files have none): the ornaments left

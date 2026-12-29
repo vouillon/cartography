@@ -547,8 +547,8 @@ let rails =
 
    Colours mostly follow OSM Carto, some from the old Cairo renderer (osm_display.ml).
    z: landuse 10..18, water 20..26, tunnels 26..29, pedestrian areas 30, buildings 40,
-   paths/aeroways/cliffs 50..55, road casings 60, road inlines and arrows 70, rail/aerialway
-   80..82, boundaries 140..141, coastline 145. Buildings fade in over half a zoom level
+   paths/aeroways/cliffs 50..55, road casings 60, road inlines and arrows 70, cycleways 77,
+   rail/aerialway 80..82, boundaries 140..141, coastline 145. Buildings fade in over half a zoom level
    (fill from 14, outline from 16) instead of popping. *)
 
 (* The roads that may have cycle lanes (classes of their own, {!lane_classes}). *)
@@ -572,6 +572,12 @@ let minor =
     ~values:[ "residential"; "unclassified"; "road" ]
     ~m:6.5 ~min_px:0.8 ~max_px:17. ~casing_zoom:13. ~min_zoom:11. ~lanes:true
     ~colour:(hex 0xffffff) ~casing:(hex 0xa8a8a8) ()
+
+(* The cycleways over every road of their level (December 29, 2026; at 51 before, with the
+   other paths, each road they cross cut them): at the z of the motorways, after them
+   (those come first in the table), under the edges of the railway bridges (78,
+   {!Layering}) and the pedestrian crossings. *)
+let cycleway_z = 77
 
 let tree_row =
   stroke ~min_zoom:16. ~z:43
@@ -1027,7 +1033,7 @@ let class_defs =
            not_ in_tunnel;
          ])
       [
-        stroke ~min_zoom:13. ~z:51
+        stroke ~min_zoom:13. ~z:cycleway_z
           ~dash:(dashes ~widths:(3., 1.8) 4. 2.5)
           (hex 0x3355ff)
           (metres 1.6 ~min_px:0.9 ~max_px:2.5);
@@ -1047,7 +1053,7 @@ let class_defs =
     line "cycleway"
       (all [ is "highway" [ "cycleway" ]; not_ in_tunnel ])
       [
-        stroke ~min_zoom:13. ~z:51 (hex 0x3355ff)
+        stroke ~min_zoom:13. ~z:cycleway_z (hex 0x3355ff)
           (metres 1.5 ~min_px:0.8 ~max_px:2.2);
       ];
     line "track_paved"

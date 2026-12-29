@@ -2333,6 +2333,37 @@ let test_layering () =
   check
     "layering: higher levels drawn above, casings before inlines, arrows after"
     !ok "";
+  (* The cycleways after every road of their level, before the railways. *)
+  check "layering: cycleways over the roads of their level, under the railways"
+    (List.for_all
+       (fun b ->
+         let at names =
+           let cls = List.map Style.index names in
+           pos (fun (l : Map_manifest.layer) ->
+               List.mem l.cls cls && level l = b && l.pass <> Casing)
+         in
+         let cycleways = at [ "cycleway"; "cycle_path" ] in
+         let after a b =
+           List.fold_left min max_int a > List.fold_left max min_int b
+         in
+         List.length cycleways = 2
+         && after cycleways
+              (at
+                 [
+                   "motorway";
+                   "trunk";
+                   "primary";
+                   "primary_lanes";
+                   "secondary";
+                   "tertiary";
+                   "minor";
+                   "service";
+                   "footway";
+                   "track";
+                 ])
+         && after (at [ "rail"; "tram" ]) cycleways)
+       [ -1; 0; 1; 2 ])
+    "";
   (* Bridges of paths: the synthesized edges and decks of all the path classes of a
      level come before every inline of those classes of that level, so that bridges of
      different paths meeting merge. *)

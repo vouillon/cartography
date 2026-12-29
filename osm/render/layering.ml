@@ -584,9 +584,9 @@ let tier_bucket ~max_zoom b =
    a dark bridge edge and a light deck under the inline at level > 0.
 
    The edge and the deck go just below the decade of the inline's z: at 10 * (z / 10)
-   - 2 and - 1 (paths, z 50 to 53: 48 and 49; rails, z 80: 78 and 79), plus the level's
-   offset. So the edges of all the path classes of a level come first, then all their
-   decks, then all their inlines: bridges of different paths meeting merge, with no
+   - 2 and - 1 (paths, z 50 to 53: 48 and 49; rails, z 80: 78 and 79; the cycleways, z 77, with the
+   paths: 48 and 49), plus the level's offset. So the edges of all the path classes of a
+   level come first, then all their decks, then all their inlines: bridges of different paths meeting merge, with no
    edge drawn across the junction (as the casings and inlines of roads). No layer of a
    layered class is in these two z's.
 
@@ -683,7 +683,10 @@ let layers ?(dashes = true) () =
                         dash = None;
                       }
                     in
-                    let edge_z = l.z - (l.z mod 10) - 2 + z_offset in
+                    let decade =
+                      if l.z = Style.cycleway_z then 50 else l.z - (l.z mod 10)
+                    in
+                    let edge_z = decade - 2 + z_offset in
                     [
                       make ~pass:Casing ~z:edge_z ~paint:casing;
                       make ~pass:Casing ~z:(edge_z + 1) ~paint:deck;

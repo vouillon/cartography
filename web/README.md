@@ -2191,6 +2191,13 @@ from zoom 18) they are capped at 2.2 px, a little above the standard OpenStreetM
 style's 1.3 to 1.6 px (whose footways are dotted, over a light casing), so that a dash
 pattern stays readable without a casing.
 
+**Cycleways over the roads** (December 29): cycleways and the paths signed for bicycles are
+drawn over every road of their level (z 77, with the motorways and after them), no longer
+under them with the other paths, where each road they cross cut them and a road drawn
+wider than it is hid those along it. They stay under the railways, the pedestrian
+crossings and the bridges above; the edges of their own bridges stay with those of the
+paths. The order is in the manifest: maps must be built again, their chunks are the same.
+
 **Pavements** (December 16): in dense cities every pavement is mapped as a way of its
 own (`highway=footway` or `path` with `footway=sidewalk`, the crossings between them
 `footway=crossing`, their bits on traffic islands `footway=traffic_island`): 108,000,
