@@ -2912,9 +2912,13 @@ let draw ?tilt ?(h0 = 0.) ?(defer_layout = false) t (cam : Camera.t) =
       t.dirty || ((not (Camera.tilted cam)) && t.tilt_pitch >. 0.)
     in
     let needs = needs_layout t cam in
-    (* Not for long: a picture may be drawn over many frames. *)
+    (* Not for long: a picture may be drawn over many frames. The 2D label
+       shader has no [u_since] compensation, so never defer in 2D when zoom or
+       bearing changed (avoids street-name orientation/spacing lag). *)
     let deferred =
       defer_layout && needs && (not must_layout)
+      && (Camera.tilted cam
+         || (cam.bearing =. t.layout_bearing && cam.zoom =. t.layout_zoom))
       && now () -. t.tilt_at <. 250.
       && Float.abs (Camera.difference cam.bearing t.layout_bearing) <. 15.
       && Float.abs (cam.zoom -. t.layout_zoom) <. 0.15
