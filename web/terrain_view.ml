@@ -115,6 +115,11 @@ type t = {
   mutable stage_kinds : WebGL.texture Js.t option;
   mutable job : split_job option;
   mutable turn : int;
+  mutable prev_cam : (float * float * float * float) option;
+      (** [(cx, cy, zoom, time)] of the previous [update] call. *)
+  mutable vel_x : float;
+  mutable vel_y : float;
+      (** Smoothed world-space pan velocity (frame units per ms). *)
   height_views : Camera.t option array;
       (** North up; of the layers, of the pictures from the third. *)
   waiting : float array;
@@ -787,6 +792,9 @@ let create (gl : Gl.ctx) =
             stage_kinds = None;
             job = None;
             turn = 0;
+            prev_cam = None;
+            vel_x = 0.;
+            vel_y = 0.;
             height_views = Array.make 4 None;
             cell = 0.;
             drawn_h0 = Array.make 4 0.;
@@ -1296,13 +1304,47 @@ let update (t : t) (cam : Camera.t) (v : views) ~moving ~version ~chunk_stamp
     && Float.abs (Camera.difference c.bearing w.bearing) <=. turn
   in
   let time = Js.to_float Performance.performance##now in
+  (match t.prev_cam with
+  | Some (cx0, cy0, z0, t0) when moving ->
+      let dt = time -. t0 in
+      if dt >. 2. && dt <. 100. && Float.abs (cam.zoom -. z0) <. 0.05 then begin
+        let vx = (cam.cx -. cx0) /. dt and vy = (cam.cy -. cy0) /. dt in
+        t.vel_x <- (0.65 *. t.vel_x) +. (0.35 *. vx);
+        t.vel_y <- (0.65 *. t.vel_y) +. (0.35 *. vy)
+      end
+      else begin
+        t.vel_x <- 0.;
+        t.vel_y <- 0.
+      end
+  | _ ->
+      t.vel_x <- 0.;
+      t.vel_y <- 0.);
+  t.prev_cam <- Some (cam.cx, cam.cy, cam.zoom, time);
+  (* During active panning, bias newly started pictures slightly ahead along the
+     smoothed pan direction (clamped within [slack]) so the camera pans into the
+     freshly baked picture instead of immediately out of it. *)
+  let lead_cam i (c : Camera.t) =
+    if (not moving) || (t.vel_x =. 0. && t.vel_y =. 0.) then c
+    else
+      let lead_ms = if i = 0 then 55. else if i = 1 then 75. else 90. in
+      let s = Camera.pixels_per_unit c in
+      let px, py =
+        Camera.turn c (t.vel_x *. lead_ms *. s) (t.vel_y *. lead_ms *. s)
+      in
+      let max_x = (if i = 0 then 0.09 else 0.12) *. c.width
+      and max_y = (if i = 0 then 0.11 else 0.12) *. c.height in
+      let clamp v lim = Float.max (-.lim) (Float.min lim v) in
+      let px = clamp px max_x and py = clamp py max_y in
+      let ex, ny = Camera.unturn c (px /. s) (py /. s) in
+      { c with cx = c.cx +. ex; cy = c.cy +. ny }
+  in
   (* When the map turns, a wider picture under it fills the corners, a little less sharp.
      Nothing is under the last one. *)
   let slack i =
     if i = 0 then (0.14, 35.)
-    else if i = n - 1 then (0.14, 14.)
+    else if i = n - 1 then (0.18, 18.)
     else if i = 1 then (0.15, 25.)
-    else (0.20, 22.)
+    else (0.24, 24.)
   in
   let near_enough i (c : Camera.t) (w : Camera.t) =
     let x, y = Camera.offset w (c.cx, c.cy) in
@@ -1496,7 +1538,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~moving ~version ~chunk_stamp
      untouched on screen, then atomically swapped on completion. *)
   let start_split i =
     ensure_heights i;
-    let c = wanted.(i) in
+    let c = lead_cam i wanted.(i) in
     let p = t.pictures.(i) in
     let draw_cam = picture_cam i p c in
     let reuse_slopes =
@@ -1551,9 +1593,9 @@ let update (t : t) (cam : Camera.t) (v : views) ~moving ~version ~chunk_stamp
     and ver = version i
     and ts = tree_stamp i in
     if moving then begin
-      (* While moving, Frame 0 already rendered slopes and (for i=1,2) kinds;
-         defer starting Chunk_renderer until the next frame so FBO passes
-         do not pile up on one frame. *)
+      (* While moving, Frame 0 already rendered slopes (and for i=1,2, kinds);
+         defer starting Chunk_renderer until the next frame so multiple FBO
+         passes do not stack on one mobile GPU frame. *)
       let inner : (unit -> bool option) option ref = ref None in
       let rec job =
         {
@@ -1623,7 +1665,9 @@ let update (t : t) (cam : Camera.t) (v : views) ~moving ~version ~chunk_stamp
   let all = List.filter can (List.init n (fun i -> n - 1 - i)) in
   (* Keep height layers synced with the camera independently of picture redraw
      slack/splitting, so [u_middle_at] never hits its ±0.05 clamp and snaps. *)
+  let t_heights = Js.to_float Performance.performance##now in
   List.iter ensure_heights all;
+  let heights_ms = Js.to_float Performance.performance##now -. t_heights in
   let missed_all = List.filter missed all in
   let missing, stale =
     List.partition (fun i -> Option.is_none t.pictures.(i).drawn) missed_all
@@ -1637,16 +1681,17 @@ let update (t : t) (cam : Camera.t) (v : views) ~moving ~version ~chunk_stamp
       t.job <- None;
       List.iter draw_sync missing;
       stepped := true
-  | [], _ when moving && !heights_drawn ->
-      (* During motion, DEM height layers already consumed this frame's offscreen
-         budget; avoid stacking slopes or ground-picture draws on the same frame. *)
+  | [], _ when moving && !heights_drawn && heights_ms >=. 2.0 ->
+      (* During motion, skip stepping the ground bake only when DEM height
+         layers actually took significant frame time. *)
       stepped := true
   | [], Some job ->
       if
         job.idx >= n
         || job.version <> version job.idx
         || (not (overlaps job.cam wanted.(job.idx)))
-        || not (List.memq job.idx all)
+        || (not (List.memq job.idx all))
+        || (moving && job.idx >= 2 && List.exists (fun j -> j < 2) stale)
       then t.job <- None
       else if job.ready_to_commit then begin
         commit_stage ~idx:job.idx ~cam:job.cam ~version:job.version
@@ -1668,14 +1713,14 @@ let update (t : t) (cam : Camera.t) (v : views) ~moving ~version ~chunk_stamp
         | None -> t.job <- None
         | Some false -> ()
         | Some true ->
-            if moving then job.ready_to_commit <- true
-            else begin
+            if not moving then begin
               commit_stage ~idx:job.idx ~cam:job.cam ~version:job.version
                 ~src_chunks:job.src_chunks ~src_tiles:job.src_tiles
                 ~src_trees:job.src_trees ~contents:job.contents ~tex:job.tex
                 ~interval:job.interval;
               t.job <- None
             end
+            else job.ready_to_commit <- true
       end
   | [], None -> ());
   let idle_pack ~limit () =
@@ -1703,8 +1748,10 @@ let update (t : t) (cam : Camera.t) (v : views) ~moving ~version ~chunk_stamp
         if not moving then idle_pack ~limit:1 ()
     | [] ->
         if not moving then idle_pack ~limit:2 ()
+        else if (not (fresh 0)) && List.memq 0 all then start_split 0
+        else if n > 1 && (not (fresh 1)) && List.memq 1 all then start_split 1
         else begin
-          let order = [| 0; 1; 0; 2; 0; 1; 3; 2; 0; 1; 4; 2 |] in
+          let order = [| 2; 3; 2; 4 |] in
           let len = Array.length order in
           let rec next k =
             if k < len then

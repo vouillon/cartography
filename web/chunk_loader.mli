@@ -195,8 +195,10 @@ val create :
     is a round trip to the GPU process that waits for every command sent before
     it, 2 ms per chunk on a Pixel 8a, 8 to 9 ms right after a frame. *)
 
-val update : t -> Camera.t -> unit
-(** Selects, cancels, requests and evicts for the camera's view. *)
+val update : ?keep_spent:bool -> t -> Camera.t -> unit
+(** Selects, cancels, requests and evicts for the camera's view. When
+    [keep_spent] is [true] (default [false]), preserves the current frame's
+    spent upload time (for loaders sharing a budget via {!share_budget}). *)
 
 val passes : t -> Chunk_renderer.chunk list list
 (** What to draw, for the view of the last {!update}. *)
@@ -250,6 +252,10 @@ val label_request : t -> label_request
 val stats : t -> stats
 val set_hysteresis : t -> float -> unit
 val set_budget : t -> float option -> unit
+
+val share_budget : from:t -> t -> unit
+(** Shares the per-frame upload-time accumulator from [from] into the second
+    loader so multiple loaders stay within one combined frame budget. *)
 
 val complete : t -> bool
 (** What {!passes} draws has everything for the view, perhaps from the next

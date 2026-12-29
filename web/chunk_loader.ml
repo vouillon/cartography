@@ -157,7 +157,7 @@ type t = {
   queue : pending Queue.t array;
       (** Five priority buckets (rank 0..4), FIFO each. *)
   mutable queue_len : int;
-  mutable spent : float;  (** Of the budget, since the last {!update}. *)
+  mutable spent : float ref;  (** Of the budget, since the last {!update}. *)
   mutable slice : bool;  (** A task to work on the queue is scheduled. *)
   mutable zero_copy : bool;
   store : Store.t option;
@@ -259,7 +259,7 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6)
     budget;
     queue = Array.init 5 (fun _ -> Queue.create ());
     queue_len = 0;
-    spent = 0.;
+    spent = ref 0.;
     slice = false;
     zero_copy = false;
     store;
@@ -725,7 +725,7 @@ let drain t =
   let n = ref 0 in
   let rec go () =
     match t.budget with
-    | Some b when t.spent >=. b -> ()
+    | Some b when !(t.spent) >=. b -> ()
     | _ -> (
         match take t with
         | None -> ()
@@ -741,7 +741,7 @@ let drain t =
                       ~recycle:p_recycle ~nth:!n);
                 incr n;
                 if Option.is_some t.budget then
-                  t.spent <- t.spent +. (now () -. t0)
+                  t.spent := !(t.spent) +. (now () -. t0)
               end
               else begin
                 drop_payload p.p_payload;
@@ -1360,8 +1360,8 @@ let schedule_slice t =
          (Js.float 0.))
   end
 
-let update t (cam : Camera.t) =
-  t.spent <- 0.;
+let update ?(keep_spent = false) t (cam : Camera.t) =
+  if not keep_spent then t.spent := 0.;
   let same_cam =
     match t.last_cam with
     | Some (cx, cy, zoom, w, h, bearing) ->
@@ -1579,6 +1579,7 @@ let stats t =
 
 let set_hysteresis t h = t.hysteresis <- h
 let set_budget t b = t.budget <- b
+let share_budget ~from dst = dst.spent <- from.spent
 
 let complete t =
   t.pages_ok
@@ -1634,7 +1635,7 @@ let reset t =
     (fun dw -> Decode_worker.cancel dw ~generation:t.generation)
     t.decode_worker;
   t.dirty := true;
-  t.spent <- 0.;
+  t.spent := 0.;
   t.view_loaded <- true;
   t.unloaded_at <- 0.;
   Array.fill t.retry_at 0 (Array.length t.retry_at) 0.;

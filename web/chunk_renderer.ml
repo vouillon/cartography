@@ -2930,7 +2930,7 @@ let texture_strength ~zoom =
   ( terrain_strength woodland_rock_water zoom,
     terrain_strength scree_shingle zoom )
 
-type stage = All | Ground | Kinds | Raised of Perspective.t
+type stage = All | Ground | Kinds | Kinds_water | Raised of Perspective.t
 
 type ground_job = {
   step : budget_calls:int -> budget_ms:float -> (Renderer.stats * bool) option;
@@ -3088,7 +3088,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     ?(on_job : (int * float * (ground_job -> unit)) option) t (cam : Camera.t)
     passes =
   let raised_only = match stage with Raised _ -> true | _ -> false in
-  let kinds = stage == Kinds in
+  let kinds = stage == Kinds || stage == Kinds_water in
+  let kinds_water = stage == Kinds_water in
   let gl = t.gl and m = t.manifest in
   let bw, bh =
     match size with
@@ -5812,7 +5813,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   if kinds then begin
     if Option.is_some t.fp.f_grain then
       draw_layers (fun l ->
-          (landcover l || is_water_fill l)
+          (if kinds_water then is_water_fill l
+           else landcover l || is_water_fill l)
           && l.kind == Triangles
           && Option.is_none l.paint.pattern
           && l.paint.colour.a >=. 0.99);

@@ -237,7 +237,10 @@ type stage =
   | Kinds
       (** Only what the ground is made of, at the bottom left, half as wide and
           high: red for rock and what is not known, green for woods, blue for
-          scree and shingle. The camera is of that size. *)
+          scree and shingle, alpha for water. The camera is of that size. *)
+  | Kinds_water
+      (** Same target as [Kinds], drawing only water fills (when no steep slopes
+          are present so landcover rock/woods/scree channels are unused). *)
   | Raised of Perspective.t
       (** Only them, over what is there; the camera is of the view from above
           that the perspective places. *)

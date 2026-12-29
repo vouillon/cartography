@@ -466,12 +466,11 @@ let draw_tilted app tilt r l ~h0 =
     | Some b -> Some (Float.min b cap)
     | None -> Some cap
   in
-  let near_budget = if in_motion then cap_budget 4. else app.chunk_budget in
-  let distant_budget = if in_motion then cap_budget 1.5 else app.chunk_budget in
+  let motion_budget = if in_motion then cap_budget 3. else app.chunk_budget in
   (* Over a relief the zoom changes as the view moves: the levels stay for longer. The
      relief of each picture but the first is a level coarser, as its pixels are. *)
   Chunk_loader.set_hysteresis l 0.7;
-  Chunk_loader.set_budget l near_budget;
+  Chunk_loader.set_budget l motion_budget;
   Chunk_loader.update l v.pictures.(1);
   let relief i =
     if not app.relief_enabled then None
@@ -482,8 +481,8 @@ let draw_tilted app tilt r l ~h0 =
   let loader i = if i < 2 then l else fst (Lazy.force tilt.distant.(i - 2)) in
   for i = 2 to Array.length v.pictures - 1 do
     let l' = loader i in
-    Chunk_loader.set_budget l' distant_budget;
-    Chunk_loader.update l' v.pictures.(i)
+    Chunk_loader.set_budget l' motion_budget;
+    Chunk_loader.update ~keep_spent:true l' v.pictures.(i)
   done;
   let update_relief () =
     for i = 0 to Array.length v.pictures - 1 do
@@ -596,8 +595,16 @@ let draw_tilted app tilt r l ~h0 =
             Relief.draw ~slopes:true d app.frame ~dark:false c > 0)
           (relief i))
       ~kinds:(fun i ~fbo ~size c ->
+        let has_steep =
+          app.relief_enabled
+          && Option.fold ~none:false
+               ~some:(fun d -> Relief.has_steep d app.frame c)
+               (relief i)
+        in
         count
-          (Chunk_renderer.draw ~fbo ~size ~stage:Kinds r c
+          (Chunk_renderer.draw ~fbo ~size
+             ~stage:(if has_steep then Kinds else Kinds_water)
+             r c
              (Chunk_loader.passes (loader i)));
         true)
       ~picture:(fun i ?sides ?fbo ?size c ->
@@ -5802,9 +5809,11 @@ let start_map hud url buf ~fetch_ms ~routing =
                 distant =
                   Array.init 3 (fun _ ->
                       lazy
-                        ( afar_loader (),
-                          Relief.create gl ~labels:false ~store:!Offline.store
-                            ~urls ~capacity:128 ~on_change ));
+                        (let ld = afar_loader () in
+                         Chunk_loader.share_budget ~from:loader ld;
+                         ( ld,
+                           Relief.create gl ~labels:false ~store:!Offline.store
+                             ~urls ~capacity:128 ~on_change )));
                 dense_buildings = false;
                 in_motion = false;
               })
