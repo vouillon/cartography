@@ -90,8 +90,20 @@ def site():
     names = {rel: f"{rel[:-5]}-{hashlib.sha256(body).hexdigest()[:16]}.wasm"
              for rel, body in files if rel in DECODERS}
     line = f"globalThis.osmNgFiles={json.dumps(names, separators=(',', ':'))};\n".encode()
-    return [(names.get(rel, rel), line + body if rel in LOADERS else body)
-            for rel, body in files]
+    main_wasms = [rel for rel, _ in files
+                  if rel.startswith("main.bc.wasm.assets/") and rel.endswith(".wasm")]
+    preloads = [f'<link rel="preload" as="fetch" crossorigin href="{w}">' for w in main_wasms]
+    if "data/tricodec.wasm" in names:
+        preloads.append(f'<meta name="tricodec-url" content="{names["data/tricodec.wasm"]}">')
+    preload_bytes = "\n".join(preloads).encode()
+    out = []
+    for rel, body in files:
+        if rel in LOADERS:
+            body = line + body
+        elif rel == "index.html":
+            body = body.replace(b"<!-- PRELOADS -->", preload_bytes, 1)
+        out.append((names.get(rel, rel), body))
+    return out
 
 
 def build_list(files):

@@ -126,10 +126,32 @@ let limited ?(abort = ignore) ~bytes p =
          settled ();
          Promise.resolve v)
 
+let take_prefetch key : Fetch.response Js.t Promise.t option =
+  let pf = Js.Unsafe.get Js.Unsafe.global (Js.string "__prefetch") in
+  if Js.Unsafe.equals pf Js.null || Js.Unsafe.equals pf Js.undefined then None
+  else
+    let k = Js.string key in
+    let v = Js.Unsafe.get pf k in
+    if Js.Unsafe.equals v Js.null || Js.Unsafe.equals v Js.undefined then None
+    else begin
+      Js.Unsafe.delete pf k;
+      Some (Promise.of_any v)
+    end
+
 let range ?browser_cache url first last =
   let controller = Js.Unsafe.new_obj Js.Unsafe.global##._AbortController [||] in
-  Range_request.fetch ?browser_cache url ~first ~last
-    ~signal:(field controller "signal")
+  let resp =
+    if first =. 0. && last =. initial_probe -. 1. then
+      match take_prefetch (url ^ "#0-262143") with
+      | Some p -> p
+      | None ->
+          Range_request.fetch ?browser_cache url ~first ~last
+            ~signal:(field controller "signal")
+    else
+      Range_request.fetch ?browser_cache url ~first ~last
+        ~signal:(field controller "signal")
+  in
+  resp
   |> Promise.then_ (fun (r : Fetch.response Js.t) ->
       if r##.status <> 200 && r##.status <> 206 then
         reject_msg "DEM range request failed"

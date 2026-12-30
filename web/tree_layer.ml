@@ -649,18 +649,16 @@ type tree_2d_prog = {
   u_min_radius : Js.number_t WebGL.uniformLocation Js.t;
 }
 
-type t = {
-  gl : Gl.ctx;
-  frame : Map_pack.frame;
+type gpu_2d = {
   prog_crown : tree_2d_prog;
   prog_shadow : tree_2d_prog;
-  vao : WebGL2.vertexArrayObject Js.t;
-  buffer : WebGL.buffer Js.t;
   u_shadow : Js.number_t WebGL.uniformLocation Js.t;
   u_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
   u_conifer : [ `vec4 ] WebGL.uniformLocation Js.t;
   u_shadow_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
-  (* 3D vegetation pipeline *)
+}
+
+type gpu_3d = {
   prog3d : WebGL.program Js.t;
   persp : Perspective.locs;
   u3_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
@@ -679,6 +677,15 @@ type t = {
   broad_far_mesh : mesh;
   conifer_mesh : mesh;
   bush_mesh : mesh;
+}
+
+type t = {
+  gl : Gl.ctx;
+  frame : Map_pack.frame;
+  gpu_2d : gpu_2d Lazy.t;
+  vao : WebGL2.vertexArrayObject Js.t;
+  buffer : WebGL.buffer Js.t;
+  gpu_3d : gpu_3d Lazy.t;
   mutable version : int;
   mutable trees : unit -> float array list;
   mutable built : (int * int list) option;  (** What the tree buffers hold. *)
@@ -721,8 +728,8 @@ type t = {
 let now () = Js.to_float Performance.performance##now
 
 let create (gl : Gl.ctx) frame =
-  let make_2d name ~shadow fragment =
-    let p = Gl.program gl ~name ~vertex:(vertex ~shadow) ~fragment in
+  let finish_2d pend =
+    let p = Gl.finish_program gl pend in
     {
       p;
       u_centre = Gl.uniform gl p "u_centre";
@@ -732,10 +739,27 @@ let create (gl : Gl.ctx) frame =
       u_min_radius = Gl.uniform gl p "u_min_radius";
     }
   in
-  let prog_crown = make_2d "trees" ~shadow:false fragment_crown
-  and prog_shadow = make_2d "trees shadow" ~shadow:true fragment_shadow in
-  gl##useProgram prog_crown.p;
-  gl##uniform1i (Gl.uniform gl prog_crown.p "u_noise") 2;
+  let gpu_2d =
+    lazy
+      (let p0 =
+         Gl.start_program gl ~name:"trees" ~vertex:(vertex ~shadow:false)
+           ~fragment:fragment_crown
+       and p1 =
+         Gl.start_program gl ~name:"trees shadow" ~vertex:(vertex ~shadow:true)
+           ~fragment:fragment_shadow
+       in
+       let prog_crown = finish_2d p0 and prog_shadow = finish_2d p1 in
+       gl##useProgram prog_crown.p;
+       gl##uniform1i (Gl.uniform gl prog_crown.p "u_noise") 2;
+       {
+         prog_crown;
+         prog_shadow;
+         u_shadow = Gl.uniform gl prog_shadow.p "u_shadow";
+         u_colour = Gl.uniform gl prog_crown.p "u_colour";
+         u_conifer = Gl.uniform gl prog_crown.p "u_conifer";
+         u_shadow_colour = Gl.uniform gl prog_shadow.p "u_shadow_colour";
+       })
+  in
   let vao = gl##createVertexArray in
   gl##bindVertexArray vao;
   let corners = new%js Typed_array.float32Array 8 in
@@ -751,45 +775,46 @@ let create (gl : Gl.ctx) frame =
   gl##vertexAttribPointer 1 4 gl##._FLOAT Js._false 0 0;
   gl##vertexAttribDivisor 1 1;
   gl##bindVertexArray_ Js.null;
-  let prog3d =
-    Gl.program gl ~name:"trees_3d" ~vertex:vertex_3d ~fragment:fragment_3d
+  let gpu_3d =
+    lazy
+      (let prog3d =
+         Gl.program gl ~name:"trees_3d" ~vertex:vertex_3d ~fragment:fragment_3d
+       in
+       let persp = Perspective.locs gl prog3d in
+       gl##useProgram prog3d;
+       gl##uniform1i (Gl.uniform gl prog3d "u_noise") 2;
+       let broad_mesh = make_mesh gl (build_broad_geometry ())
+       and broad_far_mesh = make_mesh gl (build_broad_far_geometry ())
+       and conifer_mesh = make_mesh gl (build_conifer_geometry ())
+       and bush_mesh = make_mesh gl (build_bush_geometry ()) in
+       {
+         prog3d;
+         persp;
+         u3_centre = Gl.uniform gl prog3d "u_centre";
+         u3_scale = Gl.uniform gl prog3d "u_scale";
+         u3_inv_ground = Gl.uniform gl prog3d "u_inv_ground";
+         u3_grow = Gl.uniform gl prog3d "u_grow";
+         u3_ruffle = Gl.uniform gl prog3d "u_ruffle";
+         u3_max_scale = Gl.uniform gl prog3d "u_max_scale";
+         u3_colour = Gl.uniform gl prog3d "u_colour";
+         u3_bark = Gl.uniform gl prog3d "u_bark";
+         u3_light = Gl.uniform gl prog3d "u_light";
+         u3_dark = Gl.uniform gl prog3d "u_dark";
+         u3_haze = Gl.uniform gl prog3d "u_haze";
+         u3_haze_d = Gl.uniform gl prog3d "u_haze_d";
+         broad_mesh;
+         broad_far_mesh;
+         conifer_mesh;
+         bush_mesh;
+       })
   in
-  let persp = Perspective.locs gl prog3d in
-  gl##useProgram prog3d;
-  gl##uniform1i (Gl.uniform gl prog3d "u_noise") 2;
-  let broad_mesh = make_mesh gl (build_broad_geometry ())
-  and broad_far_mesh = make_mesh gl (build_broad_far_geometry ())
-  and conifer_mesh = make_mesh gl (build_conifer_geometry ())
-  and bush_mesh = make_mesh gl (build_bush_geometry ()) in
   {
     gl;
     frame;
-    prog_crown;
-    prog_shadow;
+    gpu_2d;
     vao;
     buffer;
-    u_shadow = Gl.uniform gl prog_shadow.p "u_shadow";
-    u_colour = Gl.uniform gl prog_crown.p "u_colour";
-    u_conifer = Gl.uniform gl prog_crown.p "u_conifer";
-    u_shadow_colour = Gl.uniform gl prog_shadow.p "u_shadow_colour";
-    prog3d;
-    persp;
-    u3_centre = Gl.uniform gl prog3d "u_centre";
-    u3_scale = Gl.uniform gl prog3d "u_scale";
-    u3_inv_ground = Gl.uniform gl prog3d "u_inv_ground";
-    u3_grow = Gl.uniform gl prog3d "u_grow";
-    u3_ruffle = Gl.uniform gl prog3d "u_ruffle";
-    u3_max_scale = Gl.uniform gl prog3d "u_max_scale";
-    u3_colour = Gl.uniform gl prog3d "u_colour";
-    u3_bark = Gl.uniform gl prog3d "u_bark";
-    u3_light = Gl.uniform gl prog3d "u_light";
-    u3_dark = Gl.uniform gl prog3d "u_dark";
-    u3_haze = Gl.uniform gl prog3d "u_haze";
-    u3_haze_d = Gl.uniform gl prog3d "u_haze_d";
-    broad_mesh;
-    broad_far_mesh;
-    conifer_mesh;
-    bush_mesh;
+    gpu_3d;
     version = 0;
     trees = (fun () -> []);
     built = None;
@@ -1077,19 +1102,20 @@ let draw ?(shadows_only = false) t (cam : Camera.t) ~size:(w, h)
         gl##stencilFunc gl##._NOTEQUAL 1 0xff;
         gl##stencilOp gl##._KEEP gl##._KEEP gl##._KEEP
       end;
-      bind_common t.prog_shadow;
-      gl##uniform4f t.u_shadow_colour (Js.float 0.) (Js.float 0.) (Js.float 0.)
+      let g2 = Lazy.force t.gpu_2d in
+      bind_common g2.prog_shadow;
+      gl##uniform4f g2.u_shadow_colour (Js.float 0.) (Js.float 0.) (Js.float 0.)
         (Js.float (shadow *. o));
-      gl##uniform1f t.u_shadow (Js.float (if shadows_only then 1.4 else 1.));
+      gl##uniform1f g2.u_shadow (Js.float (if shadows_only then 1.4 else 1.));
       gl##drawArraysInstanced gl##._TRIANGLE_STRIP_ 0 4 t.count;
       if masked then gl##disable gl##._STENCIL_TEST_;
       let calls =
         if shadows_only then 1
         else begin
-          bind_common t.prog_crown;
-          gl##uniform4f t.u_colour (Js.float r) (Js.float g) (Js.float b)
+          bind_common g2.prog_crown;
+          gl##uniform4f g2.u_colour (Js.float r) (Js.float g) (Js.float b)
             (Js.float (alpha *. o));
-          gl##uniform4f t.u_conifer (Js.float r') (Js.float g') (Js.float b')
+          gl##uniform4f g2.u_conifer (Js.float r') (Js.float g') (Js.float b')
             (Js.float (alpha *. o));
           gl##drawArraysInstanced gl##._TRIANGLE_STRIP_ 0 4 t.count;
           2
@@ -1247,21 +1273,22 @@ let draw_3d ?(z_range = (-400., 600.)) t (cam : Camera.t)
           | _ -> ());
           (!cn, !cf)
         in
+        let g3 = Lazy.force t.gpu_3d in
         let bn, bf =
           cull_upload t.broad_src t.broad_count ~rx:t.ref_x ~ry:t.ref_y
-            ~h_mul:4.5 ~split_lod:true t.broad_mesh.instance_buf
-            (Some t.broad_far_mesh.instance_buf)
+            ~h_mul:4.5 ~split_lod:true g3.broad_mesh.instance_buf
+            (Some g3.broad_far_mesh.instance_buf)
         in
         t.vis_broad_near <- bn;
         t.vis_broad_far <- bf;
         let cn, _ =
           cull_upload t.conif_src t.conifer_count ~rx:t.ref_x ~ry:t.ref_y
-            ~h_mul:4.5 ~split_lod:false t.conifer_mesh.instance_buf None
+            ~h_mul:4.5 ~split_lod:false g3.conifer_mesh.instance_buf None
         in
         t.vis_conifer <- cn;
         let bs, _ =
           cull_upload t.bush_src t.bush_count ~rx:t.bush_ref_x ~ry:t.bush_ref_y
-            ~h_mul:2.0 ~split_lod:false t.bush_mesh.instance_buf None
+            ~h_mul:2.0 ~split_lod:false g3.bush_mesh.instance_buf None
         in
         t.vis_bush <- bs
       end;
@@ -1270,28 +1297,29 @@ let draw_3d ?(z_range = (-400., 600.)) t (cam : Camera.t)
         && t.vis_bush = 0
       then 0
       else begin
-        gl##useProgram t.prog3d;
-        Perspective.set gl t.persp (Some tilt);
-        Gl.turned_scale gl t.u3_scale ~cos:cam.cos ~sin:cam.sin ~sx ~sy;
-        gl##uniform1f t.u3_inv_ground (Js.float inv_g);
-        gl##uniform1f t.u3_grow (Js.float o);
-        gl##uniform1f t.u3_max_scale (Js.float max_scale);
+        let g3 = Lazy.force t.gpu_3d in
+        gl##useProgram g3.prog3d;
+        Perspective.set gl g3.persp (Some tilt);
+        Gl.turned_scale gl g3.u3_scale ~cos:cam.cos ~sin:cam.sin ~sx ~sy;
+        gl##uniform1f g3.u3_inv_ground (Js.float inv_g);
+        gl##uniform1f g3.u3_grow (Js.float o);
+        gl##uniform1f g3.u3_max_scale (Js.float max_scale);
         let lx, ly = Camera.unturn cam (-0.5) 0.58 in
-        gl##uniform3f t.u3_light (Js.float lx) (Js.float ly) (Js.float 0.643);
+        gl##uniform3f g3.u3_light (Js.float lx) (Js.float ly) (Js.float 0.643);
         let dark = theme == Map_theme.Dark in
-        gl##uniform1f t.u3_dark (Js.float (if dark then 1. else 0.));
+        gl##uniform1f g3.u3_dark (Js.float (if dark then 1. else 0.));
         (* Match Terrain_view's horizon haze (cam is v.pictures.(1) at 2x height). *)
         let px_per_metre = g *. cam_ppu in
         let haze_dist = Float.max (14_000. *. px_per_metre) (2.4 *. eye_d) in
         let hz_r, hz_g, hz_b =
           if dark then (0.09, 0.11, 0.15) else (0.80, 0.87, 0.93)
         in
-        gl##uniform3f t.u3_haze (Js.float hz_r) (Js.float hz_g) (Js.float hz_b);
-        gl##uniform2f t.u3_haze_d (Js.float eye_d) (Js.float (1. /. haze_dist));
+        gl##uniform3f g3.u3_haze (Js.float hz_r) (Js.float hz_g) (Js.float hz_b);
+        gl##uniform2f g3.u3_haze_d (Js.float eye_d) (Js.float (1. /. haze_dist));
         let bark_r, bark_g, bark_b =
           if dark then (0.24, 0.19, 0.16) else (0.46, 0.36, 0.27)
         in
-        gl##uniform3f t.u3_bark (Js.float bark_r) (Js.float bark_g)
+        gl##uniform3f g3.u3_bark (Js.float bark_r) (Js.float bark_g)
           (Js.float bark_b);
         let { Map_pack.r = br; g = bg; b = bb; _ } = leaves theme in
         let cr, cg, cb =
@@ -1311,23 +1339,23 @@ let draw_3d ?(z_range = (-400., 600.)) t (cam : Camera.t)
         let draw_mesh (mesh : mesh) count ~rx ~ry ~colour:(r, g, b) ~ruffle =
           if count > 0 then begin
             gl##bindVertexArray mesh.vao;
-            gl##uniform2f t.u3_centre
+            gl##uniform2f g3.u3_centre
               (Js.float (cam.cx -. rx))
               (Js.float (cam.cy -. ry));
-            gl##uniform3f t.u3_colour (Js.float r) (Js.float g) (Js.float b);
-            gl##uniform1f t.u3_ruffle (Js.float ruffle);
+            gl##uniform3f g3.u3_colour (Js.float r) (Js.float g) (Js.float b);
+            gl##uniform1f g3.u3_ruffle (Js.float ruffle);
             gl##drawElementsInstanced gl##._TRIANGLES mesh.index_count
               gl##._UNSIGNED_SHORT_ 0 count;
             incr calls
           end
         in
-        draw_mesh t.broad_mesh t.vis_broad_near ~rx:t.ref_x ~ry:t.ref_y
+        draw_mesh g3.broad_mesh t.vis_broad_near ~rx:t.ref_x ~ry:t.ref_y
           ~colour:(br, bg, bb) ~ruffle:0.06;
-        draw_mesh t.broad_far_mesh t.vis_broad_far ~rx:t.ref_x ~ry:t.ref_y
+        draw_mesh g3.broad_far_mesh t.vis_broad_far ~rx:t.ref_x ~ry:t.ref_y
           ~colour:(br, bg, bb) ~ruffle:0.06;
-        draw_mesh t.conifer_mesh t.vis_conifer ~rx:t.ref_x ~ry:t.ref_y
+        draw_mesh g3.conifer_mesh t.vis_conifer ~rx:t.ref_x ~ry:t.ref_y
           ~colour:(cr, cg, cb) ~ruffle:0.05;
-        draw_mesh t.bush_mesh t.vis_bush ~rx:t.bush_ref_x ~ry:t.bush_ref_y
+        draw_mesh g3.bush_mesh t.vis_bush ~rx:t.bush_ref_x ~ry:t.bush_ref_y
           ~colour:(hr, hg, hb) ~ruffle:0.08;
         gl##bindVertexArray_ Js.null;
         gl##disable gl##._CULL_FACE_;

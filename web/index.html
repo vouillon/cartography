@@ -10,6 +10,87 @@
 <title>osm-ng map</title>
 <link rel="icon" type="image/svg+xml" href="icon.svg">
 <link rel="manifest" href="manifest.webmanifest">
+<!-- PRELOADS -->
+<script>
+(function () {
+  const params = new URLSearchParams(location.search);
+  const entry = params.get('target') === 'js' ? 'main.bc.js' : 'main.bc.wasm.js';
+  const preload = document.createElement('link');
+  preload.rel = 'preload';
+  preload.as = 'script';
+  preload.href = entry;
+  document.head.appendChild(preload);
+  if (params.get('hud') === '0') {
+    document.head.insertAdjacentHTML('beforeend',
+      '<style>#notice,#menu,.drawer,.drawer-backdrop,#hud,#routing,#route-panel,#offline,#controls,#map-meta,#inspect-sheet,#track-panel,#place-search,#fav-backdrop,#fav-drawer,#region-cta,#offline-backdrop,#offline-drawer,#map-toast{display:none!important}</style>');
+  }
+  if (params.get('store') !== '0' && params.get('storeclear') !== '1' && !params.get('storecap')
+      && window.Worker && navigator.storage && navigator.storage.getDirectory) {
+    try {
+      const w = new Worker('store_worker.js');
+      const events = [];
+      let onMsg, onErr;
+      const init = new Promise((resolve, reject) => {
+        onMsg = (e) => {
+          const d = e.data;
+          if (d && d.ev) { events.push(e); return; }
+          if (d && d.id === 1) resolve(d);
+        };
+        onErr = (e) => reject(new Error((e && e.message) || 'store worker failed'));
+        w.addEventListener('message', onMsg);
+        w.addEventListener('error', onErr);
+        w.postMessage({ id: 1, op: 'init', cap: -1, clear: false });
+      });
+      init.catch(() => {});
+      window.__preStore = {
+        worker: w,
+        init,
+        takeEvents() {
+          w.removeEventListener('message', onMsg);
+          w.removeEventListener('error', onErr);
+          return events.splice(0);
+        }
+      };
+    } catch (_) {}
+  }
+  const pf = window.__prefetch = Object.create(null);
+  const grab = (key, url, opts) => {
+    try {
+      const p = fetch(url, opts);
+      p.catch(() => {});
+      pf[key] = p;
+    } catch (_) {}
+  };
+  const pack = params.get('pack');
+  const mapParam = params.get('map');
+  if (!pack) {
+    const mapUrl = mapParam || 'data/france.map';
+    grab(mapUrl, mapUrl, { cache: 'no-cache' });
+    const dec = params.get('decoder');
+    if (dec !== 'ocaml' && dec !== 'bytes') {
+      const metaTri = document.querySelector('meta[name="tricodec-url"]');
+      const local = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
+      const triUrl = params.get('tricodec')
+        || (metaTri && metaTri.getAttribute('content'))
+        || (local ? 'data/tricodec.wasm' : null);
+      if (triUrl) grab(triUrl, triUrl);
+    }
+  }
+  const dems = params.getAll('dem');
+  if (!(dems.length === 1 && dems[0] === '0')) {
+    let urls = dems;
+    if (urls.length === 0) {
+      const metaDem = document.querySelector('meta[name="dem-urls"]');
+      const c = metaDem && metaDem.getAttribute('content');
+      urls = c ? c.split(' ').filter((u) => u.trim().length > 0) : [];
+      if (urls.length === 0 && !mapParam && !pack) urls = ['data/france.dempack'];
+    }
+    for (const u of urls) {
+      grab(u + '#0-262143', u, { headers: { Range: 'bytes=0-262143' } });
+    }
+  }
+})();
+</script>
 <style>
   :root {
     --ui-bg: rgba(255, 255, 255, 0.95);
@@ -1100,13 +1181,9 @@
 <script>
   // ?target=js loads the js_of_ocaml build of the same OCaml code instead of the
   // wasm_of_ocaml one; ?hud=1 shows the debug HUD; ?hud=0 hides all UI overlays (screenshots).
-  const params = new URLSearchParams(location.search);
-  if (params.get('hud') === '0') {
-    document.head.insertAdjacentHTML('beforeend',
-      '<style>#notice,#menu,.drawer,.drawer-backdrop,#hud,#routing,#route-panel,#offline,#controls,#map-meta,#inspect-sheet,#track-panel,#place-search,#fav-backdrop,#fav-drawer,#region-cta,#offline-backdrop,#offline-drawer,#map-toast{display:none!important}</style>');
-  }
   const script = document.createElement('script');
-  script.src = params.get('target') === 'js' ? 'main.bc.js' : 'main.bc.wasm.js';
+  script.src = new URLSearchParams(location.search).get('target') === 'js'
+    ? 'main.bc.js' : 'main.bc.wasm.js';
   document.body.appendChild(script);
 </script>
 </body>

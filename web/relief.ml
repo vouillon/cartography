@@ -461,8 +461,8 @@ let split_step step interval =
   let hi = Float.floor (s *. 256.) /. 256. in
   (hi, s -. hi)
 
-let make_prog (gl : Gl.ctx) ~name ~blended =
-  let p = Gl.program gl ~name ~vertex ~fragment:(fragment ~blended) in
+let finish_prog (gl : Gl.ctx) pend =
+  let p = Gl.finish_program gl pend in
   let uniform name = Gl.uniform gl p name in
   let opt name = Gl.uniform_if_used gl p name in
   gl##useProgram p;
@@ -492,13 +492,31 @@ let make_prog (gl : Gl.ctx) ~name ~blended =
     cliffs = uniform "u_cliffs";
   }
 
+(* Share compiled relief programs across multiple Relief.t instances on the same
+   WebGL context (3D creates 4 instances: near, middle, and distant levels). *)
+let cached_progs : (Gl.ctx * prog * prog) option ref = ref None
+
+let shared_progs (gl : Gl.ctx) =
+  match !cached_progs with
+  | Some (g, interior, blended_prog) when g == gl -> (interior, blended_prog)
+  | _ ->
+      let p0 =
+        Gl.start_program gl ~name:"relief interior" ~vertex
+          ~fragment:(fragment ~blended:false)
+      and p1 =
+        Gl.start_program gl ~name:"relief" ~vertex
+          ~fragment:(fragment ~blended:true)
+      in
+      let interior = finish_prog gl p0 and blended_prog = finish_prog gl p1 in
+      cached_progs := Some (gl, interior, blended_prog);
+      (interior, blended_prog)
+
 let make_layer (gl : Gl.ctx) source capacity =
   let count = Dem_stack.count source in
   let max_layers = gl##getParameter gl##._MAX_ARRAY_TEXTURE_LAYERS_ in
   let capacity = min count (min capacity max_layers) in
   if capacity <= 0 then failwith "insufficient array texture layers";
-  let interior = make_prog gl ~name:"relief interior" ~blended:false
-  and blended_prog = make_prog gl ~name:"relief" ~blended:true in
+  let interior, blended_prog = shared_progs gl in
   let mask = gl##createTexture in
   gl##activeTexture gl##._TEXTURE1;
   gl##bindTexture gl##._TEXTURE_2D_ mask;

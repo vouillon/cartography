@@ -102,13 +102,9 @@ module Pair_tbl = Hashtbl.Make (struct
   let hash (a, b) = a * 65599 lxor b land max_int
 end)
 
-type t = {
-  gl : Gl.ctx;
-  frame : Map_pack.frame;
+type prog = {
   program : WebGL.program Js.t;
   persp : Perspective.locs;
-  vao : WebGL2.vertexArrayObject Js.t;
-  vbo : WebGL.buffer Js.t;
   u_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_scale : [ `mat2 ] WebGL.uniformLocation Js.t;
   u_h0 : Js.number_t WebGL.uniformLocation Js.t;
@@ -116,6 +112,14 @@ type t = {
   u_dark : Js.number_t WebGL.uniformLocation Js.t;
   u_haze : [ `vec3 ] WebGL.uniformLocation Js.t;
   u_haze_d : [ `vec2 ] WebGL.uniformLocation Js.t;
+}
+
+type t = {
+  gl : Gl.ctx;
+  frame : Map_pack.frame;
+  prog : prog Lazy.t;
+  vao : WebGL2.vertexArrayObject Js.t;
+  vbo : WebGL.buffer Js.t;
   mutable ref_x : float;
   mutable ref_y : float;
   mutable vert_count : int;
@@ -133,9 +137,23 @@ type t = {
 }
 
 let create (gl : Gl.ctx) frame =
-  let program = Gl.program gl ~name:"bridges 3d" ~vertex ~fragment in
-  let persp = Perspective.locs gl program in
-  let u name = Gl.uniform gl program name in
+  let prog =
+    lazy
+      (let program = Gl.program gl ~name:"bridges 3d" ~vertex ~fragment in
+       let persp = Perspective.locs gl program in
+       let u name = Gl.uniform gl program name in
+       {
+         program;
+         persp;
+         u_centre = u "u_centre";
+         u_scale = u "u_scale";
+         u_h0 = u "u_h0";
+         u_light = u "u_light";
+         u_dark = u "u_dark";
+         u_haze = u "u_haze";
+         u_haze_d = u "u_haze_d";
+       })
+  in
   let vao = gl##createVertexArray in
   let vbo = gl##createBuffer in
   gl##bindVertexArray vao;
@@ -151,17 +169,9 @@ let create (gl : Gl.ctx) frame =
   {
     gl;
     frame;
-    program;
-    persp;
+    prog;
     vao;
     vbo;
-    u_centre = u "u_centre";
-    u_scale = u "u_scale";
-    u_h0 = u "u_h0";
-    u_light = u "u_light";
-    u_dark = u "u_dark";
-    u_haze = u "u_haze";
-    u_haze_d = u "u_haze_d";
     ref_x = 0.;
     ref_y = 0.;
     vert_count = 0;
@@ -1212,30 +1222,31 @@ let draw_3d ?(fast = false) t (cam : Camera.t) ~tilt ~(theme : Map_theme.t) ~h0
     if t.vert_count = 0 then (0, 0)
     else begin
       let gl = t.gl in
+      let pr = Lazy.force t.prog in
       let w = float gl##.drawingBufferWidth
       and h = float gl##.drawingBufferHeight in
       let ppu = Camera.pixels_per_unit cam *. cam.dpr in
       let sx = 2. *. ppu /. w and sy = 2. *. ppu /. h in
       let g = Tree_layer.ground t.frame cam.cy in
-      gl##useProgram t.program;
-      Perspective.set gl t.persp (Some tilt);
-      Gl.turned_scale gl t.u_scale ~cos:cam.cos ~sin:cam.sin ~sx ~sy;
-      gl##uniform2f t.u_centre
+      gl##useProgram pr.program;
+      Perspective.set gl pr.persp (Some tilt);
+      Gl.turned_scale gl pr.u_scale ~cos:cam.cos ~sin:cam.sin ~sx ~sy;
+      gl##uniform2f pr.u_centre
         (Js.float (cam.cx -. t.ref_x))
         (Js.float (cam.cy -. t.ref_y));
-      gl##uniform1f t.u_h0 (Js.float h0);
+      gl##uniform1f pr.u_h0 (Js.float h0);
       let lx, ly = Camera.unturn cam (-0.5) 0.58 in
-      gl##uniform3f t.u_light (Js.float lx) (Js.float ly) (Js.float 0.643);
+      gl##uniform3f pr.u_light (Js.float lx) (Js.float ly) (Js.float 0.643);
       let dark = theme == Map_theme.Dark in
-      gl##uniform1f t.u_dark (Js.float (if dark then 1. else 0.));
+      gl##uniform1f pr.u_dark (Js.float (if dark then 1. else 0.));
       let eye_d = 0.75 *. cam.height in
       let px_per_metre = g *. Camera.pixels_per_unit cam in
       let haze_dist = Float.max (14_000. *. px_per_metre) (2.4 *. eye_d) in
       let hz_r, hz_g, hz_b =
         if dark then (0.09, 0.11, 0.15) else (0.80, 0.87, 0.93)
       in
-      gl##uniform3f t.u_haze (Js.float hz_r) (Js.float hz_g) (Js.float hz_b);
-      gl##uniform2f t.u_haze_d (Js.float eye_d) (Js.float (1. /. haze_dist));
+      gl##uniform3f pr.u_haze (Js.float hz_r) (Js.float hz_g) (Js.float hz_b);
+      gl##uniform2f pr.u_haze_d (Js.float eye_d) (Js.float (1. /. haze_dist));
       gl##enable gl##._DEPTH_TEST_;
       gl##depthMask Js._true;
       gl##depthFunc gl##._LESS;

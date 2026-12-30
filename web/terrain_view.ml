@@ -78,12 +78,12 @@ type prog = { program : WebGL.program Js.t; locs : locs }
 
 type t = {
   gl : Gl.ctx;
-  prog_4_cast : prog;
-  prog_4_plain : prog;
-  prog_5_cast : prog;
-  prog_5_plain : prog;
-  prog_flat : prog;
-  prog_5_flat : prog;
+  prog_4_cast : prog Lazy.t;
+  prog_4_plain : prog Lazy.t;
+  prog_5_cast : prog Lazy.t;
+  prog_5_plain : prog Lazy.t;
+  prog_flat : prog Lazy.t;
+  prog_5_flat : prog Lazy.t;
   vao : WebGL2.vertexArrayObject Js.t;
   meshes_flat : (WebGL.buffer Js.t * block array) array;
   meshes_coarse : (WebGL.buffer Js.t * block array) array;
@@ -610,23 +610,29 @@ let create (gl : Gl.ctx) =
           { program; locs }
         in
         let prog_4_cast =
-          make_prog ~name:"terrain view 4" ~cast_shadow:true ~far_count:4
-            ~steep:true
+          lazy
+            (make_prog ~name:"terrain view 4" ~cast_shadow:true ~far_count:4
+               ~steep:true)
         and prog_4_plain =
-          make_prog ~name:"terrain view 4 plain" ~cast_shadow:false ~far_count:4
-            ~steep:true
+          lazy
+            (make_prog ~name:"terrain view 4 plain" ~cast_shadow:false
+               ~far_count:4 ~steep:true)
         and prog_5_cast =
-          make_prog ~name:"terrain view 5" ~cast_shadow:true ~far_count:5
-            ~steep:true
+          lazy
+            (make_prog ~name:"terrain view 5" ~cast_shadow:true ~far_count:5
+               ~steep:true)
         and prog_5_plain =
-          make_prog ~name:"terrain view 5 plain" ~cast_shadow:false ~far_count:5
-            ~steep:true
+          lazy
+            (make_prog ~name:"terrain view 5 plain" ~cast_shadow:false
+               ~far_count:5 ~steep:true)
         and prog_flat =
-          make_prog ~name:"terrain view flat" ~cast_shadow:false ~far_count:4
-            ~steep:false
+          lazy
+            (make_prog ~name:"terrain view flat" ~cast_shadow:false ~far_count:4
+               ~steep:false)
         and prog_5_flat =
-          make_prog ~name:"terrain view 5 flat" ~cast_shadow:false ~far_count:5
-            ~steep:false
+          lazy
+            (make_prog ~name:"terrain view 5 flat" ~cast_shadow:false
+               ~far_count:5 ~steep:false)
         in
         let vao = gl##createVertexArray in
         gl##bindVertexArray vao;
@@ -1780,13 +1786,14 @@ let draw ?(fine = true) ?(steep = true) ?elev_range (t : t) (cam : Camera.t)
   let n = shown t v in
   let flat = cam.flat_ground || contrast <=. 0. || not steep in
   let pr =
-    if n <= 4 then
-      if flat then t.prog_flat
-      else if cast_shadow >. 0.01 then t.prog_4_cast
-      else t.prog_4_plain
-    else if flat then t.prog_5_flat
-    else if cast_shadow >. 0.01 then t.prog_5_cast
-    else t.prog_5_plain
+    Lazy.force
+      (if n <= 4 then
+         if flat then t.prog_flat
+         else if cast_shadow >. 0.01 then t.prog_4_cast
+         else t.prog_4_plain
+       else if flat then t.prog_5_flat
+       else if cast_shadow >. 0.01 then t.prog_5_cast
+       else t.prog_5_plain)
   in
   let locs = pr.locs in
   gl##viewport 0 0 gl##.drawingBufferWidth gl##.drawingBufferHeight;

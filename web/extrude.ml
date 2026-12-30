@@ -713,17 +713,21 @@ type target = {
   th : int;
 }
 
-type t = {
-  gl : Gl.ctx;
-  progs_2d : (part * prog) list;
-  progs_3d : (part * prog) list;
-  mutable tilted : bool;
-  has_grain : bool;
+type shade_prog = {
   shade : WebGL.program Js.t;
   shade_colour : [ `vec4 ] WebGL.uniformLocation Js.t;
   shade_step : [ `vec2 ] WebGL.uniformLocation Js.t;
   shade_map : [ `vec4 ] WebGL.uniformLocation Js.t;
-  contact : Blur.t;
+}
+
+type t = {
+  gl : Gl.ctx;
+  progs_2d : (part * prog) list Lazy.t;
+  progs_3d : (part * prog) list Lazy.t;
+  mutable tilted : bool;
+  has_grain : bool;
+  shade_prog : shade_prog Lazy.t;
+  contact : Blur.t Lazy.t;
   quads : Quads.t;
   mutable targets : target list;  (** As those of {!Blur}. *)
   mutable styles : WebGL.texture Js.t option;
@@ -750,98 +754,121 @@ let contact_unit = rows_unit
 let create gl ~quads ~width ~grain =
   let mask = width - 1 and shift = Line_program.width_shift width in
   let has_grain = Option.is_some grain in
-  let make_prog ~tilted part name vertex fragment =
-    let p = Gl.program gl ~name ~vertex:(vertex ~mask ~shift) ~fragment in
-    gl##useProgram p;
-    let unit name u = gl##uniform1i (Gl.uniform gl p name) u in
-    unit "u_points" 0;
-    unit "u_rows" rows_unit;
-    unit "u_styles" styles_unit;
-    let lines, slopes =
-      match part with
-      | Walls | Edges -> (true, false)
-      | Contact | Shadow | Shadow_ends | Roofs | Bevel -> (false, false)
-      | Slopes -> (false, true)
-      | Slope_walls -> (true, true)
+  let make_batch ~tilted specs =
+    let pending =
+      List.map
+        (fun (part, name, vertex, fragment) ->
+          ( part,
+            Gl.start_program gl ~name ~vertex:(vertex ~mask ~shift) ~fragment ))
+        specs
     in
-    if slopes then unit "u_corners" corners_unit;
-    if tilted && has_bases part then unit "u_bases" bases_unit;
-    if tilted && has_grain && part != Edges then unit "u_noise" 2;
-    let given b name = if b then Some (Gl.uniform gl p name) else None in
-    ( part,
-      {
-        p;
-        persp = (if tilted then Some (Perspective.locs gl p) else None);
-        uniforms = Names.create 8;
-        centre = Gl.uniform gl p "u_centre";
-        scale = Gl.uniform gl p "u_scale";
-        row_shift = Gl.uniform gl p "u_row_shift";
-        first = given (lines || part == Shadow) "u_first";
-        range = given (tilted && lines) "u_range";
-        half_viewport = given lines "u_half_viewport";
-        corner_shift = given slopes "u_shift";
-      } )
+    List.map
+      (fun (part, pend) ->
+        let p = Gl.finish_program gl pend in
+        gl##useProgram p;
+        let unit name u = gl##uniform1i (Gl.uniform gl p name) u in
+        unit "u_points" 0;
+        unit "u_rows" rows_unit;
+        unit "u_styles" styles_unit;
+        let lines, slopes =
+          match part with
+          | Walls | Edges -> (true, false)
+          | Contact | Shadow | Shadow_ends | Roofs | Bevel -> (false, false)
+          | Slopes -> (false, true)
+          | Slope_walls -> (true, true)
+        in
+        if slopes then unit "u_corners" corners_unit;
+        if tilted && has_bases part then unit "u_bases" bases_unit;
+        if tilted && has_grain && part != Edges then unit "u_noise" 2;
+        let given b name = if b then Some (Gl.uniform gl p name) else None in
+        ( part,
+          {
+            p;
+            persp = (if tilted then Some (Perspective.locs gl p) else None);
+            uniforms = Names.create 8;
+            centre = Gl.uniform gl p "u_centre";
+            scale = Gl.uniform gl p "u_scale";
+            row_shift = Gl.uniform gl p "u_row_shift";
+            first = given (lines || part == Shadow) "u_first";
+            range = given (tilted && lines) "u_range";
+            half_viewport = given lines "u_half_viewport";
+            corner_shift = given slopes "u_shift";
+          } ))
+      pending
   in
-  let shade =
-    Gl.program gl ~name:"shade of buildings" ~vertex:shade_vertex
-      ~fragment:shade_fragment
+  let shade_prog =
+    lazy
+      (let shade =
+         Gl.program gl ~name:"shade of buildings" ~vertex:shade_vertex
+           ~fragment:shade_fragment
+       in
+       gl##useProgram shade;
+       gl##uniform1i (Gl.uniform gl shade "u_cov") 0;
+       gl##uniform1i (Gl.uniform gl shade "u_contact") contact_unit;
+       {
+         shade;
+         shade_colour = Gl.uniform gl shade "u_colour";
+         shade_step = Gl.uniform gl shade "u_step";
+         shade_map = Gl.uniform gl shade "u_map";
+       })
   in
-  gl##useProgram shade;
-  gl##uniform1i (Gl.uniform gl shade "u_cov") 0;
-  gl##uniform1i (Gl.uniform gl shade "u_contact") contact_unit;
   {
     gl;
     has_grain;
     tilted = false;
     progs_2d =
-      [
-        make_prog ~tilted:false Contact "foot of buildings" contact_vertex
-          contact_fragment;
-        make_prog ~tilted:false Shadow "shadows of buildings" shadow_vertex
-          shadow_fragment;
-        make_prog ~tilted:false Shadow_ends "shadows of roofs" shadow_end_vertex
-          plain_fragment;
-        make_prog ~tilted:false Roofs "roofs"
-          (roof_vertex ~tilted:false ~has_grain)
-          (roof_fragment ~tilted:false grain);
-        make_prog ~tilted:false Bevel "roof bevel"
-          (roof_vertex ~tilted:false ~has_grain:false)
-          bevel_fragment;
-        make_prog ~tilted:false Walls "walls"
-          (wall_vertex ~tilted:false ~has_grain ~slopes:false)
-          (wall_fragment ~tilted:false grain);
-        make_prog ~tilted:false Edges "roof edges"
-          (edge_vertex ~tilted:false)
-          edge_fragment;
-        make_prog ~tilted:false Slopes "slopes"
-          (slope_vertex ~tilted:false ~has_grain)
-          (slope_fragment ~tilted:false grain);
-        make_prog ~tilted:false Slope_walls "walls of slopes"
-          (wall_vertex ~tilted:false ~has_grain ~slopes:true)
-          (wall_fragment ~tilted:false grain);
-      ];
+      lazy
+        (make_batch ~tilted:false
+           [
+             (Contact, "foot of buildings", contact_vertex, contact_fragment);
+             (Shadow, "shadows of buildings", shadow_vertex, shadow_fragment);
+             (Shadow_ends, "shadows of roofs", shadow_end_vertex, plain_fragment);
+             ( Roofs,
+               "roofs",
+               roof_vertex ~tilted:false ~has_grain,
+               roof_fragment ~tilted:false grain );
+             ( Bevel,
+               "roof bevel",
+               roof_vertex ~tilted:false ~has_grain:false,
+               bevel_fragment );
+             ( Walls,
+               "walls",
+               wall_vertex ~tilted:false ~has_grain ~slopes:false,
+               wall_fragment ~tilted:false grain );
+             (Edges, "roof edges", edge_vertex ~tilted:false, edge_fragment);
+             ( Slopes,
+               "slopes",
+               slope_vertex ~tilted:false ~has_grain,
+               slope_fragment ~tilted:false grain );
+             ( Slope_walls,
+               "walls of slopes",
+               wall_vertex ~tilted:false ~has_grain ~slopes:true,
+               wall_fragment ~tilted:false grain );
+           ]);
     progs_3d =
-      [
-        make_prog ~tilted:true Roofs "roofs 3d"
-          (roof_vertex ~tilted:true ~has_grain)
-          (roof_fragment ~tilted:true grain);
-        make_prog ~tilted:true Walls "walls 3d"
-          (wall_vertex ~tilted:true ~has_grain ~slopes:false)
-          (wall_fragment ~tilted:true grain);
-        make_prog ~tilted:true Edges "roof edges 3d" (edge_vertex ~tilted:true)
-          edge_fragment;
-        make_prog ~tilted:true Slopes "slopes 3d"
-          (slope_vertex ~tilted:true ~has_grain)
-          (slope_fragment ~tilted:true grain);
-        make_prog ~tilted:true Slope_walls "walls of slopes 3d"
-          (wall_vertex ~tilted:true ~has_grain ~slopes:true)
-          (wall_fragment ~tilted:true grain);
-      ];
-    shade;
-    shade_colour = Gl.uniform gl shade "u_colour";
-    shade_step = Gl.uniform gl shade "u_step";
-    shade_map = Gl.uniform gl shade "u_map";
-    contact = Blur.create gl ~name:"blur of buildings";
+      lazy
+        (make_batch ~tilted:true
+           [
+             ( Roofs,
+               "roofs 3d",
+               roof_vertex ~tilted:true ~has_grain,
+               roof_fragment ~tilted:true grain );
+             ( Walls,
+               "walls 3d",
+               wall_vertex ~tilted:true ~has_grain ~slopes:false,
+               wall_fragment ~tilted:true grain );
+             (Edges, "roof edges 3d", edge_vertex ~tilted:true, edge_fragment);
+             ( Slopes,
+               "slopes 3d",
+               slope_vertex ~tilted:true ~has_grain,
+               slope_fragment ~tilted:true grain );
+             ( Slope_walls,
+               "walls of slopes 3d",
+               wall_vertex ~tilted:true ~has_grain ~slopes:true,
+               wall_fragment ~tilted:true grain );
+           ]);
+    shade_prog;
+    contact = lazy (Blur.create gl ~name:"blur of buildings");
     quads;
     targets = [];
     styles = None;
@@ -882,9 +909,9 @@ let still_zoom = 18.
 let flat_rate ~zoom = Float.pow 2. (Float.min 0. (still_zoom -. zoom)) /. eye
 
 let prog t part =
-  if t.tilted then List.assq part t.progs_3d else List.assq part t.progs_2d
+  List.assq part (Lazy.force (if t.tilted then t.progs_3d else t.progs_2d))
 
-let program t part = (List.assq part t.progs_2d).p
+let program t part = (List.assq part (Lazy.force t.progs_2d)).p
 
 (* Asked once. *)
 let uniform t p name =
@@ -1091,12 +1118,12 @@ let set_over t colour =
     | None -> { r = 0.; g = 0.; b = 0.; a = -1. }
   in
   t.gl##uniform4f
-    (uniform t (List.assq Bevel t.progs_2d) "u_over")
+    (uniform t (List.assq Bevel (Lazy.force t.progs_2d)) "u_over")
     (Js.float c.r) (Js.float c.g) (Js.float c.b) (Js.float c.a)
 
 let set_bevel t dx dy =
   t.gl##uniform2f
-    (uniform t (List.assq Bevel t.progs_2d) "u_bevel")
+    (uniform t (List.assq Bevel (Lazy.force t.progs_2d)) "u_bevel")
     (Js.float dx) (Js.float dy)
 
 (* [data]: [size] bytes a point. *)
@@ -1255,12 +1282,13 @@ let contact_size v =
 let make_contact t v ~blend_max f =
   let gl = t.gl in
   let w, h, k = contact_size v in
-  Blur.start t.contact ~w ~h;
+  let contact = Lazy.force t.contact in
+  Blur.start contact ~w ~h;
   gl##enable gl##._BLEND;
   gl##blendEquation blend_max;
   f { v with w = float w *. k; h = float h *. k };
   gl##blendEquation gl##._FUNC_ADD_;
-  let tex = Blur.finish t.contact ~sigma:(contact_sigma v) in
+  let tex = Blur.finish contact ~sigma:(contact_sigma v) in
   gl##activeTexture (gl##._TEXTURE0 + contact_unit);
   gl##bindTexture gl##._TEXTURE_2D_ tex;
   gl##activeTexture gl##._TEXTURE0;
@@ -1269,22 +1297,23 @@ let make_contact t v ~blend_max f =
 
 let draw_shade ?(preserve_alpha = false) t v ~contact ~w ~h =
   let gl = t.gl in
+  let sp = Lazy.force t.shade_prog in
   let g = target t ~w ~h in
-  gl##useProgram t.shade;
+  gl##useProgram sp.shade;
   gl##activeTexture (gl##._TEXTURE0 + contact_unit);
   gl##bindTexture gl##._TEXTURE_2D_
     (match t.contact_tex with Some tex when contact -> tex | _ -> t.none);
   gl##activeTexture gl##._TEXTURE0;
   let cw, ch, k = contact_size v in
   let sx = v.w /. (float cw *. k) and sy = v.h /. (float ch *. k) in
-  gl##uniform4f t.shade_map (Js.float sx) (Js.float sy)
+  gl##uniform4f sp.shade_map (Js.float sx) (Js.float sy)
     (Js.float (0.5 -. (0.5 *. sx)))
     (Js.float (0.5 -. (0.5 *. sy)));
   gl##bindTexture gl##._TEXTURE_2D_ g.tex;
-  gl##uniform2f t.shade_step
+  gl##uniform2f sp.shade_step
     (Js.float (0.75 /. float g.tw))
     (Js.float (0.75 /. float g.th));
-  Line_program.set_colour gl t.shade_colour
+  Line_program.set_colour gl sp.shade_colour
     (if v.dark then { r = 0.; g = 0.; b = 0.02; a = 0.55 }
      else { r = 0.20; g = 0.15; b = 0.12; a = 0.34 });
   gl##enable gl##._BLEND;

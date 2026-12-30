@@ -750,15 +750,15 @@ type t = {
   mutable free_gen : int;
       (** Incremented on chunk free or style change to abort in-flight split
           ground jobs safely. *)
-  shore : shore option;
+  shore : shore Lazy.t option;
   depth : bool;
   multi_draw : multi_draw option;
   patterns : bool;  (** Pattern layers drawn (else left out). *)
   offsets : bool;  (** Strokes beside their line drawn (else left out). *)
   tall :
     (Extrude.t
-    * (grain_locs * grain_locs) option
-    * (grain_locs * grain_locs) option)
+    * (grain_locs * grain_locs) Lazy.t option
+    * (grain_locs * grain_locs) Lazy.t option)
     option;
   tall_parts : string;
   mutable tall_shown : bool;
@@ -919,8 +919,8 @@ let grain_locs (gl : Gl.ctx) p =
     g_sides = Gl.uniform_if_used gl p "u_sides_at";
   }
 
-let fill_program gl ~name ~fragment ~has_grain =
-  let p = Gl.program gl ~name ~vertex:fill_vertex ~fragment in
+let finish_fill_program gl pend ~has_grain =
+  let p = Gl.finish_program gl pend in
   gl##useProgram p;
   gl##uniform1i (Gl.uniform gl p "u_points") 0;
   {
@@ -931,6 +931,9 @@ let fill_program gl ~name ~fragment ~has_grain =
     f_depth = Gl.uniform gl p "u_depth";
     f_grain = (if has_grain then Some (grain_locs gl p) else None);
   }
+
+let start_fill_program gl ~name ~fragment =
+  Gl.start_program gl ~name ~vertex:fill_vertex ~fragment
 
 let next_renderer_id = ref 0
 
@@ -954,79 +957,122 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
   let id = !next_renderer_id in
   (* Always populate TEXTURE2 noise LUT: also used by Tree_layer and hedges. *)
   noise_texture gl;
-  let fp =
-    fill_program gl ~name:"chunk fill" ~has_grain:grain
+  (* Submit all eager fill/multi-fill/pattern/cov/bg programs before querying
+     LINK_STATUS so ANGLE compiles them in parallel across worker threads. *)
+  let p_fp =
+    start_fill_program gl ~name:"chunk fill"
       ~fragment:(if grain then fill_fragment_grain else fill_fragment)
   in
-  let plain_fp =
+  let p_plain =
     if grain then
-      fill_program gl ~name:"chunk plain fill" ~has_grain:true
-        ~fragment:fill_fragment_bg_grain
-    else fp
+      Some
+        (start_fill_program gl ~name:"chunk plain fill"
+           ~fragment:fill_fragment_bg_grain)
+    else None
+  in
+  let p_flat =
+    if grain then
+      Some
+        (start_fill_program gl ~name:"chunk flat fill" ~fragment:fill_fragment)
+    else None
+  in
+  let md_ext =
+    if not (depth && multidraw) then None
+    else Js.Opt.to_option (gl##getExtension (Js.string "WEBGL_multi_draw"))
+  in
+  let p_md =
+    Option.map
+      (fun ext ->
+        let p_flat =
+          Gl.start_program gl ~name:"chunk multi flat" ~vertex:multi_fill_vertex
+            ~fragment:multi_fill_fragment
+        in
+        let p_plain =
+          if grain then
+            Some
+              (Gl.start_program gl ~name:"chunk multi plain"
+                 ~vertex:multi_fill_vertex
+                 ~fragment:multi_fill_fragment_plain_grain)
+          else None
+        and p_lc =
+          if grain then
+            Some
+              (Gl.start_program gl ~name:"chunk multi fill"
+                 ~vertex:multi_fill_vertex ~fragment:multi_fill_fragment_grain)
+          else None
+        in
+        (ext, p_flat, p_plain, p_lc))
+      md_ext
+  in
+  let p_pat =
+    start_fill_program gl ~name:"chunk pattern" ~fragment:pattern_fragment
+  in
+  let p_cov =
+    Gl.start_program gl ~name:"chunk cov" ~vertex:cov_vertex
+      ~fragment:cov_fragment
+  in
+  let p_bg =
+    if not grain then None
+    else
+      Some
+        (Gl.start_program gl ~name:"chunk bg grain" ~vertex:cov_vertex
+           ~fragment:fill_fragment_bg_grain)
+  in
+  let fp = finish_fill_program gl p_fp ~has_grain:grain in
+  let plain_fp =
+    match p_plain with
+    | Some p -> finish_fill_program gl p ~has_grain:true
+    | None -> fp
   in
   let flat_fp =
-    if grain then
-      fill_program gl ~name:"chunk flat fill" ~has_grain:false
-        ~fragment:fill_fragment
-    else fp
+    match p_flat with
+    | Some p -> finish_fill_program gl p ~has_grain:false
+    | None -> fp
   in
   let multi_draw =
-    if not (depth && multidraw) then None
-    else
-      match
-        Js.Opt.to_option (gl##getExtension (Js.string "WEBGL_multi_draw"))
-      with
-      | None -> None
-      | Some ext -> (
-          try
-            let make_mp name ~has_grain fragment =
-              let mp =
-                Gl.program gl ~name ~vertex:multi_fill_vertex ~fragment
-              in
-              gl##useProgram mp;
-              gl##uniform1i (Gl.uniform gl mp "u_points") 0;
-              {
-                mp;
-                m_centre = Gl.uniform gl mp "u_centre";
-                m_scale = Gl.uniform gl mp "u_scale";
-                m_colours = Gl.uniform gl mp "u_colours";
-                m_depths = Gl.uniform gl mp "u_depths";
-                m_grain = (if has_grain then Some (grain_locs gl mp) else None);
-              }
-            in
-            let md_flat =
-              make_mp "chunk multi flat" ~has_grain:false multi_fill_fragment
-            in
-            let md_plain =
-              if grain then
-                make_mp "chunk multi plain" ~has_grain:true
-                  multi_fill_fragment_plain_grain
-              else md_flat
-            and md_lc =
-              if grain then
-                make_mp "chunk multi fill" ~has_grain:true
-                  multi_fill_fragment_grain
-              else md_flat
-            in
-            Some
-              {
-                ext = Js.Unsafe.inject ext;
-                md_flat;
-                md_plain;
-                md_lc;
-                colours = new%js Typed_array.float32Array (4 * max_multi_batch);
-                depths = new%js Typed_array.float32Array max_multi_batch;
-                counts = new%js Typed_array.int32Array max_multi_batch;
-                offsets = new%js Typed_array.int32Array max_multi_batch;
-                counts_shadow = Array.make max_multi_batch 0;
-              }
-          with Failure _ -> None)
+    match p_md with
+    | None -> None
+    | Some (ext, p_md_flat, p_md_plain, p_md_lc) -> (
+        try
+          let finish_mp pend ~has_grain =
+            let mp = Gl.finish_program gl pend in
+            gl##useProgram mp;
+            gl##uniform1i (Gl.uniform gl mp "u_points") 0;
+            {
+              mp;
+              m_centre = Gl.uniform gl mp "u_centre";
+              m_scale = Gl.uniform gl mp "u_scale";
+              m_colours = Gl.uniform gl mp "u_colours";
+              m_depths = Gl.uniform gl mp "u_depths";
+              m_grain = (if has_grain then Some (grain_locs gl mp) else None);
+            }
+          in
+          let md_flat = finish_mp p_md_flat ~has_grain:false in
+          let md_plain =
+            match p_md_plain with
+            | Some p -> finish_mp p ~has_grain:true
+            | None -> md_flat
+          and md_lc =
+            match p_md_lc with
+            | Some p -> finish_mp p ~has_grain:true
+            | None -> md_flat
+          in
+          Some
+            {
+              ext = Js.Unsafe.inject ext;
+              md_flat;
+              md_plain;
+              md_lc;
+              colours = new%js Typed_array.float32Array (4 * max_multi_batch);
+              depths = new%js Typed_array.float32Array max_multi_batch;
+              counts = new%js Typed_array.int32Array max_multi_batch;
+              offsets = new%js Typed_array.int32Array max_multi_batch;
+              counts_shadow = Array.make max_multi_batch 0;
+            }
+        with Failure _ -> None)
   in
   let pat =
-    let pp =
-      fill_program gl ~name:"chunk pattern" ~has_grain:false
-        ~fragment:pattern_fragment
-    in
+    let pp = finish_fill_program gl p_pat ~has_grain:false in
     {
       pp;
       p_half_viewport = Gl.uniform gl pp.fp "u_half_viewport";
@@ -1040,9 +1086,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     }
   in
   let cov =
-    let cp =
-      Gl.program gl ~name:"chunk cov" ~vertex:cov_vertex ~fragment:cov_fragment
-    in
+    let cp = Gl.finish_program gl p_cov in
     gl##useProgram cp;
     gl##uniform1i (Gl.uniform gl cp "u_cov") 0;
     {
@@ -1053,22 +1097,19 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
     }
   in
   let bg_grain =
-    if not grain then None
-    else
-      let bp =
-        Gl.program gl ~name:"chunk bg grain" ~vertex:cov_vertex
-          ~fragment:fill_fragment_bg_grain
-      in
-      gl##useProgram bp;
-      (* Strictly behind every opaque fill (ndc_z < 0.999) and inside the far plane,
-         so GL_LEQUAL Early-Z rejects all opaque-covered pixels. *)
-      gl##uniform1f (Gl.uniform gl bp "u_depth") (Js.float 0.99999);
-      Some
+    Option.map
+      (fun p ->
+        let bp = Gl.finish_program gl p in
+        gl##useProgram bp;
+        (* Strictly behind every opaque fill (ndc_z < 0.999) and inside the far plane,
+           so GL_LEQUAL Early-Z rejects all opaque-covered pixels. *)
+        gl##uniform1f (Gl.uniform gl bp "u_depth") (Js.float 0.99999);
         {
           bp;
           b_colour = Gl.uniform gl bp "u_colour";
           b_grain = grain_locs gl bp;
-        }
+        })
+      p_bg
   in
   (* A river centreline often runs over a water polygon. Use the same
      paper coordinates on both, without adding noise to the road shader. *)
@@ -1085,21 +1126,18 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
   let shore =
     if not (shore && depth) then None
     else
-      let mask =
-        fill_program gl ~name:"shore mask" ~has_grain:false
-          ~fragment:fill_fragment
-      in
-      let tint =
-        fill_program gl ~name:"shore tint" ~has_grain:false ~fragment:Shore.tint
-      in
-      gl##uniform1i (Gl.uniform gl tint.fp "u_shore") 3;
       Some
-        {
-          sh = Shore.create gl;
-          mask;
-          tint;
-          tint_map = Gl.uniform gl tint.fp "u_map";
-        }
+        (lazy
+          (let p_mask =
+             start_fill_program gl ~name:"shore mask" ~fragment:fill_fragment
+           and p_tint =
+             start_fill_program gl ~name:"shore tint" ~fragment:Shore.tint
+           in
+           let sh = Shore.create gl in
+           let mask = finish_fill_program gl p_mask ~has_grain:false in
+           let tint = finish_fill_program gl p_tint ~has_grain:false in
+           gl##uniform1i (Gl.uniform gl tint.fp "u_shore") 3;
+           { sh; mask; tint; tint_map = Gl.uniform gl tint.fp "u_map" }))
   in
   let blend_max : WebGL.blendMode = Js.Unsafe.get gl "MAX" in
   (* Layering off is M6a's drawing: no bridge levels, and no arrows (a pack has none). *)
@@ -1345,7 +1383,9 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
              gl##useProgram p;
              grain_locs gl p
            in
-           let pair a b = if grain then Some (locs a, locs b) else None in
+           let pair a b =
+             if grain then Some (lazy (locs a, locs b)) else None
+           in
            Some (ex, pair Extrude.Roofs Walls, pair Extrude.Slopes Slope_walls)
          end
          else None);
@@ -3600,33 +3640,40 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   let shore = ref None in
   let run_shore () =
     match t.shore with
-    | Some sh
+    | Some sh_lazy
       when cam.zoom >. 7. && (not raised_only) && (not kinds) && not distant ->
-        let seen = ref false in
+        let seen = ref None in
         List.iter
           (fun chunks ->
             each_water chunks (fun r l cx cy texture buf ->
-                if not !seen then begin
-                  seen := true;
-                  current := `None;
-                  let sw, shh = Shore.extent ~w ~h ~dpr:cam.dpr in
-                  Shore.begin_mask sh.sh ~w ~h ~dpr:cam.dpr;
-                  gl##disable gl##._BLEND;
-                  gl##useProgram sh.mask.fp;
-                  gl##bindVertexArray t.vao;
-                  Gl.turned_scale gl sh.mask.f_scale ~cos:cam.cos ~sin:cam.sin
-                    ~sx:(2. *. ppu /. sw)
-                    ~sy:(2. *. ppu /. shh);
-                  let one = Js.float 1. in
-                  gl##uniform4f sh.mask.f_colour one one one one
-                end;
+                let sh =
+                  match !seen with
+                  | Some sh -> sh
+                  | None ->
+                      let sh = Lazy.force sh_lazy in
+                      seen := Some sh;
+                      current := `None;
+                      let sw, shh = Shore.extent ~w ~h ~dpr:cam.dpr in
+                      Shore.begin_mask sh.sh ~w ~h ~dpr:cam.dpr;
+                      gl##disable gl##._BLEND;
+                      gl##useProgram sh.mask.fp;
+                      gl##bindVertexArray t.vao;
+                      Gl.turned_scale gl sh.mask.f_scale ~cos:cam.cos
+                        ~sin:cam.sin
+                        ~sx:(2. *. ppu /. sw)
+                        ~sy:(2. *. ppu /. shh);
+                      let one = Js.float 1. in
+                      gl##uniform4f sh.mask.f_colour one one one one;
+                      sh
+                in
                 water_fill sh.mask r l cx cy texture buf))
           passes;
-        if !seen then begin
-          let sigma = 6. +. Float.max 0. (Float.min 4. (cam.zoom -. 12.)) in
-          Shore.end_mask sh.sh ~w ~h ~sigma ~dpr:cam.dpr ~bw ~bh;
-          shore := Some sh
-        end
+        Option.iter
+          (fun sh ->
+            let sigma = 6. +. Float.max 0. (Float.min 4. (cam.zoom -. 12.)) in
+            Shore.end_mask sh.sh ~w ~h ~sigma ~dpr:cam.dpr ~bw ~bh;
+            shore := Some sh)
+          !seen
     | _ -> ()
   in
   if not can_split then run_shore ();
@@ -3810,10 +3857,10 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
           Extrude.use ex part view;
           (if not raised_only then
              match (part, grain, slope_grain) with
-             | Extrude.Roofs, Some (locs, _), _ -> set_grain locs
-             | Walls, Some (_, locs), _ -> set_grain locs
-             | Slopes, _, Some (locs, _) -> set_grain locs
-             | Slope_walls, _, Some (_, locs) -> set_grain locs
+             | Extrude.Roofs, Some g, _ -> set_grain (fst (Lazy.force g))
+             | Walls, Some g, _ -> set_grain (snd (Lazy.force g))
+             | Slopes, _, Some g -> set_grain (fst (Lazy.force g))
+             | Slope_walls, _, Some g -> set_grain (snd (Lazy.force g))
              | _ -> ());
           draw_raised ?bind_elements part f
         in

@@ -864,10 +864,8 @@ let storage (gl : Gl.ctx) ~width ~capacity =
     ];
   tex
 
-let create_solid (gl : Gl.ctx) ~name ~shade =
-  let sp =
-    Gl.program gl ~name ~vertex:solid_vertex ~fragment:(solid_fragment shade)
-  in
+let finish_solid (gl : Gl.ctx) pend =
+  let sp = Gl.finish_program gl pend in
   gl##useProgram sp;
   gl##uniform1i (Gl.uniform gl sp "u_points") 0;
   let solid =
@@ -901,15 +899,26 @@ let create_solid (gl : Gl.ctx) ~name ~shade =
   in
   (solid, sp)
 
+let create_solid (gl : Gl.ctx) ~name ~shade =
+  Gl.start_program gl ~name ~vertex:solid_vertex
+    ~fragment:(solid_fragment shade)
+  |> finish_solid gl
+
 let create (gl : Gl.ctx) =
-  let solid, _ =
-    create_solid gl ~name:"line solid"
-      ~shade:"vec4 stroke_colour(vec4 c) { return c; }"
-  in
-  let dp =
-    Gl.program gl ~name:"line dashed" ~vertex:dashed_vertex
+  (* Submit all 3 line programs before querying LINK_STATUS so ANGLE compiles
+     them in parallel. *)
+  let p_solid =
+    Gl.start_program gl ~name:"line solid" ~vertex:solid_vertex
+      ~fragment:(solid_fragment "vec4 stroke_colour(vec4 c) { return c; }")
+  and p_dashed =
+    Gl.start_program gl ~name:"line dashed" ~vertex:dashed_vertex
       ~fragment:dashed_fragment
+  and p_deco =
+    Gl.start_program gl ~name:"line deco" ~vertex:deco_vertex
+      ~fragment:deco_fragment
   in
+  let solid, _ = finish_solid gl p_solid in
+  let dp = Gl.finish_program gl p_dashed in
   gl##useProgram dp;
   gl##uniform1i (Gl.uniform gl dp "u_points") 0;
   gl##uniform1i (Gl.uniform gl dp "u_dist") 1;
@@ -959,9 +968,7 @@ let create (gl : Gl.ctx) =
       d_last_dash_fit = nan;
     }
   in
-  let p =
-    Gl.program gl ~name:"line deco" ~vertex:deco_vertex ~fragment:deco_fragment
-  in
+  let p = Gl.finish_program gl p_deco in
   let points = Gl.uniform gl p "u_points" in
   gl##useProgram p;
   gl##uniform1i points 0;

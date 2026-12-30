@@ -624,8 +624,8 @@ let get_prog3d t =
   | Some p -> p
   | None ->
       let gl = t.gl in
-      let make_base name ~vertex ~fragment =
-        let prog = Gl.program gl ~name ~vertex ~fragment in
+      let finish_base pend =
+        let prog = Gl.finish_program gl pend in
         let persp = Perspective.locs gl prog in
         gl##useProgram prog;
         gl##uniform1i (Gl.uniform gl prog "u_points") 0;
@@ -643,15 +643,16 @@ let get_prog3d t =
           u_colour = Gl.uniform gl prog "u_colour";
         }
       in
-      let stroke =
-        make_base "overlay_3d" ~vertex:vertex_3d_stroke
+      let p0 =
+        Gl.start_program gl ~name:"overlay_3d" ~vertex:vertex_3d_stroke
           ~fragment:fragment_3d_stroke
-      in
-      gl##uniform1i (Gl.uniform gl stroke.prog "u_ramp") 4;
-      let chevron =
-        make_base "overlay_3d_chevron" ~vertex:vertex_3d_chevron
+      and p1 =
+        Gl.start_program gl ~name:"overlay_3d_chevron" ~vertex:vertex_3d_chevron
           ~fragment:fragment_3d_chevron
       in
+      let stroke = finish_base p0 in
+      gl##uniform1i (Gl.uniform gl stroke.prog "u_ramp") 4;
+      let chevron = finish_base p1 in
       let p =
         {
           vao = gl##createVertexArray;

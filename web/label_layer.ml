@@ -510,8 +510,8 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     if Array.length styles = max_classes then styles
     else Array.append styles [| contour_style |]
   in
-  let make_prog ~name ~tilted =
-    let p = Gl.program gl ~name ~vertex:(vertex ~tilted) ~fragment in
+  let finish_prog ~tilted pend =
+    let p = Gl.finish_program gl pend in
     gl##useProgram p;
     gl##uniform1i (Gl.uniform gl p "u_tex") 0;
     let block : Js.Unsafe.any =
@@ -539,8 +539,15 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
       persp = (if tilted then Some (Perspective.locs gl p) else None);
     }
   in
-  let prog_2d = make_prog ~name:"labels 2d" ~tilted:false
-  and prog_3d = make_prog ~name:"labels 3d" ~tilted:true in
+  let p2d =
+    Gl.start_program gl ~name:"labels 2d" ~vertex:(vertex ~tilted:false)
+      ~fragment
+  and p3d =
+    Gl.start_program gl ~name:"labels 3d" ~vertex:(vertex ~tilted:true)
+      ~fragment
+  in
+  let prog_2d = finish_prog ~tilted:false p2d
+  and prog_3d = finish_prog ~tilted:true p3d in
   let palette = new%js Typed_array.float32Array (8 * max_classes) in
   let fill_palette theme =
     Array.iteri

@@ -101,12 +101,30 @@ let manifests : Store.manifest String_tbl.t = String_tbl.create 4
 let routing_url = ref None
 let map_url = ref ""
 
+let take_prefetch key : Fetch.response Js.t Promise.t option =
+  let pf = Js.Unsafe.get Js.Unsafe.global (Js.string "__prefetch") in
+  if Js.Unsafe.equals pf Js.null || Js.Unsafe.equals pf Js.undefined then None
+  else
+    let k = Js.string key in
+    let v = Js.Unsafe.get pf k in
+    if Js.Unsafe.equals v Js.null || Js.Unsafe.equals v Js.undefined then None
+    else begin
+      Js.Unsafe.delete pf k;
+      Some (Promise.of_any v)
+    end
+
 let fetch_network url =
-  let init : Fetch.requestInit Js.t =
-    (* Checked with the server, which answers in a few bytes when it is the same. *)
-    Js.Unsafe.obj [| ("cache", inj (Js.string "no-cache")) |]
+  let resp =
+    match take_prefetch url with
+    | Some p -> p
+    | None ->
+        let init : Fetch.requestInit Js.t =
+          (* Checked with the server, which answers in a few bytes when it is the same. *)
+          Js.Unsafe.obj [| ("cache", inj (Js.string "no-cache")) |]
+        in
+        Fetch.fetch_with_init (Js.string url) init
   in
-  Fetch.fetch_with_init (Js.string url) init
+  resp
   |> Promise.then_ (fun (r : Fetch.response Js.t) ->
       if not (Js.to_bool r##.ok) then
         reject_msg (Printf.sprintf "%s: HTTP %d" url r##.status)

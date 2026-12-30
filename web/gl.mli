@@ -22,6 +22,21 @@ val hand_over : Dom_html.canvasElement Js.t -> Dom_html.canvasElement Js.t
 val surface : ctx -> Dom_html.canvasElement Js.t
 (** The canvas the context was made of: that has its size and its events. *)
 
+type pending_program
+(** A shader program whose compile and link have been submitted to the driver
+    without yet querying [LINK_STATUS]. *)
+
+val start_program :
+  ctx -> name:string -> vertex:string -> fragment:string -> pending_program
+(** Submits vertex/fragment compilation and [linkProgram] without stalling. Pair
+    with {!finish_program} after submitting a batch so the driver can compile
+    multiple programs in parallel. *)
+
+val finish_program : ctx -> pending_program -> WebGL.program Js.t
+(** Checks link status, detaches/deletes the shader objects, and returns the
+    linked program.
+    @raise Failure with the info log. *)
+
 val program :
   ctx -> name:string -> vertex:string -> fragment:string -> WebGL.program Js.t
 (** Compiles and links.

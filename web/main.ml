@@ -5483,8 +5483,25 @@ let deployed file =
 let routing_wasm () =
   Option.value (param "wasm") ~default:(deployed "data/routing.wasm")
 
+let take_prefetch key : Fetch.response Js.t Promise.t option =
+  let pf = Js.Unsafe.get Js.Unsafe.global (Js.string "__prefetch") in
+  if Js.Unsafe.equals pf Js.null || Js.Unsafe.equals pf Js.undefined then None
+  else
+    let k = Js.string key in
+    let v = Js.Unsafe.get pf k in
+    if Js.Unsafe.equals v Js.null || Js.Unsafe.equals v Js.undefined then None
+    else begin
+      Js.Unsafe.delete pf k;
+      Some (Promise.of_any v)
+    end
+
 let fetch_buffer url =
-  Fetch.fetch (Js.string url)
+  let resp =
+    match take_prefetch url with
+    | Some p -> p
+    | None -> Fetch.fetch (Js.string url)
+  in
+  resp
   |> Promise.then_ (fun (r : Fetch.response Js.t) ->
       if not (Js.to_bool r##.ok) then
         reject_msg (Printf.sprintf "%s: HTTP %d" url r##.status)
@@ -5509,6 +5526,67 @@ let start_map hud url buf ~fetch_ms ~routing =
     match param "multidraw" with Some "0" -> false | _ -> true
   in
   let canvas, gl = new_canvas ~depth () in
+  let app = ref None in
+  (* The pictures of the tilted view know what is new in them. *)
+  let on_change () = Option.iter request_frame !app in
+  let default_dem_urls () =
+    match
+      Dom_html.document##querySelector (Js.string "meta[name=\"dem-urls\"]")
+      |> Js.Opt.to_option
+    with
+    | None -> []
+    | Some el -> (
+        match el##getAttribute (Js.string "content") |> Js.Opt.to_option with
+        | None -> []
+        | Some s ->
+            Js.to_string s |> String.split_on_char ' '
+            |> List.filter (fun u -> String.length (String.trim u) > 0))
+  in
+  let dem_urls =
+    match params "dem" with
+    | [ "0" ] -> []
+    | [] -> (
+        match default_dem_urls () with
+        | [] when Option.is_none (param "map") && Option.is_none (param "pack")
+          ->
+            [ "data/france.dempack" ]
+        | urls -> urls)
+    | urls -> urls
+  in
+  let labels_enabled =
+    match param "labels" with Some "0" -> false | _ -> true
+  in
+  (* Start DEM directory fetch and worker before compiling Chunk_renderer shaders
+     so DEM I/O overlaps with WebGL program linking. *)
+  let relief =
+    match dem_urls with
+    | [] -> None
+    | urls ->
+        let capacity =
+          Option.bind (param "demslots") int_of_string_opt
+          |> Option.value ~default:256 |> max 1 |> min 256
+        in
+        let labels =
+          labels_enabled
+          && match param "contourlabels" with Some "0" -> false | _ -> true
+        in
+        let on_relief_change () =
+          Option.iter
+            (fun a ->
+              a.relief_gen <- a.relief_gen + 1;
+              a.route_sync ();
+              Option.iter Track.refresh a.track;
+              a.refresh_inspect ();
+              request_frame a)
+            !app
+        in
+        Some
+          (Relief.create
+             ~atmosphere:
+               (not (Option.equal String.equal (param "atmosphere") (Some "0")))
+             gl ~labels ~store:!Offline.store ~urls ~capacity
+             ~on_change:on_relief_change)
+  in
   let decoder : Chunk_renderer.decoder =
     match (param "decoder", !tricodec) with
     | Some "bytes", _ -> Via_bytes
@@ -5585,9 +5663,6 @@ let start_map hud url buf ~fetch_ms ~routing =
   | Some "0" -> Chunk_renderer.set_casing renderer false
   | _ -> ());
   let data_url = Filename.concat (Filename.dirname url) m.data in
-  let app = ref None in
-  (* The pictures of the tilted view know what is new in them. *)
-  let on_change () = Option.iter request_frame !app in
   let limit =
     Option.bind (param "cache") float_of_string_opt
     |> Option.map (fun mb -> int_of_float (mb *. 1048576.))
@@ -5743,59 +5818,6 @@ let start_map hud url buf ~fetch_ms ~routing =
     Js.Unsafe.inject
       (Js.wrap_callback (fun () ->
            Js.bool (Chunk_loader.stats loader).zero_copy))
-  in
-  let default_dem_urls () =
-    match
-      Dom_html.document##querySelector (Js.string "meta[name=\"dem-urls\"]")
-      |> Js.Opt.to_option
-    with
-    | None -> []
-    | Some el -> (
-        match el##getAttribute (Js.string "content") |> Js.Opt.to_option with
-        | None -> []
-        | Some s ->
-            Js.to_string s |> String.split_on_char ' '
-            |> List.filter (fun u -> String.length (String.trim u) > 0))
-  in
-  let dem_urls =
-    match params "dem" with
-    | [ "0" ] -> []
-    | [] -> (
-        match default_dem_urls () with
-        | [] when Option.is_none (param "map") && Option.is_none (param "pack")
-          ->
-            [ "data/france.dempack" ]
-        | urls -> urls)
-    | urls -> urls
-  in
-  let relief =
-    match dem_urls with
-    | [] -> None
-    | urls ->
-        let capacity =
-          Option.bind (param "demslots") int_of_string_opt
-          |> Option.value ~default:256 |> max 1 |> min 256
-        in
-        let labels =
-          Option.is_some labels
-          && match param "contourlabels" with Some "0" -> false | _ -> true
-        in
-        let on_relief_change () =
-          Option.iter
-            (fun a ->
-              a.relief_gen <- a.relief_gen + 1;
-              a.route_sync ();
-              Option.iter Track.refresh a.track;
-              a.refresh_inspect ();
-              request_frame a)
-            !app
-        in
-        Some
-          (Relief.create
-             ~atmosphere:
-               (not (Option.equal String.equal (param "atmosphere") (Some "0")))
-             gl ~labels ~store:!Offline.store ~urls ~capacity
-             ~on_change:on_relief_change)
   in
   let a =
     start ~theme ~theme_auto ~routes ~text_scale ~metro ?labels ?relief hud ~url

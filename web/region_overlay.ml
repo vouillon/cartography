@@ -49,10 +49,7 @@ type target = {
   tex : WebGL.texture Js.t;
 }
 
-type t = {
-  gl : Gl.ctx;
-  line : Line_program.t;
-  request : unit -> unit;
+type gpu = {
   fan : WebGL.program Js.t;
   scale : [ `mat2 ] WebGL.uniformLocation Js.t;
   centre : [ `vec2 ] WebGL.uniformLocation Js.t;
@@ -60,6 +57,13 @@ type t = {
   tint : WebGL.program Js.t;
   colour : [ `vec4 ] WebGL.uniformLocation Js.t;
   vao : WebGL2.vertexArrayObject Js.t;
+}
+
+type t = {
+  gl : Gl.ctx;
+  line : Line_program.t;
+  request : unit -> unit;
+  gpu : gpu Lazy.t;
   buffer : WebGL.buffer Js.t;
   outlines : Overlay.t;
   layer : Overlay.layer;
@@ -72,32 +76,44 @@ let fade_to = 9.5
 let opacity zoom = Float.min 1. (Float.max 0. (fade_to -. zoom))
 
 let create gl line ~request =
-  let p = Gl.program gl ~name:"regions" ~vertex:fan ~fragment:one in
-  let q = Gl.program gl ~name:"region" ~vertex:Blur.quad ~fragment:one in
-  let r =
-    Gl.program gl ~name:"tint of regions" ~vertex:Blur.quad ~fragment:tint
+  let buffer = gl##createBuffer in
+  let gpu =
+    lazy
+      (let p0 = Gl.start_program gl ~name:"regions" ~vertex:fan ~fragment:one
+       and p1 =
+         Gl.start_program gl ~name:"region" ~vertex:Blur.quad ~fragment:one
+       and p2 =
+         Gl.start_program gl ~name:"tint of regions" ~vertex:Blur.quad
+           ~fragment:tint
+       in
+       let p = Gl.finish_program gl p0
+       and q = Gl.finish_program gl p1
+       and r = Gl.finish_program gl p2 in
+       gl##useProgram r;
+       gl##uniform1i (Gl.uniform gl r "u_tex") 0;
+       let vao = gl##createVertexArray in
+       gl##bindVertexArray vao;
+       gl##bindBuffer gl##._ARRAY_BUFFER_ buffer;
+       let a = Gl.attrib gl p "a_pos" in
+       gl##enableVertexAttribArray a;
+       gl##vertexAttribPointer a 2 gl##._FLOAT Js._false 8 0;
+       gl##bindVertexArray_ Js.null;
+       {
+         fan = p;
+         scale = Gl.uniform gl p "u_scale";
+         centre = Gl.uniform gl p "u_centre";
+         one = q;
+         tint = r;
+         colour = Gl.uniform gl r "u_colour";
+         vao;
+       })
   in
-  gl##useProgram r;
-  gl##uniform1i (Gl.uniform gl r "u_tex") 0;
-  let vao = gl##createVertexArray and buffer = gl##createBuffer in
-  gl##bindVertexArray vao;
-  gl##bindBuffer gl##._ARRAY_BUFFER_ buffer;
-  let a = Gl.attrib gl p "a_pos" in
-  gl##enableVertexAttribArray a;
-  gl##vertexAttribPointer a 2 gl##._FLOAT Js._false 8 0;
-  gl##bindVertexArray_ Js.null;
   let outlines = Overlay.create gl in
   {
     gl;
     line;
     request;
-    fan = p;
-    scale = Gl.uniform gl p "u_scale";
-    centre = Gl.uniform gl p "u_centre";
-    one = q;
-    tint = r;
-    colour = Gl.uniform gl r "u_colour";
-    vao;
+    gpu;
     buffer;
     outlines;
     layer = Overlay.layer outlines ~capacity:1024;
@@ -232,6 +248,7 @@ let prepare t (cam : Camera.t) =
         t.regions
     in
     if not (List.is_empty regions) then begin
+      let gpu = Lazy.force t.gpu in
       let g = target t w h in
       let mask r g b a =
         gl##colorMask (Js.bool r) (Js.bool g) (Js.bool b) (Js.bool a)
@@ -241,20 +258,20 @@ let prepare t (cam : Camera.t) =
       gl##clearColor (Js.float 0.) (Js.float 0.) (Js.float 0.) (Js.float 0.);
       gl##clear gl##._COLOR_BUFFER_BIT_;
       gl##enable gl##._BLEND;
-      gl##useProgram t.fan;
-      gl##uniform2f t.centre (Js.float cam.cx) (Js.float cam.cy);
-      Gl.turned_scale gl t.scale ~cos:cam.cos ~sin:cam.sin
+      gl##useProgram gpu.fan;
+      gl##uniform2f gpu.centre (Js.float cam.cx) (Js.float cam.cy);
+      Gl.turned_scale gl gpu.scale ~cos:cam.cos ~sin:cam.sin
         ~sx:(2. *. ppu /. float w)
         ~sy:(2. *. ppu /. float h);
       List.iter
         (fun r ->
-          gl##useProgram t.fan;
-          gl##bindVertexArray t.vao;
+          gl##useProgram gpu.fan;
+          gl##bindVertexArray gpu.vao;
           mask false false false true;
           gl##blendFunc gl##._ONE_MINUS_DST_ALPHA_ gl##._ZERO;
           gl##drawArrays gl##._TRIANGLES r.first r.count;
           (* Into the red, and the alpha cleared for the next. *)
-          gl##useProgram t.one;
+          gl##useProgram gpu.one;
           gl##bindVertexArray_ Js.null;
           mask true false false true;
           gl##blendFuncSeparate gl##._DST_ALPHA_ gl##._ONE_MINUS_DST_ALPHA_
@@ -275,13 +292,14 @@ let draw t ~dark =
   match (t.ready, t.target) with
   | Some opacity, Some g ->
       let gl = t.gl in
-      gl##useProgram t.tint;
+      let gpu = Lazy.force t.gpu in
+      gl##useProgram gpu.tint;
       gl##activeTexture gl##._TEXTURE0;
       gl##bindTexture gl##._TEXTURE_2D_ g.tex;
       let c x = Js.float (float x /. 255.) in
       (* --ui-accent *)
       let r, gr, b = if dark then (76, 139, 245) else (26, 115, 232) in
-      gl##uniform4f t.colour (c r) (c gr) (c b) (Js.float opacity);
+      gl##uniform4f gpu.colour (c r) (c gr) (c b) (Js.float opacity);
       gl##bindVertexArray_ Js.null;
       gl##enable gl##._BLEND;
       gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;

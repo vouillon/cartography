@@ -213,13 +213,9 @@ let push_v b x y z ox oy oz side hw along slen =
   Bigarray.Array1.unsafe_set a (o + 9) slen;
   b.len <- o + 10
 
-type t = {
-  gl : Gl.ctx;
-  frame : Map_pack.frame;
+type prog = {
   program : WebGL.program Js.t;
   persp : Perspective.locs;
-  vao : WebGL2.vertexArrayObject Js.t;
-  vbo : WebGL.buffer Js.t;
   u_centre : [ `vec2 ] WebGL.uniformLocation Js.t;
   u_scale : [ `mat2 ] WebGL.uniformLocation Js.t;
   u_h0 : Js.number_t WebGL.uniformLocation Js.t;
@@ -229,6 +225,14 @@ type t = {
   u_dash_step_m : Js.number_t WebGL.uniformLocation Js.t;
   u_haze : [ `vec3 ] WebGL.uniformLocation Js.t;
   u_haze_d : [ `vec2 ] WebGL.uniformLocation Js.t;
+}
+
+type t = {
+  gl : Gl.ctx;
+  frame : Map_pack.frame;
+  prog : prog Lazy.t;
+  vao : WebGL2.vertexArrayObject Js.t;
+  vbo : WebGL.buffer Js.t;
   mutable ref_x : float;
   mutable ref_y : float;
   mutable major_verts : int;
@@ -249,9 +253,25 @@ type t = {
 }
 
 let create (gl : Gl.ctx) frame =
-  let program = Gl.program gl ~name:"tunnels 3d" ~vertex ~fragment in
-  let persp = Perspective.locs gl program in
-  let u name = Gl.uniform gl program name in
+  let prog =
+    lazy
+      (let program = Gl.program gl ~name:"tunnels 3d" ~vertex ~fragment in
+       let persp = Perspective.locs gl program in
+       let u name = Gl.uniform gl program name in
+       {
+         program;
+         persp;
+         u_centre = u "u_centre";
+         u_scale = u "u_scale";
+         u_h0 = u "u_h0";
+         u_half_px = u "u_half_px";
+         u_dpr = u "u_dpr";
+         u_col = u "u_col";
+         u_dash_step_m = u "u_dash_step_m";
+         u_haze = u "u_haze";
+         u_haze_d = u "u_haze_d";
+       })
+  in
   let vao = gl##createVertexArray in
   let vbo = gl##createBuffer in
   gl##bindVertexArray vao;
@@ -267,19 +287,9 @@ let create (gl : Gl.ctx) frame =
   {
     gl;
     frame;
-    program;
-    persp;
+    prog;
     vao;
     vbo;
-    u_centre = u "u_centre";
-    u_scale = u "u_scale";
-    u_h0 = u "u_h0";
-    u_half_px = u "u_half_px";
-    u_dpr = u "u_dpr";
-    u_col = u "u_col";
-    u_dash_step_m = u "u_dash_step_m";
-    u_haze = u "u_haze";
-    u_haze_d = u "u_haze_d";
     ref_x = 0.;
     ref_y = 0.;
     major_verts = 0;
@@ -1659,20 +1669,21 @@ let draw_3d ?(fast = false) t (cam : Camera.t) ~view_zoom ~tilt
     if (not draw_major) && (not draw_rail) && not draw_minor then (0, 0)
     else begin
       let gl = t.gl in
+      let pr = Lazy.force t.prog in
       let w = float gl##.drawingBufferWidth
       and h = float gl##.drawingBufferHeight in
       let ppu = Camera.pixels_per_unit cam *. cam.dpr in
       let sx = 2. *. ppu /. w and sy = 2. *. ppu /. h in
       let g = Tree_layer.ground t.frame cam.cy in
-      gl##useProgram t.program;
-      Perspective.set gl t.persp (Some tilt);
-      Gl.turned_scale gl t.u_scale ~cos:cam.cos ~sin:cam.sin ~sx ~sy;
-      gl##uniform2f t.u_centre
+      gl##useProgram pr.program;
+      Perspective.set gl pr.persp (Some tilt);
+      Gl.turned_scale gl pr.u_scale ~cos:cam.cos ~sin:cam.sin ~sx ~sy;
+      gl##uniform2f pr.u_centre
         (Js.float (cam.cx -. t.ref_x))
         (Js.float (cam.cy -. t.ref_y));
-      gl##uniform1f t.u_h0 (Js.float h0);
-      gl##uniform2f t.u_half_px (Js.float (0.5 *. w)) (Js.float (0.5 *. h));
-      gl##uniform1f t.u_dpr (Js.float cam.dpr);
+      gl##uniform1f pr.u_h0 (Js.float h0);
+      gl##uniform2f pr.u_half_px (Js.float (0.5 *. w)) (Js.float (0.5 *. h));
+      gl##uniform1f pr.u_dpr (Js.float cam.dpr);
       let dark = theme == Map_theme.Dark in
       let eye_d = 0.75 *. cam.height in
       let px_per_metre = g *. Camera.pixels_per_unit cam in
@@ -1680,13 +1691,13 @@ let draw_3d ?(fast = false) t (cam : Camera.t) ~view_zoom ~tilt
       let hz_r, hz_g, hz_b =
         if dark then (0.09, 0.11, 0.15) else (0.80, 0.87, 0.93)
       in
-      gl##uniform3f t.u_haze (Js.float hz_r) (Js.float hz_g) (Js.float hz_b);
-      gl##uniform2f t.u_haze_d (Js.float eye_d) (Js.float (1. /. haze_dist));
+      gl##uniform3f pr.u_haze (Js.float hz_r) (Js.float hz_g) (Js.float hz_b);
+      gl##uniform2f pr.u_haze_d (Js.float eye_d) (Js.float (1. /. haze_dist));
       let view_ppu = Camera.pixels_per_unit { cam with zoom = view_zoom } in
       let view_px_per_m = g *. view_ppu in
       let target_m = 13.0 /. Float.max 1e-4 view_px_per_m in
       let step_m = Float.pow 2. (Float.round (Float.log2 target_m)) in
-      gl##uniform1f t.u_dash_step_m (Js.float step_m);
+      gl##uniform1f pr.u_dash_step_m (Js.float step_m);
       (* X-ray underground pass: only draw where strictly behind terrain/buildings. *)
       gl##enable gl##._DEPTH_TEST_;
       gl##depthFunc gl##._GREATER;
@@ -1700,7 +1711,7 @@ let draw_3d ?(fast = false) t (cam : Camera.t) ~view_zoom ~tilt
         let r, gr, bl, a =
           if dark then (0.76, 0.72, 0.68, 0.36) else (0.36, 0.30, 0.26, 0.42)
         in
-        gl##uniform4f t.u_col (Js.float r) (Js.float gr) (Js.float bl)
+        gl##uniform4f pr.u_col (Js.float r) (Js.float gr) (Js.float bl)
           (Js.float a);
         gl##drawArrays gl##._TRIANGLES 0 t.major_verts;
         incr calls;
@@ -1710,7 +1721,7 @@ let draw_3d ?(fast = false) t (cam : Camera.t) ~view_zoom ~tilt
         let r, gr, bl, a =
           if dark then (0.68, 0.72, 0.78, 0.34) else (0.34, 0.36, 0.40, 0.36)
         in
-        gl##uniform4f t.u_col (Js.float r) (Js.float gr) (Js.float bl)
+        gl##uniform4f pr.u_col (Js.float r) (Js.float gr) (Js.float bl)
           (Js.float a);
         gl##drawArrays gl##._TRIANGLES t.major_verts t.rail_verts;
         incr calls;
@@ -1720,7 +1731,7 @@ let draw_3d ?(fast = false) t (cam : Camera.t) ~view_zoom ~tilt
         let r, gr, bl, a =
           if dark then (0.72, 0.72, 0.74, 0.30) else (0.40, 0.38, 0.36, 0.34)
         in
-        gl##uniform4f t.u_col (Js.float r) (Js.float gr) (Js.float bl)
+        gl##uniform4f pr.u_col (Js.float r) (Js.float gr) (Js.float bl)
           (Js.float a);
         gl##drawArrays gl##._TRIANGLES
           (t.major_verts + t.rail_verts)

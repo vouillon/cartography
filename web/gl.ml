@@ -66,13 +66,23 @@ let compile (gl : ctx) kind source =
   gl##compileShader s;
   s
 
-let program (gl : ctx) ~name ~vertex ~fragment =
+type pending_program = {
+  name : string;
+  p : WebGL.program Js.t;
+  vs : WebGL.shader Js.t;
+  fs : WebGL.shader Js.t;
+}
+
+let start_program (gl : ctx) ~name ~vertex ~fragment =
   let vs = compile gl gl##._VERTEX_SHADER_ vertex in
   let fs = compile gl gl##._FRAGMENT_SHADER_ fragment in
   let p = gl##createProgram in
   gl##attachShader p vs;
   gl##attachShader p fs;
   gl##linkProgram p;
+  { name; p; vs; fs }
+
+let finish_program (gl : ctx) { name; p; vs; fs } =
   let linked = Js.to_bool (gl##getProgramParameter p gl##._LINK_STATUS_) in
   let err =
     if linked then None
@@ -107,6 +117,9 @@ let program (gl : ctx) ~name ~vertex ~fragment =
   | Some msg ->
       gl##deleteProgram p;
       failwith msg
+
+let program (gl : ctx) ~name ~vertex ~fragment =
+  start_program gl ~name ~vertex ~fragment |> finish_program gl
 
 let attrib (gl : ctx) p name =
   let a = gl##getAttribLocation p (Js.string name) in

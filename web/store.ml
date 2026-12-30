@@ -116,6 +116,18 @@ let ask_persist t =
 let create ?(cap = -1.) ?(clear = false) ?(verify = false)
     ?(script = "store_worker.js") () =
   let g = Js.Unsafe.global in
+  let pre_key = Js.string "__preStore" in
+  let pre = Js.Unsafe.get g pre_key in
+  let has_pre = present pre in
+  if has_pre then Js.Unsafe.delete g pre_key;
+  let use_pre =
+    has_pre && cap =. -1. && (not clear)
+    && String.equal script "store_worker.js"
+  in
+  if has_pre && not use_pre then
+    ignore
+      (Js.Unsafe.meth_call (get_field pre "worker") "terminate" [||]
+        : Js.Unsafe.any);
   (* FileSystemSyncAccessHandle is exposed in workers only: the worker tests it at init. *)
   let has_opfs =
     present (Js.Unsafe.get g "Worker")
@@ -125,16 +137,23 @@ let create ?(cap = -1.) ?(clear = false) ?(verify = false)
   in
   if not has_opfs then Promise.resolve None
   else
-    match Js.Unsafe.new_obj (Js.Unsafe.get g "Worker") [| str script |] with
-    | exception _ -> Promise.resolve None
-    | worker ->
+    let worker_opt =
+      if use_pre then Some (get_field pre "worker")
+      else
+        match Js.Unsafe.new_obj (Js.Unsafe.get g "Worker") [| str script |] with
+        | exception _ -> None
+        | w -> Some w
+    in
+    match worker_opt with
+    | None -> Promise.resolve None
+    | Some worker ->
         let dead = ref false in
         let t =
           {
             worker;
             waiting = Int_tbl.create 64;
             dead;
-            next = 1;
+            next = (if use_pre then 2 else 1);
             keys = String_tbl.create 4096;
             persisted = None;
             verify;
@@ -156,32 +175,41 @@ let create ?(cap = -1.) ?(clear = false) ?(verify = false)
             fail_init None
           end
         in
-        Js.Unsafe.set worker (Js.string "onmessage")
-          (inj (Js.wrap_callback (fun ev -> on_message t ev)));
-        Js.Unsafe.set worker (Js.string "onerror")
-          (inj
-             (Js.wrap_callback (fun ev ->
-                  let msg =
-                    if defined ev "message" then
-                      to_string (get_field ev "message")
-                    else "worker failed to load"
-                  in
-                  Console.console##warn (Js.string ("store: " ^ msg));
-                  fail_worker msg)));
-        Js.Unsafe.set worker
-          (Js.string "onmessageerror")
-          (inj
-             (Js.wrap_callback (fun _ ->
-                  Console.console##warn
-                    (Js.string "store: worker message error");
-                  fail_worker "worker message error")));
+        let attach_handlers () =
+          Js.Unsafe.set worker (Js.string "onmessage")
+            (inj (Js.wrap_callback (fun ev -> on_message t ev)));
+          Js.Unsafe.set worker (Js.string "onerror")
+            (inj
+               (Js.wrap_callback (fun ev ->
+                    let msg =
+                      if defined ev "message" then
+                        to_string (get_field ev "message")
+                      else "worker failed to load"
+                    in
+                    Console.console##warn (Js.string ("store: " ^ msg));
+                    fail_worker msg)));
+          Js.Unsafe.set worker
+            (Js.string "onmessageerror")
+            (inj
+               (Js.wrap_callback (fun _ ->
+                    Console.console##warn
+                      (Js.string "store: worker message error");
+                    fail_worker "worker message error")))
+        in
+        let init_raw =
+          if use_pre then Promise.of_any (get_field pre "init")
+          else begin
+            attach_handlers ();
+            request t
+              [
+                ("op", str "init");
+                ("cap", num cap);
+                ("clear", inj (Js.bool clear));
+              ]
+          end
+        in
         let init =
-          request t
-            [
-              ("op", str "init");
-              ("cap", num cap);
-              ("clear", inj (Js.bool clear));
-            ]
+          init_raw
           |> Promise.map (fun d ->
               if defined d "error" then begin
                 Console.console##warn
@@ -192,6 +220,15 @@ let create ?(cap = -1.) ?(clear = false) ?(verify = false)
                 List.iter
                   (fun k -> String_tbl.replace t.keys k ())
                   (strings (get_field d "keys"));
+                if use_pre then begin
+                  attach_handlers ();
+                  let evs : Js.Unsafe.any Js.js_array Js.t =
+                    Js.Unsafe.coerce (Js.Unsafe.meth_call pre "takeEvents" [||])
+                  in
+                  for i = 0 to evs##.length - 1 do
+                    Js.Optdef.iter (Js.array_get evs i) (on_message t)
+                  done
+                end;
                 ask_persist t;
                 Some t
               end)

@@ -73,15 +73,19 @@ type places = {
   scale : [ `vec2 ] WebGL.uniformLocation Js.t;
 }
 
-type t = {
-  gl : Gl.ctx;
-  cam : Camera.t;
-  request : unit -> unit;
+type gpu = {
   picture : places;
   round : places;
   fill : [ `vec4 ] WebGL.uniformLocation Js.t;
   stroke : [ `vec4 ] WebGL.uniformLocation Js.t;
   radius : [ `vec2 ] WebGL.uniformLocation Js.t;
+}
+
+type t = {
+  gl : Gl.ctx;
+  cam : Camera.t;
+  request : unit -> unit;
+  gpu : gpu Lazy.t;
   mutable items : item list;  (** The last first. *)
 }
 
@@ -95,8 +99,8 @@ let dark () =
     (Dom_html.document##.body##.classList##contains (Js.string "theme-dark"))
 
 let create gl cam ~request =
-  let places name ~picture fragment =
-    let program = Gl.program gl ~name ~vertex:(vertex ~picture) ~fragment in
+  let finish_places pend =
+    let program = Gl.finish_program gl pend in
     {
       program;
       rect = Gl.uniform gl program "u_rect";
@@ -104,21 +108,27 @@ let create gl cam ~request =
       scale = Gl.uniform gl program "u_scale";
     }
   in
-  let picture = places "marks" ~picture:true picture
-  and round = places "disc" ~picture:false round in
-  gl##useProgram picture.program;
-  gl##uniform1i (Gl.uniform gl picture.program "u_tex") 0;
-  {
-    gl;
-    cam;
-    request;
-    picture;
-    round;
-    fill = Gl.uniform gl round.program "u_fill";
-    stroke = Gl.uniform gl round.program "u_stroke";
-    radius = Gl.uniform gl round.program "u_radius";
-    items = [];
-  }
+  let gpu =
+    lazy
+      (let p0 =
+         Gl.start_program gl ~name:"marks" ~vertex:(vertex ~picture:true)
+           ~fragment:picture
+       and p1 =
+         Gl.start_program gl ~name:"disc" ~vertex:(vertex ~picture:false)
+           ~fragment:round
+       in
+       let picture = finish_places p0 and round = finish_places p1 in
+       gl##useProgram picture.program;
+       gl##uniform1i (Gl.uniform gl picture.program "u_tex") 0;
+       {
+         picture;
+         round;
+         fill = Gl.uniform gl round.program "u_fill";
+         stroke = Gl.uniform gl round.program "u_stroke";
+         radius = Gl.uniform gl round.program "u_radius";
+       })
+  in
+  { gl; cam; request; gpu; items = [] }
 
 let changed t = t.request ()
 
@@ -212,6 +222,7 @@ let disc t ~fill ~stroke ~width ~x ~y r =
 
 let draw t =
   if not (List.is_empty t.items) then begin
+    let gpu = Lazy.force t.gpu in
     let gl = t.gl and dpr = t.cam.dpr in
     let items = List.rev t.items in
     t.items <- [];
@@ -233,22 +244,22 @@ let draw t =
       (function
         | Picture (i, angle, x, y) ->
             let tex = texture t i in
-            gl##useProgram t.picture.program;
+            gl##useProgram gpu.picture.program;
             gl##activeTexture gl##._TEXTURE0;
             gl##bindTexture gl##._TEXTURE_2D_ tex;
             (* On whole pixels, or it would be blurred. *)
-            draw t.picture (bounds i ~dpr)
+            draw gpu.picture (bounds i ~dpr)
               ~x:(Float.round (x *. dpr))
               ~y:(Float.round (y *. dpr))
               ~angle
         | Disc d ->
-            gl##useProgram t.round.program;
-            Line_program.set_colour gl t.fill d.fill;
-            Line_program.set_colour gl t.stroke d.stroke;
+            gl##useProgram gpu.round.program;
+            Line_program.set_colour gl gpu.fill d.fill;
+            Line_program.set_colour gl gpu.stroke d.stroke;
             let r = d.r *. dpr and hw = d.width *. dpr /. 2. in
-            gl##uniform2f t.radius (Js.float r) (Js.float hw);
+            gl##uniform2f gpu.radius (Js.float r) (Js.float hw);
             let e = r +. hw +. 1. in
-            draw t.round (-.e, -.e, e, e) ~x:(d.x *. dpr) ~y:(d.y *. dpr)
+            draw gpu.round (-.e, -.e, e, e) ~x:(d.x *. dpr) ~y:(d.y *. dpr)
               ~angle:0.)
       items
   end
