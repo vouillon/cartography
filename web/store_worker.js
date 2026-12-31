@@ -691,9 +691,7 @@ async function open(clear) {
     root.getDirectoryHandle('c', { create: true }),
     root.getDirectoryHandle('d', { create: true }),
     root.getDirectoryHandle('s', { create: true }),
-    // Leftovers of interrupted writes.
-    root.removeEntry('t', { recursive: true }).catch(() => {})
-      .then(() => root.getDirectoryHandle('t', { create: true })),
+    root.getDirectoryHandle('t', { create: true }),
     readIndex(),
   ]);
   cdir = cd;
@@ -732,13 +730,9 @@ async function open(clear) {
         legacyKnown.set(key, { size, atime });
       }
     }
-    // Open referenced slabs and list s/ for orphans in parallel.
-    const sdirNames = [];
-    await Promise.all([
-      (async () => {
-        for await (const [name] of sdir.entries()) sdirNames.push(name);
-      })(),
-      ...[...bySlab.entries()].map(async ([slabName, rows]) => {
+    // Open referenced slabs in parallel; orphan slab cleanup is deferred to release().
+    await Promise.all(
+      [...bySlab.entries()].map(async ([slabName, rows]) => {
         let fh;
         try {
           fh = await sdir.getFileHandle(slabName);
@@ -796,17 +790,13 @@ async function open(clear) {
           totalBytes += r.size;
         }
       }),
-    ]);
+    );
     // Pick a partially-filled owned slab as activeSlab to avoid slab proliferation across reloads.
     const limit = slabMax();
     for (const slab of slabs.values()) {
       if (slab.handle && slab.size < limit && (!activeSlab || slab.size < activeSlab.size)) {
         activeSlab = slab;
       }
-    }
-    // Remove orphan slab files not referenced by index.json (e.g. from a crash before persist).
-    for (const name of sdirNames) {
-      if (!slabs.has(name)) await sdir.removeEntry(name).catch(() => {});
     }
     // Only scan legacy c/ if index.json referenced legacy entries.
     if (legacyKnown.size > 0) {
@@ -951,6 +941,13 @@ async function release() {
     const old = [];
     for await (const [name] of ddir.entries()) if (/^d[0-9a-f]+\.[0-9a-f]+$/.test(name) && !files.has(name)) old.push(name);
     for (const name of old) await ddir.removeEntry(name).catch(() => {});
+    // Deferred crash-leftover cleanup (temp files in t/ and orphan slabs in s/).
+    const staleTmp = [];
+    for await (const [name] of tdir.entries()) staleTmp.push(name);
+    for (const name of staleTmp) await tdir.removeEntry(name).catch(() => {});
+    const orphanSlabs = [];
+    for await (const [name] of sdir.entries()) if (!slabs.has(name)) orphanSlabs.push(name);
+    for (const name of orphanSlabs) await sdir.removeEntry(name).catch(() => {});
   }).catch(() => {});
 }
 const releaseSoon = () => { if (!releaseTimer) releaseTimer = setTimeout(release, 0); };
@@ -1094,32 +1091,39 @@ function identityOf(bytes) {
   return sha ? sha128(bytes) : Promise.resolve(blake2b128(bytes));
 }
 
-async function readStoredManifest(url, offline) {
-  const old = datasets[url];
-  // The stored copy, if any: first, the one the last visit kept for this one (but not
-  // offline, where its files could not be fetched).
+async function readFileBuf(dir, name) {
   try {
-    if (offline) throw null;
-    const buf = await (await (await ddir.getFileHandle(nextFile(url))).getFile()).arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    const identity = await identityOf(bytes);
-    await enqueue(() => writeAtomic(ddir, datasetFile(url), bytes));
-    if (!old || old.identity !== identity)
-      datasets[url] = { identity, keys: old ? old.keys : [], previous: old ? old.identity : null };
-    await persistNow();
-    await dropNext(url);
-    return { buf, identity, previous: old ? old.identity : null };
-  } catch {
-    // None (or not readable, or offline): the current one.
-  }
-  try {
-    const f = await (await ddir.getFileHandle(datasetFile(url))).getFile();
-    const buf = await f.arrayBuffer();
-    const identity = (old && old.identity) || await identityOf(new Uint8Array(buf));
-    return { buf, identity, previous: old ? old.identity : null };
+    return await (await (await dir.getFileHandle(name)).getFile()).arrayBuffer();
   } catch {
     return null;
   }
+}
+
+async function readStoredManifest(url, offline) {
+  const old = datasets[url];
+  // Probe nextFile and datasetFile in parallel so a missing .next never adds a
+  // sequential OPFS round-trip before reading the current stored manifest.
+  const [nextBuf, curBuf] = await Promise.all([
+    offline ? null : readFileBuf(ddir, nextFile(url)),
+    readFileBuf(ddir, datasetFile(url)),
+  ]);
+  if (nextBuf) {
+    try {
+      const bytes = new Uint8Array(nextBuf);
+      const identity = await identityOf(bytes);
+      await enqueue(() => writeAtomic(ddir, datasetFile(url), bytes));
+      if (!old || old.identity !== identity)
+        datasets[url] = { identity, keys: old ? old.keys : [], previous: old ? old.identity : null };
+      await persistNow();
+      await dropNext(url);
+      return { buf: nextBuf, identity, previous: old ? old.identity : null };
+    } catch {
+      // Fall through to current stored copy.
+    }
+  }
+  if (!curBuf) return null;
+  const identity = (old && old.identity) || await identityOf(new Uint8Array(curBuf));
+  return { buf: curBuf, identity, previous: old ? old.identity : null };
 }
 
 async function readHeldVersion(url) {

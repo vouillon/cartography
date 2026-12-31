@@ -317,6 +317,9 @@ type t = {
   mutable last_own : P.ranking option;  (** Of the last job made. *)
   mutable last_pois : P.ranking option;
   mutable shown : (int list * int) option;  (** The job and step of [items]. *)
+  mutable instant_initial : bool;
+      (** True until the second placement arrives so the initial screen's labels
+          appear immediately without a 200 ms startup fade-in. *)
   trees : float array Int_tbl.t;  (** By label chunk. *)
   mutable trees_version : int;
   mutable shown_bearing : float;
@@ -616,6 +619,7 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     last_own = None;
     last_pois = None;
     shown = None;
+    instant_initial = true;
     trees = Int_tbl.create 64;
     trees_version = 0;
     shown_bearing = 0.;
@@ -827,6 +831,7 @@ let choose_again t =
   t.prep <- None;
   t.last_own <- None;
   t.last_pois <- None;
+  if Option.is_some t.shown then t.instant_initial <- false;
   t.shown <- None;
   t.step <- None;
   t.pending <- true;
@@ -1160,7 +1165,8 @@ and rasterise_ t (cam : Camera.t) ~moved ~force =
                   if every = 0 || !batch land every = 0 then
                     Text_atlas.flush t.atlas;
                   added := true;
-                  if it.dir >. 0. && not force then it.t0 <- time);
+                  if it.dir >. 0. && (not force) && not t.instant_initial then
+                    it.t0 <- time);
               loop rest
             end
       in
@@ -1355,10 +1361,13 @@ let apply_step t (cam : Camera.t) ~key ~k ~bearing ~cand ~reach
     | Some s -> Array.of_list (near_items ~ppu box s t.items)
     | None -> [||]
   in
+  let first_load = t.instant_initial && Option.is_none t.shown in
+  if Option.is_some t.shown then t.instant_initial <- false;
+  let stamp = if first_load then time -. fade_in_ms else time in
   let old = Item_tbl.create (2 * Array.length prev) in
   Array.iteri (fun i it -> Item_tbl.add old it i) prev;
   let kept = Array.make (Array.length prev) false in
-  let s = { own_placed; poi_placed; cand; reach; at = time } in
+  let s = { own_placed; poi_placed; cand; reach; at = stamp } in
   let fresh = ref [] in
   iter_near ~ppu box s (fun rank c p ->
       let it =
@@ -1367,7 +1376,7 @@ let apply_step t (cam : Camera.t) ~key ~k ~bearing ~cand ~reach
           p;
           rank;
           instance = P.instance p;
-          t0 = time;
+          t0 = stamp;
           dir = 1.;
           hid = Float.nan;
           plen = Float.nan;
@@ -2634,7 +2643,7 @@ let layout t (cam : Camera.t) =
           else begin
             if it.awaited then begin
               it.awaited <- false;
-              if it.dir >. 0. then it.t0 <- time
+              if it.dir >. 0. && not t.instant_initial then it.t0 <- time
             end;
             let already_hidden =
               below

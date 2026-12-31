@@ -5605,6 +5605,108 @@ let start_map hud url buf ~fetch_ms ~routing =
     | Some "ocaml", _ | _, None -> Direct
     | _, Some (w, _) -> Wasm w
   in
+  let smooth = not (Option.equal String.equal (param "smooth") (Some "0")) in
+  let smooth_tier_early =
+    match (smooth, m.chunk_format, decoder) with
+    | true, 3, Chunk_renderer.Wasm _ when Array.length m.tiers > 0 ->
+        Some (Array.length m.tiers - 1)
+    | _ -> None
+  in
+  let data_url = Filename.concat (Filename.dirname url) m.data in
+  (* M10: start reading the initial view's index pages from OPFS and initialize
+     the prestarted label_worker BEFORE Chunk_renderer.create so both run in
+     parallel with WebGL shader compilation. *)
+  let pages =
+    Map_pages.create ?store:!Offline.store m
+      ~url:(Filename.concat (Filename.dirname url) m.paging.index)
+  in
+  if Array.length m.paging.pages > 0 && Array.length m.tiers > 0 then begin
+    let w = float canvas##.clientWidth and h = float canvas##.clientHeight in
+    if w >. 0. && h >. 0. then begin
+      let cam = Camera.create () in
+      cam.width <- w;
+      cam.height <- h;
+      cam.dpr <-
+        (match Option.bind (param "dpr") float_of_string_opt with
+        | Some d when Float.is_finite d && d >. 0. -> d
+        | _ -> Js.to_float window##.devicePixelRatio);
+      let f = m.frame in
+      Camera.fit cam ~min_x:f.min_x ~min_y:f.min_y ~max_x:f.max_x ~max_y:f.max_y;
+      let persist_enabled = persists () in
+      let initial_view =
+        match Option.bind (start_view ()) parse_view with
+        | Some v -> Some v
+        | None -> (
+            match hash_view () with
+            | Some v -> Some v
+            | None when persist_enabled -> (
+                match load_saved_state url with
+                | Some (view, _) -> Some view
+                | None -> None)
+            | None -> None)
+      in
+      Option.iter
+        (fun (lon, lat, zoom, bearing) ->
+          if Float.is_finite lon && Float.is_finite lat && Float.is_finite zoom
+          then begin
+            cam.cx <- Mercator.x_of_lon lon -. f.origin_x;
+            cam.cy <- Mercator.y_of_lat (clamp_lat lat) -. f.origin_y;
+            cam.zoom <- Camera.clamp_zoom zoom;
+            Camera.set_bearing cam bearing
+          end)
+        initial_view;
+      let k =
+        match Option.bind (param "tier") int_of_string_opt with
+        | Some t when t >= 0 && t < Array.length m.tiers -> t
+        | _ ->
+            Chunk_policy.choose_tier m.tiers ~current:None ~hysteresis:0.3
+              ~zoom:cam.zoom
+      in
+      let box_of margin =
+        let min_x, min_y, max_x, max_y = Camera.view_box cam ~margin in
+        { Map_chunk.min_x; min_y; max_x; max_y }
+      in
+      let view = box_of 0. and wide = box_of 0.1 in
+      let missing labels tier box =
+        Map_manifest.missing_pages m ~labels ~tier box
+      in
+      let label_pages =
+        if not labels_enabled then []
+        else
+          List.filter
+            (fun j ->
+              let z = Map_manifest.label_tier_min_zoom m j in
+              z <=. 0. || cam.zoom >=. z)
+            (Map_manifest.label_tiers_of m ~tier:k)
+          |> List.concat_map (fun j -> missing true j wide)
+      in
+      let all = missing false k wide @ missing false 0 view @ label_pages in
+      if not (List.is_empty all) then
+        Map_pages.request pages all ~on_error:ignore
+    end
+  end;
+  let on_label_width = ref (fun ~cls:_ _ _ -> ()) in
+  let early_label_remote =
+    if
+      (not labels_enabled)
+      || Option.equal String.equal (param "labelworker") (Some "0")
+    then begin
+      Option.iter Label_remote.discard_pre !label_worker;
+      label_worker := None;
+      None
+    end
+    else
+      let r =
+        Label_remote.create ?pre:!label_worker ~manifest:buf m ~data_url
+          ?store:!Offline.store ~js:worker_js ~fail:(param "labelworkerfail")
+          ?hold:(Option.bind (param "labelworkerhold") float_of_string_opt)
+          ?smooth_tier:smooth_tier_early ~on_change
+          ~on_width:(fun ~cls s w -> !on_label_width ~cls s w)
+          ~on_urls:Offline.add_shell_urls ()
+      in
+      label_worker := None;
+      Some r
+  in
   (* dash=0: dashed layers drawn solid, ornaments left out; dashfit=0: no whole number of periods per
      polyline (the pattern starts at each polyline's first point); pattern=0: no area
      patterns; patband=B: their crossfade band at half levels (0: a jump); offset=0: no
@@ -5612,8 +5714,7 @@ let start_map hud url buf ~fetch_ms ~routing =
      painter's order without a depth buffer; shore=0: no shade along the
      shores; multidraw=0: disable WEBGL_multi_draw. *)
   let renderer =
-    Chunk_renderer.create ~decoder
-      ~smooth:(not (Option.equal String.equal (param "smooth") (Some "0")))
+    Chunk_renderer.create ~decoder ~smooth
       ~dashes:(match param "dash" with Some "0" -> false | _ -> true)
       ~dash_fit:(match param "dashfit" with Some "0" -> false | _ -> true)
       ~patterns:(match param "pattern" with Some "0" -> false | _ -> true)
@@ -5674,15 +5775,9 @@ let start_map hud url buf ~fetch_ms ~routing =
   (match param "casing" with
   | Some "0" -> Chunk_renderer.set_casing renderer false
   | _ -> ());
-  let data_url = Filename.concat (Filename.dirname url) m.data in
   let limit =
     Option.bind (param "cache") float_of_string_opt
     |> Option.map (fun mb -> int_of_float (mb *. 1048576.))
-  in
-  (* M10: the index file's pages, next to the manifest. *)
-  let pages =
-    Map_pages.create ?store:!Offline.store m
-      ~url:(Filename.concat (Filename.dirname url) m.paging.index)
   in
   (* chunkbudget=MS: ms of chunk reading and uploading per frame (default 8; 0: none). *)
   let budget =
@@ -5777,26 +5872,12 @@ let start_map hud url buf ~fetch_ms ~routing =
   | Some "0", Some ll -> Label_layer.set_hide ll false
   | _ -> ());
   (* Label worker (December 16, 2026; on by default, labelworker=0 to run on the
-     main thread): the label chunks fetched, decoded and placed by a worker
-     (label_worker.ml), the page drawing what it sends back (the page places
-     them itself if the worker fails); labelworkercheck=1: the widths it measured
-     measured again here and compared. *)
-  (match (param "labelworker", labels) with
-  | Some "0", _ | _, None ->
-      Option.iter Label_remote.discard_pre !label_worker;
-      label_worker := None
-  | _, Some ll ->
+     main thread): already initialized before Chunk_renderer.create above so
+     manifest parsing overlaps with WebGL shader linking. *)
+  (match (early_label_remote, labels) with
+  | Some r, Some ll ->
+      on_label_width := Label_layer.seed_width ll;
       Chunk_loader.set_remote_labels loader true;
-      let r =
-        Label_remote.create ?pre:!label_worker ~manifest:buf m ~data_url
-          ?store:!Offline.store ~js:worker_js ~fail:(param "labelworkerfail")
-          ?hold:(Option.bind (param "labelworkerhold") float_of_string_opt)
-          ?smooth_tier:(Chunk_renderer.smooth_tier renderer)
-          ~on_change
-          ~on_width:(Label_layer.seed_width ll)
-          ~on_urls:Offline.add_shell_urls ()
-      in
-      label_worker := None;
       Label_layer.set_check_widths ll
         (match param "labelworkercheck" with Some "1" -> true | _ -> false);
       Label_layer.set_remote_draw ll
@@ -5807,7 +5888,8 @@ let start_map hud url buf ~fetch_ms ~routing =
         ~source:(fun () -> Chunk_loader.label_request loader)
         ~on_fallback:(fun () ->
           Chunk_loader.set_remote_labels loader false;
-          on_change ()));
+          on_change ())
+  | _ -> ());
   let info =
     Printf.sprintf
       "%s: %.0f kB manifest, %d chunks (%.1f MB) · fetch %.0f ms · read %.1f ms\n\
