@@ -143,33 +143,137 @@ type built_tunnel = {
   bt_dy : float array;
 }
 
-module Cell_tbl = Hashtbl.Make (struct
-  type t = int * int
+(* The numbers held by the cells of a grid, in flat arrays: a table of lists keyed by
+   pairs allocated tens of megabytes a build in Paris. The entries of a cell are
+   found from the last added to the first. *)
+type grid = {
+  mutable heads : int array;
+      (** By hash of the cell, the last entry added, or -1; a power of two. *)
+  mutable mask : int;
+  mutable next : int array;  (** The entry before of the same hash, or -1. *)
+  mutable cell_x : int array;
+  mutable cell_y : int array;
+  mutable value : int array;
+  mutable used : int;
+}
 
-  let equal (a1, b1) (a2, b2) = a1 = a2 && b1 = b2
-  let hash (a, b) = a * 73856093 lxor (b * 19349663) land max_int
-end)
+let make_grid () =
+  {
+    heads = [||];
+    mask = 0;
+    next = [||];
+    cell_x = [||];
+    cell_y = [||];
+    value = [||];
+    used = 0;
+  }
+
+(* Empties [g], with room for [n] entries. *)
+let clear_grid g n =
+  let size = ref 16 in
+  while !size < n do
+    size := !size * 2
+  done;
+  if Array.length g.heads < !size then g.heads <- Array.make !size (-1)
+  else Array.fill g.heads 0 !size (-1);
+  g.mask <- !size - 1;
+  if Array.length g.next < n then begin
+    g.next <- Array.make n 0;
+    g.cell_x <- Array.make n 0;
+    g.cell_y <- Array.make n 0;
+    g.value <- Array.make n 0
+  end;
+  g.used <- 0
+
+let slot g cx cy = cx * 73856093 lxor (cy * 19349663) land g.mask
+
+let add_cell g cx cy v =
+  let e = g.used and h = slot g cx cy in
+  g.next.(e) <- g.heads.(h);
+  g.cell_x.(e) <- cx;
+  g.cell_y.(e) <- cy;
+  g.value.(e) <- v;
+  g.heads.(h) <- e;
+  g.used <- e + 1
+
+(* The entry [e], or the first after it, of this cell; -1: none. *)
+let rec in_cell g cx cy e =
+  if e < 0 || (g.cell_x.(e) = cx && g.cell_y.(e) = cy) then e
+  else in_cell g cx cy g.next.(e)
+
+let first_in g cx cy = in_cell g cx cy g.heads.(slot g cx cy)
+let next_in g cx cy e = in_cell g cx cy g.next.(e)
+
+(* The centre line of a tunnel, cut in short segments. *)
+type line = {
+  l_xs : float array;
+  l_ys : float array;
+  l_ds : float array;  (** Distance from the start. *)
+  l_orig : bool array;  (** Whether a point of the map. *)
+  l_step_min : float;
+  l_step_max : float;
+      (** The longest segments asked for with which it is cut the same. *)
+  l_len : float;
+  l_dx : float array;
+  l_dy : float array;
+  l_min_x : float;
+  l_min_y : float;
+  l_max_x : float;
+  l_max_y : float;
+  l_boxes : float array Lazy.t;
+      (** The boxes of each {!guide_block} segments: x0, y0, x1, y1. *)
+  l_tol : float;
+      (** The largest distance {!l_near} is for; what is found does not depend
+          on it. *)
+  l_near : grid Lazy.t;
+      (** By cell of a grid of three times that, the segments within [l_tol] of
+          some point there, in order: the tunnels of Paris are of a thousand
+          points, each projected on such another. *)
+}
 
 type guide = {
   g_kind : kind;
   g_portals : int;
-  g_len : float;
-  g_min_x : float;
-  g_min_y : float;
-  g_max_x : float;
-  g_max_y : float;
-  g_xs : float array;
-  g_ys : float array;
+  g_line : line;
   g_zs : float array;
-  g_dx : float array;
-  g_dy : float array;
-  g_boxes : float array Lazy.t;
-      (** The boxes of each {!guide_block} segments: x0, y0, x1, y1. *)
-  g_tol : float;  (** The largest distance {!g_near} is for. *)
-  g_near : int array Cell_tbl.t Lazy.t;
-      (** By cell of a grid ({!guide_cell}), the segments within [g_tol] of some
-          point there, in order: the tunnels of Paris are of a thousand points,
-          each projected on such another. *)
+}
+
+(* A line of the map and what was computed of it, which depends on nothing else. *)
+type path = {
+  parts : float array array;  (** The points of the polylines it is made of. *)
+  turned : bool array;  (** Whether each is taken from its end. *)
+  pts : float array Lazy.t;
+  length : float Lazy.t;
+  mutable line : line option;  (** As cut last. *)
+}
+
+(* A tunnel from portal to portal. *)
+type chain = {
+  pieces : int array;
+      (** The polylines it is made of ({!lines}): twice the index, plus 1 when
+          taken from its end. *)
+  path : path Lazy.t;
+  mutable portals : int;
+      (** Bit 0: a portal at the start; bit 1: at the end; -1: not known yet. *)
+}
+
+(* The tunnels of a kind in some chunks. *)
+type lines = {
+  items : polyline array;
+  item_chunk : int array;  (** The rank of the chunk of each. *)
+  chains : chain array Lazy.t;
+}
+
+(* The tunnels of the chunks of a tier. All here depends on the chunks, their order and
+   the scale only, not on what is visible nor on the ground: kept for the next build
+   (several follow each move of a still view, as the heights come). With other chunks or
+   another scale, the paths that are the same are still taken from it. *)
+type tier_lines = {
+  tl_chunks : chunk_data array;
+  tl_scale : float;
+  tl_major : lines;
+  tl_rail : lines;
+  tl_minor : lines;
 }
 
 type f32_ba = (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t
@@ -196,22 +300,6 @@ let ensure b extra =
         (Bigarray.Array1.sub next 0 b.len);
     b.data <- next
   end
-
-let push_v b x y z ox oy oz side hw along slen =
-  ensure b 10;
-  let o = b.len in
-  let a = b.data in
-  Bigarray.Array1.unsafe_set a o x;
-  Bigarray.Array1.unsafe_set a (o + 1) y;
-  Bigarray.Array1.unsafe_set a (o + 2) z;
-  Bigarray.Array1.unsafe_set a (o + 3) ox;
-  Bigarray.Array1.unsafe_set a (o + 4) oy;
-  Bigarray.Array1.unsafe_set a (o + 5) oz;
-  Bigarray.Array1.unsafe_set a (o + 6) side;
-  Bigarray.Array1.unsafe_set a (o + 7) hw;
-  Bigarray.Array1.unsafe_set a (o + 8) along;
-  Bigarray.Array1.unsafe_set a (o + 9) slen;
-  b.len <- o + 10
 
 type prog = {
   program : WebGL.program Js.t;
@@ -242,7 +330,8 @@ type t = {
   mutable built : built_tunnel array;
   mutable built_g_scale : float;
   mutable known_guides : guide list;
-  mutable debug_last : string;
+  mutable debug_last : string Lazy.t;
+  mutable lines : tier_lines list;  (** Of the last build. *)
   mutable version : int;
   mutable job : job option;
       (** A build in progress, over several frames as the view moves: what was
@@ -299,7 +388,8 @@ let create (gl : Gl.ctx) frame =
     built = [||];
     built_g_scale = 1.;
     known_guides = [];
-    debug_last = "";
+    debug_last = lazy "";
+    lines = [];
     version = 0;
     job = None;
     rebuild = Rebuild.make ();
@@ -389,168 +479,291 @@ let extract ~kind ~origin_x ~origin_y ~read ~first ~count =
     done;
     List.rev !acc
 
+(* In wasm, a float given to a function (Float.min too), captured by one, or stored in a
+   Bigarray is allocated: megabytes a build. So the inner loops below compare in place, and
+   functions leave their results in arrays kept from a build to the next ({!tip},
+   {!found}, {!pen}...), each only used within one step of a build. *)
+
+(* The floats are allocated by the caller, once each: then stored as they are. *)
+let push_v (a : f32_ba) o x y z ox oy oz side hw along slen =
+  Bigarray.Array1.unsafe_set a o x;
+  Bigarray.Array1.unsafe_set a (o + 1) y;
+  Bigarray.Array1.unsafe_set a (o + 2) z;
+  Bigarray.Array1.unsafe_set a (o + 3) ox;
+  Bigarray.Array1.unsafe_set a (o + 4) oy;
+  Bigarray.Array1.unsafe_set a (o + 5) oz;
+  Bigarray.Array1.unsafe_set a (o + 6) side;
+  Bigarray.Array1.unsafe_set a (o + 7) hw;
+  Bigarray.Array1.unsafe_set a (o + 8) along;
+  Bigarray.Array1.unsafe_set a (o + 9) slen
+
 let emit_seg b ~x0 ~y0 ~z0 ~x1 ~y1 ~z1 ~hw ~along0 ~along1 ~seg_len_m =
-  let sl = Float.max 0.01 seg_len_m in
+  let sl = if seg_len_m >. 0.01 then seg_len_m else 0.01 in
   let nsl = -.sl in
-  push_v b x0 y0 z0 x1 y1 z1 (-1.) hw along0 sl;
-  push_v b x0 y0 z0 x1 y1 z1 1. hw along0 sl;
-  push_v b x1 y1 z1 x0 y0 z0 1. hw along1 nsl;
-  push_v b x0 y0 z0 x1 y1 z1 (-1.) hw along0 sl;
-  push_v b x1 y1 z1 x0 y0 z0 1. hw along1 nsl;
-  push_v b x1 y1 z1 x0 y0 z0 (-1.) hw along1 nsl
+  ensure b 60;
+  let a = b.data and o = b.len in
+  push_v a o x0 y0 z0 x1 y1 z1 (-1.) hw along0 sl;
+  push_v a (o + 10) x0 y0 z0 x1 y1 z1 1. hw along0 sl;
+  push_v a (o + 20) x1 y1 z1 x0 y0 z0 1. hw along1 nsl;
+  push_v a (o + 30) x0 y0 z0 x1 y1 z1 (-1.) hw along0 sl;
+  push_v a (o + 40) x1 y1 z1 x0 y0 z0 1. hw along1 nsl;
+  push_v a (o + 50) x1 y1 z1 x0 y0 z0 (-1.) hw along1 nsl;
+  b.len <- o + 60
 
 module Int_tbl = Hashtbl.Make (Int)
 
-type chain = {
-  mutable alive : bool;
-  mutable visible : bool;
-  mutable pts : float array;
-}
+let cells = make_grid ()
 
-let rev_pts (pts : float array) =
-  let n = Array.length pts / 2 in
-  let out = Array.make (2 * n) 0. in
-  for i = 0 to n - 1 do
-    let j = n - 1 - i in
-    out.(2 * i) <- pts.(2 * j);
-    out.((2 * i) + 1) <- pts.((2 * j) + 1)
+let join (parts : float array array) (turned : bool array) =
+  if Array.length parts = 1 && not turned.(0) then parts.(0)
+  else begin
+    let n = Array.fold_left (fun n p -> n + (Array.length p / 2) - 1) 1 parts in
+    let out = Array.make (2 * n) 0. in
+    let at = ref 0 in
+    for i = 0 to Array.length parts - 1 do
+      let src = parts.(i) in
+      let np = Array.length src / 2 in
+      (* The first point is the last of the part before. *)
+      for k = if i = 0 then 0 else 1 to np - 1 do
+        let j = if turned.(i) then np - 1 - k else k in
+        out.(!at) <- src.(2 * j);
+        out.(!at + 1) <- src.((2 * j) + 1);
+        at := !at + 2
+      done
+    done;
+    out
+  end
+
+let chain_len (pts : float array) =
+  let np = Array.length pts / 2 in
+  let l = ref 0. in
+  for i = 0 to np - 2 do
+    l :=
+      !l
+      +. Float.hypot
+           (pts.(2 * (i + 1)) -. pts.(2 * i))
+           (pts.((2 * (i + 1)) + 1) -. pts.((2 * i) + 1))
   done;
-  out
+  !l
 
-(* Outward unit tangent at an endpoint of [pts] (pointing away from the chain). *)
-let end_dir (pts : float array) is_end =
-  let n = Array.length pts / 2 in
-  if n < 2 then (1., 0.)
-  else
-    let dx, dy =
-      if is_end then
-        ( pts.(2 * (n - 1)) -. pts.(2 * (n - 2)),
-          pts.((2 * (n - 1)) + 1) -. pts.((2 * (n - 2)) + 1) )
-      else (pts.(0) -. pts.(2), pts.(1) -. pts.(3))
-    in
-    let l = Float.hypot dx dy in
-    if l >. 1e-6 then (dx /. l, dy /. l) else (1., 0.)
+let path_key (parts : float array array) =
+  let p = parts.(0) in
+  (int_of_float p.(0) * 31) + int_of_float p.(1) + Array.length parts
+
+(* The path of these parts, that of [known] if there. *)
+let path known parts turned =
+  let same p =
+    Array.length p.parts = Array.length parts
+    && Array.for_all2 ( == ) p.parts parts
+    && Array.for_all2 Bool.equal p.turned turned
+  in
+  match List.find_opt same (Int_tbl.find_all known (path_key parts)) with
+  | Some p -> p
+  | None ->
+      let pts = lazy (join parts turned) in
+      {
+        parts;
+        turned;
+        pts;
+        length = lazy (chain_len (Lazy.force pts));
+        line = None;
+      }
+
+let chain_pts ch = Lazy.force (Lazy.force ch.path).pts
+
+(* The end being extended: its position, its outward direction. *)
+let tip = Array.make 4 0.
+
+(* Outward unit tangent at the point [k] of [pts], from [px, py] before it. *)
+let set_tip (pts : float array) k ~px ~py =
+  let x = pts.(2 * k) and y = pts.((2 * k) + 1) in
+  let dx = x -. px and dy = y -. py in
+  let l = Float.hypot dx dy in
+  tip.(0) <- x;
+  tip.(1) <- y;
+  tip.(2) <- (if l >. 1e-6 then dx /. l else 1.);
+  tip.(3) <- (if l >. 1e-6 then dy /. l else 0.)
+
+(* The best continuation at the {!tip}: twice a polyline of [items], plus 1 if by its
+   end; -1: none. *)
+let find_match (items : polyline array) (free : bool array) ~g_scale =
+  let snap_r = 4.5 *. g_scale in
+  let snap_r2 = snap_r *. snap_r in
+  let inv_cell = 1. /. (6.0 *. g_scale) in
+  let x = tip.(0) and y = tip.(1) and dx1 = tip.(2) and dy1 = tip.(3) in
+  let gx = int_of_float (Float.floor (x *. inv_cell))
+  and gy = int_of_float (Float.floor (y *. inv_cell)) in
+  let best = ref (-1) and best_score = ref Float.neg_infinity in
+  for cy = gy - 1 to gy + 1 do
+    for cx = gx - 1 to gx + 1 do
+      let e = ref (first_in cells cx cy) in
+      while !e >= 0 do
+        let v = cells.value.(!e) in
+        if free.(v lsr 1) then begin
+          let pts = items.(v lsr 1).pts in
+          let n = Array.length pts / 2 in
+          let k = if v land 1 = 1 then n - 1 else 0 in
+          let x2 = pts.(2 * k) and y2 = pts.((2 * k) + 1) in
+          let ddx = x2 -. x and ddy = y2 -. y in
+          let d2 = (ddx *. ddx) +. (ddy *. ddy) in
+          if d2 <=. snap_r2 then begin
+            (* Its outward tangent should oppose that of the tip. *)
+            let k' = if v land 1 = 1 then n - 2 else 1 in
+            let dx = x2 -. pts.(2 * k') and dy = y2 -. pts.((2 * k') + 1) in
+            let l = Float.hypot dx dy in
+            let dx2 = if l >. 1e-6 then dx /. l else 1.
+            and dy2 = if l >. 1e-6 then dy /. l else 0. in
+            let align = -.((dx1 *. dx2) +. (dy1 *. dy2)) in
+            let score = align -. (0.2 *. d2 /. snap_r2) in
+            if score >. !best_score then begin
+              best_score := score;
+              best := v
+            end
+          end
+        end;
+        e := next_in cells cx cy !e
+      done
+    done
+  done;
+  !best
 
 (* Stitches tunnel segments across chunk borders and shatter-grid cuts into
    continuous portal-to-portal chains. When multiple segments meet at a
-   junction, prefers the straightest continuation. *)
-let stitch ~g_scale (items : (bool * polyline) list) =
-  let arr =
-    Array.of_list
-      (List.map
-         (fun (vis, (pl : polyline)) ->
-           { alive = true; visible = vis; pts = pl.pts })
-         items)
+   junction, prefers the straightest continuation.
+
+   A chain is extended as far as possible from the first polyline left. So those still
+   free are whole polylines (of two points at least, see {!extract}), and none of them has
+   an end near those of a finished chain. *)
+let stitch ~g_scale ~known_paths (items : polyline array) =
+  let m = Array.length items in
+  let chain pieces =
+    let pieces = Array.of_list pieces in
+    let path =
+      lazy
+        (path known_paths
+           (Array.map (fun p -> items.(p lsr 1).pts) pieces)
+           (Array.map (fun p -> p land 1 = 1) pieces))
+    in
+    { pieces; path; portals = -1 }
   in
-  let m = Array.length arr in
-  if m <= 1 then Array.to_list arr
-  else begin
-    let snap_r = 4.5 *. g_scale in
-    let snap_r2 = snap_r *. snap_r in
-    let cell_sz = 6.0 *. g_scale in
-    let inv_cell = 1. /. cell_sz in
-    let grid : (int * bool) list Cell_tbl.t =
-      Cell_tbl.create (max 16 (2 * m))
-    in
-    let cell_of x y =
-      ( int_of_float (Float.floor (x *. inv_cell)),
-        int_of_float (Float.floor (y *. inv_cell)) )
-    in
-    let end_xy c is_end =
-      let n = Array.length c.pts / 2 in
-      let k = if is_end then n - 1 else 0 in
-      (c.pts.(2 * k), c.pts.((2 * k) + 1))
-    in
-    let add_end idx is_end =
-      let x, y = end_xy arr.(idx) is_end in
-      let key = cell_of x y in
-      let prev = Option.value ~default:[] (Cell_tbl.find_opt grid key) in
-      Cell_tbl.replace grid key ((idx, is_end) :: prev)
-    in
-    for i = 0 to m - 1 do
-      add_end i false;
-      add_end i true
-    done;
-    let find_match idx is_end =
-      let x, y = end_xy arr.(idx) is_end in
-      let dx1, dy1 = end_dir arr.(idx).pts is_end in
-      let gx, gy = cell_of x y in
-      let best = ref None in
-      let best_score = ref Float.neg_infinity in
-      for dy = -1 to 1 do
-        for dx = -1 to 1 do
-          match Cell_tbl.find_opt grid (gx + dx, gy + dy) with
-          | None -> ()
-          | Some entries ->
-              List.iter
-                (fun (j, j_end) ->
-                  if j <> idx && arr.(j).alive then begin
-                    let x2, y2 = end_xy arr.(j) j_end in
-                    let ddx = x2 -. x and ddy = y2 -. y in
-                    let d2 = (ddx *. ddx) +. (ddy *. ddy) in
-                    if d2 <=. snap_r2 then begin
-                      (* Outward tangent of [j] should oppose outward tangent of [idx]. *)
-                      let dx2, dy2 = end_dir arr.(j).pts j_end in
-                      let align = -.((dx1 *. dx2) +. (dy1 *. dy2)) in
-                      let score = align -. (0.2 *. d2 /. snap_r2) in
-                      if score >. !best_score then begin
-                        best_score := score;
-                        best := Some (j, j_end)
-                      end
-                    end
-                  end)
-                entries
-        done
-      done;
-      !best
-    in
-    let try_extend idx is_end =
-      let rec loop () =
-        if arr.(idx).alive then
-          match find_match idx is_end with
-          | None -> ()
-          | Some (j, j_end) ->
-              let c1 = arr.(idx) and c2 = arr.(j) in
-              if is_end then begin
-                let p1 = c1.pts in
-                let p2 = if not j_end then c2.pts else rev_pts c2.pts in
-                let n1 = Array.length p1 / 2 and n2 = Array.length p2 / 2 in
-                let merged = Array.make (2 * (n1 + n2 - 1)) 0. in
-                Array.blit p1 0 merged 0 (2 * n1);
-                Array.blit p2 2 merged (2 * n1) (2 * (n2 - 1));
-                c1.pts <- merged;
-                c1.visible <- c1.visible || c2.visible;
-                c2.alive <- false;
-                add_end idx true
-              end
-              else begin
-                let p1 = c1.pts in
-                let p2 = if j_end then c2.pts else rev_pts c2.pts in
-                let n2 = Array.length p2 / 2 and n1 = Array.length p1 / 2 in
-                let merged = Array.make (2 * (n2 + n1 - 1)) 0. in
-                Array.blit p2 0 merged 0 (2 * n2);
-                Array.blit p1 2 merged (2 * n2) (2 * (n1 - 1));
-                c1.pts <- merged;
-                c1.visible <- c1.visible || c2.visible;
-                c2.alive <- false;
-                add_end idx false
-              end;
-              loop ()
+  let inv_cell = 1. /. (6.0 *. g_scale) in
+  clear_grid cells (2 * m);
+  for i = 0 to m - 1 do
+    let pts = items.(i).pts in
+    let last = Array.length pts - 2 in
+    for e = 0 to 1 do
+      let k = e * last in
+      add_cell cells
+        (int_of_float (Float.floor (pts.(k) *. inv_cell)))
+        (int_of_float (Float.floor (pts.(k + 1) *. inv_cell)))
+        ((2 * i) + e)
+    done
+  done;
+  let free = Array.make m true in
+  let rec extend is_end acc =
+    match find_match items free ~g_scale with
+    | -1 -> acc
+    | v ->
+        let j = v lsr 1 and by_end = v land 1 = 1 in
+        free.(j) <- false;
+        let pts = items.(j).pts in
+        let n = Array.length pts / 2 in
+        let k = if by_end then 0 else n - 1 in
+        (* The point before the new tip; the first of the piece is dropped when put after
+           others. *)
+        begin if is_end && n = 2 then set_tip pts k ~px:tip.(0) ~py:tip.(1)
+        else
+          let k' = if by_end then 1 else n - 2 in
+          set_tip pts k ~px:pts.(2 * k') ~py:pts.((2 * k') + 1)
+        end;
+        extend is_end (((2 * j) + Bool.to_int (Bool.equal by_end is_end)) :: acc)
+  in
+  let out = ref [] in
+  for i = 0 to m - 1 do
+    if free.(i) then begin
+      free.(i) <- false;
+      let pts = items.(i).pts in
+      let n = Array.length pts / 2 in
+      set_tip pts (n - 1) ~px:pts.(2 * (n - 2)) ~py:pts.((2 * (n - 2)) + 1);
+      let after = extend true [] in
+      set_tip pts 0 ~px:pts.(2) ~py:pts.(3);
+      let before = extend false [] in
+      out := chain (before @ ((2 * i) :: List.rev after)) :: !out
+    end
+  done;
+  Array.of_list (List.rev !out)
+
+let paths_of (known : tier_lines list) =
+  let paths = Int_tbl.create 256 in
+  let add lines =
+    if Lazy.is_val lines.chains then
+      Array.iter
+        (fun ch ->
+          if Lazy.is_val ch.path then
+            let p = Lazy.force ch.path in
+            Int_tbl.add paths (path_key p.parts) p)
+        (Lazy.force lines.chains)
+  in
+  List.iter
+    (fun l ->
+      add l.tl_major;
+      add l.tl_rail;
+      add l.tl_minor)
+    known;
+  paths
+
+(* The tunnels of the chunks, those of [known] if they are the same. *)
+let tier_lines known ~known_paths ~g_scale (chunks : chunk_data array) =
+  let same_chunk (a : chunk_data) (b : chunk_data) =
+    a.c_id = b.c_id && a.c_tunnels == b.c_tunnels
+    && a.c_road_ends == b.c_road_ends
+    && a.c_rail_ends == b.c_rail_ends
+  in
+  match
+    List.find_opt
+      (fun l ->
+        l.tl_scale =. g_scale
+        && Array.length l.tl_chunks = Array.length chunks
+        && Array.for_all2 same_chunk l.tl_chunks chunks)
+      known
+  with
+  | Some l -> l
+  | None ->
+      (* Now: kept by the paths not asked for, [known] would keep the one before it, and
+         so on. *)
+      let known_paths = Lazy.force known_paths in
+      let of_kind kind =
+        let items = ref [] and of_chunk = ref [] in
+        Array.iteri
+          (fun i (c : chunk_data) ->
+            List.iter
+              (fun (pl : polyline) ->
+                if pl.kind == kind then begin
+                  items := pl :: !items;
+                  of_chunk := i :: !of_chunk
+                end)
+              c.c_tunnels)
+          chunks;
+        let items = Array.of_list !items in
+        {
+          items;
+          item_chunk = Array.of_list !of_chunk;
+          chains = lazy (stitch ~g_scale ~known_paths items);
+        }
       in
-      loop ()
-    in
-    for i = 0 to m - 1 do
-      if arr.(i).alive then begin
-        try_extend i true;
-        try_extend i false
-      end
-    done;
-    let out = ref [] in
-    for i = m - 1 downto 0 do
-      if arr.(i).alive then out := arr.(i) :: !out
-    done;
-    !out
-  end
+      {
+        tl_chunks = chunks;
+        tl_scale = g_scale;
+        tl_major = of_kind Major;
+        tl_rail = of_kind Rail;
+        tl_minor = of_kind Minor;
+      }
+
+let visible_chains lines (chunk_visible : bool array) chains =
+  let visible ch =
+    Array.exists (fun p -> chunk_visible.(lines.item_chunk.(p lsr 1))) ch.pieces
+  in
+  Array.of_seq (Seq.filter visible (Array.to_seq chains))
 
 let smoothstep e0 e1 x =
   if e1 <=. e0 then 1.
@@ -558,84 +771,216 @@ let smoothstep e0 e1 x =
     let t = Float.max 0. (Float.min 1. ((x -. e0) /. (e1 -. e0))) in
     t *. t *. (3. -. (2. *. t))
 
-let subdivide (pts : float array) max_step =
-  let n = Array.length pts / 2 in
-  let xs = ref [] and ys = ref [] and ds = ref [] and orig = ref [] in
-  let acc = ref 0. in
-  let add x y d is_orig =
-    xs := x :: !xs;
-    ys := y :: !ys;
-    ds := d :: !ds;
-    orig := is_orig :: !orig
-  in
-  add pts.(0) pts.(1) 0. true;
-  for i = 0 to n - 2 do
+let guide_block = 16
+
+let segment_boxes (xs : float array) (ys : float array) =
+  let segs = Array.length xs - 1 in
+  let n = ((max 1 segs - 1) / guide_block) + 1 in
+  let boxes = Array.make (4 * n) 0. in
+  for i = 0 to n - 1 do
+    let x0 = ref Float.infinity and y0 = ref Float.infinity in
+    let x1 = ref Float.neg_infinity and y1 = ref Float.neg_infinity in
+    for k = i * guide_block to min segs ((i + 1) * guide_block) do
+      let x = xs.(k) and y = ys.(k) in
+      if x <. !x0 then x0 := x;
+      if x >. !x1 then x1 := x;
+      if y <. !y0 then y0 := y;
+      if y >. !y1 then y1 := y
+    done;
+    boxes.(4 * i) <- !x0;
+    boxes.((4 * i) + 1) <- !y0;
+    boxes.((4 * i) + 2) <- !x1;
+    boxes.((4 * i) + 3) <- !y1
+  done;
+  boxes
+
+let near_segments ~tol (xs : float array) (ys : float array) =
+  let inv = 1. /. (3. *. tol) in
+  let near = make_grid () in
+  (* Counted, then added, from the last: they are found from the first. *)
+  let count = ref 0 in
+  for pass = 0 to 1 do
+    if pass = 1 then clear_grid near !count;
+    for k = Array.length xs - 2 downto 0 do
+      let xa = xs.(k) and xb = xs.(k + 1) in
+      let ya = ys.(k) and yb = ys.(k + 1) in
+      let x0 = if xa <. xb then xa else xb
+      and x1 = if xa <. xb then xb else xa in
+      let y0 = if ya <. yb then ya else yb
+      and y1 = if ya <. yb then yb else ya in
+      let cx0 = int_of_float (Float.floor ((x0 -. tol) *. inv))
+      and cx1 = int_of_float (Float.floor ((x1 +. tol) *. inv))
+      and cy0 = int_of_float (Float.floor ((y0 -. tol) *. inv))
+      and cy1 = int_of_float (Float.floor ((y1 +. tol) *. inv)) in
+      if pass = 0 then count := !count + ((cx1 - cx0 + 1) * (cy1 - cy0 + 1))
+      else
+        for cy = cy0 to cy1 do
+          for cx = cx0 to cx1 do
+            add_cell near cx cy k
+          done
+        done
+    done
+  done;
+  near
+
+(* The points of the line being cut: x, y, distance, whether of the map. *)
+let cut_xs = ref (Array.make 256 0.)
+let cut_ys = ref (Array.make 256 0.)
+let cut_ds = ref (Array.make 256 0.)
+let cut_orig = ref (Array.make 256 false)
+
+let cut_room n =
+  let have = Array.length !cut_xs in
+  if n > have then begin
+    let size = max n (2 * have) in
+    let grow a zero =
+      let next = Array.make size zero in
+      Array.blit !a 0 next 0 have;
+      a := next
+    in
+    let grow_floats (a : float array ref) =
+      let next = Array.make size 0. in
+      Array.blit !a 0 next 0 have;
+      a := next
+    in
+    grow_floats cut_xs;
+    grow_floats cut_ys;
+    grow_floats cut_ds;
+    grow cut_orig false
+  end
+
+let subdivide ~g_scale (pts : float array) max_step =
+  let np = Array.length pts / 2 in
+  cut_room 1;
+  !cut_xs.(0) <- pts.(0);
+  !cut_ys.(0) <- pts.(1);
+  !cut_ds.(0) <- 0.;
+  !cut_orig.(0) <- true;
+  let n = ref 1 and acc = ref 0. in
+  let step_min = ref 0. and step_max = ref Float.infinity in
+  for i = 0 to np - 2 do
     let x0 = pts.(2 * i) and y0 = pts.((2 * i) + 1) in
     let x1 = pts.(2 * (i + 1)) and y1 = pts.((2 * (i + 1)) + 1) in
     let seg = Float.hypot (x1 -. x0) (y1 -. y0) in
     if seg >. 1e-4 then begin
       let pieces = max 1 (int_of_float (Float.ceil (seg /. max_step))) in
+      (* A little less than between those for one piece more or less, for the rounding. *)
+      let least = seg /. float pieces *. 1.000000001 in
+      if least >. !step_min then step_min := least;
+      if pieces > 1 then begin
+        let most = seg /. float (pieces - 1) *. 0.999999999 in
+        if most <. !step_max then step_max := most
+      end;
+      cut_room (!n + pieces);
+      let xs = !cut_xs and ys = !cut_ys and ds = !cut_ds in
       for k = 1 to pieces do
         let f = float k /. float pieces in
-        add
-          (x0 +. (f *. (x1 -. x0)))
-          (y0 +. (f *. (y1 -. y0)))
-          (!acc +. (f *. seg))
-          (k = pieces)
+        let o = !n + k - 1 in
+        xs.(o) <- x0 +. (f *. (x1 -. x0));
+        ys.(o) <- y0 +. (f *. (y1 -. y0));
+        ds.(o) <- !acc +. (f *. seg);
+        !cut_orig.(o) <- k = pieces
       done;
+      n := !n + pieces;
       acc := !acc +. seg
     end
   done;
-  ( Array.of_list (List.rev !xs),
-    Array.of_list (List.rev !ys),
-    Array.of_list (List.rev !ds),
-    Array.of_list (List.rev !orig),
-    !acc )
+  let n = !n in
+  let xs = Array.sub !cut_xs 0 n and ys = Array.sub !cut_ys 0 n in
+  let dxs = Array.make (n - 1) 1. and dys = Array.make (n - 1) 0. in
+  let min_x = ref Float.infinity
+  and min_y = ref Float.infinity
+  and max_x = ref Float.neg_infinity
+  and max_y = ref Float.neg_infinity in
+  for k = 0 to n - 1 do
+    let x = xs.(k) and y = ys.(k) in
+    if x <. !min_x then min_x := x;
+    if x >. !max_x then max_x := x;
+    if y <. !min_y then min_y := y;
+    if y >. !max_y then max_y := y
+  done;
+  for k = 0 to n - 2 do
+    let vx = xs.(k + 1) -. xs.(k) and vy = ys.(k + 1) -. ys.(k) in
+    let l = Float.hypot vx vy in
+    if l >. 1e-5 then begin
+      dxs.(k) <- vx /. l;
+      dys.(k) <- vy /. l
+    end
+  done;
+  (* The scale changes a little with the latitude. *)
+  let l_tol = 1.1 *. (45. *. g_scale) in
+  {
+    l_xs = xs;
+    l_ys = ys;
+    l_ds = Array.sub !cut_ds 0 n;
+    l_orig = Array.sub !cut_orig 0 n;
+    l_step_min = !step_min;
+    l_step_max = !step_max;
+    l_len = !acc;
+    l_dx = dxs;
+    l_dy = dys;
+    l_min_x = !min_x;
+    l_min_y = !min_y;
+    l_max_x = !max_x;
+    l_max_y = !max_y;
+    l_tol;
+    l_boxes = lazy (segment_boxes xs ys);
+    l_near = lazy (near_segments ~tol:l_tol xs ys);
+  }
 
-(* Batch O(T + R) surface portal check: indexes all tunnel chain endpoints in a
-   spatial grid, then scans surface road/rail endpoints once across overlapping
-   chunks. *)
+let path_line ~g_scale path max_step =
+  match path.line with
+  | Some l
+    when max_step >=. l.l_step_min && max_step <=. l.l_step_max
+         && 45. *. g_scale <=. l.l_tol ->
+      l
+  | _ ->
+      let l = subdivide ~g_scale (Lazy.force path.pts) max_step in
+      path.line <- Some l;
+      l
+
+(* Batch O(T + R) surface portal check: indexes the chain endpoints not checked yet in
+   a spatial grid, each in all the cells around it, then scans surface road/rail
+   endpoints once across overlapping chunks. *)
 let mark_surface_portals ~snap_r ~is_rail (tier_chunks : chunk_data array)
     (chains : chain array) =
-  let n = Array.length chains in
-  let p0 = Array.make n false and p1 = Array.make n false in
-  if n = 0 || Array.length tier_chunks = 0 then (p0, p1)
-  else begin
+  let todo = ref 0 in
+  Array.iter (fun ch -> if ch.portals < 0 then incr todo) chains;
+  if !todo > 0 then begin
     let r2 = snap_r *. snap_r in
     let inv_cell = 1. /. snap_r in
-    let grid : (int * bool * float * float) list Cell_tbl.t =
-      Cell_tbl.create (max 16 (2 * n))
-    in
+    clear_grid cells (18 * !todo);
     let min_x = ref Float.infinity
     and min_y = ref Float.infinity
     and max_x = ref Float.neg_infinity
     and max_y = ref Float.neg_infinity in
-    let insert idx is_end x y =
-      if x <. !min_x then min_x := x;
-      if x >. !max_x then max_x := x;
-      if y <. !min_y then min_y := y;
-      if y >. !max_y then max_y := y;
-      let key =
-        ( int_of_float (Float.floor (x *. inv_cell)),
-          int_of_float (Float.floor (y *. inv_cell)) )
-      in
-      let prev = Option.value ~default:[] (Cell_tbl.find_opt grid key) in
-      Cell_tbl.replace grid key ((idx, is_end, x, y) :: prev)
-    in
-    for i = 0 to n - 1 do
-      let pts = chains.(i).pts in
-      let np = Array.length pts / 2 in
-      if np >= 2 then begin
-        insert i false pts.(0) pts.(1);
-        insert i true pts.(2 * (np - 1)) pts.((2 * (np - 1)) + 1)
+    for i = 0 to Array.length chains - 1 do
+      let ch = chains.(i) in
+      if ch.portals < 0 then begin
+        ch.portals <- 0;
+        let pts = chain_pts ch in
+        let last = Array.length pts - 2 in
+        for e = 0 to 1 do
+          let x = pts.(e * last) and y = pts.((e * last) + 1) in
+          if x <. !min_x then min_x := x;
+          if x >. !max_x then max_x := x;
+          if y <. !min_y then min_y := y;
+          if y >. !max_y then max_y := y;
+          let gx = int_of_float (Float.floor (x *. inv_cell))
+          and gy = int_of_float (Float.floor (y *. inv_cell)) in
+          for cy = gy - 1 to gy + 1 do
+            for cx = gx - 1 to gx + 1 do
+              add_cell cells cx cy ((2 * i) + e)
+            done
+          done
+        done
       end
     done;
     let bx0 = !min_x -. snap_r
     and by0 = !min_y -. snap_r
     and bx1 = !max_x +. snap_r
     and by1 = !max_y +. snap_r in
-    let nc = Array.length tier_chunks in
-    for ci = 0 to nc - 1 do
+    for ci = 0 to Array.length tier_chunks - 1 do
       let c = Array.unsafe_get tier_chunks ci in
       let b = c.c_box in
       if
@@ -650,90 +995,55 @@ let mark_surface_portals ~snap_r ~is_rail (tier_chunks : chunk_data array)
           if ex >=. bx0 && ex <=. bx1 && ey >=. by0 && ey <=. by1 then begin
             let gx = int_of_float (Float.floor (ex *. inv_cell))
             and gy = int_of_float (Float.floor (ey *. inv_cell)) in
-            for dy = -1 to 1 do
-              for dx = -1 to 1 do
-                match Cell_tbl.find_opt grid (gx + dx, gy + dy) with
-                | None -> ()
-                | Some entries ->
-                    List.iter
-                      (fun (idx, is_end, px, py) ->
-                        let hit = if is_end then p1.(idx) else p0.(idx) in
-                        if not hit then begin
-                          let ddx = ex -. px and ddy = ey -. py in
-                          if (ddx *. ddx) +. (ddy *. ddy) <=. r2 then
-                            if is_end then p1.(idx) <- true
-                            else p0.(idx) <- true
-                        end)
-                      entries
-              done
+            let e = ref (first_in cells gx gy) in
+            while !e >= 0 do
+              let v = cells.value.(!e) in
+              let ch = chains.(v lsr 1) and bit = 1 + (v land 1) in
+              if ch.portals land bit = 0 then begin
+                let pts = chain_pts ch in
+                let k = if bit = 1 then 0 else Array.length pts - 2 in
+                let ddx = ex -. pts.(k) and ddy = ey -. pts.(k + 1) in
+                if (ddx *. ddx) +. (ddy *. ddy) <=. r2 then
+                  ch.portals <- ch.portals lor bit
+              end;
+              e := next_in cells gx gy !e
             done
           end;
           j := !j + 2
         done
       end
-    done;
-    (p0, p1)
+    done
   end
 
-let guide_cell tol = 3. *. tol
-let guide_block = 16
+(* What {!project_onto_guide} found: the square of the distance, the height. *)
+let found = Array.make 2 0.
 
-let segment_boxes xs ys =
-  let segs = Array.length xs - 1 in
-  let n = ((max 1 segs - 1) / guide_block) + 1 in
-  let boxes = Array.make (4 * n) 0. in
-  for i = 0 to n - 1 do
-    let x0 = ref Float.infinity and y0 = ref Float.infinity in
-    let x1 = ref Float.neg_infinity and y1 = ref Float.neg_infinity in
-    for k = i * guide_block to min segs ((i + 1) * guide_block) do
-      x0 := Float.min !x0 xs.(k);
-      x1 := Float.max !x1 xs.(k);
-      y0 := Float.min !y0 ys.(k);
-      y1 := Float.max !y1 ys.(k)
-    done;
-    boxes.(4 * i) <- !x0;
-    boxes.((4 * i) + 1) <- !y0;
-    boxes.((4 * i) + 2) <- !x1;
-    boxes.((4 * i) + 3) <- !y1
-  done;
-  boxes
-
-let near_segments ~tol xs ys =
-  let inv = 1. /. guide_cell tol in
-  let cell v = int_of_float (Float.floor (v *. inv)) in
-  let lists = Cell_tbl.create 64 in
-  for k = Array.length xs - 2 downto 0 do
-    let x0 = Float.min xs.(k) xs.(k + 1) and x1 = Float.max xs.(k) xs.(k + 1) in
-    let y0 = Float.min ys.(k) ys.(k + 1) and y1 = Float.max ys.(k) ys.(k + 1) in
-    for cy = cell (y0 -. tol) to cell (y1 +. tol) do
-      for cx = cell (x0 -. tol) to cell (x1 +. tol) do
-        let l = Option.value ~default:[] (Cell_tbl.find_opt lists (cx, cy)) in
-        Cell_tbl.replace lists (cx, cy) (k :: l)
-      done
-    done
-  done;
-  let near = Cell_tbl.create (Cell_tbl.length lists) in
-  Cell_tbl.iter (fun c l -> Cell_tbl.replace near c (Array.of_list l)) lists;
-  near
-
-let project_onto_guide ~tol (g : guide) ~x ~y ~dx ~dy =
+(* Whether the point [k] of [l], along its segment [sk], is on [g]: see {!found}. *)
+let project_onto_guide ~tol (g : guide) (l : line) k sk =
+  let x = l.l_xs.(k) and y = l.l_ys.(k) in
+  let dx = l.l_dx.(sk) and dy = l.l_dy.(sk) in
   let tol2 = tol *. tol in
-  let xs = g.g_xs and ys = g.g_ys and zs = g.g_zs in
-  let dxs = g.g_dx and dys = g.g_dy in
+  let gl = g.g_line and zs = g.g_zs in
+  let xs = gl.l_xs and ys = gl.l_ys and dxs = gl.l_dx and dys = gl.l_dy in
+  let best_d2 = ref Float.infinity and best_z = ref Float.nan in
+  (* The segments near, or all of them. *)
+  let all = tol >. gl.l_tol in
+  let near = if all then cells else Lazy.force gl.l_near in
+  let inv = 1. /. (3. *. gl.l_tol) in
+  let cx = int_of_float (Float.floor (x *. inv))
+  and cy = int_of_float (Float.floor (y *. inv)) in
   let segs = Array.length dxs in
-  let best_d2 = ref Float.infinity in
-  let best_z = ref Float.nan in
-  let try_segment k =
-    let gdx = dxs.(k) and gdy = dys.(k) in
-    if Float.abs ((dx *. gdx) +. (dy *. gdy)) >=. 0.65 then begin
+  let e = ref (if all then 0 else first_in near cx cy) in
+  while if all then !e < segs else !e >= 0 do
+    let k = if all then !e else near.value.(!e) in
+    if Float.abs ((dx *. dxs.(k)) +. (dy *. dys.(k))) >=. 0.65 then begin
       let x0 = xs.(k) and y0 = ys.(k) in
       let vx = xs.(k + 1) -. x0 and vy = ys.(k + 1) -. y0 in
       let l2 = (vx *. vx) +. (vy *. vy) in
       if l2 >. 1e-10 then begin
         let wx = x -. x0 and wy = y -. y0 in
-        let f =
-          Float.max 0. (Float.min 1. (((wx *. vx) +. (wy *. vy)) /. l2))
-        in
+        let f = ((wx *. vx) +. (wy *. vy)) /. l2 in
+        let f = if f >. 0. then if f <. 1. then f else 1. else 0. in
         let px = x0 +. (f *. vx) and py = y0 +. (f *. vy) in
         let rx = x -. px and ry = y -. py in
         let d2 = (rx *. rx) +. (ry *. ry) in
@@ -742,169 +1052,116 @@ let project_onto_guide ~tol (g : guide) ~x ~y ~dx ~dy =
           best_z := zs.(k) +. (f *. (zs.(k + 1) -. zs.(k)))
         end
       end
-    end
-  in
-  if tol <=. g.g_tol then begin
-    let inv = 1. /. guide_cell g.g_tol in
-    let cell v = int_of_float (Float.floor (v *. inv)) in
-    match Cell_tbl.find_opt (Lazy.force g.g_near) (cell x, cell y) with
-    | Some near -> Array.iter try_segment near
-    | None -> ()
-  end
-  else
-    for k = 0 to segs - 1 do
-      try_segment k
-    done;
-  if Float.is_nan !best_z then None else Some (!best_z, !best_d2)
+    end;
+    e := if all then !e + 1 else next_in near cx cy !e
+  done;
+  found.(0) <- !best_d2;
+  found.(1) <- !best_z;
+  not (Float.is_nan !best_z)
 
-let sample_guide_unaligned (g : guide) ~x ~y =
-  let xs = g.g_xs and ys = g.g_ys and zs = g.g_zs in
+let sample_guide_unaligned (g : guide) (l : line) at =
+  let x = l.l_xs.(at) and y = l.l_ys.(at) in
+  let xs = g.g_line.l_xs and ys = g.g_line.l_ys and zs = g.g_zs in
   let segs = Array.length xs - 1 in
   let best_d2 = ref Float.infinity in
   let best_z = ref zs.(0) in
-  let boxes = Lazy.force g.g_boxes in
-  let outside v a b = Float.max 0. (Float.max (a -. v) (v -. b)) in
-  let search k =
-    let x0 = xs.(k) and y0 = ys.(k) in
-    let vx = xs.(k + 1) -. x0 and vy = ys.(k + 1) -. y0 in
-    let l2 = (vx *. vx) +. (vy *. vy) in
-    if l2 >. 1e-6 then begin
-      let wx = x -. x0 and wy = y -. y0 in
-      let f = Float.max 0. (Float.min 1. (((wx *. vx) +. (wy *. vy)) /. l2)) in
-      let px = x0 +. (f *. vx) and py = y0 +. (f *. vy) in
-      let rx = x -. px and ry = y -. py in
-      let d2 = (rx *. rx) +. (ry *. ry) in
-      if d2 <. !best_d2 then begin
-        best_d2 := d2;
-        best_z := zs.(k) +. (f *. (zs.(k + 1) -. zs.(k)))
-      end
-    end
-  in
+  let boxes = Lazy.force g.g_line.l_boxes in
   for i = 0 to (segs - 1) / guide_block do
-    let ex = outside x boxes.(4 * i) boxes.((4 * i) + 2)
-    and ey = outside y boxes.((4 * i) + 1) boxes.((4 * i) + 3) in
+    let x0 = boxes.(4 * i) and y0 = boxes.((4 * i) + 1) in
+    let x1 = boxes.((4 * i) + 2) and y1 = boxes.((4 * i) + 3) in
+    let ex = if x <. x0 then x0 -. x else if x >. x1 then x -. x1 else 0.
+    and ey = if y <. y0 then y0 -. y else if y >. y1 then y -. y1 else 0. in
     (* A little less, for the rounding: the same segment as if all were tried. *)
     if ((ex *. ex) +. (ey *. ey)) *. 0.999 <. !best_d2 then
       for k = i * guide_block to min segs ((i + 1) * guide_block) - 1 do
-        search k
+        let x0 = xs.(k) and y0 = ys.(k) in
+        let vx = xs.(k + 1) -. x0 and vy = ys.(k + 1) -. y0 in
+        let l2 = (vx *. vx) +. (vy *. vy) in
+        if l2 >. 1e-6 then begin
+          let wx = x -. x0 and wy = y -. y0 in
+          let f = ((wx *. vx) +. (wy *. vy)) /. l2 in
+          let f = if f >. 0. then if f <. 1. then f else 1. else 0. in
+          let px = x0 +. (f *. vx) and py = y0 +. (f *. vy) in
+          let rx = x -. px and ry = y -. py in
+          let d2 = (rx *. rx) +. (ry *. ry) in
+          if d2 <. !best_d2 then begin
+            best_d2 := d2;
+            best_z := zs.(k) +. (f *. (zs.(k + 1) -. zs.(k)))
+          end
+        end
       done
   done;
   !best_z
 
-let chain_matches_guide ~tol (g : guide) ~min_x ~min_y ~max_x ~max_y ~xs ~ys
-    ~dxs ~dys =
+(* The mean square of the distance of the line to the guide; NaN: not along it. *)
+let line_matches_guide ~tol (g : guide) (l : line) =
+  let gl = g.g_line in
   if
-    max_x <. g.g_min_x -. tol
-    || min_x >. g.g_max_x +. tol
-    || max_y <. g.g_min_y -. tol
-    || min_y >. g.g_max_y +. tol
-  then None
+    l.l_max_x <. gl.l_min_x -. tol
+    || l.l_min_x >. gl.l_max_x +. tol
+    || l.l_max_y <. gl.l_min_y -. tol
+    || l.l_min_y >. gl.l_max_y +. tol
+  then Float.nan
   else
-    let n = Array.length xs in
-    let segs = Array.length dxs in
-    if n < 2 || segs < 1 then None
+    let n = Array.length l.l_xs in
+    let segs = Array.length l.l_dx in
+    if n < 2 || segs < 1 then Float.nan
     else begin
       let samples = min 5 n in
       let hits = ref 0 and sum_d2 = ref 0. in
       for s = 0 to samples - 1 do
         let k = if samples = 1 then 0 else s * (n - 1) / (samples - 1) in
-        let sk = min k (segs - 1) in
-        match
-          project_onto_guide ~tol g ~x:xs.(k) ~y:ys.(k) ~dx:dxs.(sk)
-            ~dy:dys.(sk)
-        with
-        | Some (_, d2) ->
-            incr hits;
-            sum_d2 := !sum_d2 +. d2
-        | None -> ()
+        if project_onto_guide ~tol g l k (min k (segs - 1)) then begin
+          incr hits;
+          sum_d2 := !sum_d2 +. found.(0)
+        end
       done;
-      if !hits * 5 >= samples * 3 then Some (!sum_d2 /. float !hits) else None
+      if !hits * 5 >= samples * 3 then !sum_d2 /. float !hits else Float.nan
     end
 
-let find_guide ~tol ~kind ~own_portals ~own_len ~g_scale ~min_x ~min_y ~max_x
-    ~max_y ~xs ~ys ~dxs ~dys guides =
-  let best = ref None in
-  let best_p = ref (-1) in
-  let best_len = ref 0. in
-  let best_d2 = ref Float.infinity in
+let find_guide ~tol ~kind ~own_portals ~g_scale (l : line) guides =
   let min_extra = 50. *. g_scale in
-  List.iter
-    (fun (g : guide) ->
-      let better_than_own =
-        g.g_portals > own_portals
-        || g.g_portals = 0 && own_portals = 0
-           && g.g_len >. own_len +. min_extra
-      in
-      if g.g_kind == kind && better_than_own then
-        match
-          chain_matches_guide ~tol g ~min_x ~min_y ~max_x ~max_y ~xs ~ys ~dxs
-            ~dys
-        with
-        | Some d2 ->
-            let better =
-              g.g_portals > !best_p
-              || g.g_portals = !best_p
-                 && (g.g_len >. !best_len +. min_extra
-                    || Float.abs (g.g_len -. !best_len) <=. min_extra
-                       && d2 <. !best_d2)
-            in
-            if better then begin
-              best := Some g;
-              best_p := g.g_portals;
-              best_len := g.g_len;
-              best_d2 := d2
-            end
-        | None -> ())
-    guides;
-  !best
+  let rec go best best_d2 = function
+    | [] -> best
+    | (g : guide) :: rest ->
+        let g_len = g.g_line.l_len in
+        let better_than_own =
+          g.g_portals > own_portals
+          || g.g_portals = 0 && own_portals = 0
+             && g_len >. l.l_len +. min_extra
+        in
+        if g.g_kind == kind && better_than_own then
+          let d2 = line_matches_guide ~tol g l in
+          let better =
+            (not (Float.is_nan d2))
+            &&
+            match best with
+            | None -> true
+            | Some (b : guide) ->
+                let best_len = b.g_line.l_len in
+                g.g_portals > b.g_portals
+                || g.g_portals = b.g_portals
+                   && (g_len >. best_len +. min_extra
+                      || Float.abs (g_len -. best_len) <=. min_extra
+                         && d2 <. best_d2)
+          in
+          if better then go (Some g) d2 rest else go best best_d2 rest
+        else go best best_d2 rest
+  in
+  go None Float.infinity guides
 
-let make_guide ~tol ~kind ~portals ~total_merc ~xs ~ys ~ds ~h_start ~h_end =
-  let n = Array.length xs in
+let make_guide ~kind ~portals (l : line) ~h_start ~h_end =
+  let n = Array.length l.l_xs in
   let zs = Array.make n 0. in
-  let dxs = Array.make (n - 1) 1. and dys = Array.make (n - 1) 0. in
-  let min_x = ref Float.infinity
-  and min_y = ref Float.infinity
-  and max_x = ref Float.neg_infinity
-  and max_y = ref Float.neg_infinity in
   for k = 0 to n - 1 do
-    let x = xs.(k) and y = ys.(k) in
-    if x <. !min_x then min_x := x;
-    if x >. !max_x then max_x := x;
-    if y <. !min_y then min_y := y;
-    if y >. !max_y then max_y := y;
-    let f = if total_merc >. 1e-6 then ds.(k) /. total_merc else 0. in
+    let f = if l.l_len >. 1e-6 then l.l_ds.(k) /. l.l_len else 0. in
     zs.(k) <- ((1. -. f) *. h_start) +. (f *. h_end)
   done;
-  for k = 0 to n - 2 do
-    let vx = xs.(k + 1) -. xs.(k) and vy = ys.(k + 1) -. ys.(k) in
-    let l = Float.hypot vx vy in
-    if l >. 1e-5 then begin
-      dxs.(k) <- vx /. l;
-      dys.(k) <- vy /. l
-    end
-  done;
-  (* The scale changes a little with the latitude. *)
-  let g_tol = 1.1 *. tol in
-  {
-    g_kind = kind;
-    g_portals = portals;
-    g_len = total_merc;
-    g_min_x = !min_x;
-    g_min_y = !min_y;
-    g_max_x = !max_x;
-    g_max_y = !max_y;
-    g_xs = xs;
-    g_ys = ys;
-    g_zs = zs;
-    g_dx = dxs;
-    g_dy = dys;
-    g_tol;
-    g_boxes = lazy (segment_boxes xs ys);
-    g_near = lazy (near_segments ~tol:g_tol xs ys);
-  }
+  { g_kind = kind; g_portals = portals; g_line = l; g_zs = zs }
 
 let remember_guide t ~g_scale (g_new : guide) =
-  if g_new.g_len <. 350. *. g_scale then ()
+  let new_len = g_new.g_line.l_len in
+  if new_len <. 350. *. g_scale then ()
   else begin
     let tol = 45. *. g_scale in
     let replaced = ref false in
@@ -914,15 +1171,8 @@ let remember_guide t ~g_scale (g_new : guide) =
           if !replaced || g.g_kind != g_new.g_kind then g
           else
             let overlaps =
-              Option.is_some
-                (chain_matches_guide ~tol g ~min_x:g_new.g_min_x
-                   ~min_y:g_new.g_min_y ~max_x:g_new.g_max_x
-                   ~max_y:g_new.g_max_y ~xs:g_new.g_xs ~ys:g_new.g_ys
-                   ~dxs:g_new.g_dx ~dys:g_new.g_dy)
-              || Option.is_some
-                   (chain_matches_guide ~tol g_new ~min_x:g.g_min_x
-                      ~min_y:g.g_min_y ~max_x:g.g_max_x ~max_y:g.g_max_y
-                      ~xs:g.g_xs ~ys:g.g_ys ~dxs:g.g_dx ~dys:g.g_dy)
+              (not (Float.is_nan (line_matches_guide ~tol g g_new.g_line)))
+              || not (Float.is_nan (line_matches_guide ~tol g_new g.g_line))
             in
             if not overlaps then g
             else begin
@@ -930,125 +1180,81 @@ let remember_guide t ~g_scale (g_new : guide) =
               if g.g_portals > g_new.g_portals then g
               else if
                 g.g_portals = g_new.g_portals
-                && g.g_len >. g_new.g_len +. (50. *. g_scale)
+                && g.g_line.l_len >. new_len +. (50. *. g_scale)
               then g
               else g_new
             end)
         t.known_guides
     in
     let next = if !replaced then updated else g_new :: updated in
-    let rec take n acc = function
-      | [] -> List.rev acc
-      | _ when n <= 0 -> List.rev acc
-      | x :: xs -> take (n - 1) (x :: acc) xs
-    in
-    t.known_guides <- take 64 [] next
+    t.known_guides <- List.take 64 next
   end
 
-let chain_relief ~ground_nan (pts : float array) =
+(* Whether the ground along the line changes by [relief] metres, or is not known. *)
+let uneven ~ground_nan (pts : float array) relief =
   let np = Array.length pts / 2 in
   let lo = ref Float.infinity
   and hi = ref Float.neg_infinity
   and any_nan = ref false in
-  let sample k =
-    let g = ground_nan pts.(2 * k) pts.((2 * k) + 1) in
-    if Float.is_nan g then any_nan := true
-    else begin
-      if g <. !lo then lo := g;
-      if g >. !hi then hi := g
-    end
-  in
   if np >= 2 then begin
     let samples = min 5 np in
-    for s = 0 to samples - 1 do
-      let k = if samples = 1 then 0 else s * (np - 1) / (samples - 1) in
-      sample k
-    done;
-    if np = 2 then begin
-      let xm = 0.5 *. (pts.(0) +. pts.(2))
-      and ym = 0.5 *. (pts.(1) +. pts.(3)) in
-      let g = ground_nan xm ym in
+    (* With two points, the middle too. *)
+    for s = 0 to if np = 2 then samples else samples - 1 do
+      let g =
+        if s = samples then
+          ground_nan (0.5 *. (pts.(0) +. pts.(2))) (0.5 *. (pts.(1) +. pts.(3)))
+        else
+          let k = s * (np - 1) / (samples - 1) in
+          ground_nan pts.(2 * k) pts.((2 * k) + 1)
+      in
       if Float.is_nan g then any_nan := true
       else begin
         if g <. !lo then lo := g;
         if g >. !hi then hi := g
       end
-    end
+    done
   end;
-  let relief = if Float.is_finite !lo then !hi -. !lo else 0. in
-  (relief, !any_nan)
+  (if Float.is_finite !lo then !hi -. !lo else 0.) >=. relief || !any_nan
 
-let build_tier_guides t ~g_scale ~ground_nan ~need_distant_dem
-    (tier_chunks : chunk_data array) =
-  let major_in = ref [] and rail_in = ref [] and minor_in = ref [] in
-  Array.iter
-    (fun (c : chunk_data) ->
-      List.iter
-        (fun (pl : polyline) ->
-          match pl.kind with
-          | Major -> major_in := (true, pl) :: !major_in
-          | Rail -> rail_in := (true, pl) :: !rail_in
-          | Minor -> minor_in := (true, pl) :: !minor_in)
-        c.c_tunnels)
-    tier_chunks;
+let build_tier_guides t ~g_scale ~ground_nan ~need_distant_dem tl =
   let snap_r = 4.5 *. g_scale in
   let max_step = 160. *. g_scale in
   let min_guide_len = 350. *. g_scale in
   let guides = ref [] in
-  let chain_len (pts : float array) =
-    let np = Array.length pts / 2 in
-    let l = ref 0. in
-    for i = 0 to np - 2 do
-      l :=
-        !l
-        +. Float.hypot
-             (pts.(2 * (i + 1)) -. pts.(2 * i))
-             (pts.((2 * (i + 1)) + 1) -. pts.((2 * i) + 1))
-    done;
-    !l
-  in
-  let process kind is_rail items =
-    if not (List.is_empty items) then begin
+  let process kind is_rail lines =
+    if Array.length lines.items > 0 then begin
       (* Only build cross-tier guides for long tunnels passing through hilly/
          mountain terrain (relief >= 15 m or incomplete DEM). Flat urban
          tunnels never need guides. *)
       let chains =
-        stitch ~g_scale items
-        |> List.filter (fun (ch : chain) ->
-            chain_len ch.pts >=. min_guide_len
-            &&
-            let relief, any_nan = chain_relief ~ground_nan ch.pts in
-            relief >=. 15.0 || any_nan)
-        |> Array.of_list
+        Lazy.force lines.chains |> Array.to_seq
+        |> Seq.filter (fun ch ->
+            Lazy.force (Lazy.force ch.path).length >=. min_guide_len
+            && uneven ~ground_nan (chain_pts ch) 15.0)
+        |> Array.of_seq
       in
-      let p0_arr, p1_arr =
-        mark_surface_portals ~snap_r ~is_rail tier_chunks chains
+      mark_surface_portals ~snap_r ~is_rail tl.tl_chunks chains;
+      let add ~portals l ~h_start ~h_end =
+        let g = make_guide ~kind ~portals l ~h_start ~h_end in
+        guides := g :: !guides;
+        remember_guide t ~g_scale g
       in
       for idx = 0 to Array.length chains - 1 do
         let ch = chains.(idx) in
-        let xs, ys, ds, _, total_merc = subdivide ch.pts max_step in
+        let l = path_line ~g_scale (Lazy.force ch.path) max_step in
+        let xs = l.l_xs and ys = l.l_ys in
         let n = Array.length xs in
-        if n >= 2 && total_merc >=. min_guide_len then begin
-          let p0 = p0_arr.(idx) and p1 = p1_arr.(idx) in
+        if n >= 2 && l.l_len >=. min_guide_len then begin
+          let p0 = ch.portals land 1 <> 0 and p1 = ch.portals land 2 <> 0 in
           let g0 = ground_nan xs.(0) ys.(0) in
           let g1 = ground_nan xs.(n - 1) ys.(n - 1) in
           if (p0 && Float.is_nan g0) || (p1 && Float.is_nan g1) then
             need_distant_dem := true;
           let h0_ok = p0 && not (Float.is_nan g0)
           and h1_ok = p1 && not (Float.is_nan g1) in
-          if h0_ok || h1_ok then begin
-            let portals, h_start, h_end =
-              if h0_ok && h1_ok then (2, g0, g1)
-              else if h0_ok then (1, g0, g0)
-              else (1, g1, g1)
-            in
-            let g =
-              make_guide ~tol:(45. *. g_scale) ~kind ~portals ~total_merc ~xs
-                ~ys ~ds ~h_start ~h_end
-            in
-            guides := g :: !guides;
-            remember_guide t ~g_scale g
-          end
+          if h0_ok && h1_ok then add ~portals:2 l ~h_start:g0 ~h_end:g1
+          else if h0_ok then add ~portals:1 l ~h_start:g0 ~h_end:g0
+          else if h1_ok then add ~portals:1 l ~h_start:g1 ~h_end:g1
           else if (not (Float.is_nan g0)) && not (Float.is_nan g1) then begin
             let lo = ref (Float.min g0 g1) in
             for k = 1 to n - 2 do
@@ -1056,30 +1262,46 @@ let build_tier_guides t ~g_scale ~ground_nan ~need_distant_dem
               if (not (Float.is_nan gk)) && gk <. !lo then lo := gk
             done;
             let h = !lo -. 4.0 in
-            let g =
-              make_guide ~tol:(45. *. g_scale) ~kind ~portals:0 ~total_merc ~xs
-                ~ys ~ds ~h_start:h ~h_end:h
-            in
-            guides := g :: !guides;
-            remember_guide t ~g_scale g
+            add ~portals:0 l ~h_start:h ~h_end:h
           end
           else need_distant_dem := true
         end
       done
     end
   in
-  process Major false !major_in;
-  process Rail true !rail_in;
-  process Minor false !minor_in;
+  process Major false tl.tl_major;
+  process Rail true tl.tl_rail;
+  process Minor false tl.tl_minor;
   !guides
+
+(* A flat tunnel being drawn: the last point (x, y, z), the distance along it, and the
+   next point. *)
+let pen = Array.make 7 0.
+
+let line_to b ~hw ~rx ~ry ~g_scale =
+  let p = pen in
+  let px = p.(0) and py = p.(1) and pz = p.(2) in
+  let nx = p.(4) and ny = p.(5) and nz = p.(6) in
+  let seg_m =
+    Float.hypot (Float.hypot (nx -. px) (ny -. py) /. g_scale) (nz -. pz)
+  in
+  let a0 = p.(3) in
+  let a1 = a0 +. seg_m in
+  emit_seg b ~x0:(px -. rx) ~y0:(py -. ry) ~z0:pz ~x1:(nx -. rx) ~y1:(ny -. ry)
+    ~z1:nz ~hw ~along0:a0 ~along1:a1 ~seg_len_m:seg_m;
+  p.(0) <- nx;
+  p.(1) <- ny;
+  p.(2) <- nz;
+  p.(3) <- a1
+
+(* The ground and the tunnel at each point of the line being drawn. *)
+let ground_zs = ref (Array.make 256 0.)
+let line_zs = ref (Array.make 256 0.)
 
 (* In steps, given to [later], which puts them before those that follow. *)
 let emit_kind t b built_acc debug_acc ~later ~kind ~is_rail ~rx ~ry ~g_scale
     ~ground_nan ~hw ~record_labels ~tier_chunks ~guides ~need_context
-    ~need_distant_dem (chains : chain list) =
-  let vis_chains =
-    Array.of_list (List.filter (fun (ch : chain) -> ch.visible) chains)
-  in
+    ~need_distant_dem (vis_chains : chain array) =
   let n_vis = Array.length vis_chains in
   if n_vis > 0 then begin
     let max_step = 60. *. g_scale in
@@ -1089,8 +1311,7 @@ let emit_kind t b built_acc debug_acc ~later ~kind ~is_rail ~rx ~ry ~g_scale
     (* Partition visible chains into fast flat-terrain tunnels (zero portal hash,
      zero subdivision, zero guide matching) and hilly/mountain tunnels. *)
     let hilly_idx = ref [] in
-    let emit_flat (ch : chain) =
-      let pts = ch.pts in
+    let emit_flat (pts : float array) =
       let np = Array.length pts / 2 in
       if np >= 2 then begin
         let x0 = pts.(0) and y0 = pts.(1) in
@@ -1099,286 +1320,244 @@ let emit_kind t b built_acc debug_acc ~later ~kind ~is_rail ~rx ~ry ~g_scale
         let l0 = Float.hypot dx0 dy0 in
         let ux = if l0 >. 1e-5 then dx0 /. l0 else 1.
         and uy = if l0 >. 1e-5 then dy0 /. l0 else 0. in
-        let along_acc = ref (((x0 *. ux) +. (y0 *. uy)) /. g_scale) in
-        let px = ref x0 and py = ref y0 in
         let g0 = ground_nan x0 y0 in
         if not (Float.is_nan g0) then begin
-          let pz = ref (g0 -. 4.0) in
-          let line_to nx ny nz =
-            let vx = nx -. !px and vy = ny -. !py in
-            let seg_m =
-              Float.hypot (Float.hypot vx vy /. g_scale) (nz -. !pz)
-            in
-            let a0 = !along_acc in
-            let a1 = a0 +. seg_m in
-            along_acc := a1;
-            emit_seg b ~x0:(!px -. rx) ~y0:(!py -. ry) ~z0:!pz ~x1:(nx -. rx)
-              ~y1:(ny -. ry) ~z1:nz ~hw ~along0:a0 ~along1:a1 ~seg_len_m:seg_m;
-            px := nx;
-            py := ny;
-            pz := nz
-          in
+          let p = pen in
+          p.(0) <- x0;
+          p.(1) <- y0;
+          p.(2) <- g0 -. 4.0;
+          p.(3) <- ((x0 *. ux) +. (y0 *. uy)) /. g_scale;
           for k = 1 to np - 1 do
             let nx = pts.(2 * k) and ny = pts.((2 * k) + 1) in
-            let vx = nx -. !px and vy = ny -. !py in
+            let x0 = p.(0) and y0 = p.(1) in
+            let vx = nx -. x0 and vy = ny -. y0 in
             let seg_xy = Float.hypot vx vy in
             if seg_xy >. 1e-4 then begin
               let gk = ground_nan nx ny in
-              let nz = if Float.is_nan gk then !pz else gk -. 4.0 in
+              let nz = if Float.is_nan gk then p.(2) else gk -. 4.0 in
               (* Only seen below the ground: under a dip between two points of the
                  line too. *)
-              let x0 = !px and y0 = !py in
               let pieces = int_of_float (Float.ceil (seg_xy /. max_step)) in
               for j = 1 to pieces - 1 do
                 let f = float j /. float pieces in
                 let x = x0 +. (f *. vx) and y = y0 +. (f *. vy) in
                 let g = ground_nan x y in
                 if not (Float.is_nan g) then begin
-                  let left = Float.hypot (nx -. !px) (ny -. !py) in
-                  let done_ = Float.hypot (x -. !px) (y -. !py) in
-                  let z = !pz +. (done_ /. left *. (nz -. !pz)) in
-                  if z >. g -. 1.5 then line_to x y (g -. 4.0)
+                  let left = Float.hypot (nx -. p.(0)) (ny -. p.(1)) in
+                  let done_ = Float.hypot (x -. p.(0)) (y -. p.(1)) in
+                  let z = p.(2) +. (done_ /. left *. (nz -. p.(2))) in
+                  if z >. g -. 1.5 then begin
+                    p.(4) <- x;
+                    p.(5) <- y;
+                    p.(6) <- g -. 4.0;
+                    line_to b ~hw ~rx ~ry ~g_scale
+                  end
                 end
               done;
-              line_to nx ny nz
+              p.(4) <- nx;
+              p.(5) <- ny;
+              p.(6) <- nz;
+              line_to b ~hw ~rx ~ry ~g_scale
             end
           done
         end
       end
     in
+    let near_guide (pts : float array) =
+      has_guides
+      &&
+      let np = Array.length pts / 2 in
+      if np < 2 then false
+      else
+        let x0 = pts.(0) and y0 = pts.(1) in
+        let x1 = pts.(2 * (np - 1)) and y1 = pts.((2 * (np - 1)) + 1) in
+        let lo_x = Float.min x0 x1
+        and hi_x = Float.max x0 x1
+        and lo_y = Float.min y0 y1
+        and hi_y = Float.max y0 y1 in
+        let pad = 60. *. g_scale in
+        List.exists
+          (fun (g : guide) ->
+            let l = g.g_line in
+            g.g_kind == kind
+            && hi_x >=. l.l_min_x -. pad
+            && lo_x <=. l.l_max_x +. pad
+            && hi_y >=. l.l_min_y -. pad
+            && lo_y <=. l.l_max_y +. pad)
+          guides
+    in
     let sort_out idx =
-      let ch = vis_chains.(idx) in
-      let relief, any_nan = chain_relief ~ground_nan ch.pts in
-      let near_guide =
-        has_guides
-        &&
-        let pts = ch.pts in
-        let np = Array.length pts / 2 in
-        if np < 2 then false
-        else
-          let x0 = pts.(0) and y0 = pts.(1) in
-          let x1 = pts.(2 * (np - 1)) and y1 = pts.((2 * (np - 1)) + 1) in
-          let lo_x = Float.min x0 x1
-          and hi_x = Float.max x0 x1
-          and lo_y = Float.min y0 y1
-          and hi_y = Float.max y0 y1 in
-          let pad = 60. *. g_scale in
-          List.exists
-            (fun (g : guide) ->
-              g.g_kind == kind
-              && hi_x >=. g.g_min_x -. pad
-              && lo_x <=. g.g_max_x +. pad
-              && hi_y >=. g.g_min_y -. pad
-              && lo_y <=. g.g_max_y +. pad)
-            guides
-      in
-      if relief >=. 12.0 || any_nan || near_guide then
+      let pts = chain_pts vis_chains.(idx) in
+      if uneven ~ground_nan pts 12.0 || near_guide pts then
         hilly_idx := idx :: !hilly_idx
-      else emit_flat ch
+      else emit_flat pts
+    in
+    let emit ch =
+      let l = path_line ~g_scale (Lazy.force ch.path) max_step in
+      let xs = l.l_xs and ys = l.l_ys and ds = l.l_ds in
+      let dxs = l.l_dx and dys = l.l_dy in
+      let total_merc = l.l_len in
+      let n = Array.length xs in
+      let total_m = total_merc /. g_scale in
+      if n >= 2 && total_m >. 2.0 then begin
+        if Array.length !ground_zs < n then begin
+          let size = max n (2 * Array.length !ground_zs) in
+          ground_zs := Array.make size 0.;
+          line_zs := Array.make size 0.
+        end;
+        let gs = !ground_zs and zs = !line_zs in
+        let lo = ref Float.infinity and hi = ref Float.neg_infinity in
+        for k = 0 to n - 1 do
+          let g = ground_nan xs.(k) ys.(k) in
+          gs.(k) <- g;
+          if not (Float.is_nan g) then begin
+            if g <. !lo then lo := g;
+            if g >. !hi then hi := g
+          end
+        done;
+        let g_start = gs.(0) and g_end = gs.(n - 1) in
+        let p0 = ch.portals land 1 <> 0 and p1 = ch.portals land 2 <> 0 in
+        if (p0 && Float.is_nan g_start) || (p1 && Float.is_nan g_end) then
+          need_distant_dem := true;
+        let h0_ok = p0 && not (Float.is_nan g_start)
+        and h1_ok = p1 && not (Float.is_nan g_end) in
+        let own_portals = Bool.to_int h0_ok + Bool.to_int h1_ok in
+        let matched_guide =
+          if own_portals >= 2 || List.is_empty guides || total_m <. 80. then
+            None
+          else find_guide ~tol:guide_tol ~kind ~own_portals ~g_scale l guides
+        in
+        let eff_portals =
+          match matched_guide with Some g -> g.g_portals | None -> own_portals
+        in
+        if eff_portals < 2 && total_m >=. 350. then need_context := true;
+        if eff_portals = 0 && (Float.is_nan g_start || Float.is_nan g_end) then
+          need_distant_dem := true;
+        (* No height known here: the ground is drawn at sea level (Camera.ground),
+           and these just below until the heights come, if they do. *)
+        let no_ground = not (Float.is_finite !lo) in
+        let fallback_h = if no_ground then Float.nan else !lo -. 4.0
+        and g_relief = if no_ground then 0. else !hi -. !lo in
+        if own_portals >= 1 && total_m >=. 350. && g_relief >=. 15.0 then
+          remember_guide t ~g_scale
+            (make_guide ~kind ~portals:own_portals l
+               ~h_start:(if h0_ok then g_start else g_end)
+               ~h_end:(if h1_ok then g_end else g_start))
+        else if
+          Option.is_none matched_guide
+          && total_m >=. 350. && g_relief >=. 15.0
+          && (not (Float.is_nan g_start))
+          && not (Float.is_nan g_end)
+        then
+          remember_guide t ~g_scale
+            (make_guide ~kind ~portals:0 l ~h_start:fallback_h ~h_end:fallback_h);
+        if no_ground then need_distant_dem := true;
+        let max_overburden = ref 0. in
+        let ramp_m = Float.min 14.0 (0.25 *. total_m) in
+        (* Anchor dash phase in world space along the tunnel's initial axis
+           so adding/removing chunks never shifts dashes on straight tunnels. *)
+        let along_acc =
+          ref (((xs.(0) *. dxs.(0)) +. (ys.(0) *. dys.(0))) /. g_scale)
+        in
+        let prev = ref 0 in
+        for k = 0 to n - 1 do
+          let d_m = ds.(k) /. g_scale in
+          let f = ds.(k) /. total_merc in
+          let z_lin =
+            match matched_guide with
+            | _ when no_ground -> -4.0
+            | Some g ->
+                if project_onto_guide ~tol:guide_tol g l k (min k (n - 2)) then
+                  found.(1)
+                else sample_guide_unaligned g l k
+            | None ->
+                if h0_ok && h1_ok then ((1. -. f) *. g_start) +. (f *. g_end)
+                else if h0_ok then g_start
+                else if h1_ok then g_end
+                else fallback_h
+          in
+          (* 1 past the ramps. *)
+          let rs =
+            if h0_ok && d_m <. ramp_m then smoothstep 0. ramp_m d_m else 1.
+          in
+          let re =
+            if h1_ok && total_m -. d_m <. ramp_m then
+              smoothstep 0. ramp_m (total_m -. d_m)
+            else 1.
+          in
+          let min_depth = 1.5 +. (2.5 *. rs *. re) in
+          let gk = gs.(k) in
+          let z =
+            if Float.is_nan gk then z_lin
+            else
+              let deep = gk -. min_depth in
+              if deep <. z_lin then deep else z_lin
+          in
+          zs.(k) <- z;
+          if not (Float.is_nan gk) then begin
+            let ob = gk -. z in
+            if ob >. !max_overburden then max_overburden := ob
+          end;
+          if
+            k > 0 && (k = n - 1 || l.l_orig.(k) || Float.abs (z -. z_lin) >. 0.5)
+          then begin
+            let p = !prev in
+            let vx = xs.(k) -. xs.(p) and vy = ys.(k) -. ys.(p) in
+            let seg_xy_m = Float.hypot vx vy /. g_scale in
+            let dz = z -. zs.(p) in
+            let seg_m = Float.hypot seg_xy_m dz in
+            let a0 = !along_acc in
+            let a1 = a0 +. seg_m in
+            along_acc := a1;
+            emit_seg b
+              ~x0:(xs.(p) -. rx)
+              ~y0:(ys.(p) -. ry)
+              ~z0:zs.(p)
+              ~x1:(xs.(k) -. rx)
+              ~y1:(ys.(k) -. ry)
+              ~z1:z ~hw ~along0:a0 ~along1:a1 ~seg_len_m:seg_m;
+            prev := k
+          end
+        done;
+        let max_overburden = !max_overburden in
+        if record_labels && max_overburden >=. 25.0 then
+          built_acc :=
+            {
+              bt_min_x = l.l_min_x;
+              bt_min_y = l.l_min_y;
+              bt_max_x = l.l_max_x;
+              bt_max_y = l.l_max_y;
+              bt_xs = xs;
+              bt_ys = ys;
+              bt_zs = Array.sub zs 0 n;
+              bt_gs = Array.sub gs 0 n;
+              bt_dx = dxs;
+              bt_dy = dys;
+            }
+            :: !built_acc;
+        if total_m >=. 500. then begin
+          let guided = Option.is_some matched_guide in
+          let z_start = zs.(0) and z_end = zs.(n - 1) in
+          (* Written only when asked for. *)
+          debug_acc :=
+            (fun () ->
+              Printf.sprintf
+                "len=%.0fm p0=%b(g=%.0f) p1=%b(g=%.0f) own=%d eff=%d g=%b \
+                 z=%.0f..%.0f ob=%.0f"
+                total_m p0 g_start p1 g_end own_portals eff_portals guided
+                z_start z_end max_overburden)
+            :: !debug_acc
+        end
+      end
     in
     let emit_hilly () =
       let hilly_chains =
-        Array.of_list
-          (List.map (fun idx -> vis_chains.(idx)) (List.rev !hilly_idx))
+        Array.of_list (List.rev_map (fun idx -> vis_chains.(idx)) !hilly_idx)
       in
       let n_hilly = Array.length hilly_chains in
       if n_hilly > 0 then begin
-        let p0_arr, p1_arr =
-          mark_surface_portals ~snap_r ~is_rail tier_chunks hilly_chains
-        in
-        let emit idx =
-          let ch = hilly_chains.(idx) in
-          let xs, ys, ds, orig, total_merc = subdivide ch.pts max_step in
-          let n = Array.length xs in
-          let total_m = total_merc /. g_scale in
-          if n >= 2 && total_m >. 2.0 then begin
-            let gs = Array.init n (fun k -> ground_nan xs.(k) ys.(k)) in
-            let dxs = Array.make (n - 1) 1. and dys = Array.make (n - 1) 0. in
-            let min_x = ref Float.infinity
-            and min_y = ref Float.infinity
-            and max_x = ref Float.neg_infinity
-            and max_y = ref Float.neg_infinity in
-            for k = 0 to n - 1 do
-              let x = xs.(k) and y = ys.(k) in
-              if x <. !min_x then min_x := x;
-              if x >. !max_x then max_x := x;
-              if y <. !min_y then min_y := y;
-              if y >. !max_y then max_y := y
-            done;
-            for k = 0 to n - 2 do
-              let vx = xs.(k + 1) -. xs.(k) and vy = ys.(k + 1) -. ys.(k) in
-              let l = Float.hypot vx vy in
-              if l >. 1e-5 then begin
-                dxs.(k) <- vx /. l;
-                dys.(k) <- vy /. l
-              end
-            done;
-            let p0 = p0_arr.(idx) and p1 = p1_arr.(idx) in
-            if (p0 && Float.is_nan gs.(0)) || (p1 && Float.is_nan gs.(n - 1))
-            then need_distant_dem := true;
-            let h0_ok = p0 && not (Float.is_nan gs.(0))
-            and h1_ok = p1 && not (Float.is_nan gs.(n - 1)) in
-            let own_portals =
-              (if h0_ok then 1 else 0) + if h1_ok then 1 else 0
-            in
-            let matched_guide =
-              if own_portals >= 2 || List.is_empty guides || total_m <. 80. then
-                None
-              else
-                find_guide ~tol:guide_tol ~kind ~own_portals ~own_len:total_merc
-                  ~g_scale ~min_x:!min_x ~min_y:!min_y ~max_x:!max_x
-                  ~max_y:!max_y ~xs ~ys ~dxs ~dys guides
-            in
-            let eff_portals =
-              match matched_guide with
-              | Some g -> g.g_portals
-              | None -> own_portals
-            in
-            if eff_portals < 2 && total_m >=. 350. then need_context := true;
-            if
-              eff_portals = 0 && (Float.is_nan gs.(0) || Float.is_nan gs.(n - 1))
-            then need_distant_dem := true;
-            let fallback_h, g_relief =
-              let lo = ref Float.infinity and hi = ref Float.neg_infinity in
-              for k = 0 to n - 1 do
-                let g = gs.(k) in
-                if not (Float.is_nan g) then begin
-                  if g <. !lo then lo := g;
-                  if g >. !hi then hi := g
-                end
-              done;
-              if Float.is_finite !lo then (!lo -. 4.0, !hi -. !lo)
-              else (Float.nan, 0.)
-            in
-            if own_portals >= 1 && total_m >=. 350. && g_relief >=. 15.0 then begin
-              let h_s, h_e =
-                if h0_ok && h1_ok then (gs.(0), gs.(n - 1))
-                else if h0_ok then (gs.(0), gs.(0))
-                else (gs.(n - 1), gs.(n - 1))
-              in
-              remember_guide t ~g_scale
-                (make_guide ~tol:(45. *. g_scale) ~kind ~portals:own_portals
-                   ~total_merc ~xs ~ys ~ds ~h_start:h_s ~h_end:h_e)
-            end
-            else if
-              Option.is_none matched_guide
-              && total_m >=. 350. && g_relief >=. 15.0
-              && (not (Float.is_nan gs.(0)))
-              && (not (Float.is_nan gs.(n - 1)))
-              && not (Float.is_nan fallback_h)
-            then
-              remember_guide t ~g_scale
-                (make_guide ~tol:(45. *. g_scale) ~kind ~portals:0 ~total_merc
-                   ~xs ~ys ~ds ~h_start:fallback_h ~h_end:fallback_h);
-            (* No height known here: the ground is drawn at sea level (Camera.ground),
-             and these just below until the heights come, if they do. *)
-            let no_ground = Float.is_nan fallback_h in
-            if no_ground then need_distant_dem := true;
-            begin
-              let zs = Array.make n 0. in
-              let keep = Array.make n false in
-              let max_overburden = ref 0. in
-              let ramp_m = Float.min 14.0 (0.25 *. total_m) in
-              for k = 0 to n - 1 do
-                let d_m = ds.(k) /. g_scale in
-                let f = ds.(k) /. total_merc in
-                let z_lin =
-                  match matched_guide with
-                  | _ when no_ground -> -4.0
-                  | Some g -> (
-                      let sk = min k (n - 2) in
-                      match
-                        project_onto_guide ~tol:guide_tol g ~x:xs.(k) ~y:ys.(k)
-                          ~dx:dxs.(sk) ~dy:dys.(sk)
-                      with
-                      | Some (z, _) -> z
-                      | None -> sample_guide_unaligned g ~x:xs.(k) ~y:ys.(k))
-                  | None ->
-                      if h0_ok && h1_ok then
-                        ((1. -. f) *. gs.(0)) +. (f *. gs.(n - 1))
-                      else if h0_ok then gs.(0)
-                      else if h1_ok then gs.(n - 1)
-                      else fallback_h
-                in
-                let rs = if h0_ok then smoothstep 0. ramp_m d_m else 1. in
-                let re =
-                  if h1_ok then smoothstep 0. ramp_m (total_m -. d_m) else 1.
-                in
-                let min_depth = 1.5 +. (2.5 *. rs *. re) in
-                let gk = gs.(k) in
-                let z =
-                  if Float.is_nan gk then z_lin
-                  else Float.min z_lin (gk -. min_depth)
-                in
-                zs.(k) <- z;
-                keep.(k) <-
-                  k = 0
-                  || k = n - 1
-                  || orig.(k)
-                  || Float.abs (z -. z_lin) >. 0.5;
-                if not (Float.is_nan gk) then begin
-                  let ob = gk -. z in
-                  if ob >. !max_overburden then max_overburden := ob
-                end
-              done;
-              (* Anchor dash phase in world space along the tunnel's initial axis
-             so adding/removing chunks never shifts dashes on straight tunnels. *)
-              let along_acc =
-                ref (((xs.(0) *. dxs.(0)) +. (ys.(0) *. dys.(0))) /. g_scale)
-              in
-              let prev = ref 0 in
-              for k = 1 to n - 1 do
-                if keep.(k) then begin
-                  let p = !prev in
-                  let vx = xs.(k) -. xs.(p) and vy = ys.(k) -. ys.(p) in
-                  let seg_xy_m = Float.hypot vx vy /. g_scale in
-                  let dz = zs.(k) -. zs.(p) in
-                  let seg_m = Float.hypot seg_xy_m dz in
-                  let a0 = !along_acc in
-                  let a1 = a0 +. seg_m in
-                  along_acc := a1;
-                  emit_seg b
-                    ~x0:(xs.(p) -. rx)
-                    ~y0:(ys.(p) -. ry)
-                    ~z0:zs.(p)
-                    ~x1:(xs.(k) -. rx)
-                    ~y1:(ys.(k) -. ry)
-                    ~z1:zs.(k) ~hw ~along0:a0 ~along1:a1 ~seg_len_m:seg_m;
-                  prev := k
-                end
-              done;
-              if record_labels && !max_overburden >=. 25.0 then
-                built_acc :=
-                  {
-                    bt_min_x = !min_x;
-                    bt_min_y = !min_y;
-                    bt_max_x = !max_x;
-                    bt_max_y = !max_y;
-                    bt_xs = xs;
-                    bt_ys = ys;
-                    bt_zs = zs;
-                    bt_gs = gs;
-                    bt_dx = dxs;
-                    bt_dy = dys;
-                  }
-                  :: !built_acc;
-              if total_m >=. 500. then
-                debug_acc :=
-                  Printf.sprintf
-                    "len=%.0fm p0=%b(g=%.0f) p1=%b(g=%.0f) own=%d eff=%d g=%b \
-                     z=%.0f..%.0f ob=%.0f"
-                    total_m p0 gs.(0) p1
-                    gs.(n - 1)
-                    own_portals eff_portals
-                    (Option.is_some matched_guide)
-                    zs.(0)
-                    zs.(n - 1)
-                    !max_overburden
-                  :: !debug_acc
-            end
-          end
-        in
-        later (List.init n_hilly (fun idx () -> emit idx))
+        mark_surface_portals ~snap_r ~is_rail tier_chunks hilly_chains;
+        later (List.init n_hilly (fun idx () -> emit hilly_chains.(idx)))
       end
     in
     later
@@ -1425,6 +1604,14 @@ let steps t (cam : Camera.t) ~later ~need_context ~need_distant_dem ~ground_nan
       end)
     all_by_id;
   let same_tier_arr = Array.of_list !same_tier_list in
+  let known_lines = t.lines in
+  let known_paths = lazy (paths_of known_lines) in
+  t.lines <- [];
+  let lines_of chunks =
+    let l = tier_lines known_lines ~known_paths ~g_scale chunks in
+    t.lines <- l :: t.lines;
+    l
+  in
   let fresh_guides = ref [] in
   Int_tbl.iter
     (fun _ cs ->
@@ -1433,26 +1620,17 @@ let steps t (cam : Camera.t) ~later ~need_context ~need_distant_dem ~ground_nan
       then
         let gs =
           build_tier_guides t ~g_scale ~ground_nan ~need_distant_dem
-            (Array.of_list cs)
+            (lines_of (Array.of_list cs))
         in
         fresh_guides := gs @ !fresh_guides)
     by_coarse_tier;
   let guides = !fresh_guides @ t.known_guides in
-  let major_in = ref [] and rail_in = ref [] and minor_in = ref [] in
-  Array.iter
-    (fun (c : chunk_data) ->
-      let vis = Int_tbl.mem vis_ids c.c_id in
-      List.iter
-        (fun (pl : polyline) ->
-          match pl.kind with
-          | Major -> major_in := (vis, pl) :: !major_in
-          | Rail -> rail_in := (vis, pl) :: !rail_in
-          | Minor -> minor_in := (vis, pl) :: !minor_in)
-        c.c_tunnels)
-    same_tier_arr;
-  if
-    List.is_empty !major_in && List.is_empty !rail_in && List.is_empty !minor_in
-  then begin
+  let tl = lines_of same_tier_arr in
+  let chunk_visible =
+    Array.map (fun (c : chunk_data) -> Int_tbl.mem vis_ids c.c_id) same_tier_arr
+  in
+  let none l = Array.length l.items = 0 in
+  if none tl.tl_major && none tl.tl_rail && none tl.tl_minor then begin
     t.major_verts <- 0;
     t.rail_verts <- 0;
     t.minor_verts <- 0;
@@ -1466,25 +1644,28 @@ let steps t (cam : Camera.t) ~later ~need_context ~need_distant_dem ~ground_nan
     b.len <- 0;
     let built_acc = ref [] in
     let debug_acc = ref [] in
-    let emit kind ~is_rail ~hw ~record_labels items () =
-      let chains = stitch ~g_scale items in
+    let emit kind ~is_rail ~hw ~record_labels lines () =
+      let chains = Lazy.force lines.chains in
       later
         [
           (fun () ->
             emit_kind t b built_acc debug_acc ~later ~kind ~is_rail ~rx ~ry
               ~g_scale ~ground_nan ~hw ~record_labels ~tier_chunks:same_tier_arr
-              ~guides ~need_context ~need_distant_dem chains);
+              ~guides ~need_context ~need_distant_dem
+              (visible_chains lines chunk_visible chains));
         ]
     in
     let after_major = ref 0 and after_rail = ref 0 in
     let finish () =
+      let same = Array.length same_tier_arr
+      and coarse = List.length !fresh_guides
+      and known = List.length t.known_guides
+      and tunnels = !debug_acc in
       t.debug_last <-
-        Printf.sprintf "tier=%d same=%d coarse_guides=%d known=%d | %s"
-          draw_tier
-          (Array.length same_tier_arr)
-          (List.length !fresh_guides)
-          (List.length t.known_guides)
-          (String.concat "; " (List.rev !debug_acc));
+        lazy
+          (Printf.sprintf "tier=%d same=%d coarse_guides=%d known=%d | %s"
+             draw_tier same coarse known
+             (String.concat "; " (List.rev_map (fun f -> f ()) tunnels)));
       t.ref_x <- rx;
       t.ref_y <- ry;
       t.built_g_scale <- g_scale;
@@ -1505,11 +1686,11 @@ let steps t (cam : Camera.t) ~later ~need_context ~need_distant_dem ~ground_nan
     in
     later
       [
-        emit Major ~is_rail:false ~hw:1.6 ~record_labels:true !major_in;
+        emit Major ~is_rail:false ~hw:1.6 ~record_labels:true tl.tl_major;
         (fun () -> after_major := b.len / 10);
-        emit Rail ~is_rail:true ~hw:0.95 ~record_labels:false !rail_in;
+        emit Rail ~is_rail:true ~hw:0.95 ~record_labels:false tl.tl_rail;
         (fun () -> after_rail := b.len / 10);
-        emit Minor ~is_rail:false ~hw:1.15 ~record_labels:true !minor_in;
+        emit Minor ~is_rail:false ~hw:1.15 ~record_labels:true tl.tl_minor;
         finish;
       ]
   end
@@ -1528,10 +1709,11 @@ let stale t = t.stale
 let hide t =
   t.stale <- false;
   t.job <- None;
+  t.lines <- [];
   set_built t [||];
   t.cached <- None
 
-let debug_summary t = t.debug_last
+let debug_summary t = Lazy.force t.debug_last
 
 let deep_height_at t ~x ~y ~tx ~ty =
   let tunnels = t.built in
