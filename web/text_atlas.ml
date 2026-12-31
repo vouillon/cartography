@@ -59,6 +59,7 @@ type t = {
   aw : int;
   rows : int option;
   mutable ah : int;
+  mutable tex_h : int;
   mutable dpr : float;
   entries : (entry * shelf) Pair_tbl.t;
   widths : float Pair_tbl.t;  (** Text width, device pixels (capped). *)
@@ -199,11 +200,13 @@ let atlas_height ?rows dpr =
 (* The canvas is a copy of the atlas, in CPU memory ([willReadFrequently]): texts are
    drawn in place, and the rows drawn since the last {!flush} uploaded at once (one
    [getImageData] and one [texSubImage2D], not one per text). *)
-let create ?rows ?(icons = [||]) gl styles =
-  let h0 = atlas_height ?rows 1. in
+let create ?rows ?(dpr = 1.) ?(remote = false) ?(icons = [||]) gl styles =
+  let dpr = if Float.is_finite dpr && dpr >. 0. then dpr else 1. in
+  let h0 = atlas_height ?rows dpr in
   let canvas = Dom_html.createCanvas Dom_html.document in
-  canvas##.width := atlas_w;
-  canvas##.height := h0;
+  let cw, ch = if remote then (1, 1) else (atlas_w, h0) in
+  canvas##.width := cw;
+  canvas##.height := ch;
   let opts =
     Js.Unsafe.obj
       [|
@@ -227,10 +230,11 @@ let create ?rows ?(icons = [||]) gl styles =
     packer = None;
     aw = atlas_w;
     ah = h0;
+    tex_h = h0;
     rows;
     font = "";
     tracking = nan;
-    dpr = 1.;
+    dpr;
     entries = Pair_tbl.create 1024;
     widths = Pair_tbl.create 4096;
     widths_old = Pair_tbl.create 16;
@@ -279,22 +283,33 @@ let clear_canvas t =
 
 (* Emptied (not counted as a reset: {!set_drawer}). *)
 let clear t =
-  let t0 = now () in
-  Pair_tbl.reset t.entries;
-  Pair_tbl.reset t.waiting;
-  Int_tbl.reset t.sent;
-  Queue.clear t.arrived;
-  Pair_tbl.reset t.promised;
-  t.generation <- t.generation + 1;
-  t.requests <- [];
-  t.shelves <- [];
-  t.bottom <- 0;
-  if Option.is_none t.drawer then clear_canvas t;
-  t.gl##deleteTexture t.texture;
-  Option.iter (fun s -> t.gl##deleteTexture s) t.spare;
-  t.spare <- None;
-  t.texture <- make_texture t.gl t.aw t.ah;
-  t.reset_ms <- t.reset_ms +. (now () -. t0)
+  let empty =
+    t.tex_h = t.ah
+    && Pair_tbl.length t.entries = 0
+    && t.bottom = 0
+    && Pair_tbl.length t.waiting = 0
+    && Queue.is_empty t.arrived
+    && Pair_tbl.length t.promised = 0
+  in
+  if not empty then begin
+    let t0 = now () in
+    Pair_tbl.reset t.entries;
+    Pair_tbl.reset t.waiting;
+    Int_tbl.reset t.sent;
+    Queue.clear t.arrived;
+    Pair_tbl.reset t.promised;
+    t.generation <- t.generation + 1;
+    t.requests <- [];
+    t.shelves <- [];
+    t.bottom <- 0;
+    if Option.is_none t.drawer then clear_canvas t;
+    t.gl##deleteTexture t.texture;
+    Option.iter (fun s -> t.gl##deleteTexture s) t.spare;
+    t.spare <- None;
+    t.texture <- make_texture t.gl t.aw t.ah;
+    t.tex_h <- t.ah;
+    t.reset_ms <- t.reset_ms +. (now () -. t0)
+  end
 
 let reset t =
   clear t;
@@ -320,15 +335,26 @@ let set_theme t theme =
   let changed = not (Bool.equal (dark theme) (dark t.theme)) in
   t.theme <- theme;
   if changed then begin
+    let had_pre = Pair_tbl.length t.pre > 0 in
     Pair_tbl.reset t.pre;
     t.pre_bytes <- 0;
-    reset t
+    if
+      had_pre
+      || Pair_tbl.length t.entries > 0
+      || Pair_tbl.length t.waiting > 0
+      || t.bottom > 0
+    then reset t
   end
 
 (* The images drawn without them are dropped. *)
 let icons_changed t =
   Array.fill t.paths 0 (Array.length t.paths) None;
-  reset t
+  if
+    Pair_tbl.length t.entries > 0
+    || Pair_tbl.length t.waiting > 0
+    || Pair_tbl.length t.pre > 0
+    || t.bottom > 0
+  then reset t
 
 let set_dpr t dpr =
   if dpr =. t.dpr then false

@@ -501,7 +501,8 @@ let contour_style : Map_labels.style =
     shield = None;
   }
 
-let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
+let create ?atlas_rows ?dpr ?remote ?(smooth_tier = -1) (gl : Gl.ctx)
+    (m : Map_manifest.t) =
   let styles = m.label_classes in
   if Array.length styles > max_classes then
     invalid_arg
@@ -602,7 +603,8 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     base_styles = Array.copy atlas_styles;
     text_scale = 1.;
     atlas =
-      Text_atlas.create ?rows:atlas_rows ~icons:m.extras.icons gl atlas_styles;
+      Text_atlas.create ?rows:atlas_rows ?dpr ?remote ~icons:m.extras.icons gl
+        atlas_styles;
     prog_2d;
     prog_3d;
     ubo;

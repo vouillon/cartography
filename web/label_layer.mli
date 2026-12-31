@@ -92,6 +92,8 @@ type t
 
 val create :
   ?atlas_rows:int ->
+  ?dpr:float ->
+  ?remote:bool ->
   ?smooth_tier:int ->
   Gl.ctx ->
   Map_format.Map_manifest.t ->

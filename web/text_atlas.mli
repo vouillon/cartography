@@ -41,12 +41,16 @@ type entry = {
 
 val create :
   ?rows:int ->
+  ?dpr:float ->
+  ?remote:bool ->
   ?icons:Map_format.Map_manifest.icon array ->
   Gl.ctx ->
   Map_format.Map_labels.style array ->
   t
 (** [rows]: the atlas's height in pixels, instead of 1024 or 2048 (tests).
-    [icons]: those of the manifest (points of interest). *)
+    [dpr]: initial device pixel ratio (avoids a startup resize reset). [remote]:
+    when true, starts with a 1x1 backing canvas (a worker draws). [icons]: those
+    of the manifest (points of interest). *)
 
 val icons_changed : t -> unit
 (** The paths of the icons were filled in: their images are drawn again. *)

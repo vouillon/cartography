@@ -5447,7 +5447,7 @@ let discard_prestarted_workers () =
 
 (* The drawings of the icons of a manifest that has them in a file of their own: blank
    until then. Tried again when it fails. *)
-let load_icons app m ~url =
+let load_icons m ~url ~on_loaded =
   let file =
     Filename.concat (Filename.dirname url) m.Map_manifest.extras.icons_file
   in
@@ -5459,16 +5459,11 @@ let load_icons app m ~url =
           Promise.reject
             (Promise.error_of_any (Js.Unsafe.inject (Js.string "HTTP error"))))
     |> Promise.map (fun text ->
-        match
-          Option.iter
-            (fun ll -> Label_layer.set_icon_paths ll (Js.to_string text))
-            app.labels
-        with
+        match on_loaded (Js.to_string text) with
         | () ->
             Offline.add_shell_urls
               (Js.Unsafe.inject
-                 (Js.array [| Js.string (Store.absolute file) |]));
-            request app
+                 (Js.array [| Js.string (Store.absolute file) |]))
         | exception Container.Format_error e -> Gl.report e)
     |> Promise.catch (fun _ ->
         ignore
@@ -5616,6 +5611,11 @@ let start_map hud url buf ~fetch_ms ~routing =
   (* M10: start reading the initial view's index pages from OPFS and initialize
      the prestarted label_worker BEFORE Chunk_renderer.create so both run in
      parallel with WebGL shader compilation. *)
+  let init_dpr =
+    match Option.bind (param "dpr") float_of_string_opt with
+    | Some d when Float.is_finite d && d >. 0. -> d
+    | _ -> Js.to_float window##.devicePixelRatio
+  in
   let pages =
     Map_pages.create ?store:!Offline.store m
       ~url:(Filename.concat (Filename.dirname url) m.paging.index)
@@ -5626,10 +5626,7 @@ let start_map hud url buf ~fetch_ms ~routing =
       let cam = Camera.create () in
       cam.width <- w;
       cam.height <- h;
-      cam.dpr <-
-        (match Option.bind (param "dpr") float_of_string_opt with
-        | Some d when Float.is_finite d && d >. 0. -> d
-        | _ -> Js.to_float window##.devicePixelRatio);
+      cam.dpr <- init_dpr;
       let f = m.frame in
       Camera.fit cam ~min_x:f.min_x ~min_y:f.min_y ~max_x:f.max_x ~max_y:f.max_y;
       let persist_enabled = persists () in
@@ -5707,6 +5704,14 @@ let start_map hud url buf ~fetch_ms ~routing =
       label_worker := None;
       Some r
   in
+  let early_icons = ref None in
+  if Map_manifest.has_icons_file m then
+    load_icons m ~url ~on_loaded:(fun text ->
+        match !app with
+        | Some a ->
+            Option.iter (fun ll -> Label_layer.set_icon_paths ll text) a.labels;
+            request a
+        | None -> early_icons := Some text);
   (* dash=0: dashed layers drawn solid, ornaments left out; dashfit=0: no whole number of periods per
      polyline (the pattern starts at each polyline's first point); pattern=0: no area
      patterns; patband=B: their crossfade band at half levels (0: a jump); offset=0: no
@@ -5857,6 +5862,8 @@ let start_map hud url buf ~fetch_ms ~routing =
         let ll =
           Label_layer.create
             ?atlas_rows:(Option.bind (param "labelatlas") int_of_string_opt)
+            ~dpr:init_dpr
+            ~remote:(Option.is_some early_label_remote)
             ?smooth_tier:(Chunk_renderer.smooth_tier renderer)
             gl m
         in
@@ -5888,7 +5895,12 @@ let start_map hud url buf ~fetch_ms ~routing =
         ~source:(fun () -> Chunk_loader.label_request loader)
         ~on_fallback:(fun () ->
           Chunk_loader.set_remote_labels loader false;
-          on_change ())
+          on_change ());
+      Option.iter (Label_layer.set_icon_paths ll) !early_icons;
+      early_icons := None
+  | None, Some ll ->
+      Option.iter (Label_layer.set_icon_paths ll) !early_icons;
+      early_icons := None
   | _ -> ());
   let info =
     Printf.sprintf
@@ -5993,7 +6005,6 @@ let start_map hud url buf ~fetch_ms ~routing =
   | Some _, Some btn -> btn##.style##.display := Js.string ""
   | _ -> ());
   update_cta ();
-  if Map_manifest.has_icons_file m then load_icons a m ~url;
   (* A new build of the app alone is no reason to wait for a slow network. *)
   (Notice.before_reload :=
      fun () -> save_resume a ~newest:(Offline.newer_map ()));
