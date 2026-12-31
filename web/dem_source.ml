@@ -29,15 +29,32 @@ type failure = {
   attempts : int;
 }
 
+type shared = {
+  s_identity : string;
+  s_paged : bool;
+  s_unique : int;
+  s_waiting : ((Js.Unsafe.any -> unit) * (Promise.error -> unit)) Int_tbl.t;
+  s_decodes : (decoded -> unit) Int_tbl.t;
+  s_decode_fail : (unit -> unit) Int_tbl.t;
+  s_on_fatal : (string -> unit) list ref;
+  s_dead : bool ref;
+  s_registered : unit String_tbl.t;
+  mutable s_next : int;
+  s_worker : Js.Unsafe.any;
+  s_url : string;
+  s_parts : float array;
+  s_store : Store.t option;
+  s_whole : bool;
+  s_tiles : tile array;
+  s_levels : int * int;
+  s_footprint : (int * int * int * int) option;
+  s_blobs : blob array;
+}
+
 type t = {
-  identity : string;
-  paged : bool;
-  unique : int;
-  waiting : ((Js.Unsafe.any -> unit) * (Promise.error -> unit)) Int_tbl.t;
+  shared : shared;
+  labels : bool;
   inflight : unit Int_tbl.t;
-  dead : bool ref;
-  registered : unit String_tbl.t;
-  mutable next : int;
   mutable cached : int;
   mutable requests : int;
   mutable loading : bool;
@@ -45,33 +62,25 @@ type t = {
   mutable retry_at : float;  (** When a frame is asked for (infinity: no). *)
   views : view option array;
   mutable descriptors : blob Int_tbl.t;
-  worker : Js.Unsafe.any;
-  url : string;
-  parts : float array;
-  store : Store.t option;
-  whole : bool;
-  tiles : tile array;
-  levels : int * int;
-  footprint : (int * int * int * int) option;
-  blobs : blob array;
+  on_tile : decoded -> unit;
   on_failure : int -> unit;
 }
 
-let tiles t = t.tiles
-let levels t = t.levels
+let tiles t = t.shared.s_tiles
+let levels t = t.shared.s_levels
 
 let inside_footprint t z x y =
-  match t.footprint with
+  match t.shared.s_footprint with
   | None -> false
   | Some (left, top, right, bottom) ->
-      let n = 1 lsl (snd t.levels - z) in
+      let n = 1 lsl (snd t.shared.s_levels - z) in
       x * n >= left
       && y * n >= top
       && (x + 1) * n <= right
       && (y + 1) * n <= bottom
 
-let count t = t.unique
-let paged t = t.paged
+let count t = t.shared.s_unique
+let paged t = t.shared.s_paged
 let stats t = (t.cached, t.requests)
 let field o name = Js.Unsafe.get o (Js.string name)
 let number o name = Js.float_of_number (field o name)
@@ -277,13 +286,14 @@ let box z left top right bottom =
     |]
 
 let ask t fields =
-  if !(t.dead) then reject_msg "DEM worker unavailable"
+  let sh = t.shared in
+  if !(sh.s_dead) then reject_msg "DEM worker unavailable"
   else
-    let id = t.next in
-    t.next <- id + 1;
+    let id = sh.s_next in
+    sh.s_next <- id + 1;
     let p, resolve, reject = Promise.with_resolvers () in
-    Int_tbl.add t.waiting id (resolve, reject);
-    post t.worker
+    Int_tbl.add sh.s_waiting id (resolve, reject);
+    post sh.s_worker
       (Array.append [| ("query", inj (Js.number_of_float (float id))) |] fields)
       [||];
     p
@@ -307,6 +317,7 @@ let blended_labels t ~detail ~parent ~x ~y ~scale ~mask ~width =
   |> Promise.map (fun msg -> field msg "labels")
 
 let query t ~region ?(halo = false) boxes =
+  let sh = t.shared in
   ask t
     [|
       ("region", inj (Js.bool region));
@@ -322,20 +333,21 @@ let query t ~region ?(halo = false) boxes =
           (Js.to_array (field msg "blobs"))
       in
       let pages = Array.map blob (Js.to_array (field msg "pages")) in
-      if not t.whole then
+      if not sh.s_whole then
         Option.iter
           (fun s ->
             let add l k =
-              if String_tbl.mem t.registered k then l
+              if String_tbl.mem sh.s_registered k then l
               else (
-                String_tbl.add t.registered k ();
+                String_tbl.add sh.s_registered k ();
                 k :: l)
             in
             let keys = Array.fold_left (fun l (_, b) -> add l b.key) [] blobs in
             let keys = Array.fold_left (fun l b -> add l b.key) keys pages in
             if not (List.is_empty keys) then
-              ignore (Store.dataset s ~url:t.url ~identity:t.identity keys))
-          t.store;
+              ignore
+                (Store.dataset s ~url:sh.s_url ~identity:sh.s_identity keys))
+          sh.s_store;
       ( List.map tile (Js.to_array (field msg "tiles") |> Array.to_list),
         blobs,
         pages ))
@@ -351,7 +363,7 @@ let schedule_retry t ~on_change delay =
          (Js.wrap_callback (fun () ->
               if t.retry_at =. at then begin
                 t.retry_at <- Float.infinity;
-                if not !(t.dead) then on_change ()
+                if not !(t.shared.s_dead) then on_change ()
               end))
          (Js.float delay))
   end
@@ -379,7 +391,7 @@ let window ?(aside = 0) t z left top right bottom ~on_change =
       schedule_retry t ~on_change (f.until -. now () +. 5.);
       last ()
   | _ when t.loading -> None
-  | _ when !(t.dead) -> Some ([], 0)
+  | _ when !(t.shared.s_dead) -> Some ([], 0)
   | _, failure ->
       t.loading <- true;
       ignore
@@ -406,156 +418,224 @@ let window ?(aside = 0) t z left top right bottom ~on_change =
             Promise.resolve ()));
       None
 
+(* Share one opened DEM pack and dem_worker.js across Relief instances (e.g.
+   near, middle, and distant 3D views) that open the same URL. *)
+let shared_packs : (shared, string) result Promise.t String_tbl.t =
+  String_tbl.create 4
+
+let open_shared ~include_flat ~store ~url =
+  let key =
+    Printf.sprintf "%b:%b:%s" include_flat (Option.is_some store)
+      (Store.absolute url)
+  in
+  match String_tbl.find_opt shared_packs key with
+  | Some p -> p
+  | None ->
+      let ready, resolve_ready, _ = Promise.with_resolvers () in
+      let resolved = ref false in
+      let finish r =
+        if not !resolved then begin
+          resolved := true;
+          (match r with
+          | Error _ -> String_tbl.remove shared_packs key
+          | _ -> ());
+          resolve_ready r
+        end
+      in
+      (* Spawn dem_worker.js immediately so dem.wasm compiles while the DEM
+         manifest is read from OPFS or fetched over the network. *)
+      let worker =
+        Js.Unsafe.new_obj
+          (field Js.Unsafe.global "Worker")
+          [| inj (Js.string "dem_worker.js") |]
+      in
+      let waiting = Int_tbl.create 4 in
+      let decodes = Int_tbl.create 16 in
+      let decode_fail = Int_tbl.create 16 in
+      let on_fatal = ref [] in
+      let dead = ref false in
+      let parts_ref = ref [||] in
+      let identity_ref = ref "" in
+      let fail reason =
+        if not !dead then (
+          dead := true;
+          String_tbl.remove shared_packs key;
+          ignore (Js.Unsafe.meth_call worker "terminate" [||]);
+          let err = js_error reason in
+          let rpcs =
+            Int_tbl.fold (fun _ (_, reject) acc -> reject :: acc) waiting []
+          in
+          Int_tbl.clear waiting;
+          List.iter (fun reject -> reject err) rpcs;
+          let fails = Int_tbl.fold (fun _ f acc -> f :: acc) decode_fail [] in
+          Int_tbl.clear decodes;
+          Int_tbl.clear decode_fail;
+          List.iter (fun f -> f ()) fails;
+          finish (Error reason);
+          let cbs = !on_fatal in
+          on_fatal := [];
+          List.iter (fun f -> f reason) cbs)
+      in
+      let message ev =
+        if !dead then ()
+        else
+          let msg = field ev "data" in
+          let error = field msg "error" in
+          if not (Js.Unsafe.equals (field msg "page") Js.null) then
+            page_request worker dead store url !parts_ref msg
+          else if not (Js.Unsafe.equals (field msg "query") Js.null) then
+            let id = int msg "query" in
+            match Int_tbl.find_opt waiting id with
+            | Some (resolve, _) ->
+                Int_tbl.remove waiting id;
+                resolve msg
+            | None -> ()
+          else if not (Js.Unsafe.equals error Js.null) then (
+            if Js.Unsafe.equals (field msg "reqId") Js.null then
+              fail (Js.to_string error)
+            else
+              let rid = int msg "reqId" in
+              Gl.report (Js.to_string error);
+              Int_tbl.remove decodes rid;
+              match Int_tbl.find_opt decode_fail rid with
+              | Some f ->
+                  Int_tbl.remove decode_fail rid;
+                  f ()
+              | None -> ())
+          else if not (Js.Unsafe.equals (field msg "samples") Js.null) then (
+            let rid = int msg "reqId" in
+            Int_tbl.remove decode_fail rid;
+            match Int_tbl.find_opt decodes rid with
+            | Some on_tile ->
+                Int_tbl.remove decodes rid;
+                on_tile
+                  {
+                    index = int msg "index";
+                    base = number msg "base";
+                    step = number msg "step";
+                    samples = field msg "samples";
+                    labels = field msg "labels";
+                    payload = Js.Opt.to_option (field msg "payload");
+                  }
+            | None -> ())
+          else begin
+            let tiles = Array.map tile (Js.to_array (field msg "tiles")) in
+            let blobs = Array.map blob (Js.to_array (field msg "blobs")) in
+            let parts =
+              let raw = field msg "parts" in
+              if
+                Js.Unsafe.equals raw Js.null
+                || Js.Unsafe.equals raw Js.undefined
+              then [||]
+              else Array.map Js.float_of_number (Js.to_array raw)
+            in
+            parts_ref := parts;
+            let paged = Js.strict_equals (field msg "paged") Js._true in
+            let whole = Js.to_bool (field msg "whole") in
+            let registered = String_tbl.create 64 in
+            Option.iter
+              (fun s ->
+                let keys =
+                  if whole then []
+                  else Array.to_list (Array.map (fun b -> b.key) blobs)
+                in
+                List.iter (fun k -> String_tbl.replace registered k ()) keys;
+                ignore (Store.dataset s ~url ~identity:!identity_ref keys))
+              store;
+            finish
+              (Ok
+                 {
+                   s_identity = !identity_ref;
+                   s_paged = paged;
+                   s_unique =
+                     (if paged then int msg "unique" else Array.length blobs);
+                   s_waiting = waiting;
+                   s_decodes = decodes;
+                   s_decode_fail = decode_fail;
+                   s_on_fatal = on_fatal;
+                   s_dead = dead;
+                   s_registered = registered;
+                   s_next = 1;
+                   s_worker = worker;
+                   s_url = url;
+                   s_parts = parts;
+                   s_store = store;
+                   s_whole = whole;
+                   s_tiles = tiles;
+                   s_levels = (int msg "min", int msg "max");
+                   s_footprint =
+                     Option.map
+                       (fun v ->
+                         ( int v "left",
+                           int v "top",
+                           int v "right",
+                           int v "bottom" ))
+                       (Js.Opt.to_option (field msg "footprint"));
+                   s_blobs = blobs;
+                 })
+          end
+      in
+      Js.Unsafe.set worker (Js.string "onmessage") (Js.wrap_callback message);
+      Js.Unsafe.set worker (Js.string "onerror")
+        (Js.wrap_callback (fun _ -> fail "worker failed"));
+      Js.Unsafe.set worker
+        (Js.string "onmessageerror")
+        (Js.wrap_callback (fun _ -> fail "worker message error"));
+      String_tbl.replace shared_packs key ready;
+      ignore
+        (Store.fetch_manifest ~prefer_stored:true ~load store url
+        |> Promise.map (fun (m : Store.manifest) ->
+            if not !dead then begin
+              identity_ref := m.identity;
+              post worker
+                [|
+                  ("open", inj m.buf);
+                  ("labels", inj Js._false);
+                  ("includeFlat", inj (Js.bool include_flat));
+                |]
+                [| m.buf |]
+            end)
+        |> Promise.catch (fun _ ->
+            fail ("could not load " ^ url);
+            Promise.resolve ()));
+      ready
+
 let open_pack ~labels ~include_flat ~store ~url ~on_ready ~on_tile ~on_failure
     ~on_error =
   ignore
-    (Store.fetch_manifest ~load store url
-    |> Promise.map (fun (m : Store.manifest) ->
-        let worker =
-          Js.Unsafe.new_obj
-            (field Js.Unsafe.global "Worker")
-            [| inj (Js.string "dem_worker.js") |]
-        in
-        let waiting = Int_tbl.create 4 in
-        let inflight = Int_tbl.create 16 in
-        let dead = ref false in
-        let parts_ref = ref [||] in
-        let fail reason =
-          if not !dead then (
-            dead := true;
-            ignore (Js.Unsafe.meth_call worker "terminate" [||]);
-            let err = js_error reason in
-            let rpcs =
-              Int_tbl.fold (fun _ (_, reject) acc -> reject :: acc) waiting []
-            in
-            Int_tbl.clear waiting;
-            List.iter (fun reject -> reject err) rpcs;
-            let tiles = Int_tbl.fold (fun i () acc -> i :: acc) inflight [] in
-            Int_tbl.clear inflight;
-            List.iter on_failure tiles;
-            on_error reason)
-        in
-        let message ev =
-          if !dead then ()
-          else
-            let msg = field ev "data" in
-            let error = field msg "error" in
-            if not (Js.Unsafe.equals (field msg "page") Js.null) then
-              page_request worker dead store url !parts_ref msg
-            else if not (Js.Unsafe.equals (field msg "query") Js.null) then
-              let id = int msg "query" in
-              match Int_tbl.find_opt waiting id with
-              | Some (resolve, _) ->
-                  Int_tbl.remove waiting id;
-                  resolve msg
-              | None -> ()
-            else if not (Js.Unsafe.equals error Js.null) then (
-              if Js.Unsafe.equals (field msg "index") Js.null then
-                fail (Js.to_string error)
-              else
-                let i = int msg "index" in
-                Gl.report (Js.to_string error);
-                if Int_tbl.mem inflight i then (
-                  Int_tbl.remove inflight i;
-                  on_failure i))
-            else if not (Js.Unsafe.equals (field msg "samples") Js.null) then (
-              let i = int msg "index" in
-              Int_tbl.remove inflight i;
-              on_tile
-                {
-                  index = i;
-                  base = number msg "base";
-                  step = number msg "step";
-                  samples = field msg "samples";
-                  labels = field msg "labels";
-                  payload = Js.Opt.to_option (field msg "payload");
-                })
-            else begin
-              let tiles = Array.map tile (Js.to_array (field msg "tiles")) in
-              let blobs = Array.map blob (Js.to_array (field msg "blobs")) in
-              let parts =
-                let raw = field msg "parts" in
-                if
-                  Js.Unsafe.equals raw Js.null
-                  || Js.Unsafe.equals raw Js.undefined
-                then [||]
-                else Array.map Js.float_of_number (Js.to_array raw)
-              in
-              parts_ref := parts;
-              let paged = Js.strict_equals (field msg "paged") Js._true in
-              let whole = Js.to_bool (field msg "whole") in
-              let registered = String_tbl.create 64 in
-              Option.iter
-                (fun s ->
-                  let keys =
-                    if whole then []
-                    else Array.to_list (Array.map (fun b -> b.key) blobs)
-                  in
-                  List.iter (fun k -> String_tbl.replace registered k ()) keys;
-                  ignore (Store.dataset s ~url ~identity:m.identity keys))
-                store;
-              on_ready
-                {
-                  identity = m.identity;
-                  paged;
-                  waiting;
-                  inflight;
-                  dead;
-                  registered;
-                  next = 1;
-                  cached = 0;
-                  requests = 0;
-                  loading = false;
-                  failures = Array.make 48 None;
-                  retry_at = Float.infinity;
-                  views = Array.make 48 None;
-                  descriptors = Int_tbl.create 8;
-                  unique =
-                    (if paged then int msg "unique" else Array.length blobs);
-                  worker;
-                  store;
-                  url;
-                  parts;
-                  whole;
-                  tiles;
-                  levels = (int msg "min", int msg "max");
-                  footprint =
-                    Option.map
-                      (fun v ->
-                        ( int v "left",
-                          int v "top",
-                          int v "right",
-                          int v "bottom" ))
-                      (Js.Opt.to_option (field msg "footprint"));
-                  blobs;
-                  on_failure;
-                }
-            end
-        in
-        Js.Unsafe.set worker (Js.string "onmessage") (Js.wrap_callback message);
-        Js.Unsafe.set worker (Js.string "onerror")
-          (Js.wrap_callback (fun _ -> fail "worker failed"));
-        Js.Unsafe.set worker
-          (Js.string "onmessageerror")
-          (Js.wrap_callback (fun _ -> fail "worker message error"));
-        post worker
-          [|
-            ("open", inj m.buf);
-            ("labels", inj (Js.bool labels));
-            ("includeFlat", inj (Js.bool include_flat));
-          |]
-          [| m.buf |])
-    |> Promise.catch (fun _ ->
-        on_error ("could not load " ^ url);
-        Promise.resolve ()))
+    (open_shared ~include_flat ~store ~url
+    |> Promise.map (function
+      | Error reason -> on_error reason
+      | Ok sh ->
+          if !(sh.s_dead) then on_error ("could not load " ^ url)
+          else begin
+            sh.s_on_fatal := on_error :: !(sh.s_on_fatal);
+            on_ready
+              {
+                shared = sh;
+                labels;
+                inflight = Int_tbl.create 16;
+                cached = 0;
+                requests = 0;
+                loading = false;
+                failures = Array.make 48 None;
+                retry_at = Float.infinity;
+                views = Array.make 48 None;
+                descriptors = Int_tbl.create 8;
+                on_tile;
+                on_failure;
+              }
+          end))
 
 let request t ~retain ~wanted indices =
-  if !(t.dead) then List.iter t.on_failure indices
+  let sh = t.shared in
+  if !(sh.s_dead) then List.iter t.on_failure indices
   else begin
     let descriptors = t.descriptors in
     let lookup_opt i =
-      if not t.paged then
-        if i >= 0 && i < Array.length t.blobs then Some t.blobs.(i) else None
+      if not sh.s_paged then
+        if i >= 0 && i < Array.length sh.s_blobs then Some sh.s_blobs.(i)
+        else None
       else
         match Int_tbl.find_opt descriptors i with
         | Some _ as hit -> hit
@@ -589,32 +669,42 @@ let request t ~retain ~wanted indices =
         indices
     in
     let deliver i b buf =
-      if !(t.dead) || not (Int_tbl.mem t.inflight i) then ()
-      else if wanted i then
+      if !(sh.s_dead) || not (Int_tbl.mem t.inflight i) then ()
+      else if wanted i then begin
+        let rid = sh.s_next in
+        sh.s_next <- rid + 1;
+        Int_tbl.replace sh.s_decodes rid (fun d ->
+            if Int_tbl.mem t.inflight i then (
+              Int_tbl.remove t.inflight i;
+              t.on_tile d));
+        Int_tbl.replace sh.s_decode_fail rid (fun () -> fail_tile i);
         let index = ("index", inj (Js.number_of_float (float i))) in
         let info =
           [|
             index;
+            ("reqId", inj (Js.number_of_float (float rid)));
+            ("labels", inj (Js.bool t.labels));
             ("retain", inj (Js.bool retain));
             ("offset", inj (Js.number_of_float b.offset));
             ("len", inj (Js.number_of_float (float b.len)));
           |]
         in
         match buf with
-        | None -> post t.worker info [||]
+        | None -> post sh.s_worker info [||]
         | Some buf ->
-            post t.worker
+            post sh.s_worker
               (Array.append info [| ("buffer", inj buf) |])
               [| buf |]
+      end
       else fail_tile i
     in
     let fetch (r : (int * blob) Chunk_policy.range) =
-      let part, part_base = Parts.of_offset t.parts r.first in
-      let part_url = Parts.part_url t.url part in
+      let part, part_base = Parts.of_offset sh.s_parts r.first in
+      let part_url = Parts.part_url sh.s_url part in
       let local_first = r.first -. part_base
       and local_last = r.last -. part_base in
       let result =
-        match t.store with
+        match sh.s_store with
         | Some s ->
             let items =
               List.map
@@ -657,12 +747,12 @@ let request t ~retain ~wanted indices =
     in
     let network items =
       List.map (fun ((_, b) as item) -> (b.offset, b.len, item)) items
-      |> Chunk_policy.coalesce ~parts:t.parts ~max_length:1048576 ~max_gap:0
+      |> Chunk_policy.coalesce ~parts:sh.s_parts ~max_length:1048576 ~max_gap:0
       |> List.iter fetch
     in
-    if t.whole then List.iter (fun (i, b) -> deliver i b None) valid
+    if sh.s_whole then List.iter (fun (i, b) -> deliver i b None) valid
     else
-      match t.store with
+      match sh.s_store with
       | None -> network valid
       | Some s ->
           let local, remote =
@@ -674,7 +764,7 @@ let request t ~retain ~wanted indices =
               ignore
                 (Store.get s b.key ~length:b.len
                 |> Promise.map (function
-                  | None when wanted i && not !(t.dead) -> network [ (i, b) ]
+                  | None when wanted i && not !(sh.s_dead) -> network [ (i, b) ]
                   | None -> fail_tile i
                   | Some _ as buf -> deliver i b buf)
                 |> Promise.catch (fun _ ->
@@ -684,12 +774,13 @@ let request t ~retain ~wanted indices =
   end
 
 let region t ~halo (frame : Map_pack.frame) (bounds : Map_chunk.box) =
+  let sh = t.shared in
   let group_by_part blobs pages =
-    if Array.length t.parts = 0 then [ (t.url, blobs, pages) ]
+    if Array.length sh.s_parts = 0 then [ (sh.s_url, blobs, pages) ]
     else
       let tbl = Int_tbl.create 8 in
       let add is_page (key, offset, len) =
-        let p, base = Parts.of_offset t.parts offset in
+        let p, base = Parts.of_offset sh.s_parts offset in
         let it = (key, offset -. base, len) in
         let bs, ps =
           match Int_tbl.find_opt tbl p with Some x -> x | None -> ([], [])
@@ -701,20 +792,20 @@ let region t ~halo (frame : Map_pack.frame) (bounds : Map_chunk.box) =
       List.iter (add true) pages;
       Int_tbl.fold
         (fun p (bs, ps) acc ->
-          (p, (Parts.part_url t.url p, List.rev bs, List.rev ps)) :: acc)
+          (p, (Parts.part_url sh.s_url p, List.rev bs, List.rev ps)) :: acc)
         tbl []
       |> List.sort (fun (a, _) (b, _) -> Int.compare a b)
       |> List.map snd
   in
-  if t.whole then Promise.resolve [ (t.url, [], []) ]
+  if sh.s_whole then Promise.resolve [ (sh.s_url, [], []) ]
   else
     let world = 2. *. Float.pi *. Mercator.radius in
     let left = 0.5 +. ((frame.origin_x +. bounds.min_x) /. world)
     and right = 0.5 +. ((frame.origin_x +. bounds.max_x) /. world)
     and top = 0.5 -. ((frame.origin_y +. bounds.max_y) /. world)
     and bottom = 0.5 -. ((frame.origin_y +. bounds.min_y) /. world) in
-    if t.paged then
-      let lo, hi = t.levels in
+    if sh.s_paged then
+      let lo, hi = sh.s_levels in
       let boxes =
         Array.init
           (hi - lo + 1)
@@ -743,12 +834,12 @@ let region t ~halo (frame : Map_pack.frame) (bounds : Map_chunk.box) =
             && float v.y <. bottom *. n
             && float (v.y + 1) >. top *. n
           then hits.(v.index) <- true)
-        t.tiles;
+        sh.s_tiles;
       let items =
         List.filter_map
           (fun i ->
             if hits.(i) then
-              let b = t.blobs.(i) in
+              let b = sh.s_blobs.(i) in
               Some (b.key, b.offset, b.len)
             else None)
           (List.init (count t) Fun.id)

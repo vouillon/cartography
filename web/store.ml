@@ -8,6 +8,8 @@ type t = {
   dead : bool ref;
   mutable next : int;
   keys : unit String_tbl.t;  (** The keys present, as the worker last said. *)
+  pre_manifests : Js.Unsafe.any String_tbl.t;
+  mutable pre_held : (string * Js.Unsafe.any) option;
   mutable persisted : bool option;
   verify : bool;  (** Hash what is read, too. *)
   mutable on_network : [ `Lost of string | `Back ] -> unit;
@@ -155,6 +157,8 @@ let create ?(cap = -1.) ?(clear = false) ?(verify = false)
             dead;
             next = (if use_pre then 2 else 1);
             keys = String_tbl.create 4096;
+            pre_manifests = String_tbl.create 4;
+            pre_held = None;
             persisted = None;
             verify;
             on_network = ignore;
@@ -220,6 +224,23 @@ let create ?(cap = -1.) ?(clear = false) ?(verify = false)
                 List.iter
                   (fun k -> String_tbl.replace t.keys k ())
                   (strings (get_field d "keys"));
+                if defined d "preHeld" then begin
+                  let h = get_field d "preHeld" in
+                  if defined h "url" then
+                    t.pre_held <- Some (to_string (get_field h "url"), h)
+                end;
+                if defined d "preManifests" then begin
+                  let arr : Js.Unsafe.any Js.js_array Js.t =
+                    Js.Unsafe.coerce (get_field d "preManifests")
+                  in
+                  for i = 0 to arr##.length - 1 do
+                    Js.Optdef.iter (Js.array_get arr i) (fun m ->
+                        if defined m "url" then
+                          String_tbl.replace t.pre_manifests
+                            (to_string (get_field m "url"))
+                            m)
+                  done
+                end;
                 if use_pre then begin
                   attach_handlers ();
                   let evs : Js.Unsafe.any Js.js_array Js.t =
@@ -419,7 +440,7 @@ let after ms =
 let default_wait = 250.
 
 let fetch_manifest ?(load = fetch_network) ?(wait = default_wait)
-    ?(on_later = ignore) store url =
+    ?(prefer_stored = false) ?(on_later = ignore) store url =
   match store with
   | None ->
       load url
@@ -433,26 +454,33 @@ let fetch_manifest ?(load = fetch_network) ?(wait = default_wait)
              ~on_error:(fun e -> Promise.resolve (Error e))
              (fun b -> Promise.resolve (Ok b))
       in
+      let parse_stored d =
+        if defined d "miss" || defined d "error" then None
+        else
+          Some
+            {
+              buf = Js.Unsafe.coerce (get_field d "buf");
+              origin = Stored;
+              identity = to_string (get_field d "identity");
+              previous = opt_string d "previous";
+            }
+      in
       (* [offline]: not the version kept for this visit, whose files could not be
          fetched. *)
       let stored ~offline =
-        request t
-          [
-            ("op", str "manifest");
-            ("url", str key);
-            ("offline", inj (Js.bool offline));
-          ]
-        |> Promise.map (fun d ->
-            if defined d "miss" || defined d "error" then None
-            else
-              Some
-                {
-                  buf = Js.Unsafe.coerce (get_field d "buf");
-                  origin = Stored;
-                  identity = to_string (get_field d "identity");
-                  previous = opt_string d "previous";
-                })
-        |> Promise.catch (fun _ -> Promise.resolve None)
+        match String_tbl.find_opt t.pre_manifests key with
+        | Some d ->
+            String_tbl.remove t.pre_manifests key;
+            Promise.resolve (parse_stored d)
+        | None ->
+            request t
+              [
+                ("op", str "manifest");
+                ("url", str key);
+                ("offline", inj (Js.bool offline));
+              ]
+            |> Promise.map parse_stored
+            |> Promise.catch (fun _ -> Promise.resolve None)
       in
       (* The worker gets a copy: the page keeps reading this buffer in place. *)
       let send ?(more = []) (buf : Typed_array.arrayBuffer Js.t) =
@@ -479,47 +507,61 @@ let fetch_manifest ?(load = fetch_network) ?(wait = default_wait)
               { buf; origin = Network; identity; previous })
         |> Promise.catch (fun _ -> Promise.resolve fallback)
       in
-      (* The network's answer when it comes in time; else the stored copy, without
-         waiting for a slow network: its answer is then for the next visit. *)
-      Promise.race
-        [
-          Promise.map (fun r -> `Net r) net;
-          Promise.map (fun () -> `Late) (after wait);
-        ]
-      |> Promise.then_ (function
-        | `Net (Ok buf) -> from_network buf
-        | `Net (Error e) ->
-            stored ~offline:true
-            |> Promise.then_ (function
-              | Some m -> Promise.resolve m
-              | None -> Promise.reject e)
-        | `Late ->
-            stored
-              ~offline:(not (Js.to_bool Dom_html.window##.navigator##.onLine))
-            |> Promise.then_ (function
-              | None ->
-                  Promise.then_
-                    (function
-                      | Ok buf -> from_network buf | Error e -> Promise.reject e)
-                    net
-              | Some m ->
-                  ignore
-                    (Promise.then_
-                       (function
-                         | Error _ -> Promise.resolve ()
-                         | Ok buf ->
-                             send ~more:[ ("later", inj Js._true) ] buf
-                             |> Promise.map (fun d ->
-                                 if
-                                   (not (defined d "error"))
-                                   && Js.to_bool
-                                        (Js.Unsafe.coerce
-                                           (get_field d "changed"))
-                                 then on_later ()))
-                       net
-                     |> Promise.catch (fun _ -> Promise.resolve ())
-                      : unit Promise.t);
-                  Promise.resolve m))
+      let revalidate m =
+        ignore
+          (Promise.then_
+             (function
+               | Error _ -> Promise.resolve ()
+               | Ok buf ->
+                   send ~more:[ ("later", inj Js._true) ] buf
+                   |> Promise.map (fun d ->
+                       if
+                         (not (defined d "error"))
+                         && Js.to_bool
+                              (Js.Unsafe.coerce (get_field d "changed"))
+                       then on_later ()))
+             net
+           |> Promise.catch (fun _ -> Promise.resolve ())
+            : unit Promise.t);
+        Promise.resolve m
+      in
+      if prefer_stored then
+        stored ~offline:(not (Js.to_bool Dom_html.window##.navigator##.onLine))
+        |> Promise.then_ (function
+          | Some m -> revalidate m
+          | None ->
+              Promise.then_
+                (function
+                  | Ok buf -> from_network buf | Error e -> Promise.reject e)
+                net)
+      else
+        (* The network's answer when it comes in time; else the stored copy, without
+           waiting for a slow network: its answer is then for the next visit. *)
+        Promise.race
+          [
+            Promise.map (fun r -> `Net r) net;
+            Promise.map (fun () -> `Late) (after wait);
+          ]
+        |> Promise.then_ (function
+          | `Net (Ok buf) ->
+              String_tbl.remove t.pre_manifests key;
+              from_network buf
+          | `Net (Error e) ->
+              stored ~offline:true
+              |> Promise.then_ (function
+                | Some m -> Promise.resolve m
+                | None -> Promise.reject e)
+          | `Late ->
+              stored
+                ~offline:(not (Js.to_bool Dom_html.window##.navigator##.onLine))
+              |> Promise.then_ (function
+                | None ->
+                    Promise.then_
+                      (function
+                        | Ok buf -> from_network buf
+                        | Error e -> Promise.reject e)
+                      net
+                | Some m -> revalidate m))
 
 let keep_aside t ~url (buf : Typed_array.arrayBuffer Js.t) =
   let copy = buf##slice 0 buf##.byteLength in
@@ -619,29 +661,37 @@ type held = {
   h_same : bool;
 }
 
+let parse_held d =
+  if defined d "miss" || defined d "error" then None
+  else
+    let buf o : Typed_array.arrayBuffer Js.t =
+      Js.Unsafe.coerce (get_field o "buf")
+    in
+    Some
+      {
+        h_identity = to_string (get_field d "identity");
+        h_buf = buf d;
+        h_routing =
+          (if defined d "routing" then
+             let r = get_field d "routing" in
+             Some
+               ( to_string (get_field r "url"),
+                 to_string (get_field r "identity"),
+                 buf r )
+           else None);
+        h_same = Js.to_bool (Js.Unsafe.coerce (get_field d "same"));
+      }
+
 let held t url =
-  request t [ ("op", str "held"); ("url", str (absolute url)) ]
-  |> Promise.map (fun d ->
-      if defined d "miss" || defined d "error" then None
-      else
-        let buf o : Typed_array.arrayBuffer Js.t =
-          Js.Unsafe.coerce (get_field o "buf")
-        in
-        Some
-          {
-            h_identity = to_string (get_field d "identity");
-            h_buf = buf d;
-            h_routing =
-              (if defined d "routing" then
-                 let r = get_field d "routing" in
-                 Some
-                   ( to_string (get_field r "url"),
-                     to_string (get_field r "identity"),
-                     buf r )
-               else None);
-            h_same = Js.to_bool (Js.Unsafe.coerce (get_field d "same"));
-          })
-  |> Promise.catch (fun _ -> Promise.resolve None)
+  let key = absolute url in
+  match t.pre_held with
+  | Some (u, d) when String.equal u key ->
+      t.pre_held <- None;
+      Promise.resolve (parse_held d)
+  | _ ->
+      request t [ ("op", str "held"); ("url", str key) ]
+      |> Promise.map parse_held
+      |> Promise.catch (fun _ -> Promise.resolve None)
 
 let add_held_keys t ~url keys =
   ignore

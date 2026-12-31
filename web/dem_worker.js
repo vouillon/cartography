@@ -304,6 +304,15 @@ else {
   let wasm, pack, file, label, query;
   const waiting = new Map();
   let serial = 0;
+  // Start fetching and compiling dem.wasm as soon as the worker loads so it
+  // overlaps with the DEM manifest read on the main thread.
+  const wasmReady = fetch(self.osmNgFiles?.['data/dem.wasm'] ?? 'data/dem.wasm')
+    .then(async (response) => {
+      if (!response.ok) throw Error('dem.wasm HTTP ' + response.status);
+      const {instance} = await WebAssembly.instantiate(await response.arrayBuffer());
+      return instance.exports;
+    });
+  wasmReady.catch(() => {});
   async function load(page) {
     if (file) return file.slice(page.offset, page.offset + page.len);
     const id = ++serial;
@@ -321,10 +330,7 @@ else {
         pack = {min: root.min, max: root.max, footprint: root.footprint, whole: root.whole,
                 unique: root.unique, paged: true, parts: root.parts, tiles: [], blobs: []};
         if (pack.whole) file = data.open;
-        const response = await fetch(self.osmNgFiles?.['data/dem.wasm'] ?? 'data/dem.wasm');
-        if (!response.ok) throw Error('dem.wasm HTTP ' + response.status);
-        const {instance} = await WebAssembly.instantiate(await response.arrayBuffer());
-        wasm = instance.exports;
+        wasm = await wasmReady;
         self.postMessage(pack);
       } else if (data.page) {
         const job = waiting.get(data.page);
@@ -341,21 +347,22 @@ else {
         self.postMessage({query: data.query, ...await query(data.boxes, data.region, data.halo)});
       } else {
         if (!wasm || !pack) throw Error('DEM worker not ready');
-        const {index, buffer, offset, len} = data;
+        const {index, reqId, buffer, offset, len} = data;
         check(file || buffer);
         const bytes = file ? new Uint8Array(file, offset, len) : new Uint8Array(buffer);
         check(bytes.length === len);
         const tile = decode(bytes, wasm);
-        const labels = label ? anchors(tile, wasm) : new Float32Array();
+        const wantLabels = data.labels !== undefined ? data.labels : label;
+        const labels = wantLabels ? anchors(tile, wasm) : new Float32Array();
         // Keep compressed inputs only for stacks needing cross-pack or cross-zoom labels.
         // Never transfer the worker's entire archive for a whole-file read.
         const payload = data.retain ? (file ? bytes.slice().buffer : buffer) : null;
         const transfers = [tile.samples.buffer, labels.buffer];
         if (payload) transfers.push(payload);
-        self.postMessage({index, ...tile, labels, payload}, transfers);
+        self.postMessage({index, reqId, ...tile, labels, payload}, transfers);
       }
     } catch (e) {
-      self.postMessage({error: String(e), index: data.index, query: data.query});
+      self.postMessage({error: String(e), index: data.index, reqId: data.reqId, query: data.query});
     }
   };
 }

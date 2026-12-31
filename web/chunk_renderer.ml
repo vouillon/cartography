@@ -732,13 +732,14 @@ type t = {
   gl : Gl.ctx;
   base_manifest : Map_manifest.t;
   mutable manifest : Map_manifest.t;
-  fp : fill_program;
-  plain_fp : fill_program;
+  has_grain : bool;
+  fp : fill_program Lazy.t;
+  plain_fp : fill_program Lazy.t;
   flat_fp : fill_program;
   pat : pattern_program;
   cov : cov_program;
   bg_grain : bg_program option;
-  river : (Line_program.solid_prog * grain_locs) option;
+  river : (Line_program.solid_prog * grain_locs) Lazy.t option;
   blend_max : WebGL.blendMode;
   cov_targets : cov_target option array;
       (** Made when needed: [cov_ahead] for the strokes prepared, four in each,
@@ -958,27 +959,33 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
   (* Always populate TEXTURE2 noise LUT: also used by Tree_layer and hedges. *)
   noise_texture gl;
   (* Submit all eager fill/multi-fill/pattern/cov/bg programs before querying
-     LINK_STATUS so ANGLE compiles them in parallel across worker threads. *)
+     LINK_STATUS so ANGLE compiles them in parallel across worker threads.
+     When WEBGL_multi_draw is available, defer single-draw grained fill
+     programs (fp, plain_fp) until a non-multi-draw path actually needs them. *)
+  let md_ext =
+    if not (depth && multidraw) then None
+    else Js.Opt.to_option (gl##getExtension (Js.string "WEBGL_multi_draw"))
+  in
+  let eager_single = Option.is_none md_ext in
   let p_fp =
-    start_fill_program gl ~name:"chunk fill"
-      ~fragment:(if grain then fill_fragment_grain else fill_fragment)
+    if eager_single then
+      Some
+        (start_fill_program gl ~name:"chunk fill"
+           ~fragment:(if grain then fill_fragment_grain else fill_fragment))
+    else None
   in
   let p_plain =
-    if grain then
+    if eager_single && grain then
       Some
         (start_fill_program gl ~name:"chunk plain fill"
            ~fragment:fill_fragment_bg_grain)
     else None
   in
   let p_flat =
-    if grain then
+    if grain || not eager_single then
       Some
         (start_fill_program gl ~name:"chunk flat fill" ~fragment:fill_fragment)
     else None
-  in
-  let md_ext =
-    if not (depth && multidraw) then None
-    else Js.Opt.to_option (gl##getExtension (Js.string "WEBGL_multi_draw"))
   in
   let p_md =
     Option.map
@@ -1018,16 +1025,36 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
         (Gl.start_program gl ~name:"chunk bg grain" ~vertex:cov_vertex
            ~fragment:fill_fragment_bg_grain)
   in
-  let fp = finish_fill_program gl p_fp ~has_grain:grain in
-  let plain_fp =
-    match p_plain with
-    | Some p -> finish_fill_program gl p ~has_grain:true
-    | None -> fp
+  let fp_eager =
+    Option.map (fun p -> finish_fill_program gl p ~has_grain:grain) p_fp
   in
   let flat_fp =
-    match p_flat with
-    | Some p -> finish_fill_program gl p ~has_grain:false
-    | None -> fp
+    match (p_flat, fp_eager) with
+    | Some p, _ -> finish_fill_program gl p ~has_grain:false
+    | None, Some f -> f
+    | None, None -> assert false
+  in
+  let fp =
+    match fp_eager with
+    | Some f -> Lazy.from_val f
+    | None when not grain -> Lazy.from_val flat_fp
+    | None ->
+        lazy
+          (finish_fill_program gl
+             (start_fill_program gl ~name:"chunk fill"
+                ~fragment:fill_fragment_grain)
+             ~has_grain:true)
+  in
+  let plain_fp =
+    match p_plain with
+    | Some p -> Lazy.from_val (finish_fill_program gl p ~has_grain:true)
+    | None when not grain -> fp
+    | None ->
+        lazy
+          (finish_fill_program gl
+             (start_fill_program gl ~name:"chunk plain fill"
+                ~fragment:fill_fragment_bg_grain)
+             ~has_grain:true)
   in
   let multi_draw =
     match p_md with
@@ -1116,12 +1143,15 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
   let river =
     if not grain then None
     else
-      let shade =
-        paper_grain_glsl
-        ^ "vec4 stroke_colour(vec4 c) { return paper_fill(vec4(c.rgb, 6.0)); }"
-      in
-      let solid, p = Line_program.create_solid gl ~name:"river" ~shade in
-      Some (solid, grain_locs gl p)
+      Some
+        (lazy
+          (let shade =
+             paper_grain_glsl
+             ^ "vec4 stroke_colour(vec4 c) { return paper_fill(vec4(c.rgb, \
+                6.0)); }"
+           in
+           let solid, p = Line_program.create_solid gl ~name:"river" ~shade in
+           (solid, grain_locs gl p)))
   in
   let shore =
     if not (shore && depth) then None
@@ -1302,6 +1332,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
       gl;
       base_manifest = m;
       manifest = m;
+      has_grain = grain;
       fp;
       plain_fp;
       flat_fp;
@@ -3221,7 +3252,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     let r, g, b, a = Line_program.premultiplied colour in
     let tag =
       if a <. 1. then a
-      else if Option.is_none t.fp.f_grain then if unshaded then 0. else a
+      else if not t.has_grain then if unshaded then 0. else a
       else
         let base = surface_tag key in
         if unshaded then base +. 10. else base
@@ -3331,21 +3362,23 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
       current := p;
       match p with
       | `Fill ->
-          gl##useProgram t.fp.fp;
+          let fp = Lazy.force t.fp in
+          gl##useProgram fp.fp;
           gl##bindVertexArray t.vao;
           gl##activeTexture gl##._TEXTURE0;
           if not !fill_scale_set then begin
-            set_scale t.fp.f_scale;
-            Option.iter set_grain t.fp.f_grain;
+            set_scale fp.f_scale;
+            Option.iter set_grain fp.f_grain;
             fill_scale_set := true
           end
       | `Plain_fill ->
-          gl##useProgram t.plain_fp.fp;
+          let plain_fp = Lazy.force t.plain_fp in
+          gl##useProgram plain_fp.fp;
           gl##bindVertexArray t.vao;
           gl##activeTexture gl##._TEXTURE0;
           if not !plain_scale_set then begin
-            set_scale t.plain_fp.f_scale;
-            Option.iter set_grain t.plain_fp.f_grain;
+            set_scale plain_fp.f_scale;
+            Option.iter set_grain plain_fp.f_grain;
             plain_scale_set := true
           end
       | `Flat_fill ->
@@ -3405,7 +3438,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
           end
       | `Line -> Line_program.use t.line ~ppu ~rotation ~w ~h
       | `River ->
-          let solid, locs = Option.get t.river in
+          let solid, locs = Lazy.force (Option.get t.river) in
           Line_program.use ~solid t.line ~ppu ~rotation ~w ~h;
           set_grain locs
       | `None -> ()
@@ -4145,7 +4178,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
             gl##disable gl##._BLEND;
             gl##enable gl##._DEPTH_TEST_;
             gl##depthFunc gl##._LESS;
-            let has_grain = Option.is_some t.fp.f_grain in
+            let has_grain = t.has_grain in
             let split_runs () =
               let plain = ref [] and lc = ref [] in
               for j = n_opaque - 1 downto 0 do
@@ -4304,7 +4337,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                 if not (List.is_empty !partial_decks) then begin
                   let deck_tag, deck_fp =
                     if kinds || not has_grain then (`Flat_fill, t.flat_fp)
-                    else (`Plain_fill, t.plain_fp)
+                    else (`Plain_fill, Lazy.force t.plain_fp)
                   in
                   use deck_tag;
                   List.iter
@@ -4444,8 +4477,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                   run_single `Flat_fill t.flat_fp opaque_runs opaque_rgba
                 else begin
                   let plain_runs, lc_runs = split_runs () in
-                  run_single `Plain_fill t.plain_fp plain_runs opaque_rgba;
-                  run_single `Fill t.fp lc_runs opaque_rgba
+                  run_single `Plain_fill (Lazy.force t.plain_fp) plain_runs
+                    opaque_rgba;
+                  run_single `Fill (Lazy.force t.fp) lc_runs opaque_rgba
                 end);
             gl##enable gl##._BLEND;
             gl##depthMask Js._false
@@ -5087,17 +5121,18 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                                             t.flat_fp,
                                             kinds_rgba key colour )
                                         else if
-                                          colour.a <. 1.
-                                          || Option.is_none t.fp.f_grain
+                                          colour.a <. 1. || not t.has_grain
                                         then
                                           ( `Flat_fill,
                                             t.flat_fp,
                                             Line_program.premultiplied colour )
                                         else if is_landcover_key key then
-                                          (`Fill, t.fp, fill_rgba key colour)
+                                          ( `Fill,
+                                            Lazy.force t.fp,
+                                            fill_rgba key colour )
                                         else
                                           ( `Plain_fill,
-                                            t.plain_fp,
+                                            Lazy.force t.plain_fp,
                                             fill_rgba key colour )
                                       in
                                       use tag;
@@ -5858,7 +5893,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   end;
   if not can_split then begin_frame ();
   if kinds then begin
-    if Option.is_some t.fp.f_grain then
+    if t.has_grain then
       draw_layers (fun l ->
           (if kinds_water then is_water_fill l
            else landcover l || is_water_fill l)

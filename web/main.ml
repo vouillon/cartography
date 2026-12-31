@@ -4786,8 +4786,15 @@ let install_controls app =
           (pop##querySelector (Js.string ("#" ^ id)))
           (fun b -> b##.style##.display := Js.string v)
       in
-      if not (Transit_layer.visible t) then show "none";
-      Transit_layer.when_available t (fun () -> show ""))
+      if not (Transit_layer.visible t) then begin
+        show "none";
+        ignore
+          (window##setTimeout
+             (Js.wrap_callback (fun () ->
+                  Transit_layer.when_available t (fun () -> show "")))
+             (Js.float 150.))
+      end
+      else Transit_layer.when_available t (fun () -> show ""))
     app.transit;
   (match app.relief with
   | None -> ()
@@ -5114,11 +5121,16 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       in
       app.transit <- Some t;
       if metro then Transit_layer.set_visible t true;
-      Place_search.install ~map_url:url ~on_open:(fun p ->
-          set_view app ~lon:p.lon ~lat:p.lat ~zoom:p.zoom;
-          app.open_place ~cat:p.kind { name = p.name; lon = p.lon; lat = p.lat };
-          app.schedule_save ();
-          request app));
+      ignore
+        (window##setTimeout
+           (Js.wrap_callback (fun () ->
+                Place_search.install ~map_url:url ~on_open:(fun p ->
+                    set_view app ~lon:p.lon ~lat:p.lat ~zoom:p.zoom;
+                    app.open_place ~cat:p.kind
+                      { name = p.name; lon = p.lon; lat = p.lat };
+                    app.schedule_save ();
+                    request app)))
+           (Js.float 150.)));
   app.track <-
     Some
       (Track.create ~marks:app.marks ~cam ~frame ~overlays ~keep:(persists ())
@@ -5714,25 +5726,17 @@ let start_map hud url buf ~fetch_ms ~routing =
         Option.iter Decode_worker.discard_prestarted pre;
         None
   in
-  let afar_decode_worker =
-    lazy
-      (match (Chunk_renderer.wasm renderer, !tricodec, m.chunk_format) with
-      | Some _, Some (_, wasm_module), 3 ->
-          let buckets, dashed, has_offset, smoothing =
-            Chunk_renderer.masks renderer
-          in
-          let make_store_port () = Option.bind !Offline.store Store.port in
-          Decode_worker.create ~count:1 ~make_store_port ~wasm_module ~buckets
-            ~dashed ~has_offset ~smoothing ()
-      | _ -> None)
-  in
   let afar_limit =
     match limit with
     | Some b -> max (8 * 1048576) (b / 4)
     | None -> 24 * 1048576
   in
   let afar_loader () =
-    let decode_worker = Lazy.force afar_decode_worker in
+    (* Reuse the prestarted Decode_worker pool (with tall extrusion disabled and
+       an independent cancel generation) instead of booting a separate worker. *)
+    let decode_worker =
+      Option.map (Decode_worker.share ~tall:false) decode_worker
+    in
     let l =
       Chunk_loader.create ?store:!Offline.store ?decode_worker ~pages
         ~max_in_flight:2 ~limit:afar_limit ?budget ~check ?max_length renderer m

@@ -722,8 +722,11 @@ type shade_prog = {
 
 type t = {
   gl : Gl.ctx;
-  progs_2d : (part * prog) list Lazy.t;
-  progs_3d : (part * prog) list Lazy.t;
+  progs_2d_shadow : (part * prog) list Lazy.t;
+  progs_2d_flat : (part * prog) list Lazy.t;
+  progs_2d_slopes : (part * prog) list Lazy.t;
+  progs_3d_flat : (part * prog) list Lazy.t;
+  progs_3d_slopes : (part * prog) list Lazy.t;
   mutable tilted : bool;
   has_grain : bool;
   shade_prog : shade_prog Lazy.t;
@@ -816,13 +819,18 @@ let create gl ~quads ~width ~grain =
     gl;
     has_grain;
     tilted = false;
-    progs_2d =
+    progs_2d_shadow =
       lazy
         (make_batch ~tilted:false
            [
              (Contact, "foot of buildings", contact_vertex, contact_fragment);
              (Shadow, "shadows of buildings", shadow_vertex, shadow_fragment);
              (Shadow_ends, "shadows of roofs", shadow_end_vertex, plain_fragment);
+           ]);
+    progs_2d_flat =
+      lazy
+        (make_batch ~tilted:false
+           [
              ( Roofs,
                "roofs",
                roof_vertex ~tilted:false ~has_grain,
@@ -836,6 +844,11 @@ let create gl ~quads ~width ~grain =
                wall_vertex ~tilted:false ~has_grain ~slopes:false,
                wall_fragment ~tilted:false grain );
              (Edges, "roof edges", edge_vertex ~tilted:false, edge_fragment);
+           ]);
+    progs_2d_slopes =
+      lazy
+        (make_batch ~tilted:false
+           [
              ( Slopes,
                "slopes",
                slope_vertex ~tilted:false ~has_grain,
@@ -845,7 +858,7 @@ let create gl ~quads ~width ~grain =
                wall_vertex ~tilted:false ~has_grain ~slopes:true,
                wall_fragment ~tilted:false grain );
            ]);
-    progs_3d =
+    progs_3d_flat =
       lazy
         (make_batch ~tilted:true
            [
@@ -858,6 +871,11 @@ let create gl ~quads ~width ~grain =
                wall_vertex ~tilted:true ~has_grain ~slopes:false,
                wall_fragment ~tilted:true grain );
              (Edges, "roof edges 3d", edge_vertex ~tilted:true, edge_fragment);
+           ]);
+    progs_3d_slopes =
+      lazy
+        (make_batch ~tilted:true
+           [
              ( Slopes,
                "slopes 3d",
                slope_vertex ~tilted:true ~has_grain,
@@ -908,10 +926,22 @@ let grown ~zoom = Float.max 0. (Float.min 1. ((zoom -. from_zoom) /. 0.7))
 let still_zoom = 18.
 let flat_rate ~zoom = Float.pow 2. (Float.min 0. (still_zoom -. zoom)) /. eye
 
-let prog t part =
-  List.assq part (Lazy.force (if t.tilted then t.progs_3d else t.progs_2d))
+let batch_2d t = function
+  | Contact | Shadow | Shadow_ends -> t.progs_2d_shadow
+  | Roofs | Bevel | Walls | Edges -> t.progs_2d_flat
+  | Slopes | Slope_walls -> t.progs_2d_slopes
 
-let program t part = (List.assq part (Lazy.force t.progs_2d)).p
+let batch_3d t = function
+  | Roofs | Walls | Edges -> t.progs_3d_flat
+  | Slopes | Slope_walls -> t.progs_3d_slopes
+  | Contact | Shadow | Shadow_ends -> t.progs_2d_shadow
+  | Bevel -> t.progs_2d_flat
+
+let prog t part =
+  List.assq part
+    (Lazy.force (if t.tilted then batch_3d t part else batch_2d t part))
+
+let program t part = (List.assq part (Lazy.force (batch_2d t part))).p
 
 (* Asked once. *)
 let uniform t p name =
@@ -1118,12 +1148,12 @@ let set_over t colour =
     | None -> { r = 0.; g = 0.; b = 0.; a = -1. }
   in
   t.gl##uniform4f
-    (uniform t (List.assq Bevel (Lazy.force t.progs_2d)) "u_over")
+    (uniform t (List.assq Bevel (Lazy.force t.progs_2d_flat)) "u_over")
     (Js.float c.r) (Js.float c.g) (Js.float c.b) (Js.float c.a)
 
 let set_bevel t dx dy =
   t.gl##uniform2f
-    (uniform t (List.assq Bevel (Lazy.force t.progs_2d)) "u_bevel")
+    (uniform t (List.assq Bevel (Lazy.force t.progs_2d_flat)) "u_bevel")
     (Js.float dx) (Js.float dy)
 
 (* [data]: [size] bytes a point. *)

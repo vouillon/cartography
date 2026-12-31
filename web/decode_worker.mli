@@ -38,6 +38,11 @@ val create :
     to [store_worker.js]. Reuses [prestarted] workers when supplied. Returns
     [None] if [Worker] is unavailable or no worker starts. *)
 
+val share : ?tall:bool -> t -> t
+(** Returns an independent client handle sharing the same underlying worker pool
+    (with its own cancellation generation and optional [tall] extrusion toggle).
+*)
+
 val alive : t -> bool
 (** [false] if all workers failed to initialize or crashed; callers should fall
     back to synchronous main-thread decoding. *)

@@ -3,6 +3,7 @@ module Int_tbl = Hashtbl.Make (Int)
 
 type job = {
   gen : int;
+  client : int;
   on_result : Tri_wasm.decoded -> float -> (unit -> unit) -> unit;
   on_miss : unit -> unit;
   on_error : string -> unit;
@@ -11,6 +12,7 @@ type job = {
 
 type fetch_job = {
   f_gen : int;
+  f_client : int;
   mutable f_fetched : bool;
   mutable f_weight : int;
   f_remaining : unit Int_tbl.t;
@@ -30,7 +32,14 @@ type slot = {
   has_store : bool;
 }
 
-type t = { slots : slot array; mutable next : int; mutable rr : int }
+type pool = {
+  slots : slot array;
+  mutable next : int;
+  mutable rr : int;
+  mutable next_client : int;
+}
+
+type t = { pool : pool; client : int; tall : bool }
 type prestarted = Js.Unsafe.any array
 
 let get (o : Js.Unsafe.any) name : Js.Unsafe.any =
@@ -67,8 +76,10 @@ let absolute url : string =
           [| str url; Js.Unsafe.get Dom_html.document "baseURI" |])
        "href")
 
-let alive t = Array.exists (fun s -> s.alive) t.slots
-let has_store_port t = Array.exists (fun s -> s.alive && s.has_store) t.slots
+let alive t = Array.exists (fun s -> s.alive) t.pool.slots
+
+let has_store_port t =
+  Array.exists (fun s -> s.alive && s.has_store) t.pool.slots
 
 let terminate_worker w =
   try ignore (Js.Unsafe.meth_call w "terminate" [||] : Js.Unsafe.any)
@@ -371,6 +382,11 @@ let prestart ?(script = "decode_worker.js") ~count () =
 
 let discard_prestarted ws = Array.iter terminate_worker ws
 
+let share ?(tall = true) t =
+  let client = t.pool.next_client in
+  t.pool.next_client <- client + 1;
+  { pool = t.pool; client; tall }
+
 let create ?(script = "decode_worker.js") ?prestarted ?(count = 1)
     ?make_store_port ?tall_config ~(wasm_module : Tri_wasm.module_) ~buckets
     ~dashed ~has_offset ~(smoothing : Tri_wasm.smoothing option) () =
@@ -518,14 +534,18 @@ let create ?(script = "decode_worker.js") ?prestarted ?(count = 1)
     let slots =
       Array.to_list workers |> List.filter_map init_slot |> Array.of_list
     in
-    if Array.length slots = 0 then None else Some { slots; next = 1; rr = 0 }
+    if Array.length slots = 0 then None
+    else
+      let pool = { slots; next = 1; rr = 0; next_client = 1 } in
+      Some { pool; client = 0; tall = Option.is_some tall_config }
 
 let pick_slot t ~need_store =
-  let n = Array.length t.slots in
+  let pool = t.pool in
+  let n = Array.length pool.slots in
   let best = ref (-1) and best_load = ref max_int in
   for k = 0 to n - 1 do
-    let idx = (t.rr + k) mod n in
-    let s = t.slots.(idx) in
+    let idx = (pool.rr + k) mod n in
+    let s = pool.slots.(idx) in
     if s.alive && ((not need_store) || s.has_store) && s.in_flight < !best_load
     then begin
       best := idx;
@@ -534,8 +554,8 @@ let pick_slot t ~need_store =
   done;
   if !best < 0 then None
   else begin
-    t.rr <- (!best + 1) mod n;
-    Some t.slots.(!best)
+    pool.rr <- (!best + 1) mod n;
+    Some pool.slots.(!best)
   end
 
 let cancel t ~generation =
@@ -543,7 +563,8 @@ let cancel t ~generation =
     (fun s ->
       let stale_jobs =
         Int_tbl.fold
-          (fun id j acc -> if j.gen < generation then id :: acc else acc)
+          (fun id (j : job) acc ->
+            if j.client = t.client && j.gen < generation then id :: acc else acc)
           s.waiting []
       in
       List.iter
@@ -553,7 +574,9 @@ let cancel t ~generation =
         stale_jobs;
       let stale_fetches =
         Int_tbl.fold
-          (fun id f acc -> if f.f_gen < generation then (id, f) :: acc else acc)
+          (fun id f acc ->
+            if f.f_client = t.client && f.f_gen < generation then (id, f) :: acc
+            else acc)
           s.fetches []
       in
       List.iter
@@ -564,28 +587,40 @@ let cancel t ~generation =
         stale_fetches;
       if s.alive then
         let msg =
-          Js.Unsafe.obj [| ("op", str "cancel"); ("gen", num_i generation) |]
+          Js.Unsafe.obj
+            [|
+              ("op", str "cancel");
+              ("client", num_i t.client);
+              ("gen", num_i generation);
+            |]
         in
         try
           ignore
             (Js.Unsafe.meth_call s.worker "postMessage" [| inj msg |]
               : Js.Unsafe.any)
         with _ -> die_slot s)
-    t.slots
+    t.pool.slots
 
 let decode t ~generation ~chunk ~buf ~pos ~len ~transfer ~points ~features
     ~on_result ~on_error ~on_dead =
   match pick_slot t ~need_store:false with
   | None -> on_dead ()
   | Some s -> (
-      let id = t.next in
-      t.next <- id + 1;
+      let id = t.pool.next in
+      t.pool.next <- id + 1;
       let send_buf, send_pos =
         if transfer && pos = 0 && len = buf##.byteLength then (buf, 0)
         else (buf##slice pos (pos + len), 0)
       in
       Int_tbl.replace s.waiting id
-        { gen = generation; on_result; on_miss = ignore; on_error; on_dead };
+        {
+          gen = generation;
+          client = t.client;
+          on_result;
+          on_miss = ignore;
+          on_error;
+          on_dead;
+        };
       s.in_flight <- s.in_flight + 1;
       let msg =
         Js.Unsafe.obj
@@ -593,6 +628,8 @@ let decode t ~generation ~chunk ~buf ~pos ~len ~transfer ~points ~features
             ("op", str "decode");
             ("id", num_i id);
             ("gen", num_i generation);
+            ("client", num_i t.client);
+            ("noTall", inj (Js.bool (not t.tall)));
             ("chunk", num_i chunk);
             ("buf", inj send_buf);
             ("pos", num_i send_pos);
@@ -619,10 +656,17 @@ let decode_store t ~generation ~chunk ~key ~len ~points ~features ~verify
       on_dead ();
       ignore
   | Some s -> (
-      let id = t.next in
-      t.next <- id + 1;
+      let id = t.pool.next in
+      t.pool.next <- id + 1;
       Int_tbl.replace s.waiting id
-        { gen = generation; on_result; on_miss; on_error; on_dead };
+        {
+          gen = generation;
+          client = t.client;
+          on_result;
+          on_miss;
+          on_error;
+          on_dead;
+        };
       s.in_flight <- s.in_flight + 1;
       let msg =
         Js.Unsafe.obj
@@ -630,6 +674,8 @@ let decode_store t ~generation ~chunk ~key ~len ~points ~features ~verify
             ("op", str "decodeStore");
             ("id", num_i id);
             ("gen", num_i generation);
+            ("client", num_i t.client);
+            ("noTall", inj (Js.bool (not t.tall)));
             ("chunk", num_i chunk);
             ("key", str key);
             ("len", num_i len);
@@ -672,13 +718,14 @@ let fetch_decode t ~generation ~url ~first ~last ~items ~on_fetch_done
       on_dead ~fetched:false ~remaining_chunks:[];
       ignore
   | Some s -> (
-      let id = t.next in
-      t.next <- id + 1;
+      let id = t.pool.next in
+      t.pool.next <- id + 1;
       let weight = List.length items in
       let remaining = Int_tbl.create weight in
       Int_tbl.replace s.fetches id
         {
           f_gen = generation;
+          f_client = t.client;
           f_fetched = false;
           f_weight = weight;
           f_remaining = remaining;
@@ -711,6 +758,8 @@ let fetch_decode t ~generation ~url ~first ~last ~items ~on_fetch_done
             ("op", str "fetchDecode");
             ("id", num_i id);
             ("gen", num_i generation);
+            ("client", num_i t.client);
+            ("noTall", inj (Js.bool (not t.tall)));
             ("url", str (absolute url));
             ("first", num first);
             ("last", num last);

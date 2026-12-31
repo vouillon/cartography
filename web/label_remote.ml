@@ -588,32 +588,91 @@ let discard_pre p =
   with _ -> ()
 
 let prestart ~js ~fail =
-  match
-    Js.Unsafe.new_obj Js.Unsafe.global##._Worker [| str (script ~js ~fail) |]
-  with
-  | exception _ -> None
-  | w ->
-      let p =
-        {
-          w;
-          started = now ();
-          ready_at = nan;
-          urls = inj (Js.array [||]);
-          early_error = None;
-        }
-      in
-      (* Until {!create}: its first message (and an error) noted. *)
-      Js.Unsafe.set w (Js.string "onmessage")
-        (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
-             let d = field ev "data" in
-             if String.equal (to_string (field d "op")) "ready" then begin
-               p.ready_at <- now ();
-               p.urls <- field d "urls"
-             end));
-      Js.Unsafe.set w (Js.string "onerror")
-        (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
-             p.early_error <- Some (message ev)));
-      Some p
+  let want = script ~js ~fail in
+  let g = Js.Unsafe.global in
+  let k = Js.string "__preLabel" in
+  let pre = Js.Unsafe.get g k in
+  let adopted =
+    if Js.Unsafe.equals pre Js.null || Js.Unsafe.equals pre Js.undefined then
+      None
+    else begin
+      Js.Unsafe.delete g k;
+      let w = field pre "worker" in
+      let s = to_string (field pre "script") in
+      if not (String.equal s want) then begin
+        (try ignore (Js.Unsafe.meth_call w "terminate" [||] : Js.Unsafe.any)
+         with _ -> ());
+        None
+      end
+      else
+        let ready_v = field pre "readyAt" in
+        let ready_at =
+          if
+            Js.Unsafe.equals ready_v Js.null
+            || Js.Unsafe.equals ready_v Js.undefined
+          then nan
+          else Js.float_of_number (Js.Unsafe.coerce ready_v)
+        in
+        let err_v = field pre "error" in
+        let early_error =
+          if
+            Js.Unsafe.equals err_v Js.null
+            || Js.Unsafe.equals err_v Js.undefined
+          then None
+          else Some (to_string err_v)
+        in
+        let p =
+          {
+            w;
+            started =
+              Js.float_of_number (Js.Unsafe.coerce (field pre "started"));
+            ready_at;
+            urls = field pre "urls";
+            early_error;
+          }
+        in
+        if Float.is_nan p.ready_at && Option.is_none p.early_error then begin
+          Js.Unsafe.set w (Js.string "onmessage")
+            (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
+                 let d = field ev "data" in
+                 if String.equal (to_string (field d "op")) "ready" then begin
+                   p.ready_at <- now ();
+                   p.urls <- field d "urls"
+                 end));
+          Js.Unsafe.set w (Js.string "onerror")
+            (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
+                 p.early_error <- Some (message ev)))
+        end;
+        Some p
+    end
+  in
+  match adopted with
+  | Some _ as hit -> hit
+  | None -> (
+      match Js.Unsafe.new_obj g##._Worker [| str want |] with
+      | exception _ -> None
+      | w ->
+          let p =
+            {
+              w;
+              started = now ();
+              ready_at = nan;
+              urls = inj (Js.array [||]);
+              early_error = None;
+            }
+          in
+          (* Until {!create}: its first message (and an error) noted. *)
+          Js.Unsafe.set w (Js.string "onmessage")
+            (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
+                 let d = field ev "data" in
+                 if String.equal (to_string (field d "op")) "ready" then begin
+                   p.ready_at <- now ();
+                   p.urls <- field d "urls"
+                 end));
+          Js.Unsafe.set w (Js.string "onerror")
+            (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
+                 p.early_error <- Some (message ev)));
+          Some p)
 
 let create ?pre ?hold ?(smooth_tier = -1) ~manifest (m : Map_manifest.t)
     ~data_url ?store ~js ~fail ~on_change ~on_width ~on_urls () =

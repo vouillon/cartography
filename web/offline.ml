@@ -187,21 +187,31 @@ let quietly (p : unit Promise.t) =
   ignore (Promise.catch (fun _ -> Promise.resolve ()) p)
 
 (* The manifest of a map with downloaded regions, and the version chosen. *)
-let choose_map s ~url net (h : Store.held) =
+let choose_map s ~prefer_stored ~url net (h : Store.held) =
   let on_held () = (Held h, stored ~identity:h.h_identity h.h_buf) in
-  in_time net
-  |> Promise.then_ (function
-    | `Net (Ok buf) ->
-        newest s ~url buf |> Promise.map (fun m -> (Newest (Some h), m))
-    | `Net (Error _) -> Promise.resolve (on_held ())
-    | `Late ->
-        quietly
-          (Promise.then_
-             (function
-               | Ok buf -> compare_later s ~url h buf
-               | Error _ -> Promise.resolve ())
-             net);
-        Promise.resolve (on_held ()))
+  if prefer_stored then begin
+    quietly
+      (Promise.then_
+         (function
+           | Ok buf -> compare_later s ~url h buf
+           | Error _ -> Promise.resolve ())
+         net);
+    Promise.resolve (on_held ())
+  end
+  else
+    in_time net
+    |> Promise.then_ (function
+      | `Net (Ok buf) ->
+          newest s ~url buf |> Promise.map (fun m -> (Newest (Some h), m))
+      | `Net (Error _) -> Promise.resolve (on_held ())
+      | `Late ->
+          quietly
+            (Promise.then_
+               (function
+                 | Ok buf -> compare_later s ~url h buf
+                 | Error _ -> Promise.resolve ())
+               net);
+          Promise.resolve (on_held ()))
 
 (* The routing manifest of the version of the map chosen. *)
 let choose_routing s ~url ~is_manifest net ~default = function
@@ -252,8 +262,9 @@ let fetch_manifest url =
       | Ok b -> Promise.resolve b
       | Error e -> Promise.reject e)
   in
+  let prefer_stored = Option.is_none !manifest_wait && not !want_newest in
   let default () =
-    Store.fetch_manifest ~load ?wait:!manifest_wait
+    Store.fetch_manifest ~load ?wait:!manifest_wait ~prefer_stored
       ~on_later:(fun () -> if is_map then tell_later ())
       (if is_manifest then !store else None)
       url
@@ -275,7 +286,7 @@ let fetch_manifest url =
           | Some s ->
               Store.held s url |> Promise.map (Option.map (fun h -> (s, h))))
       |> Promise.then_ (function
-        | Some (s, h) -> choose_map s ~url net h
+        | Some (s, h) -> choose_map s ~prefer_stored ~url net h
         | None -> Promise.map (fun m -> (Newest None, m)) (default ()))
       |> Promise.map (fun (v, m) ->
           map_url := url;
@@ -3008,24 +3019,36 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
             |> Promise.map (fun () -> on_toast (Tr.s "Browsing cache cleared"))
             ));
 
-      (* Initial async load of regions.json and existing Store regions. *)
+      (* Defer regions.json fetch and initial Store stats sync past the first
+         paint frames so they don't compete with map bootstrap; run immediately
+         if the user opens the offline drawer before the timer fires. *)
+      let regions_started = ref false in
+      let start_regions () =
+        if not !regions_started then begin
+          regions_started := true;
+          ignore
+            (Promise.all
+               [
+                 fetch_regions ~frame:m.frame ~map_url
+                 |> Promise.map (fun rs ->
+                     catalog := rs;
+                     show_saved ());
+                 sync_stats ();
+               ]
+            |> Promise.then_ (fun _ ->
+                refresh_cta ();
+                refresh_drawer ();
+                verify ())
+            |> Promise.catch (fun _ -> Promise.resolve ())
+            |> Promise.map (fun () ->
+                loaded := true;
+                auto_tick ()))
+        end
+      in
       ignore
-        (Promise.all
-           [
-             fetch_regions ~frame:m.frame ~map_url
-             |> Promise.map (fun rs ->
-                 catalog := rs;
-                 show_saved ());
-             sync_stats ();
-           ]
-        |> Promise.then_ (fun _ ->
-            refresh_cta ();
-            refresh_drawer ();
-            verify ())
-        |> Promise.catch (fun _ -> Promise.resolve ())
-        |> Promise.map (fun () ->
-            loaded := true;
-            auto_tick ()));
+        (Dom_html.window##setTimeout
+           (Js.wrap_callback start_regions)
+           (Js.float 150.));
 
       set_hook "regionPlan"
         (inj
@@ -3135,7 +3158,9 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                             |])
                         !catalog)))));
       ( (fun () -> refresh_cta ()),
-        (fun () -> set_drawer (not !drawer_open)),
+        (fun () ->
+          start_regions ();
+          set_drawer (not !drawer_open)),
         fun () ->
           match !active_dl with
           | Some (_, status, _) -> status

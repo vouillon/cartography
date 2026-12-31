@@ -14,7 +14,8 @@
 <script>
 (function () {
   const params = new URLSearchParams(location.search);
-  const entry = params.get('target') === 'js' ? 'main.bc.js' : 'main.bc.wasm.js';
+  const isJs = params.get('target') === 'js';
+  const entry = isJs ? 'main.bc.js' : 'main.bc.wasm.js';
   const preload = document.createElement('link');
   preload.rel = 'preload';
   preload.as = 'script';
@@ -24,6 +25,22 @@
     document.head.insertAdjacentHTML('beforeend',
       '<style>#notice,#menu,.drawer,.drawer-backdrop,#hud,#routing,#route-panel,#offline,#controls,#map-meta,#inspect-sheet,#track-panel,#place-search,#fav-backdrop,#fav-drawer,#region-cta,#offline-backdrop,#offline-drawer,#map-toast{display:none!important}</style>');
   }
+  const pack = params.get('pack');
+  const mapParam = params.get('map');
+  const mapUrl = !pack ? (mapParam || 'data/france.map') : null;
+  const dec = params.get('decoder');
+  const dems = params.getAll('dem');
+  let demUrls = [];
+  if (!(dems.length === 1 && dems[0] === '0')) {
+    demUrls = dems;
+    if (demUrls.length === 0) {
+      const metaDem = document.querySelector('meta[name="dem-urls"]');
+      const c = metaDem && metaDem.getAttribute('content');
+      demUrls = c ? c.split(' ').filter((u) => u.trim().length > 0) : [];
+      if (demUrls.length === 0 && !mapParam && !pack) demUrls = ['data/france.dempack'];
+    }
+  }
+  const abs = (u) => new URL(u, document.baseURI).href;
   if (params.get('store') !== '0' && params.get('storeclear') !== '1' && !params.get('storecap')
       && window.Worker && navigator.storage && navigator.storage.getDirectory) {
     try {
@@ -39,7 +56,18 @@
         onErr = (e) => reject(new Error((e && e.message) || 'store worker failed'));
         w.addEventListener('message', onMsg);
         w.addEventListener('error', onErr);
-        w.postMessage({ id: 1, op: 'init', cap: -1, clear: false });
+        const initMsg = { id: 1, op: 'init', cap: -1, clear: false, offline: !navigator.onLine };
+        if (!params.get('manifestwait')) {
+          const ms = [];
+          if (mapUrl) {
+            const a = abs(mapUrl);
+            initMsg.heldUrl = a;
+            ms.push(a);
+          }
+          for (const u of demUrls) ms.push(abs(u));
+          if (ms.length) initMsg.manifests = ms;
+        }
+        w.postMessage(initMsg);
       });
       init.catch(() => {});
       window.__preStore = {
@@ -53,6 +81,25 @@
       };
     } catch (_) {}
   }
+  if (!pack && window.Worker
+      && params.get('labelworker') !== '0' && params.get('labels') !== '0'
+      && params.get('labelworkerearly') !== '0' && !params.get('labelworkerfail')) {
+    try {
+      const script = (isJs || params.get('labelworkerjs') === '1')
+        ? 'label_worker.bc.js' : 'label_worker.bc.wasm.js';
+      const w = new Worker(script);
+      const rec = { worker: w, script, started: performance.now(), readyAt: null, urls: [], error: null };
+      w.onmessage = (e) => {
+        const d = e.data;
+        if (d && d.op === 'ready') {
+          rec.readyAt = performance.now();
+          rec.urls = d.urls || [];
+        }
+      };
+      w.onerror = (e) => { rec.error = (e && e.message) || 'worker failed'; };
+      window.__preLabel = rec;
+    } catch (_) {}
+  }
   const pf = window.__prefetch = Object.create(null);
   const grab = (key, url, opts) => {
     try {
@@ -61,12 +108,8 @@
       pf[key] = p;
     } catch (_) {}
   };
-  const pack = params.get('pack');
-  const mapParam = params.get('map');
-  if (!pack) {
-    const mapUrl = mapParam || 'data/france.map';
+  if (mapUrl) {
     grab(mapUrl, mapUrl, { cache: 'no-cache' });
-    const dec = params.get('decoder');
     if (dec !== 'ocaml' && dec !== 'bytes') {
       const metaTri = document.querySelector('meta[name="tricodec-url"]');
       const local = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
@@ -76,18 +119,8 @@
       if (triUrl) grab(triUrl, triUrl);
     }
   }
-  const dems = params.getAll('dem');
-  if (!(dems.length === 1 && dems[0] === '0')) {
-    let urls = dems;
-    if (urls.length === 0) {
-      const metaDem = document.querySelector('meta[name="dem-urls"]');
-      const c = metaDem && metaDem.getAttribute('content');
-      urls = c ? c.split(' ').filter((u) => u.trim().length > 0) : [];
-      if (urls.length === 0 && !mapParam && !pack) urls = ['data/france.dempack'];
-    }
-    for (const u of urls) {
-      grab(u + '#0-262143', u, { headers: { Range: 'bytes=0-262143' } });
-    }
+  for (const u of demUrls) {
+    grab(u + '#0-262143', u, { headers: { Range: 'bytes=0-262143' } });
   }
 })();
 </script>

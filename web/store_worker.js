@@ -1094,6 +1094,56 @@ function identityOf(bytes) {
   return sha ? sha128(bytes) : Promise.resolve(blake2b128(bytes));
 }
 
+async function readStoredManifest(url, offline) {
+  const old = datasets[url];
+  // The stored copy, if any: first, the one the last visit kept for this one (but not
+  // offline, where its files could not be fetched).
+  try {
+    if (offline) throw null;
+    const buf = await (await (await ddir.getFileHandle(nextFile(url))).getFile()).arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const identity = await identityOf(bytes);
+    await enqueue(() => writeAtomic(ddir, datasetFile(url), bytes));
+    if (!old || old.identity !== identity)
+      datasets[url] = { identity, keys: old ? old.keys : [], previous: old ? old.identity : null };
+    await persistNow();
+    await dropNext(url);
+    return { buf, identity, previous: old ? old.identity : null };
+  } catch {
+    // None (or not readable, or offline): the current one.
+  }
+  try {
+    const f = await (await ddir.getFileHandle(datasetFile(url))).getFile();
+    const buf = await f.arrayBuffer();
+    const identity = (old && old.identity) || await identityOf(new Uint8Array(buf));
+    return { buf, identity, previous: old ? old.identity : null };
+  } catch {
+    return null;
+  }
+}
+
+async function readHeldVersion(url) {
+  const h = held[url];
+  const read = async (v) => (await (await ddir.getFileHandle(v.file)).getFile()).arrayBuffer();
+  try {
+    if (!h) return null;
+    const buf = await read(h.map);
+    const same = !!datasets[url] && datasets[url].identity === h.map.identity;
+    const bufs = [buf];
+    let routing = null;
+    try {
+      if (h.routing) {
+        const b = await read(h.routing);
+        routing = { url: h.routing.url, identity: h.routing.identity, buf: b };
+        bufs.push(b);
+      }
+    } catch {}
+    return { msg: { identity: h.map.identity, buf, routing, same }, bufs };
+  } catch {
+    return null;
+  }
+}
+
 async function manifest(m) {
   const old = datasets[m.url];
   if (m.later) {
@@ -1129,54 +1179,16 @@ async function manifest(m) {
     post({ id: m.id, identity, previous: old ? old.identity : null, changed });
     return;
   }
-  // The stored copy, if any: first, the one the last visit kept for this one (but not
-  // offline, where its files could not be fetched).
-  try {
-    if (m.offline) throw null;
-    const buf = await (await (await ddir.getFileHandle(nextFile(m.url))).getFile()).arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    const identity = await identityOf(bytes);
-    await enqueue(() => writeAtomic(ddir, datasetFile(m.url), bytes));
-    if (!old || old.identity !== identity)
-      datasets[m.url] = { identity, keys: old ? old.keys : [], previous: old ? old.identity : null };
-    await persistNow();
-    await dropNext(m.url);
-    post({ id: m.id, buf, identity, previous: old ? old.identity : null }, [buf]);
-    return;
-  } catch {
-    // None (or not readable, or offline): the current one.
-  }
-  try {
-    const f = await (await ddir.getFileHandle(datasetFile(m.url))).getFile();
-    const buf = await f.arrayBuffer();
-    const identity = await identityOf(new Uint8Array(buf));
-    post({ id: m.id, buf, identity, previous: old ? old.identity : null }, [buf]);
-  } catch {
-    post({ id: m.id, miss: true });
-  }
+  const res = await readStoredManifest(m.url, !!m.offline);
+  if (res) post({ id: m.id, ...res }, [res.buf]);
+  else post({ id: m.id, miss: true });
 }
 
 // The version of the regions of a map: its manifests, and whether it is the newest seen.
 async function heldVersion(m) {
-  const h = held[m.url];
-  const read = async (v) => (await (await ddir.getFileHandle(v.file)).getFile()).arrayBuffer();
-  try {
-    if (!h) throw null;
-    const buf = await read(h.map);
-    const same = !!datasets[m.url] && datasets[m.url].identity === h.map.identity;
-    const bufs = [buf];
-    let routing = null;
-    try {
-      if (h.routing) {
-        const b = await read(h.routing);
-        routing = { url: h.routing.url, identity: h.routing.identity, buf: b };
-        bufs.push(b);
-      }
-    } catch {}
-    post({ id: m.id, identity: h.map.identity, buf, routing, same }, bufs);
-  } catch {
-    post({ id: m.id, miss: true });
-  }
+  const res = await readHeldVersion(m.url);
+  if (res) post({ id: m.id, ...res.msg }, res.bufs);
+  else post({ id: m.id, miss: true });
 }
 
 // Keys fetched by a page for the version held, or for one no dataset is of yet.
@@ -1406,10 +1418,41 @@ onmessage = (ev) => {
     // Exclusively: else another tab could commit files after the index was read here, and
     // close: they would be removed as nobody's.
     ready = lock().then(() => exclusively(() => open(!!m.clear))).then(
-      () => {
+      async () => {
         evict();
         releaseSoon();
-        post({ id: m.id, keys: [...entries.keys()], bytes: totalBytes, datasets: Object.fromEntries(Object.entries(datasets).map(([u, d]) => [u, d.identity])) });
+        const xfer = [];
+        let preHeld = null;
+        if (!m.clear && m.heldUrl) {
+          const h = await readHeldVersion(m.heldUrl);
+          if (h) {
+            preHeld = { url: m.heldUrl, ...h.msg };
+            xfer.push(...h.bufs);
+          } else {
+            preHeld = { url: m.heldUrl, miss: true };
+          }
+        }
+        const preManifests = [];
+        if (!m.clear && Array.isArray(m.manifests)) {
+          const urls = m.manifests.filter((u) => !(preHeld && !preHeld.miss && u === m.heldUrl));
+          const results = await Promise.all(
+            urls.map((url) => readStoredManifest(url, !!m.offline).then((res) => (res ? { url, ...res } : null))),
+          );
+          for (const item of results) {
+            if (item) {
+              preManifests.push(item);
+              xfer.push(item.buf);
+            }
+          }
+        }
+        post({
+          id: m.id,
+          keys: [...entries.keys()],
+          bytes: totalBytes,
+          datasets: Object.fromEntries(Object.entries(datasets).map(([u, d]) => [u, d.identity])),
+          preHeld,
+          preManifests,
+        }, xfer);
       },
       (e) => {
         initError = String(e && e.message ? e.message : e);

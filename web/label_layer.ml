@@ -301,7 +301,7 @@ type t = {
   mutable text_scale : float;
   atlas : Text_atlas.t;
   prog_2d : prog;
-  prog_3d : prog;
+  prog_3d : prog Lazy.t;
   ubo : WebGL.buffer Js.t;
   palette : Typed_array.float32Array Js.t;
   vao : WebGL2.vertexArrayObject Js.t;
@@ -539,15 +539,16 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
       persp = (if tilted then Some (Perspective.locs gl p) else None);
     }
   in
-  let p2d =
-    Gl.start_program gl ~name:"labels 2d" ~vertex:(vertex ~tilted:false)
-      ~fragment
-  and p3d =
-    Gl.start_program gl ~name:"labels 3d" ~vertex:(vertex ~tilted:true)
-      ~fragment
+  let prog_2d =
+    finish_prog ~tilted:false
+      (Gl.start_program gl ~name:"labels 2d" ~vertex:(vertex ~tilted:false)
+         ~fragment)
+  and prog_3d =
+    lazy
+      (finish_prog ~tilted:true
+         (Gl.start_program gl ~name:"labels 3d" ~vertex:(vertex ~tilted:true)
+            ~fragment))
   in
-  let prog_2d = finish_prog ~tilted:false p2d
-  and prog_3d = finish_prog ~tilted:true p3d in
   let palette = new%js Typed_array.float32Array (8 * max_classes) in
   let fill_palette theme =
     Array.iteri
@@ -2939,7 +2940,9 @@ let draw ?tilt ?(h0 = 0.) ?(defer_layout = false) t (cam : Camera.t) =
       and h = float gl##.drawingBufferHeight in
       if w <=. 0. || h <=. 0. then 0
       else begin
-        let pr = if Option.is_some tilt then t.prog_3d else t.prog_2d in
+        let pr =
+          if Option.is_some tilt then Lazy.force t.prog_3d else t.prog_2d
+        in
         gl##useProgram pr.program;
         Option.iter (fun persp -> Perspective.set gl persp tilt) pr.persp;
         gl##bindVertexArray t.vao;

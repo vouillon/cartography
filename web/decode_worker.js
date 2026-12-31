@@ -17,7 +17,8 @@ let inBytes = 0;
 let maxPoints = 0;
 let maxIndices = 0;
 let maxFeatures = 0;
-let minGen = 0;
+const minGens = new Map();
+const minGenOf = (cid) => minGens.get(cid || 0) || 0;
 let failed = false;
 let pending = [];
 
@@ -461,7 +462,8 @@ function writeBases(plan, pointsView, dst, oBases, basesPadded) {
 
 function handleDecode(msg) {
   const { id, gen, chunk, buf, pos, len, points, features, fetchChunk } = msg;
-  if (gen < minGen) return;
+  const cid = msg.client || 0;
+  if (gen < minGenOf(cid)) return;
   try {
     if (pos < 0 || len < 0 || pos + len > buf.byteLength) {
       throw new Error(
@@ -510,7 +512,7 @@ function handleDecode(msg) {
     const offPadded = offCount > 0 ? padRow(offCount, distRowW(offCount)) : 0;
     const sliceCount = exports_.td_offset_slice_count();
     const groupsView = new Int32Array(mem, exports_.td_groups(), 9 * gc);
-    const tallPlan = planTall(groupsView, gc);
+    const tallPlan = msg.noTall ? null : planTall(groupsView, gc);
     const tallRowsPadded = tallPlan ? padRow(tallPlan.tallPts, 1024) : 0;
     const slopeCornersPadded =
       tallPlan && tallPlan.slopePts > 0 ? padRow(tallPlan.slopePts, 1024) : 0;
@@ -646,7 +648,7 @@ function onStoreMessage(ev) {
   if (!job) return;
   storeJobs.delete(d.id);
   storeReqToId.delete(job.id);
-  if (failed || job.aborted || job.gen < minGen) return;
+  if (failed || job.aborted || job.gen < minGenOf(job.client)) return;
 
   if (job.kind === 'get') {
     if (d.miss || d.error || !d.buf) {
@@ -657,6 +659,8 @@ function onStoreMessage(ev) {
       op: 'decode',
       id: job.id,
       gen: job.gen,
+      client: job.client,
+      noTall: job.noTall,
       chunk: job.chunk,
       buf: d.buf,
       pos: 0,
@@ -703,6 +707,8 @@ function onStoreMessage(ev) {
         op: 'decode',
         id: job.id,
         gen: job.gen,
+        client: job.client,
+        noTall: job.noTall,
         chunk: item.chunk,
         buf: item.buf,
         pos: 0,
@@ -745,7 +751,10 @@ self.onmessage = (ev) => {
         pending = [];
         for (const m of q) {
           if (m.op === 'decode') handleDecode(m);
-          else if (m.op === 'cancel') minGen = Math.max(minGen, m.gen);
+          else if (m.op === 'cancel') {
+            const cid = m.client || 0;
+            minGens.set(cid, Math.max(minGenOf(cid), m.gen));
+          }
         }
       })
       .catch((err) => {
@@ -769,12 +778,14 @@ self.onmessage = (ev) => {
     return;
   }
   if (msg.op === 'cancel') {
-    minGen = Math.max(minGen, msg.gen);
+    const cid = msg.client || 0;
+    const mg = Math.max(minGenOf(cid), msg.gen);
+    minGens.set(cid, mg);
     if (!exports_) {
-      pending = pending.filter((m) => m.op !== 'decode' || m.gen >= minGen);
+      pending = pending.filter((m) => m.op !== 'decode' || (m.client || 0) !== cid || m.gen >= mg);
     }
     for (const [sid, job] of storeJobs.entries()) {
-      if (job.gen < minGen) {
+      if ((job.client || 0) === cid && job.gen < mg) {
         job.aborted = true;
         if (job.kind === 'fetch' && storePort) {
           storePort.postMessage({ op: 'abort', fetch: sid, id: -1 });
@@ -807,12 +818,15 @@ self.onmessage = (ev) => {
       self.postMessage({ op: 'miss', id: msg.id, gen: msg.gen, chunk: msg.chunk });
       return;
     }
-    if (msg.gen < minGen) return;
+    const cid = msg.client || 0;
+    if (msg.gen < minGenOf(cid)) return;
     const sid = nextStoreId++;
     storeJobs.set(sid, {
       kind: 'get',
       id: msg.id,
       gen: msg.gen,
+      client: cid,
+      noTall: !!msg.noTall,
       chunk: msg.chunk,
       len: msg.len,
       points: msg.points,
@@ -839,12 +853,15 @@ self.onmessage = (ev) => {
       });
       return;
     }
-    if (msg.gen < minGen) return;
+    const cid = msg.client || 0;
+    if (msg.gen < minGenOf(cid)) return;
     const sid = nextStoreId++;
     storeJobs.set(sid, {
       kind: 'fetch',
       id: msg.id,
       gen: msg.gen,
+      client: cid,
+      noTall: !!msg.noTall,
       items: msg.items,
       aborted: false,
     });
