@@ -3,10 +3,10 @@
 //   node web/test/map_view.mjs BASE_URL        (run by web/test/map_view.sh)
 //
 // The view told once the map rests, moves in the part that is not covered; a tap on a name, a
-// double one that only zooms, a long press; a marker on its position, a hidden name; the
-// itineraries of every profile asked together, drawn, an alternative touched; the map in another
-// element of the page; a WebGL context lost then restored, with the same picture. Exit 1 on a
-// failure, 2 when no browser starts.
+// double one that only zooms, a long press; the keyboard; a marker on its position, a hidden name;
+// the itineraries of every profile asked together, drawn, an alternative touched; the map in
+// another element of the page; a WebGL context lost then restored, with the same picture. Exit 1
+// on a failure, 2 when no browser starts.
 
 import { Cdp, evaluate, openPage, sleep, startFast, stop } from './cdp.mjs';
 
@@ -104,6 +104,19 @@ async function tests(cdp) {
   await tap(at);
   events = await rest();
   check(told(events, 'view') && Math.abs((await map('view()'))[0] - view[0] - 1) < 0.01, 'a double tap too, once', events);
+
+  const key = async (key, modifiers = 0) => {
+    for (const type of ['keyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', { type, key, modifiers }, p.sessionId);
+    return rest();
+  };
+  const start = await map('view()');
+  events = [await key('ArrowRight'), await key('ArrowUp')];
+  const from = project(start, NAME.at), to = project(await map('view()'), NAME.at);
+  check(events.every((e) => told(e, 'view')) && near(to, [from[0] - 120, from[1] + 120]), 'after a click, the arrow keys move the map', `${from} / ${to}`);
+  await key('+');
+  check(Math.abs((await map('view()'))[0] - start[0] - 1) < 0.01, '+ zooms');
+  const ctrl = 2;
+  check((await key('ArrowLeft', ctrl)).length === 0, 'not the shortcuts of the browser');
 
   await map(`mark(${NAME.at})`);
   const tip = () =>

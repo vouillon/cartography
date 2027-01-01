@@ -202,6 +202,18 @@ let go t ~zoom (x, y) =
   view_changes t;
   request t
 
+(* As {!Camera.pan}, smoothly. *)
+let pan t ~dx ~dy =
+  Motion.finish t.motion;
+  let cam = t.cam in
+  let scale = Camera.pixels_per_unit cam in
+  Motion.move_to t.motion ~time:(now ()) ~duration_ms:150.
+    ~cx:(cam.cx -. (dx /. scale))
+    ~cy:(cam.cy +. (dy /. scale))
+    ~zoom:cam.zoom;
+  view_changes t;
+  request t
+
 let fly_to t ?(zoom = Motion.target_zoom t.motion) position =
   go t ~zoom (to_frame t.frame position)
 
@@ -439,14 +451,54 @@ let on target event f =
             Js._true))
        Js._false)
 
+(* The gestures keep the presses of a mouse from the browser, that would give the focus.
+   Not before their end: a phone then hides its keyboard, and the map changes size. *)
+let focus (canvas : Dom_html.canvasElement Js.t) =
+  let options : Dom_html.focusOptions Js.t =
+    Js.Unsafe.obj
+      [|
+        ("preventScroll", Js.Unsafe.inject Js._true);
+        ("focusVisible", Js.Unsafe.inject Js._false);
+      |]
+  in
+  canvas##focus_options options
+
+type move = Pan of { dx : float; dy : float } | Zoom of float
+
+let move_of_key = function
+  | "ArrowLeft" -> Some (Pan { dx = 120.; dy = 0. })
+  | "ArrowRight" -> Some (Pan { dx = -120.; dy = 0. })
+  | "ArrowUp" -> Some (Pan { dx = 0.; dy = 120. })
+  | "ArrowDown" -> Some (Pan { dx = 0.; dy = -120. })
+  | "+" | "=" -> Some (Zoom 1.)
+  | "-" | "_" -> Some (Zoom (-1.))
+  | _ -> None
+
+let listen_keyboard t =
+  on t.canvas Dom_html.Event.keydown (fun event ->
+      let is_shortcut =
+        List.exists Js.to_bool
+          [ event##.ctrlKey; event##.altKey; event##.metaKey ]
+      in
+      if not (is_shortcut || t.gestures.gesturing) then
+        Option.bind
+          (Js.Optdef.to_option event##.key)
+          (fun key -> move_of_key (Js.to_string key))
+        |> Option.iter (fun move ->
+            Dom.preventDefault event;
+            match move with
+            | Pan { dx; dy } -> pan t ~dx ~dy
+            | Zoom levels -> zoom_by t levels))
+
 let listen t =
+  listen_keyboard t;
   Gestures.install ~turns:false ~canvas:t.canvas ~cam:t.cam ~motion:t.motion
     t.gestures
     {
       redraw = (fun () -> request t);
       on_pan = ignore;
       on_view = (fun () -> view_changes t);
-      on_release = ignore;
+      on_release = (fun () -> focus t.canvas);
       (* It may be the first of two, that zoom. *)
       on_click =
         (fun ~touch point ->
@@ -552,6 +604,9 @@ let new_canvas () =
   ignore
     (canvas##.style##setProperty
        (Js.string "touch-action") (Js.string "none") Js.undefined);
+  canvas##.tabIndex := 0;
+  (* The mark of the focus, inside: the map may fill the page. *)
+  canvas##.style##.outlineOffset := Js.string "-3px";
   canvas
 
 let new_markers_layer () =

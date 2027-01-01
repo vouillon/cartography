@@ -38,8 +38,9 @@ val create :
     The promise is resolved once the map can be moved, and rejected when it
     cannot be shown (no WebGL2, no data, no programs): nothing is then left in
     the container. The container must have a CSS [position] and a size. It can
-    be put in another page without any effect on the map. A map is never freed:
-    create only one, and move it from page to page.
+    be put in another page without any effect on the map. Once it has the focus,
+    by a press or the tab key, the arrow keys move the map, [+] and [-] zoom. A
+    map is never freed: create only one, and move it from page to page.
 
     Each of {!on_view}, {!on_tap} and {!on_long_press} replaces the function
     given before. *)
