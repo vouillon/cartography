@@ -1106,7 +1106,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
               offsets = new%js Typed_array.int32Array max_multi_batch;
               counts_shadow = Array.make max_multi_batch 0;
             }
-        with Failure _ -> None)
+        with Gl.Error _ -> None)
   in
   let pat =
     lazy

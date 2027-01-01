@@ -525,7 +525,8 @@ let create ?atlas_rows ?dpr ?remote ?(smooth_tier = -1) (gl : Gl.ctx)
     let invalid : Js.Unsafe.any =
       Js.Unsafe.get gl (Js.string "INVALID_INDEX")
     in
-    if Js.strict_equals block invalid then failwith "no uniform block Styles";
+    if Js.strict_equals block invalid then
+      raise (Gl.Error "no uniform block Styles");
     ignore
       (Js.Unsafe.meth_call gl "uniformBlockBinding"
          [| Js.Unsafe.inject p; block; Js.Unsafe.inject 0 |]

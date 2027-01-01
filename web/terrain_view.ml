@@ -812,7 +812,7 @@ let create (gl : Gl.ctx) =
             waiting = Array.make 5 Float.nan;
             anisotropy;
           }
-      with Failure e ->
+      with Failure e | Gl.Error e ->
         Gl.report e;
         None)
 

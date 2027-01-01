@@ -104,7 +104,7 @@
         onErr = (e) => reject(new Error((e && e.message) || 'store worker failed'));
         w.addEventListener('message', onMsg);
         w.addEventListener('error', onErr);
-        const initMsg = { id: 1, op: 'init', cap: -1, clear: false, offline: !navigator.onLine };
+        const initMsg = { id: 1, op: 'init', cap: -1, clear: false };
         if (!params.get('manifestwait')) {
           const ms = [];
           if (mapUrl) {
@@ -114,6 +114,9 @@
           }
           for (const u of demUrls) ms.push(abs(u));
           if (ms.length) initMsg.manifests = ms;
+          // The relief takes the version kept aside at the last visit; the map starts on
+          // the one whose files are stored, until the server has answered.
+          if (navigator.onLine) initMsg.next = demUrls.map(abs);
         }
         w.postMessage(initMsg);
       });

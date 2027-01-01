@@ -35,7 +35,8 @@
 # on Monaco's chunked map) web/test/context.mjs (a lost WebGL context) and
 # web/test/clock.mjs (the frames at the ticks of a worker) and web/test/tilted.mjs (the
 # tunnels of the tilted view, and what a new location draws again), web/test/idle.mjs (no
-# frame drawn for ever without a network).
+# frame drawn for ever without a network) and web/test/fallbacks.mjs (a shader program
+# refused once the map is shown, the labels drawn by the page, no 3D view).
 # The pages are drawn in software GL, the same everywhere; these two on the GPU when there
 # is one (OSM_NG_GL forces either for all). The pages in two browsers, three on the GPU
 # (SMOKE_BROWSERS=N), when the limit of cdp.mjs allows them. NO_BUILD=1: see build.sh.
@@ -403,7 +404,8 @@ if [ -f "web/data/monaco.map" ]; then
   node web/test/clock.mjs "$url" > "$WORK/clock.txt" 2>&1 & clock=$!
   node web/test/tilted.mjs "$url" > "$WORK/tilted.txt" 2>&1 & tilted=$!
   node web/test/idle.mjs "$url" > "$WORK/idle.txt" 2>&1 & idle=$!
-  for test in "$inertia inertia" "$context context" "$worker worker" "$clock clock" "$tilted tilted" "$idle idle"; do
+  node web/test/fallbacks.mjs "$url" > "$WORK/fallbacks.txt" 2>&1 & fallbacks=$!
+  for test in "$inertia inertia" "$context context" "$worker worker" "$clock clock" "$tilted tilted" "$idle idle" "$fallbacks fallbacks"; do
     wait "${test% *}"
     if [ $? -eq 1 ]; then code=1; fi
     cat "$WORK/${test#* }.txt"

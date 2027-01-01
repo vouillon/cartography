@@ -3554,8 +3554,9 @@ service worker registration, region panel, hooks), `sw.js` (the service worker).
 URL parameters: `store=0` (no store: everything from the network, as before),
 `storecap=MB` (a byte cap, least recently used files evicted beyond it; downloaded
 regions excepted), `storeclear=1` (empty it at start), `storeverify=1` (hash every file
-read too, not only its length), `sw=0` (no service worker), `manifestwait=MS` (how long
-the network may answer before the stored manifests are used, default 250), `autoupdate=MB`
+read too, not only its length), `sw=0` (no service worker), `manifestwait=MS` (the
+manifests asked to the network first, which has that long to answer before the stored ones
+are used; default: the stored ones first), `autoupdate=MB`
 (the largest update of downloaded regions installed by itself, default 50, and 10 over
 mobile data; `MB,MB` for both; 0: none).
 
@@ -3579,11 +3580,36 @@ message asks to reload), never drawn, routed on or stored. `crypto.subtle`, like
 exists only in a secure context (https, or http on localhost): elsewhere the store does
 not start and the page runs from the network only.
 
-**Manifests and identities.** `NAME.map` and `NAME.rcells` are always asked to the
-network (`cache: no-cache`: a few bytes when unchanged). If it has not answered after
-250 ms, the page starts from the stored copies; the answer, when it is another version,
-is kept aside for the next visit with a network (`d/ID.next`) and a message says so. The page never
-changes version while open. Their identity is the hash of their bytes
+**Manifests and identities.** The page starts at once from the stored copy of `NAME.map`,
+whose files are known to be there, and only goes to a newer version once the server has
+answered in this visit. It is asked each time (`cache: no-cache`: a few bytes when
+unchanged), and its answer is looked at 1.5 s after the start. When it is another version,
+it is kept aside (`d/ID.next`), and:
+
+- if the page was not touched yet (pointer, wheel, key), it is opened again by itself, at
+  the same view, on that version, without waiting for the network again. Once for each
+  version, remembered over visits (`localStorage`, `osm-ng:switched`);
+- else, or if that was already done, a message offers to reload.
+
+What is kept aside is not used by a later visit before the server has answered to it. With
+`manifestwait`, or after the button of the message (10 s), the network is asked first; the
+stored copy is used if it fails or is late. The page never changes version while open.
+
+The routing is always of the version of the map: `NAME.rcells` is loaded once the map is
+shown, from the network if the map of the server is the one shown (3 s; 250 ms when the
+address has a route), and the store records the identity of the map it goes with. Else the
+one stored with this map is used, and if there is none there is no routing, rather than that
+of another version. A manifest stored before this was recorded is not used without the
+network, until a visit with it.
+
+The directory of the relief, which changes very rarely, is also taken from the store, and
+checked after; a new one is for the next visit with a network, and only the console says so.
+Meanwhile the tiles still to fetch are checked against the directory of the page: those that
+changed are refused, and a coarser relief, or none, is shown there. With the next directory,
+the tiles that it does not name at once are removed from the store, but for those of the
+downloaded regions, and fetched again when needed.
+
+The identity of a manifest is the hash of its bytes
 (SHA-256/128 for a map manifest of version 8 and a `.rcells` of version 7 or later, read from their
 headers; BLAKE2b-128 for older ones, so that a file unchanged since an older store keeps
 its identity). A new
@@ -3607,10 +3633,12 @@ only a download replaces; the regions' keys (index pages, map and label chunks, 
 elevation) are pinned. The version is chosen once per page, for the map and its routing
 together:
 
-- the network answers in time: the newest, as without a region. What is browsed goes to
-  the store as usual, which leaves less for the update to fetch;
-- no answer, or not within `manifestwait`: the held version. If the network then turns out
-  to have a newer one, now or once the connection is back, a message offers to reload;
+- at first the held version, whose files are all there. If the network has a newer one, now
+  or once the connection is back, the page is opened again on it, or a message offers to, as
+  without a region: by itself once for each version, so a page whose regions stay old
+  starts on them at each visit, with the message;
+- on the newest version, what is browsed goes to the store as usual, which leaves less for
+  the update to fetch;
 - the connection lost while on the newest version: when a request has failed for lack of
   network (not one aborted, nor an HTTP error), the view still for a second or two is not
   complete (or the route lacks data) within a downloaded region, and one more request
@@ -3883,7 +3911,10 @@ that is not there fetched whole, and with
 map from the first version to the last, measured; (i) a small update installed by itself: the
 page open meanwhile, two versions behind, two tabs, the limits, mobile data, the settings, a
 browser that saves data, the server lost or the browser killed on the way, "Cancel", a
-download or a removal during it (e, g and h have `autoupdate=0`); (bench) a cold benchmark path with chunks from the network and from the
+download or a removal during it (e, g and h have `autoupdate=0`); (j) the start without
+`manifestwait`, as a user's: on the stored version, then on the newest by itself once, or
+with the message when the page was touched; the server unreachable before or after; with a
+region; the routing of the version of the map, or none; (bench) a cold benchmark path with chunks from the network and from the
 store. Every wait is bounded: a page that fails or is not ready fails its check with the
 page's errors, a DevTools call without an answer fails after 300 s, and the run stops
 after `OFFLINE_TIMEOUT` seconds (5400) with the report so far; `OFFLINE_QUERY` adds URL
@@ -4173,6 +4204,10 @@ profile, and the following of the location kept as for the reloads above. By its
 most once a minute (the view itself may be too much for the GPU); else, or without the
 context after 3 s, a notice offers to reload. `web/test/context.mjs` checks these cases on
 Monaco with `WEBGL_lose_context`; it is run by `web/test/smoke.sh`.
+
+The shader programs are compiled when something first needs them. One that the driver refuses
+then stops the map: the error is shown on the page, with a notice that offers to reload, and
+nothing is drawn any more (`web/test/fallbacks.mjs`).
 
 ## 120 frames per second
 

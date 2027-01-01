@@ -6,7 +6,8 @@
 # on; d: eviction under a small cap; e: a map updated on the server while a region of the
 # version before is downloaded, and its cell pack replaced by ones that name their data;
 # f: region download, then offline views and routes equal to native full-graph routes; g: several regions updated together; h: an
-# update through patches; i: a small update installed by itself; bench: frame times of a cold benchmark path with
+# update through patches; i: a small update installed by itself; j: a visit that starts on the
+# stored version, then goes to the newest; bench: frame times of a cold benchmark path with
 # the chunks from the network and from the store).
 #
 # Data (not in web/data): OFFLINE_DATA (default _build-offline/data at the root, ignored
@@ -23,7 +24,7 @@
 # (WORK, default _build-offline/run): the server log, the browser profiles (OPFS lives
 # there, hence not under /tmp), deleted at the end.
 #
-#   web/test/offline.sh                 (CHECKS="a b c d e f g h i bench" by default;
+#   web/test/offline.sh                 (CHECKS="a b c d e f g h i j bench" by default;
 #                                        REGIONS="luxembourg paris" for a and b;
 #                                        OSM_NG_GL: the GPU if the browser has WebGL2
 #                                        with it, else software; OSM_NG_BUILD_DIR;
@@ -54,20 +55,20 @@ DATA=${OFFLINE_DATA:-$ROOT/_build-offline/data}
 PACKS=${PACKS:-$DATA/packs}
 WORK=${WORK:-$ROOT/_build-offline/run}
 export OFFLINE_DATA="$DATA" PACKS
-CHECKS=${CHECKS:-a b c d e f g h i bench}
+CHECKS=${CHECKS:-a b c d e f g h i j bench}
 REGIONS=${REGIONS:-luxembourg paris}
 if [ -z "${NO_BUILD:-}" ]; then
   dune build --root . --build-dir "$BUILD" @web/site ./tools/osmq.exe
   (cd routing-rs && cargo build --offline --release --quiet -p cch-build 2> /dev/null || cargo build --offline --release -p cch-build)
 fi
-# The data sets the checks need: a and b each region, c, e, g, h and i the versions of Monaco, d, f
+# The data sets the checks need: a and b each region, c, e, g, h, i and j the versions of Monaco, d, f
 # and bench Luxembourg.
 sets=
 has() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
 for c in $CHECKS; do
   case $c in
     a|b) for r in $REGIONS; do has "$sets" "$r" || sets="$sets $r"; done ;;
-    c|e|g|h|i) has "$sets" regen || sets="$sets regen" ;;
+    c|e|g|h|i|j) has "$sets" regen || sets="$sets regen" ;;
     d|f|bench) has "$sets" luxembourg || sets="$sets luxembourg" ;;
     *) echo "offline.sh: unknown check $c" >&2; exit 2 ;;
   esac
@@ -120,8 +121,8 @@ map_patch() {
 }
 REGEN=
 has "$ready" regen && REGEN=$DATA/regen
-# e, g, h, i: the versions under names of their own, as web/deploy_map.py publishes a map.
-if [ -n "$REGEN" ] && { has "$CHECKS" e || has "$CHECKS" g || has "$CHECKS" h || has "$CHECKS" i; }; then
+# e, g, h, i, j: the versions under names of their own, as web/deploy_map.py publishes a map.
+if [ -n "$REGEN" ] && { has "$CHECKS" e || has "$CHECKS" g || has "$CHECKS" h || has "$CHECKS" i || has "$CHECKS" j; }; then
   mkdir -p "$WORK/dated"
   for v in 1 2 4; do
     "$ROOT/$BUILD/default/tools/osmq.exe" map-split "$REGEN/v$v/regen.map" --out "$WORK/dated" --name "regen-v$v" > /dev/null
@@ -265,7 +266,7 @@ if [ -n "$skipped" ]; then
   for c in $CHECKS; do
     case $c in
       a|b) for r in $REGIONS; do has "$skipped" "$r" && missed="$missed $c($r)"; done ;;
-      c|e|g|h|i) has "$skipped" regen && missed="$missed $c" ;;
+      c|e|g|h|i|j) has "$skipped" regen && missed="$missed $c" ;;
       *) has "$skipped" luxembourg && missed="$missed $c" ;;
     esac
   done

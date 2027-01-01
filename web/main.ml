@@ -70,6 +70,7 @@ type app = {
   mutable held : bool;  (** A benchmark draws: no redraw of our own. *)
   mutable needs_resize : bool;
   mutable context_lost : bool;
+  mutable broken : bool;  (** A program failed: nothing is drawn any more. *)
   mutable hud_hidden : bool;
   mutable routes : Map_theme.routes;
   mutable text_scale : float;
@@ -133,12 +134,12 @@ type app = {
   mutable tilting : bool;
       (** The camera's still moves, or a picture is late. *)
   mutable tilt_label_timer : bool;
-  mutable chunk_budget : float option;
+  chunk_budget : float option;
       (** Configured upload budget (ms/frame); throttled during 3D motion. *)
   mutable version : int;  (** Of what the map shows. *)
   mutable changed : bool;  (** Since the last frame, maybe. *)
   mutable tilt : tilt option;
-  mutable make_tilt : unit -> tilt option;
+  make_tilt : unit -> tilt option;
   mutable update_tilt : unit -> unit;
   mutable put_profile : unit -> unit;
   mutable track : Track.t option;
@@ -884,7 +885,12 @@ let draw_tilted app tilt r l ~h0 ~pitch_moving =
 let draw_scene app =
   if app.pitch >. 0. && Option.is_none app.tilt then begin
     app.tilt <- app.make_tilt ();
-    if Option.is_none app.tilt then app.pitch <- 0.
+    if Option.is_none app.tilt then begin
+      (* No 3D view: drawn flat, so seen from above. *)
+      app.pitch <- 0.;
+      app.pitch_kept <- 0.;
+      Camera.set_pitch app.cam 0.
+    end
   end;
   let draw_2d r l =
     Option.iter (fun tilt -> Terrain_view.abandon tilt.view) app.tilt;
@@ -978,7 +984,33 @@ let draw_scene app =
       (Renderer.draw r app.cam, fun () -> false)
   | Chunked (r, l) -> draw_2d r l
 
-let rec render ?(changed = true) app =
+(* The map cannot be shown: the errors on the page, and a notice which offers to open it
+   again. A page of an older build than the site's is opened again by itself, once. *)
+let fail ?(notice = "The map could not start") hud msg =
+  Offline.update_and_reload ();
+  Gl.report msg;
+  Hud.show_errors hud;
+  Notice.show ~dismissable:false (Tr.s notice);
+  Js.Unsafe.set
+    (Js.Unsafe.get Js.Unsafe.global (Js.string "__map"))
+    (Js.string "failed")
+    (Js.Unsafe.inject (Js.string msg))
+
+(* Draws now. A program is only compiled when something first needs it, so a driver may
+   refuse one here: the map then stops, and says so, rather than fail at every frame. (Not
+   when the context is lost, which makes them all fail: see {!install_context_loss}.) *)
+let rec render ?changed app =
+  if not app.broken then
+    try draw_frame ?changed app
+    with Gl.Error msg ->
+      if not (Gl.lost app.gl) then begin
+        app.broken <- true;
+        Motion.stop app.motion;
+        fail ~notice:"The map display was interrupted" app.hud msg
+      end
+
+(* The same, its errors left to the caller. *)
+and draw_frame ?(changed = true) app =
   if not app.context_lost then begin
     if changed || app.changed then app.version <- app.version + 1;
     app.changed <- false;
@@ -1043,11 +1075,11 @@ let rec render ?(changed = true) app =
    the camera is in motion (a fling, a wheel ease), it is advanced to the frame's
    time first and the next frame requested, until the motion ends. *)
 and request_frame app =
-  if not (app.scheduled || app.held || app.context_lost) then begin
+  if not (app.scheduled || app.held || app.context_lost || app.broken) then begin
     app.scheduled <- true;
     Frame_clock.request (fun ts ->
         app.scheduled <- false;
-        if not (app.held || app.context_lost) then begin
+        if not (app.held || app.context_lost || app.broken) then begin
           let moving = Motion.step app.motion ts in
           render ~changed:app.changed app;
           if moving then request_frame app
@@ -3519,6 +3551,8 @@ let param name = List.nth_opt (params name) 0
    minute after. *)
 type resumed = {
   r_newest : bool;  (** For a newer version, not for lack of a network. *)
+  r_kept : string option;
+      (** That version, when the page opened itself again for it at once. *)
   r_view : string;
   r_route : string option;
   r_profile : string option;
@@ -3526,6 +3560,21 @@ type resumed = {
 }
 
 let resume_key = "osm-ng:resume"
+
+(* Whether the user has touched the page since it was opened: before, it may be opened
+   again by itself for a newer map; after, a notice offers it. *)
+let interacted = ref false
+
+let watch_interaction () =
+  List.iter
+    (fun name ->
+      ignore
+        (Dom_html.addEventListener window (Dom_html.Event.make name)
+           (Dom_html.handler (fun _ ->
+                interacted := true;
+                Js._true))
+           Js._true))
+    [ "pointerdown"; "touchstart"; "wheel"; "keydown" ]
 
 let resumed =
   let raw : Js.Unsafe.any =
@@ -3553,6 +3602,7 @@ let resumed =
             r_profile = some profile;
             (* Not given by the versions before December 24, 2026. *)
             r_following = (match rest with "1" :: _ -> true | _ -> false);
+            r_kept = (match rest with _ :: id :: _ -> some id | _ -> None);
           }
     | _ -> None
 
@@ -3587,15 +3637,6 @@ let inertia_config () : Inertia.config =
     pinch_tau = ms "pinchdecay" d.pinch_tau;
     ease_ms = ms "wheelease" d.ease_ms;
   }
-
-let fail hud msg =
-  Gl.report msg;
-  Hud.show_errors hud;
-  Notice.show ~dismissable:false (Tr.s "The map could not start");
-  Js.Unsafe.set
-    (Js.Unsafe.get Js.Unsafe.global (Js.string "__map"))
-    (Js.string "failed")
-    (Js.Unsafe.inject (Js.string msg))
 
 (* ---- Persistence: localStorage + debounced #view=lon,lat,zoom hash ---- *)
 
@@ -4989,6 +5030,7 @@ let attach_late app routing =
   app.attach_route routing;
   app.show_route_btn ();
   install_route_hook app;
+  Offline.install_hook ();
   app.refresh_inspect ();
   app.route_sync ();
   app.update_offline_cta ();
@@ -5060,6 +5102,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       held = false;
       needs_resize = true;
       context_lost = false;
+      broken = false;
       hud_hidden;
       routes;
       text_scale;
@@ -5233,7 +5276,8 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
   if Option.fold ~none:false ~some:(fun r -> r.r_following) resumed then
     Location.follow app.location;
   app.route_sync ();
-  render app;
+  (* An error here is one of the start. *)
+  draw_frame app;
   install_hook app ~zero_copy;
   (* M8: the offline store's hooks, the service worker of the app shell. *)
   Offline.install_hook ();
@@ -5269,7 +5313,7 @@ let route_points app =
       List.filter_map (Route_ui.point r)
         (List.init (Route_ui.last r + 1) Fun.id)
 
-let save_resume app ~newest =
+let save_resume ?(kept = "") app ~newest =
   let f = app.frame in
   let lon x = Mercator.lon_of_x (x +. f.origin_x)
   and lat y = Mercator.lat_of_y (y +. f.origin_y) in
@@ -5284,12 +5328,13 @@ let save_resume app ~newest =
     | None -> ""
   in
   let v =
-    Printf.sprintf "%.0f|%d|%.9f,%.9f,%.6f,%.4f|%s|%s|%d"
+    Printf.sprintf "%.0f|%d|%.9f,%.9f,%.6f,%.4f|%s|%s|%d|%s"
       (Js.to_float (new%js Js.date_now)##getTime)
       (if newest then 1 else 0)
       (lon app.cam.cx) (lat app.cam.cy) app.cam.zoom app.cam.bearing route
       profile
       (if Location.is_following app.location then 1 else 0)
+      kept
   in
   ignore
     (Js.Unsafe.fun_call
@@ -5745,6 +5790,10 @@ let start_map hud url buf ~fetch_ms ~routing =
     end
   end;
   let on_label_width = ref (fun ~cls:_ _ _ -> ()) in
+  (* labelworkerdraw=0: the worker places the labels, the page draws them. *)
+  let worker_draws =
+    not (Option.equal String.equal (param "labelworkerdraw") (Some "0"))
+  in
   let early_label_remote =
     if
       (not labels_enabled)
@@ -5925,7 +5974,7 @@ let start_map hud url buf ~fetch_ms ~routing =
           Label_layer.create
             ?atlas_rows:(Option.bind (param "labelatlas") int_of_string_opt)
             ~dpr:init_dpr
-            ~remote:(Option.is_some early_label_remote)
+            ~remote:(Option.is_some early_label_remote && worker_draws)
             ?smooth_tier:(Chunk_renderer.smooth_tier renderer)
             gl m
         in
@@ -5949,8 +5998,7 @@ let start_map hud url buf ~fetch_ms ~routing =
       Chunk_loader.set_remote_labels loader true;
       Label_layer.set_check_widths ll
         (match param "labelworkercheck" with Some "1" -> true | _ -> false);
-      Label_layer.set_remote_draw ll
-        (match param "labelworkerdraw" with Some "0" -> false | _ -> true);
+      Label_layer.set_remote_draw ll worker_draws;
       Label_layer.set_remote_pre ll
         (match param "labelworkerpre" with Some "0" -> false | _ -> true);
       Label_layer.set_remote ll r
@@ -6068,7 +6116,15 @@ let start_map hud url buf ~fetch_ms ~routing =
   (* A new build of the app alone is no reason to wait for a slow network. *)
   (Notice.before_reload :=
      fun () -> save_resume a ~newest:(Offline.newer_map ()));
-  Offline.set_on_later (fun () -> a.update_ready (Tr.s "New map version"));
+  Offline.set_on_later (function
+    | Some version
+      when (not !interacted)
+           && Option.is_none (param "bench")
+           && Offline.claim_switch version ->
+        (Notice.before_reload :=
+           fun () -> save_resume a ~newest:true ~kept:version);
+        Notice.reload ()
+    | _ -> a.update_ready (Tr.s "New map version"));
   a
 
 (* Looks for a newer build now, then when the user comes back to the page, at most once
@@ -6125,23 +6181,24 @@ let load_tricodec ~chunked =
    [routing=URL] names the pack and must load; [routing=0] disables routing. Without the
    parameter, the pack next to the map pack (same name, extension [.routing]) is used
    when it is there, and the page is the plain viewer otherwise. *)
-let rec load_routing ~pack =
+let rec load_routing ?patient ~pack () =
   match param "routing" with
   | Some "0" -> Promise.resolve None
   | None ->
       let stem = Filename.remove_extension pack in
-      load_routing_from (stem ^ ".rcells")
+      load_routing_from ?patient (stem ^ ".rcells")
       |> Promise.catch (fun _ ->
           load_routing_from (stem ^ ".routing")
           |> Promise.catch (fun _ -> Promise.resolve None))
   | Some url -> load_routing_from url
 
-and load_routing_from url =
+and load_routing_from ?patient url =
   let wasm = routing_wasm () in
   let t0 = now () in
   Promise.all
     [
-      fetch_buffer wasm; Offline.fetch_manifest url (* M8: or the stored copy *);
+      fetch_buffer wasm;
+      Offline.fetch_manifest ?patient url (* M8: or the stored copy *);
     ]
   |> Promise.then_ (function
     | [ w; p ] ->
@@ -6176,6 +6233,7 @@ and load_routing_from url =
 let () =
   Js.Unsafe.set Js.Unsafe.global (Js.string "__map")
     (Js.Unsafe.obj [| ("ready", Js.Unsafe.inject Js._false) |]);
+  watch_interaction ();
   let hud = Hud.create () in
   let chunked, url =
     match (param "map", param "pack") with
@@ -6201,16 +6259,12 @@ let () =
     decode_prestarted :=
       Decode_worker.prestart ~count:(decode_worker_count ()) ();
   let t0 = now () in
-  let fail hud m =
-    Offline.update_and_reload ();
-    fail hud m
-  in
   let guard f x =
     try f x with
     | Container.Format_error m ->
         discard_prestarted_workers ();
         fail hud ("invalid pack: " ^ m)
-    | Failure m ->
+    | Failure m | Gl.Error m ->
         discard_prestarted_workers ();
         fail hud m
     | e ->
@@ -6222,6 +6276,7 @@ let () =
      writing/falling back to the store. *)
   Offline.want_newest :=
     Option.fold ~none:false ~some:(fun r -> r.r_newest) resumed;
+  Offline.just_kept := Option.bind resumed (fun r -> r.r_kept);
   ignore (Offline.start param : unit Promise.t);
   let map =
     Offline.fetch_manifest url |> Promise.map (fun buf -> (buf, now () -. t0))
@@ -6234,7 +6289,7 @@ let () =
          [ param "routing"; start_route (); param "bench" ]
   in
   let routing =
-    if late_routing then Promise.resolve None else load_routing ~pack:url
+    if late_routing then Promise.resolve None else load_routing ~pack:url ()
   in
   ignore
     (Promise.all
@@ -6251,7 +6306,7 @@ let () =
                  when_shown app (fun () ->
                      app.map_shown ();
                      (if late_routing then
-                        load_routing ~pack:url
+                        load_routing ~patient:true ~pack:url ()
                         |> Promise.map (Option.iter (attach_late app))
                       else Promise.resolve ())
                      |> Promise.map keep_up_to_date

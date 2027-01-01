@@ -583,7 +583,15 @@ let open_shared ~include_flat ~store ~url =
         (Js.wrap_callback (fun _ -> fail "worker message error"));
       String_tbl.replace shared_packs key ready;
       ignore
-        (Store.fetch_manifest ~prefer_stored:true ~load store url
+        (Store.fetch_stable_manifest ~load
+           ~on_changed:(fun () ->
+             (* The tiles still to fetch are checked against the directory that this
+                page has: one that changed is refused, not drawn. *)
+             Console.console##warn
+               (Js.string
+                  (Printf.sprintf
+                     "%s was replaced: its new relief is for the next visit" url)))
+           store url
         |> Promise.map (fun (m : Store.manifest) ->
             if not !dead then begin
               identity_ref := m.identity;

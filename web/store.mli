@@ -130,30 +130,44 @@ val absolute : string -> string
 val default_wait : float
 val after : float -> unit Promise.t
 
-val fetch_manifest :
-  ?load:(string -> Typed_array.arrayBuffer Js.t Promise.t) ->
-  ?wait:float ->
-  ?prefer_stored:bool ->
-  ?on_later:(unit -> unit) ->
-  t option ->
-  string ->
+val check_delay : float
+(** When, after its start, a page that runs on a stored manifest asks for the
+    network's, ms: once it has settled. *)
+
+val stored :
+  ?next:bool -> ?map:string -> t -> string -> manifest option Promise.t
+(** The manifest stored for a URL: of the version whose files are in the store.
+    [next]: the one kept aside ({!keep_aside}) takes its place first, if any, to
+    be asked once the server is known to answer. [map]: only if it was stored
+    with this identity of the map ({!replace}). *)
+
+val replace :
+  ?map:string ->
+  t ->
+  url:string ->
+  Typed_array.arrayBuffer Js.t ->
   manifest Promise.t
-(** The manifest at a URL. When [prefer_stored] is true and a stored copy exists
-    in the store, returns it immediately and revalidates from the network in the
-    background (keeping any newer version aside and calling [on_later] if it
-    changed). Otherwise, fetches from the network when it answers within [wait]
-    ms (default 250; its copy in the store replaced, atomically, when its
-    identity changed); on a slow network or error, falls back to the stored
-    copy. Without a stored copy, the network's answer is waited for. Rejected
-    when neither is available. Without a store: the network only. [load]
-    overrides the network read, for a manifest embedded as a prefix of a larger
-    archive. *)
+(** The network's manifest, that the page runs on: replaces the stored copy,
+    atomically, when its identity changed. [map]: of a routing manifest, the
+    identity of the map it goes with. *)
 
 val keep_aside :
   t -> url:string -> Typed_array.arrayBuffer Js.t -> string Promise.t
-(** Keeps the network's manifest at a URL for the next visit, if it is another
-    than the stored one, which stays: nothing changes under the pages open. Its
-    identity. *)
+(** Keeps the network's manifest at a URL for later, if it is another than the
+    stored one, which stays: nothing changes under the pages open. Its identity.
+*)
+
+val fetch_stable_manifest :
+  load:(string -> Typed_array.arrayBuffer Js.t Promise.t) ->
+  on_changed:(unit -> unit) ->
+  t option ->
+  string ->
+  manifest Promise.t
+(** For a file that changes very rarely (the directory of the relief): the
+    stored copy at once if there is one, else the network's ([load], the only
+    one without a store). The network is then asked in the background; when it
+    has another version, it is kept aside, [on_changed] is called, and the next
+    visit with a network starts on it. *)
 
 val dataset : t -> url:string -> identity:string -> string list -> int Promise.t
 (** Keys the manifest at [url] (of this identity) names. With the identity
@@ -211,7 +225,6 @@ type held = {
   h_buf : Typed_array.arrayBuffer Js.t;
   h_routing : (string * string * Typed_array.arrayBuffer Js.t) option;
       (** URL (absolute), identity, bytes. *)
-  h_same : bool;  (** It is the newest version seen, too. *)
 }
 
 val held : t -> string -> held option Promise.t

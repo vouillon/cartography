@@ -42,24 +42,43 @@ val start : (string -> string option) -> unit Promise.t
     {!store} (once: later calls give the same promise; [None] when [store=0] or
     it cannot open). *)
 
-val fetch_manifest : string -> Typed_array.arrayBuffer Js.t Promise.t
-(** A manifest ([NAME.map], [NAME.rcells]) through {!Store.fetch_manifest}: the
-    network if it answers at once, else the stored copy; its identity and origin
-    are kept for {!register_map} and the hook. When regions of the map are
-    downloaded, their version ({!Store.held}) is used instead of the stored
-    copy, and the routing's manifest is always of the version chosen for the
-    map. Other URLs (a monolithic [.routing] pack): the network only. *)
+val fetch_manifest :
+  ?patient:bool -> string -> Typed_array.arrayBuffer Js.t Promise.t
+(** A manifest ([NAME.map], [NAME.rcells]); its identity and origin are kept for
+    {!register_map} and the hook.
+
+    The map's: the stored copy at once if there is one (that of the downloaded
+    regions, {!Store.held}, if there are some), whose files are known to be
+    there; the server is asked in the background, and a newer version is kept
+    aside and told ({!set_on_later}). Without a stored copy, the network's. With
+    [manifestwait=MS] or {!want_newest}, the network's if it answers in time.
+
+    The routing's is always of the version of the map: the network's if the
+    server's map is the one shown, else the one stored with it; rejected when
+    there is none. [patient]: nothing waits for it, the network has 3 s.
+
+    Other URLs (a monolithic [.routing] pack): the network only. *)
 
 val want_newest : bool ref
 (** Set before {!fetch_manifest}: the page was reloaded for a newer version, the
     network has 10 s to answer. *)
 
-val set_on_later : (unit -> unit) -> unit
-(** Called once if the network has another version of the map than the stored
-    copy shown: the next visit uses it. *)
+val just_kept : string option ref
+(** Set before {!fetch_manifest}, with {!want_newest}: the page was reloaded by
+    itself for this version of the map, which the server has just given and the
+    store has kept aside: it is used without waiting for the network. *)
+
+val set_on_later : (string option -> unit) -> unit
+(** Called once if the server has another version of the map than this page's,
+    with its identity; and, without one, when an update of the regions that the
+    user asked for is there for the next page. *)
 
 val newer_map : unit -> bool
-(** Whether that is so. *)
+(** Whether the server has another version. *)
+
+val claim_switch : string -> bool
+(** Whether the page may open itself again for a version of the map: true once
+    for each, remembered over visits. *)
 
 val register_map : url:string -> Map_pages.t -> unit
 (** Tells the store which pages and chunks the map's manifest names (see

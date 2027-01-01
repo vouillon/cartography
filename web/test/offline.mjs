@@ -229,8 +229,8 @@ async function open(b, query, { width = 800, height = 600, timeout = 120000, wai
   if (before) await bounded(cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: before }, sessionId), callTimeout, 'addScriptToEvaluateOnNewDocument');
   const t0 = Date.now();
   // manifestwait: the server's manifests, however loaded the machine; the stored ones only
-  // when it is stopped. plan.query (OFFLINE_QUERY): parameters added to every page, e.g. chunkbudget=0.
-  await bounded(cdp.send('Page.navigate', { url: `${plan.base}?manifestwait=${wait}&${query}${byItself ? '' : '&autoupdate=0'}${plan.query ? '&' + plan.query : ''}` }, sessionId), callTimeout, 'Page.navigate');
+  // when it is stopped; none (wait: null): as a user's page, the stored ones first. plan.query (OFFLINE_QUERY): parameters added to every page, e.g. chunkbudget=0.
+  await bounded(cdp.send('Page.navigate', { url: `${plan.base}?${wait === null ? '' : `manifestwait=${wait}&`}${query}${byItself ? '' : '&autoupdate=0'}${plan.query ? '&' + plan.query : ''}` }, sessionId), callTimeout, 'Page.navigate');
   let state = null;
   while (Date.now() - t0 < timeout) {
     // Each poll bounded too: a page whose main thread is stuck never answers.
@@ -774,6 +774,8 @@ function sameLook(what, name, a, b) {
   if (!routes.every((x) => x)) fail(`${what} ${name}: routes differ: ${a.map((x) => routeText(x.route))} / ${b.map((x) => routeText(x.route))}`);
   note(`${name}: ${px.filter((d) => d === 0).length} of ${px.length} views with the same pixels, ${routes.filter((x) => x).length} with the same route`);
 }
+// The user touches the page as soon as it starts (a key which does nothing).
+const TOUCHED = `{ const t = setInterval(() => { dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift' })); if (window.__map?.ready) clearInterval(t); }, 10); }`;
 // Waits for an expression of a page that may be opened again meanwhile.
 async function becomes(p, expr, timeout = 60000) {
   const t0 = Date.now();
@@ -842,7 +844,7 @@ async function updated(kind) {
   // The network too slow, then the notice.
   // (Only the map's manifest: the store's own code comes from the server too.)
   await startServer(4000, '.map');
-  const ps = await load(b, query({ ...plain, view: g.view }), { wait: 50 });
+  const ps = await load(b, query({ ...plain, view: g.view }), { wait: 50, before: TOUCHED });
   if ((await mapIdentity(ps)) !== id.v1) fail(`${what}: slow network: not on the region's version`);
   const told = await becomes(ps, "!!document.querySelector('#notice .notice-reload')", 10000);
   if (!told) fail(`${what}: slow network: no notice of the newer version`);
@@ -989,6 +991,121 @@ async function updated(kind) {
     }
     sameLook(what, 'offline, updated to the third version', await look(b, what, 'offline, updated to the third version', { offline: true, id: pub.id('v3') }), before);
   }
+  await close(b);
+  await stopServer();
+  rmSync(profile, { recursive: true, force: true });
+}
+
+// j: the start of a visit without manifestwait, as a user's: on the stored version at once,
+// then on the newest once the server has given it, by itself or with a notice.
+const COUNT = `try { sessionStorage.setItem('loads', Number(sessionStorage.getItem('loads')) + 1); } catch {}
+  { const t = setInterval(() => { if (window.__map?.ready) { window.__readyAt = performance.now(); clearInterval(t); } }, 5); }`;
+async function startup() {
+  const g = plan.regen, pub = publisher('dated'), id = (v) => pub.id(v), cells = (v) => pub.of(v).cells.identity;
+  report.push('start on the stored version, then the newest:');
+  const q = (extra = '') => `map=data/regen.map&view=${g.view.join(',')}&pois=0${extra}`;
+  const quiet = 4000; // longer than the background check, 1.5 s after the start
+  const NOTICE = "!!document.querySelector('#notice .notice-reload')";
+  const ROUTED = '!!window.__map?.routingInfo';
+  // What the page is on, and how often it was opened.
+  const state = (p) => p.ev(`(() => { const of = (x) => { const e = Object.entries(__map.manifests).find(([u]) => u.endsWith(x)); return e ? e[1] : {}; };
+    return { map: of('.map').identity, from: of('.map').origin, cells: of('.rcells').identity ?? null, loads: Number(sessionStorage.getItem('loads')), notice: ${NOTICE}, at: __map.unproject(0, 0), readyAt: Math.round(window.__readyAt) }; })()`);
+  // Expects a page to be and stay so, all drawn.
+  const expect = async (p, what, { map, routing = map, loads = 1, notice = false, from, offline = false }) => {
+    if (p.state !== 'ready') { fail(`j ${what}: ${p.state}`); return {}; }
+    if (loads > 1 && !(await becomes(p, `window.__map?.ready && Number(sessionStorage.getItem('loads')) === ${loads}`, 30000))) fail(`j ${what}: not opened again`);
+    if (notice && !(await becomes(p, NOTICE, 30000))) fail(`j ${what}: no notice`);
+    if (routing && !(await becomes(p, ROUTED, 20000))) fail(`j ${what}: no routing`);
+    await p.ev('__map.settled(60000)');
+    await sleep(quiet);
+    const s = await state(p), st = await p.ev('__map.stats()');
+    if (s.map !== id(map)) fail(`j ${what}: on ${s.map?.slice(0, 8)}, not ${map}`);
+    if (s.cells !== (routing ? cells(routing) : null)) fail(`j ${what}: routing ${s.cells?.slice(0, 8)}, not ${routing}`);
+    if (s.loads !== loads) fail(`j ${what}: opened ${s.loads} times, not ${loads}`);
+    if (s.notice !== notice) fail(`j ${what}: notice ${s.notice}`);
+    if (from && s.from !== from) fail(`j ${what}: manifest from the ${s.from}`);
+    if (!st.complete) fail(`j ${what}: not complete`);
+    const err = (await realErrors(p, offline)).filter((e) => routing || !/regen\.(rcells|routing)/.test(e));
+    if (err.length) fail(`j ${what}: errors ${JSON.stringify(err).slice(0, 300)}`);
+    note(`${what}: map ${map}, from the ${s.from}, routing ${routing}, opened ${s.loads} time(s), notice ${s.notice}, ready in ${s.readyAt} ms`);
+    return s;
+  };
+  const visit = async (b, what, want, { extra = '', before = '', then } = {}) => {
+    const p = await open(b, q(extra), { wait: null, before: COUNT + before });
+    const s = await expect(p, what, want);
+    s.pixels = await canvas(p);
+    if (then) await then(p);
+    await p.ev('__map.storeIdle()');
+    if (!want.offline) await shellCached(p);
+    await p.detach();
+    return s;
+  };
+  const same = (what, a, b) => { const d = pixelDiff(a.pixels, b.pixels).differ; if (d) fail(`j ${what}: ${d} pixels differ`); };
+  const click = (p) => p.ev("document.querySelector('#notice .notice-reload').click()");
+  let profile = join(plan.work, 'profile-startup');
+  rmSync(profile, { recursive: true, force: true });
+  let b = await launch(profile);
+  pub.use('v1');
+  await startServer();
+  const first = await visit(b, 'first visit', { map: 'v1', from: 'network' });
+  const warm = await visit(b, 'second visit, nothing new', { map: 'v1', from: 'store' });
+  same('second visit', first, warm);
+  // Newer, the user busy: a notice, and the version kept aside is not used without the server.
+  pub.use('v2');
+  await visit(b, 'newer version, page touched', { map: 'v1', from: 'store', notice: true }, { before: TOUCHED });
+  await stopServer();
+  same('server unreachable', first, await visit(b, 'newer version seen, then server unreachable', { map: 'v1', from: 'store', offline: true }));
+  // By itself, once; the page opened again does not wait for the server.
+  await startServer(6000, '.map');
+  const auto = await visit(b, 'newer version, page not touched, slow server', { map: 'v2', from: 'store', loads: 2 });
+  if (!(auto.readyAt < 5000)) fail(`j: opened again in ${auto.readyAt} ms: it waited for the server`);
+  if (Math.max(...auto.at.map((x, i) => Math.abs(x - first.at[i]))) > 1e-6) fail(`j: the view moved: ${first.at} / ${auto.at}`);
+  await startServer();
+  same('after the switch', auto, await visit(b, 'visit after it', { map: 'v2', from: 'store' }));
+  // The notice, the server lost before its button: the stored version again.
+  pub.use('v4');
+  let p = await open(b, q(), { wait: null, before: COUNT + TOUCHED });
+  await expect(p, 'newer version again, page touched', { map: 'v2', notice: true });
+  await shellCached(p);
+  await stopServer();
+  await click(p);
+  await expect(p, 'its button, the server unreachable', { map: 'v2', loads: 2, offline: true });
+  await p.detach();
+  // A downloaded region of v2: by itself once, then the notice at each visit.
+  pub.use('v2');
+  await startServer();
+  await visit(b, 'region downloaded', { map: 'v2' }, { then: async (p) => {
+    const dl = await p.ev("__map.downloadRegion('Monaco')");
+    if (!dl.ok) fail(`j: download: ${dl.error}`);
+  } });
+  pub.use('v4');
+  await visit(b, 'region held, newer version', { map: 'v4', from: 'store', loads: 2 });
+  await visit(b, 'region held, the visit after', { map: 'v2', from: 'store', notice: true });
+  p = await open(b, q(), { wait: null, before: COUNT });
+  await expect(p, 'region held, and the one after', { map: 'v2', notice: true });
+  await click(p);
+  await expect(p, 'region held, the button', { map: 'v4', loads: 2 });
+  await p.detach();
+  await stopServer();
+  await visit(b, 'region held, server unreachable', { map: 'v2', from: 'store', offline: true });
+  await close(b);
+  rmSync(profile, { recursive: true, force: true });
+
+  // A region downloaded without the routing, then the routing of its version or none.
+  profile = join(plan.work, 'profile-startup-unrouted');
+  b = await launch(profile);
+  pub.use('v1');
+  await startServer();
+  await visit(b, 'region downloaded without routing', { map: 'v1', routing: null }, { extra: '&routing=0', then: async (p) => {
+    const dl = await p.ev("__map.downloadRegion('Monaco')");
+    if (!dl.ok) fail(`j: download without routing: ${dl.error}`);
+  } });
+  pub.use('v2');
+  await visit(b, 'region without routing, another version on the server', { map: 'v1', routing: null, notice: true }, { before: TOUCHED });
+  pub.use('v1');
+  await visit(b, 'region without routing, its version on the server', { map: 'v1' });
+  pub.use('v2');
+  await visit(b, 'then another version on the server', { map: 'v1', notice: true }, { before: TOUCHED });
   await close(b);
   await stopServer();
   rmSync(profile, { recursive: true, force: true });
@@ -1657,7 +1774,7 @@ async function installedByItself(part) {
     step('on the version held');
     await fresh();
     await startServer(3000, '.map');
-    p = await page('', { wait: 50 });
+    p = await page('', { wait: 50, before: TOUCHED });
     if ((await mapIdentity(p)) !== id.v1) fail(`${what} on the version held: not on v1`);
     if (!(await becomes(p, isOf('v2')))) fail(`${what} on the version held: not updated`);
     const said = await p.ev('window.__shown');
@@ -2458,6 +2575,7 @@ for (const n of several(4)) part('h', plan.regen, n ? `h (${n} of 4)` : 'h', onD
 part('h', plan.regen, 'h: several regions', onDemand(() => severalRegions(true)), 80);
 for (const n of several(4)) part('i', plan.regen, n ? `i (${n} of 4)` : 'i', () => installedByItself(n), 300);
 part('f', plan.region, 'f', region, 85);
+part('j', plan.regen, 'j', onDemand(startup), 150);
 part('h', plan.pair, 'h: pair', onDemand(pairMeasured), 600, true);
 part('bench', plan.bench, 'bench', benchStore, 600, true);
 

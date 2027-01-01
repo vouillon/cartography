@@ -25,11 +25,13 @@
 //   c/KEY        legacy per-file entries (read transparently if upgrading from index v1).
 //   d/ID         the last manifest seen for a URL (ID: BLAKE2b-128 of the URL).
 //   d/ID.next    a newer one, received by a page already started on d/ID: takes its
-//                place at the next visit with a network.
+//                place once a page knows that the server answers (the one opened again at
+//                once for it), or at the next visit for the directory of the relief.
 //   d/ID.HASH    a manifest of the version downloaded regions are of (HASH: its identity).
 //   t/           files being written; emptied at start.
 //   index.json   version 2: sizes, atimes, slab name & offset of every entry, the
-//                datasets (URL -> manifest identity and keys), the downloaded regions, the
+//                datasets (URL -> manifest identity and keys; for a routing manifest, the
+//                identity of the map it goes with), the downloaded regions, the
 //                version they are of ("held") and the keys left by the one before
 //                ("retired"). Its first bytes name the last change of these three
 //                ("revision").
@@ -1099,12 +1101,14 @@ async function readFileBuf(dir, name) {
   }
 }
 
-async function readStoredManifest(url, offline) {
+// The manifest stored at a URL. With [next], the one kept aside takes its place first, if
+// there is one: for who knows that the server answers, as its files may not be here.
+async function readStoredManifest(url, next) {
   const old = datasets[url];
   // Probe nextFile and datasetFile in parallel so a missing .next never adds a
   // sequential OPFS round-trip before reading the current stored manifest.
   const [nextBuf, curBuf] = await Promise.all([
-    offline ? null : readFileBuf(ddir, nextFile(url)),
+    next ? readFileBuf(ddir, nextFile(url)) : null,
     readFileBuf(ddir, datasetFile(url)),
   ]);
   if (nextBuf) {
@@ -1122,7 +1126,9 @@ async function readStoredManifest(url, offline) {
     }
   }
   if (!curBuf) return null;
-  const identity = (old && old.identity) || await identityOf(new Uint8Array(curBuf));
+  // That of its bytes: another tab may have replaced the file, then this index.
+  const identity = await identityOf(new Uint8Array(curBuf));
+  if (old && old.identity !== identity) datasets[url] = { identity, keys: old.keys, previous: old.identity };
   return { buf: curBuf, identity, previous: old ? old.identity : null };
 }
 
@@ -1132,7 +1138,6 @@ async function readHeldVersion(url) {
   try {
     if (!h) return null;
     const buf = await read(h.map);
-    const same = !!datasets[url] && datasets[url].identity === h.map.identity;
     const bufs = [buf];
     let routing = null;
     try {
@@ -1142,7 +1147,7 @@ async function readHeldVersion(url) {
         bufs.push(b);
       }
     } catch {}
-    return { msg: { identity: h.map.identity, buf, routing, same }, bufs };
+    return { msg: { identity: h.map.identity, buf, routing }, bufs };
   } catch {
     return null;
   }
@@ -1172,6 +1177,7 @@ async function manifest(m) {
       try {
         await enqueue(() => writeAtomic(ddir, datasetFile(m.url), bytes));
         datasets[m.url] = { identity, keys: old ? old.keys : [], previous: old ? old.identity : null };
+        if (m.map) datasets[m.url].map = m.map;
         await persistNow();
       } catch (e) {
         if (old) datasets[m.url] = old;
@@ -1179,16 +1185,22 @@ async function manifest(m) {
         post({ id: m.id, error: String(e && e.message ? e.message : e) });
         return;
       }
+    } else if (m.map && old.map !== m.map) {
+      old.map = m.map;
+      schedulePersist();
     }
     post({ id: m.id, identity, previous: old ? old.identity : null, changed });
     return;
   }
-  const res = await readStoredManifest(m.url, !!m.offline);
-  if (res) post({ id: m.id, ...res }, [res.buf]);
+  // m.map: only the manifest known to go with this version of the map.
+  const goes = (d) => !m.map || (!!d && d.map === m.map);
+  const res = goes(old) ? await readStoredManifest(m.url, !!m.next) : null;
+  // Once more: the bytes may have been another version's.
+  if (res && goes(datasets[m.url])) post({ id: m.id, ...res }, [res.buf]);
   else post({ id: m.id, miss: true });
 }
 
-// The version of the regions of a map: its manifests, and whether it is the newest seen.
+// The version of the regions of a map: its manifests.
 async function heldVersion(m) {
   const res = await readHeldVersion(m.url);
   if (res) post({ id: m.id, ...res.msg }, res.bufs);
@@ -1233,6 +1245,7 @@ function dataset(m) {
     }
   }
   const prevId = d.previous || (existing ? existing.identity : null);
+  if (d.identity !== m.identity) delete d.map;
   d.identity = m.identity;
   let dropped = 0;
   if (before.length && prevId && prevId !== m.identity) {
@@ -1440,7 +1453,7 @@ onmessage = (ev) => {
         if (!m.clear && Array.isArray(m.manifests)) {
           const urls = m.manifests.filter((u) => !(preHeld && !preHeld.miss && u === m.heldUrl));
           const results = await Promise.all(
-            urls.map((url) => readStoredManifest(url, !!m.offline).then((res) => (res ? { url, ...res } : null))),
+            urls.map((url) => readStoredManifest(url, !!m.next && m.next.includes(url)).then((res) => (res ? { url, ...res } : null))),
           );
           for (const item of results) {
             if (item) {

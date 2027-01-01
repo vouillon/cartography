@@ -2,6 +2,9 @@ open Js_of_ocaml
 
 type ctx = WebGL2.renderingContext Js.t
 
+exception Error of string
+
+let lost (gl : ctx) = Js.to_bool (Js.Unsafe.meth_call gl "isContextLost" [||])
 let max_recorded = 256
 let recorded = ref []
 let recorded_count = ref 0
@@ -116,14 +119,14 @@ let finish_program (gl : ctx) { name; p; vs; fs } =
   | None -> p
   | Some msg ->
       gl##deleteProgram p;
-      failwith msg
+      raise (Error msg)
 
 let program (gl : ctx) ~name ~vertex ~fragment =
   start_program gl ~name ~vertex ~fragment |> finish_program gl
 
 let attrib (gl : ctx) p name =
   let a = gl##getAttribLocation p (Js.string name) in
-  if a < 0 then failwith ("no attribute " ^ name);
+  if a < 0 then raise (Error ("no attribute " ^ name));
   a
 
 let uniform (gl : ctx) p name =
@@ -131,7 +134,7 @@ let uniform (gl : ctx) p name =
     Js.Unsafe.meth_call gl "getUniformLocation"
       [| Js.Unsafe.inject p; Js.Unsafe.inject (Js.string name) |]
   in
-  Js.Opt.get u (fun () -> failwith ("no uniform " ^ name))
+  Js.Opt.get u (fun () -> raise (Error ("no uniform " ^ name)))
 
 (* Null, that setting ignores, when the program does without it. *)
 let uniform_if_used (gl : ctx) p name : 'a WebGL.uniformLocation Js.t =

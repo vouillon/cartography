@@ -32,8 +32,8 @@ let strip_query url =
 
 let store : Store.t option ref = ref None
 
-(* manifestwait=MS: how long the network may answer before the stored manifests are
-   used ({!Store.fetch_manifest}). *)
+(* manifestwait=MS: the network is asked for the manifests first, and may take that long
+   before the stored ones are used ({!fetch_map}). *)
 let manifest_wait : float option ref = ref None
 let started = ref None
 
@@ -130,24 +130,52 @@ let fetch_network url =
         reject_msg (Printf.sprintf "%s: HTTP %d" url r##.status)
       else r##arrayBuffer)
 
-let later = ref false
-let on_later = ref ignore
+(* The newest version of the map, once the server has given another than this page's. *)
+let later = ref None
+let on_later : (string option -> unit) ref = ref ignore
 
 let set_on_later f =
   on_later := f;
-  if !later then f ()
+  if Option.is_some !later then f !later
 
-let newer_map () = !later
+let newer_map () = Option.is_some !later
 
-let tell_later () =
-  if not !later then begin
-    later := true;
-    !on_later ()
+let tell_later identity =
+  if Option.is_none !later then begin
+    later := Some identity;
+    !on_later !later
   end
 
-(* The version of the map this page runs on, once its manifest is chosen: the newest, or
-   that of the downloaded regions ({!Store.held}), the only one known to be whole without
-   a network. The routing is of the same version: they may have different frames. *)
+(* Whether the page may be opened again by itself for a version of the map: once for each,
+   in any tab, or a page that stays on the version of its regions would be at every visit,
+   and one that fails to change version for ever. The last ones are kept. *)
+let claim_switch identity =
+  try
+    Js.Optdef.case
+      Dom_html.window##.localStorage
+      (fun () -> false)
+      (fun ls ->
+        let k = Js.string "osm-ng:switched" in
+        let done_ =
+          Js.Opt.case
+            (ls##getItem k)
+            (fun () -> [])
+            (fun v -> String.split_on_char ' ' (Js.to_string v))
+        in
+        (not (List.exists (String.equal identity) done_))
+        && begin
+          ls##setItem k
+            (Js.string
+               (String.concat " "
+                  (identity :: List.filteri (fun i _ -> i < 7) done_)));
+          true
+        end)
+  with _ -> false
+
+(* The version of the map this page runs on, once its manifest is chosen: the newest it
+   knows to be usable, or that of the downloaded regions ({!Store.held}), the only one
+   known to be whole without a network. The routing is of the same version: they may have
+   different frames. *)
 type running = Newest of Store.held option | Held of Store.held
 
 let running : running Promise.t option ref = ref None
@@ -156,94 +184,172 @@ let runs_on_held = ref false
 (* The page was reloaded for a newer version: more time for the network's manifest. *)
 let want_newest = ref false
 
+(* It was reloaded by itself for this one, just received and kept aside. *)
+let just_kept : string option ref = ref None
+
 let wait_ms () =
   let w = Option.value !manifest_wait ~default:Store.default_wait in
   if !want_newest then Float.max w 10_000. else w
 
 (* The network's answer ([net], a result) if it comes in time. *)
-let in_time net =
+let in_time ?(least = 0.) net =
   Promise.race
     [
       Promise.map (fun r -> `Net r) net;
-      Promise.map (fun () -> `Late) (Store.after (wait_ms ()));
+      Promise.map (fun () -> `Late) (Store.after (Float.max least (wait_ms ())));
     ]
 
 let stored ~identity buf : Store.manifest =
   { buf; origin = Stored; identity; previous = None }
 
-(* A manifest that the network gave: replaces the stored copy, as without regions. *)
-let newest s ~url buf =
-  Store.fetch_manifest
-    ~load:(fun _ -> Promise.resolve buf)
-    ~wait:20_000. (Some s) url
-
-(* Whether the network's manifest is another version than this page's, on the regions'. *)
-let compare_later s ~url (h : Store.held) buf =
-  Store.keep_aside s ~url buf
-  |> Promise.map (fun id ->
-      if not (String.equal id h.h_identity) then tell_later ())
-
 let quietly (p : unit Promise.t) =
   ignore (Promise.catch (fun _ -> Promise.resolve ()) p)
 
-(* The manifest of a map with downloaded regions, and the version chosen. *)
-let choose_map s ~prefer_stored ~url net (h : Store.held) =
-  let on_held () = (Held h, stored ~identity:h.h_identity h.h_buf) in
-  if prefer_stored then begin
+(* The identity of the map that the server has, as it answered to this page. *)
+let server_map : (unit -> string option Promise.t) ref =
+  ref (fun () -> Promise.resolve None)
+
+let ask_server_map s url =
+  fetch_network url
+  |> Promise.then_ (Store.keep_aside s ~url)
+  |> Promise.map Option.some
+  |> Promise.catch (fun _ -> Promise.resolve None)
+
+(* The manifest of the map, and the version chosen. The stored one first, that of the
+   downloaded regions if there are some: its files are known to be there. The page only
+   goes to a newer one after the server has answered: then the newest is kept aside, and
+   {!tell_later} has the page opened again on it, or offered to. The network is asked first
+   with manifestwait, or when the user asked for the newest. *)
+let fetch_map s ~url net =
+  let check ~after (m : Store.manifest) =
+    let answer =
+      lazy
+        (Promise.then_
+           (function
+             | Ok buf -> Promise.map Option.some (Store.keep_aside s ~url buf)
+             | Error _ -> Promise.resolve None)
+           net
+        |> Promise.catch (fun _ -> Promise.resolve None))
+    in
+    (server_map := fun () -> Lazy.force answer);
     quietly
-      (Promise.then_
-         (function
-           | Ok buf -> compare_later s ~url h buf
-           | Error _ -> Promise.resolve ())
-         net);
-    Promise.resolve (on_held ())
-  end
-  else
+      (after
+      |> Promise.then_ (fun () -> Lazy.force answer)
+      |> Promise.map (function
+        | Some id when not (String.equal id m.identity) -> tell_later id
+        | _ -> ()))
+  in
+  let on_network held buf =
+    Store.replace s ~url buf
+    |> Promise.map (fun (m : Store.manifest) ->
+        (if not (String.equal m.identity "") then
+           server_map := fun () -> Promise.resolve (Some m.identity));
+        (Newest held, m))
+  in
+  let on_stored held =
+    match held with
+    | Some (h : Store.held) ->
+        Promise.resolve (Some (Held h, stored ~identity:h.h_identity h.h_buf))
+    | None ->
+        Store.stored s url
+        |> Promise.map (Option.map (fun m -> (Newest None, m)))
+  in
+  let wait_network held =
+    Promise.then_
+      (function Ok buf -> on_network held buf | Error e -> Promise.reject e)
+      net
+  in
+  let stored_first ~after held =
+    on_stored held
+    |> Promise.then_ (function
+      | Some ((_, m) as r) ->
+          check ~after m;
+          Promise.resolve r
+      | None -> wait_network held)
+  in
+  let network_first held =
     in_time net
     |> Promise.then_ (function
-      | `Net (Ok buf) ->
-          newest s ~url buf |> Promise.map (fun m -> (Newest (Some h), m))
-      | `Net (Error _) -> Promise.resolve (on_held ())
-      | `Late ->
-          quietly
-            (Promise.then_
-               (function
-                 | Ok buf -> compare_later s ~url h buf
-                 | Error _ -> Promise.resolve ())
-               net);
-          Promise.resolve (on_held ()))
+      | `Net (Ok buf) -> on_network held buf
+      | `Net (Error _) | `Late -> stored_first ~after:(Promise.resolve ()) held)
+  in
+  Store.held s url
+  |> Promise.then_ (fun held ->
+      match !just_kept with
+      | Some id ->
+          Store.stored ~next:true s url
+          |> Promise.then_ (function
+            | Some (m : Store.manifest) when String.equal m.identity id ->
+                check ~after:(Store.after Store.check_delay) m;
+                Promise.resolve (Newest held, m)
+            | _ -> network_first held)
+      | None ->
+          if Option.is_none !manifest_wait && not !want_newest then
+            stored_first ~after:(Store.after Store.check_delay) held
+          else network_first held)
 
-(* The routing manifest of the version of the map chosen. *)
-let choose_routing s ~url ~is_manifest net ~default = function
-  | Newest None -> default ()
-  | Newest (Some h) -> (
-      if not is_manifest then default ()
-      else
-        let same_map =
-          match String_tbl.find_opt manifests !map_url with
-          | Some m -> String.equal m.identity h.h_identity
-          | None -> false
-        in
-        match h.h_routing with
-        | Some (u, identity, buf)
-          when same_map && String.equal u (Store.absolute url) ->
-            in_time net
-            |> Promise.then_ (function
-              | `Net (Ok buf) -> newest s ~url buf
-              | _ -> Promise.resolve (stored ~identity buf))
-        | _ ->
-            Promise.then_
-              (function
-                | Ok buf -> newest s ~url buf | Error e -> Promise.reject e)
-              net)
-  | Held h -> (
-      match h.h_routing with
-      | Some (u, identity, buf) when String.equal u (Store.absolute url) ->
-          Promise.resolve (stored ~identity buf)
-      | _ when h.h_same -> default ()
-      | _ -> reject_msg (url ^ ": not kept with the downloaded map"))
+(* Routing manifests: the network's while the map shown is the server's, recorded as going
+   with it; else the one stored with this version of the map, or none: never that of
+   another version. [patient]: nothing waits for it. *)
+let fetch_routing s ~url ~patient net version =
+  let map =
+    match String_tbl.find_opt manifests !map_url with
+    | Some m -> m.identity
+    | None -> ""
+  in
+  let of_regions (h : Store.held) =
+    match h.h_routing with
+    | Some (u, identity, buf)
+      when String.equal h.h_identity map && String.equal u (Store.absolute url)
+      ->
+        Some (stored ~identity buf)
+    | _ -> None
+  in
+  let kept =
+    match version with
+    | Held h | Newest (Some h) -> of_regions h
+    | Newest None -> None
+  in
+  (* With whether it goes with the map shown. *)
+  let answer =
+    net
+    |> Promise.then_ (function
+      | Error e -> Promise.resolve (Error e)
+      | Ok buf ->
+          !server_map ()
+          |> Promise.then_ (function
+            | Some _ as id -> Promise.resolve id
+            | None -> ask_server_map s !map_url)
+          |> Promise.map (fun id ->
+              Ok (buf, Option.equal String.equal id (Some map))))
+  in
+  let use = function
+    | Ok (buf, true) -> Store.replace s ~map ~url buf
+    | Ok (_, false) ->
+        reject_msg (url ^ ": not available for the version of the map shown")
+    | Error e -> Promise.reject e
+  in
+  let or_stored k =
+    (match kept with
+      | Some _ -> Promise.resolve kept
+      | None -> Store.stored ~map s url)
+    |> Promise.then_ (function Some m -> Promise.resolve m | None -> k ())
+  in
+  match (version, kept) with
+  | Held _, Some m -> Promise.resolve m
+  | _ when String.equal map "" ->
+      Promise.then_
+        (function
+          | Ok buf -> Store.replace s ~url buf | Error e -> Promise.reject e)
+        net
+  | _ ->
+      in_time ~least:(if patient then 3000. else 0.) answer
+      |> Promise.then_ (function
+        | `Net (Ok (_, true) as r) -> use r
+        | `Net r -> or_stored (fun () -> use r)
+        | `Late -> or_stored (fun () -> Promise.then_ use answer))
 
-let fetch_manifest url =
+let fetch_manifest ?(patient = false) url =
   let base = strip_query url in
   let is_map = Filename.check_suffix base ".map" in
   let is_manifest = is_map || Filename.check_suffix base ".rcells" in
@@ -256,18 +362,14 @@ let fetch_manifest url =
          ~on_error:(fun e -> Promise.resolve (Error e))
          (fun b -> Promise.resolve (Ok b))
   in
-  let load _ =
-    net
-    |> Promise.then_ (function
-      | Ok b -> Promise.resolve b
-      | Error e -> Promise.reject e)
-  in
-  let prefer_stored = Option.is_none !manifest_wait && not !want_newest in
-  let default () =
-    Store.fetch_manifest ~load ?wait:!manifest_wait ~prefer_stored
-      ~on_later:(fun () -> if is_map then tell_later ())
-      (if is_manifest then !store else None)
-      url
+  let network () : Store.manifest Promise.t =
+    Promise.then_
+      (function
+        | Ok buf ->
+            Promise.resolve
+              { Store.buf; origin = Network; identity = ""; previous = None }
+        | Error e -> Promise.reject e)
+      net
   in
   let ready = Option.value !started ~default:(Promise.resolve ()) in
   let keep (m : Store.manifest) =
@@ -282,12 +384,8 @@ let fetch_manifest url =
       ready
       |> Promise.then_ (fun () ->
           match !store with
-          | None -> Promise.resolve None
-          | Some s ->
-              Store.held s url |> Promise.map (Option.map (fun h -> (s, h))))
-      |> Promise.then_ (function
-        | Some (s, h) -> choose_map s ~prefer_stored ~url net h
-        | None -> Promise.map (fun m -> (Newest None, m)) (default ()))
+          | None -> Promise.map (fun m -> (Newest None, m)) (network ())
+          | Some s -> fetch_map s ~url net)
       |> Promise.map (fun (v, m) ->
           map_url := url;
           (runs_on_held := match v with Held _ -> true | Newest _ -> false);
@@ -303,9 +401,9 @@ let fetch_manifest url =
     ready
     |> Promise.then_ (fun () ->
         match (!store, !running) with
-        | Some s, Some v ->
-            Promise.then_ (choose_routing s ~url ~is_manifest net ~default) v
-        | _ -> default ())
+        | Some s, Some v when is_manifest ->
+            Promise.then_ (fetch_routing s ~url ~patient net) v
+        | _ -> network ())
     |> Promise.map keep
 
 let identity url =
@@ -2498,7 +2596,7 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
                   (fun res ->
                     (* The page stays on its version: the next one has the new one. *)
                     if Result.is_ok res && (not v.v_page) && not !quiet then
-                      !on_later ();
+                      !on_later None;
                     res)
                   dl
               end)
@@ -2942,17 +3040,13 @@ let install_regions ?container ?(on_focus = ignore) ?(on_toast = ignore)
              (Js.float 1000.))
       in
       let look_for_newer () =
-        match !running with
-        | Some v when !runs_on_held && not !later ->
-            quietly
-              (Promise.then_
-                 (function
-                   | Held h ->
-                       fetch_network map_url
-                       |> Promise.then_ (compare_later store ~url:map_url h)
-                   | Newest _ -> Promise.resolve ())
-                 v)
-        | _ -> ()
+        if !runs_on_held && not (newer_map ()) then
+          quietly
+            (ask_server_map store map_url
+            |> Promise.map (function
+              | Some id when not (String.equal id (identity map_url)) ->
+                  tell_later id
+              | _ -> ()))
       in
       Store.set_on_network store (function
         | `Back ->

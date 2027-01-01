@@ -6,6 +6,13 @@ open Js_of_ocaml
 
 type ctx = WebGL2.renderingContext Js.t
 
+exception Error of string
+(** A shader program which cannot be used: refused by the driver, or without
+    what the code asks of it. *)
+
+val lost : ctx -> bool
+(** The context is lost: then every program fails. *)
+
 val create : ?msaa:bool -> ?depth:bool -> Dom_html.canvasElement Js.t -> ctx
 (** A WebGL2 context with MSAA ([antialias], unless [~msaa:false]), optional
     depth buffer ([~depth:true], default [false]), no alpha channel nor stencil
@@ -35,19 +42,19 @@ val start_program :
 val finish_program : ctx -> pending_program -> WebGL.program Js.t
 (** Checks link status, detaches/deletes the shader objects, and returns the
     linked program.
-    @raise Failure with the info log. *)
+    @raise Error with the info log. *)
 
 val program :
   ctx -> name:string -> vertex:string -> fragment:string -> WebGL.program Js.t
 (** Compiles and links.
-    @raise Failure with the info log. *)
+    @raise Error with the info log. *)
 
 val attrib : ctx -> WebGL.program Js.t -> string -> int
-(** @raise Failure if the program has no such active attribute. *)
+(** @raise Error if the program has no such active attribute. *)
 
 val uniform :
   ctx -> WebGL.program Js.t -> string -> 'a WebGL.uniformLocation Js.t
-(** @raise Failure if the program has no such active uniform. *)
+(** @raise Error if the program has no such active uniform. *)
 
 val uniform_if_used :
   ctx -> WebGL.program Js.t -> string -> 'a WebGL.uniformLocation Js.t

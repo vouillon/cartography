@@ -626,7 +626,7 @@ let create ?(atmosphere = true) gl ~labels ~store ~urls ~capacity ~on_change =
       try
         t.state <- Loaded (make_layer gl source capacity);
         on_change ()
-      with Failure s -> on_error s
+      with Failure s | Gl.Error s -> on_error s
   in
   let finish index result =
     match t.state with
