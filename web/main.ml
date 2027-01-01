@@ -859,73 +859,9 @@ let draw_scene app =
   let draw_2d r l =
     Option.iter (fun tilt -> Terrain_view.abandon tilt.view) app.tilt;
     sync_label_bearing app;
-    Chunk_loader.set_hysteresis l 0.3;
-    Chunk_loader.set_budget l app.chunk_budget;
-    Chunk_loader.update l app.cam;
-    let active_relief = if app.relief_enabled then app.relief else None in
     app.tilting <- false;
-    let passes = Chunk_loader.passes l in
-    let pipeline = Motion.active app.motion && not (List.is_empty passes) in
-    let run_prep () =
-      let relief_changed =
-        Option.fold ~none:false
-          ~some:(fun d ->
-            let s0 = Relief.stamp d in
-            Relief.update d app.frame app.cam;
-            Relief.stamp d <> s0)
-          active_relief
-      in
-      let labels_changed =
-        Option.fold ~none:false
-          ~some:(fun ll ->
-            let old_trees = fst (Label_layer.trees ll) in
-            Label_layer.set_bridge_height ll ~version:0
-              (fun ~x:_ ~y:_ ~tx:_ ~ty:_ -> None);
-            Label_layer.set_pylon_mask ll ~version:0 (fun ~x:_ ~y:_ -> false);
-            let chunks = Chunk_loader.labels l in
-            Label_layer.update ll app.cam chunks;
-            let version, trees = Label_layer.trees ll in
-            Tree_layer.set_trees (Chunk_renderer.trees r) ~version trees;
-            (match active_relief with
-            | Some d ->
-                let t0 = now () in
-                let step = Relief.contour_step app.cam in
-                (* Admit numbers as a batch, after both layers have arrived.
-                   Otherwise the order in the shared atlas depends on I/O.
-                   While panning or loading newly entered tiles/chunks, hold
-                   the already-placed numbers instead of flashing them off. *)
-                let candidates =
-                  if step = 0 then Some []
-                  else if Relief.settled d && Label_layer.labels_known ll chunks
-                  then Some (Relief.contours d app.frame app.cam)
-                  else None
-                in
-                Label_layer.set_contours ll app.cam ~step candidates;
-                Relief.set_gaps d (Label_layer.contour_gaps ll app.cam);
-                Label_layer.note_contour_ms ll (now () -. t0)
-            | None ->
-                if Option.is_some app.relief then
-                  Label_layer.set_contours ll app.cam ~step:0 (Some []));
-            let laid =
-              if pipeline then Label_layer.prepare_layout ll app.cam else false
-            in
-            laid || version <> old_trees)
-          app.labels
-      in
-      relief_changed || labels_changed
-    in
-    if not pipeline then ignore (run_prep ());
-    let labels =
-      Option.map
-        (fun ll () -> Label_layer.draw ~defer_layout:pipeline ll app.cam)
-        app.labels
-    in
-    let stats =
-      Chunk_renderer.draw
-        ~fast:(Motion.flinging app.motion)
-        ?labels ?relief:active_relief r app.cam passes
-    in
-    (stats, if pipeline then run_prep else fun () -> false)
+    Flat_view.draw ?budget:app.chunk_budget ~shows_relief:app.relief_enabled
+      ?relief:app.relief ?labels:app.labels ~motion:app.motion r l app.cam
   in
   match app.scene with
   | Chunked (r, l)
