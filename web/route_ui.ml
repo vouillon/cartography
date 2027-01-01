@@ -119,12 +119,6 @@ let customize t k =
     t.customize_ms.(k) <- now () -. t0
   end
 
-let report_fetch_error e =
-  let text =
-    Js.Unsafe.fun_call Js.Unsafe.global##._String [| Promise.error_to_any e |]
-  in
-  Gl.report ("routing: fetching routing data: " ^ Js.to_string text)
-
 let create ?(dx = 0.) ?(dy = 0.) ?(slopes = true) ?(prefetch = false)
     ?(on_change = Fun.id) overlays routing ~profile =
   (* In drawing order: the markers over the route, itself over the alternatives. The
@@ -377,82 +371,23 @@ let log_entry t status =
 
 (* ---- Snapping and routing, fetching cells as needed (cell packs) ---- *)
 
-(* Runs [step] until it is done. [`Fetch items]: these are missing. The step is tried
-   again as soon as some of them are there, the rest still on its way: a long route
-   learns what it needs next from each piece it expands, so waiting for the slowest
-   answer of every round would leave the network idle. Trying again waits twice as long
-   as the last try took, for the page to stay responsive. Stops if a newer request came
-   meanwhile, or if the runtime keeps asking although nothing gets loaded.
-
-   In the [background] (for the alternatives), what fails is not told, and leaves the
-   route and its status as they are: [k] is just not called. *)
-let max_drive_steps = 64
-let min_retry_ms = 30.
-
+(* {!Routing.run} for the request [gen], given up when a newer one comes. In the
+   [background] (for the alternatives), what fails is not told, and leaves the route and
+   its status as they are: [k] is just not called. *)
 let drive ?(background = false) t gen step k =
-  let failure = ref None in
-  let count d = if not background then t.pending <- t.pending + d in
-  let fail e =
-    if gen = t.gen then
-      if not background then begin
-        report_fetch_error e;
-        t.status <- -1;
-        finish ~notify:true t
-      end
-      else t.searching <- false
-  and give_up ~notify msg =
-    if gen = t.gen then
-      if not background then begin
+  Routing.run t.routing
+    ~current:(fun () -> gen = t.gen)
+    ~on_wait:(fun d -> if not background then t.pending <- t.pending + d)
+    ~customize:(fun () -> customize t t.profile)
+    ~on_error:(fun ~async msg ->
+      if background then t.searching <- false
+      else begin
         Gl.report msg;
         t.status <- -1;
-        finish ~notify t
-      end
-      else t.searching <- false
-  in
-  let rec loop async n loads =
-    let t0 = now () in
-    match step () with
-    | `Done -> k async
-    | `Fetch _ when n >= max_drive_steps ->
-        give_up ~notify:async
-          "routing: exceeded cell fetch limit while resolving route"
-    | `Fetch items ->
-        let after = Float.max min_retry_ms (2. *. (now () -. t0)) in
-        let all, some = Routing.fetch_some t.routing items ~after in
-        (* An answer that fails after [some] is settled is seen at the next one. *)
-        ignore
-          (Promise.catch
-             (fun e ->
-               failure := Some e;
-               Promise.resolve ())
-             all);
-        count 1;
-        let done_ = ref false in
-        let release () =
-          if not !done_ then begin
-            done_ := true;
-            count (-1)
-          end
-        in
-        ignore
-          (some
-          |> Promise.map (fun () ->
-              release ();
-              if gen = t.gen then
-                match !failure with
-                | Some e -> fail e
-                | None -> (
-                    match customize t t.profile with
-                    | () ->
-                        let l = Routing.loads t.routing in
-                        loop true (if l > loads then 0 else n + 1) l
-                    | exception Failure msg -> give_up ~notify:true msg))
-          |> Promise.catch (fun e ->
-              release ();
-              fail e;
-              Promise.resolve ()))
-  in
-  loop false 0 (Routing.loads t.routing)
+        finish ~notify:async t
+      end)
+    step
+    (fun async () -> k async)
 
 (* Two of these at the same time. *)
 let drive_both ?background t gen step0 step1 k =
@@ -468,7 +403,7 @@ let drive_both ?background t gen step0 step1 k =
 (* Puts a stop in a slot of the runtime, unless it is there already. *)
 let snap_step t slot (p : stop) () =
   match t.slots.(slot) with
-  | Some q when q == p -> `Done
+  | Some q when q == p -> `Done ()
   | _ ->
       t.slots.(slot) <- None;
       let t0 = now () in
@@ -496,7 +431,7 @@ let snap_step t slot (p : stop) () =
                  }
              else None)
         end;
-        `Done
+        `Done ()
       end
 
 (* The leg in the runtime's record and polyline. *)
@@ -526,7 +461,7 @@ let route_step t (a : stop) (b : stop) () =
   let r = t.routing in
   let add l =
     t.legs <- l :: t.legs;
-    `Done
+    `Done ()
   and none l_status =
     let xy = [||] and cost = 0. and time = 0. and length_dm = 0. in
     { a; b; l_status; xy; cost; time; length_dm; how = "" }
@@ -619,7 +554,7 @@ let search t gen (best : leg) =
     if st = 2 then `Fetch (Routing.needed r)
     else begin
       found := n;
-      `Done
+      `Done ()
     end
   in
   let drive = drive ~background:true in

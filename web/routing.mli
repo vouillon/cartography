@@ -91,6 +91,29 @@ val fetch_some :
 val loads : t -> int
 (** Pages and chunks loaded so far. *)
 
+val run :
+  ?current:(unit -> bool) ->
+  ?on_wait:(int -> unit) ->
+  t ->
+  customize:(unit -> unit) ->
+  on_error:(async:bool -> string -> unit) ->
+  (unit -> [ `Done of 'a | `Fetch of need list ]) ->
+  (bool -> 'a -> unit) ->
+  unit
+(** [run t ~customize ~on_error step k] runs [step] until it is done, then calls
+    [k], with whether something had to be fetched. [`Fetch items]: these are
+    missing. The step is tried again as soon as some of them are there, the rest
+    still on its way: a long route learns what it needs next from each piece it
+    expands, so waiting for the slowest answer of every round would leave the
+    network idle. Trying again waits twice as long as the last try took, for the
+    page to stay responsive. [customize] is called before each new try, not
+    before the first.
+
+    Stops without a word once [current] is false, and with [on_error] when the
+    data cannot be fetched, when [customize] fails, or if the runtime keeps
+    asking although nothing gets loaded. [on_wait] is given 1 when a wait begins
+    and -1 when it ends. *)
+
 val fetch_all : t -> unit Promise.t
 (** Loads every page and every chunk of every group (test hook). *)
 
