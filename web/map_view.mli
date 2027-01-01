@@ -29,17 +29,17 @@ type t
 
 val create :
   ?font:font ->
+  ?insets:insets ->
   data:string ->
   assets:string ->
   theme:theme ->
-  insets:insets ->
   centre:position ->
   zoom:float ->
   Dom_html.divElement Js.t ->
   t Promise.t
-(** [create ~data ~assets ~theme ~insets ~centre ~zoom container] fills the
-    [container] with a map and follows its size. The [centre] is that of the
-    part that is not covered.
+(** [create ~data ~assets ~theme ~centre ~zoom container] fills the [container]
+    with a map and follows its size. The [centre] is that of the part that is
+    not covered by the [insets], which are null by default.
 
     [data] is the address of the manifest of the map, ["https://.../idf.map"]
     for example. The other files of the map, and those of the road network, are

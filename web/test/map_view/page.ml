@@ -131,7 +131,6 @@ let () =
   let set value = Js.Unsafe.set Js.Unsafe.global (Js.string "__map") value in
   Map_view.create ?font:(font ()) ~data:"data/monaco.map" ~assets:"."
     ~theme:General
-    ~insets:{ top = 0.; right = 0.; bottom = 0.; left = 0. }
     ~centre:{ lon = 7.4275; lat = 43.7392 }
     ~zoom:15.5
     (Dom_html.getElementById_coerce "map" Dom_html.CoerceTo.div |> Option.get)

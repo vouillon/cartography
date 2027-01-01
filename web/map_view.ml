@@ -692,7 +692,10 @@ let start files ~theme ~insets ~centre ~zoom container =
   Over_map.install t.markers_layer ~canvas ~motion;
   t
 
-let create ?font ~data ~assets ~theme ~insets ~centre ~zoom container =
+let no_insets = { top = 0.; right = 0.; bottom = 0.; left = 0. }
+
+let create ?font ?(insets = no_insets) ~data ~assets ~theme ~centre ~zoom
+    container =
   (* The address of the page changes, not these. *)
   let data = Store.absolute data and assets = Store.absolute assets in
   Map_engine.fetch ~data ~assets ~font:(load_font font)
