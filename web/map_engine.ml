@@ -8,16 +8,14 @@ type files = {
   pages : Map_pages.t;
   icons : Map_icons.t option Promise.t;
   font : Map_font.t option;
+  icon_scale : float;
   decoder : Tri_wasm.t * Tri_wasm.module_;
 }
-
-(* Larger than in the viewer, because there are fewer of them. *)
-let icon_scale = 1.15
 
 (* Another file of the map. *)
 let sibling data file = Filename.concat (Filename.dirname data) file
 
-let fetch ~data ~assets ~font =
+let fetch ~data ~assets ~font ~icon_scale =
   let decoder =
     Fetching.buffer (Filename.concat assets "tricodec.wasm")
     |> Promise.then_ Tri_wasm.load
@@ -32,7 +30,7 @@ let fetch ~data ~assets ~font =
           let pages = Map_pages.create m ~url:(sibling data m.paging.index) in
           let icons = Map_icons.load m ~url:data in
           Promise.resolve
-            { data; assets; manifest; pages; icons; font; decoder }))
+            { data; assets; manifest; pages; icons; font; icon_scale; decoder }))
 
 type t = {
   gl : Gl.ctx;
@@ -59,7 +57,16 @@ let create_decode_worker renderer { assets; pages; decoder = _, wasm_module; _ }
       ~wasm_module ~buckets ~dashed ~has_offset ~smoothing ()
 
 let create files canvas ~on_change =
-  let { data; assets; manifest; pages; icons; font; decoder = decoder, _ } =
+  let {
+    data;
+    assets;
+    manifest;
+    pages;
+    icons;
+    font;
+    icon_scale;
+    decoder = decoder, _;
+  } =
     files
   in
   let m = Map_pages.manifest pages in

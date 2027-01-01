@@ -29,6 +29,7 @@ type t
 
 val create :
   ?font:font ->
+  ?icon_scale:float ->
   ?insets:insets ->
   data:string ->
   assets:string ->
@@ -50,6 +51,8 @@ val create :
 
     [font] is that of the names. The fonts of the system replace it for the
     characters that it does not have, and when it cannot be fetched.
+    [icon_scale] is the size of the icons of the places, relative to that of the
+    map.
 
     The promise is resolved once the map can be moved, and rejected when it
     cannot be shown (no WebGL2, no data, no programs): nothing is then left in

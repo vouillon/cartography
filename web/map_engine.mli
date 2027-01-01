@@ -10,6 +10,7 @@ type files = {
   pages : Map_pages.t;
   icons : Map_icons.t option Promise.t;
   font : Map_font.t option;
+  icon_scale : float;  (** Applied in the manifest of these pages already. *)
   decoder : Tri_wasm.t * Tri_wasm.module_;
 }
 (** All that is fetched only once. *)
@@ -18,6 +19,7 @@ val fetch :
   data:string ->
   assets:string ->
   font:Map_font.t option Promise.t ->
+  icon_scale:float ->
   files Promise.t
 
 type t = {
