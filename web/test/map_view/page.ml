@@ -32,7 +32,7 @@ let theme name =
   | "calm" -> Calm
   | name -> invalid_arg ("theme: " ^ name)
 
-let path { Map_view.path; _ } =
+let points path =
   Array.map
     (fun { Map_view.lon; lat } -> Js.array [| Js.float lon; Js.float lat |])
     path
@@ -59,7 +59,7 @@ let interface map =
       | Alternative _ | Ground _ -> ());
       tell "" (target it));
   Map_view.on_long_press map (fun _ -> tell "long press" "");
-  let shown = ref None in
+  let paths = ref [] in
   let marker = marker ~on_click:(fun () -> tell "marker" "") in
   object%js
     val ready = Js._true
@@ -99,27 +99,24 @@ let interface map =
       Map_view.itinerary map (profile name) ~origin:(position west south)
         ~destination:(position east north)
       |> Promise.map (function
-        | Ok ({ Map_view.route; alternatives } as itinerary) ->
-            shown := Some itinerary;
+        | Ok { Map_view.route; alternatives } ->
+            paths :=
+              List.map (fun { Map_view.path; _ } -> path) (route :: alternatives);
             Js.string
               (Printf.sprintf "%.0f s %.0f m, %d others" route.duration
                  route.length (List.length alternatives))
         | Error Map_view.No_route -> Js.string "no route"
         | Error Data_unavailable -> Js.string "unavailable")
 
-    method show = Map_view.show_itinerary map !shown
-    method unshow = Map_view.show_itinerary map None
+    method show = Map_view.show_routes map !paths
+    method unshow = Map_view.show_routes map []
 
     method colourRoutes inside =
       let colours inside = { Map_view.inside; edge = 0x202020 } in
       Map_view.set_route_colours map
         { first = colours inside; others = colours 0x808080 }
 
-    method paths =
-      match !shown with
-      | None -> Js.array [||]
-      | Some { Map_view.route; alternatives } ->
-          Js.array (Array.of_list (List.map path (route :: alternatives)))
+    method paths = Js.array (Array.of_list (List.map points !paths))
   end
 
 (* ?font=FILE *)

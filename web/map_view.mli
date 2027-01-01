@@ -109,8 +109,7 @@ type place = {
 type target =
   | Place of place
   | Alternative of int
-      (** Its rank, from 0, in the alternatives of the last {!show_itinerary}.
-      *)
+      (** Its rank, from 0 for the second path of the last {!show_routes}. *)
   | Ground of position
 
 val on_tap : t -> (target -> unit) -> unit
@@ -163,10 +162,12 @@ val itinerary :
     it cannot be fetched: the next call tries again. It is also unavailable for
     a position outside the bounds of the map. *)
 
-val show_itinerary : t -> itinerary option -> unit
-(** Draws the route over its alternatives, two at most, or nothing ([None]).
-    When the user prefers one of them, the application calls this function again
-    with this one as the route: the map does not remember any choice. *)
+val show_routes : t -> position array list -> unit
+(** Draws the first path over the others, two at most, instead of the former
+    ones: those of an {!type-itinerary}, or of any other source. [[]] draws
+    nothing, nor does a path of one position, which keeps its rank. When the
+    user prefers an {!Alternative}, the application calls this function again
+    with this one first: the map does not remember any choice. *)
 
 type line_colours = { inside : int; edge : int }
 (** [0xRRGGBB]. *)

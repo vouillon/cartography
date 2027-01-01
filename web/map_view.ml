@@ -32,12 +32,6 @@ type route = { duration : float; length : float; path : position array }
 type itinerary = { route : route; alternatives : route list }
 type failure = Route_query.failure = No_route | Data_unavailable
 
-type lines = {
-  main : (float * float) array;
-  others : (float * float) array list;
-}
-(** An itinerary in the frame of the map. *)
-
 type t = {
   container : Dom_html.divElement Js.t;
   canvas : Dom_html.canvasElement Js.t;
@@ -53,7 +47,8 @@ type t = {
   mutable check_size : bool;  (** It may have changed since the last frame. *)
   markers_layer : Dom_html.divElement Js.t;
   mutable markers : (position * Dom_html.element Js.t) list;
-  mutable lines : lines option;  (** The itinerary shown. *)
+  mutable routes : (float * float) array list;
+      (** Those shown, the first one over the others. *)
   mutable route_colours : Route_lines.colours;
   mutable alternative_colours : Route_lines.colours;
   mutable hidden : place option;  (** Its name is not written. *)
@@ -349,35 +344,25 @@ let draw_line renderer layer batches ~on_align line =
     (Chunk_renderer.overlays renderer)
     layer xy ~points ~smooth:true ~on_align batches
 
-let apply_lines t { Map_engine.renderer; route_layer; alternative_layers; _ } =
-  let main, others =
-    match t.lines with
-    | None -> (None, [])
-    | Some { main; others } -> (Some main, others)
-  in
-  let draw layer batches = function
-    | Some line ->
+let apply_routes t { Map_engine.renderer; route_layer; alternative_layers; _ } =
+  let draw rank layer batches =
+    match List.nth_opt t.routes rank with
+    | Some line when Array.length line > 1 ->
         draw_line renderer layer batches ~on_align:(fun () -> request t) line
-    | None -> Overlay.clear_route layer
+    | Some _ | None -> Overlay.clear_route layer
   in
-  draw route_layer (Route_lines.route t.route_colours) main;
+  draw 0 route_layer (Route_lines.route t.route_colours);
   List.iteri
-    (fun rank layer ->
-      draw layer
-        (Route_lines.alternative t.alternative_colours)
-        (List.nth_opt others rank))
+    (fun i layer ->
+      draw (i + 1) layer (Route_lines.alternative t.alternative_colours))
     alternative_layers;
   request t
 
-let show_itinerary t itinerary =
-  let line route = Array.map (to_frame t.frame) route.path in
-  t.lines <-
-    Option.map
-      (fun { route; alternatives } ->
-        let others = List.take Route_query.max_alternatives alternatives in
-        { main = line route; others = List.map line others })
-      itinerary;
-  Option.iter (apply_lines t) t.engine
+let show_routes t paths =
+  t.routes <-
+    List.take (1 + Route_query.max_alternatives) paths
+    |> List.map (Array.map (to_frame t.frame));
+  Option.iter (apply_routes t) t.engine
 
 let set_route_colours t { first; others } =
   let colours { inside; edge } : Route_lines.colours =
@@ -385,7 +370,7 @@ let set_route_colours t { first; others } =
   in
   t.route_colours <- colours first;
   t.alternative_colours <- colours others;
-  Option.iter (apply_lines t) t.engine
+  Option.iter (apply_routes t) t.engine
 
 (* ---- What the user touches ---- *)
 
@@ -434,10 +419,12 @@ let alternative_at t ~touch point =
   let line xy : Polyline.t =
     { points = Array.length xy; point = Array.get xy }
   in
-  Option.bind t.lines (fun { main; others } ->
-      Route_lines.alternative_at t.cam ~touch ~route:(line main)
+  match t.routes with
+  | [] -> None
+  | route :: others ->
+      Route_lines.alternative_at t.cam ~touch ~route:(line route)
         (List.mapi (fun rank xy -> (rank, line xy)) others)
-        point)
+        point
 
 let target t ~touch point =
   match alternative_at t ~touch point with
@@ -548,7 +535,7 @@ let start_engine t =
   in
   t.engine <- Some engine;
   apply_theme t engine;
-  apply_lines t engine;
+  apply_routes t engine;
   apply_hidden t engine
 
 (* A phone short of memory or a driver that restarts takes the context back, with all that
@@ -667,7 +654,7 @@ let start files ~theme ~insets ~centre ~zoom container =
       check_size = true;
       markers_layer = new_markers_layer ();
       markers = [];
-      lines = None;
+      routes = [];
       route_colours = Route_lines.route_colours;
       alternative_colours = Route_lines.alternative_colours;
       hidden = None;
