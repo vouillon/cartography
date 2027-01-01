@@ -434,35 +434,21 @@ let dark_paint cls (l : Map_manifest.layer) =
         { p with colour = base }
 
 let theme_layers theme classes layers =
+  let repaint paint =
+    Array.map
+      (fun (l : Map_manifest.layer) ->
+        let cls =
+          if l.cls >= 0 && l.cls < Array.length classes then classes.(l.cls)
+          else ""
+        in
+        { l with paint = paint cls l })
+      layers
+  in
   match theme with
   | General -> layers
-  | Outdoor ->
-      Array.map
-        (fun (l : Map_manifest.layer) ->
-          let cls =
-            if l.cls >= 0 && l.cls < Array.length classes then classes.(l.cls)
-            else ""
-          in
-          { l with paint = outdoor_paint cls l })
-        layers
-  | Cycling ->
-      Array.map
-        (fun (l : Map_manifest.layer) ->
-          let cls =
-            if l.cls >= 0 && l.cls < Array.length classes then classes.(l.cls)
-            else ""
-          in
-          { l with paint = cycling_paint cls l })
-        layers
-  | Dark ->
-      Array.map
-        (fun (l : Map_manifest.layer) ->
-          let cls =
-            if l.cls >= 0 && l.cls < Array.length classes then classes.(l.cls)
-            else ""
-          in
-          { l with paint = dark_paint cls l })
-        layers
+  | Outdoor -> repaint outdoor_paint
+  | Cycling -> repaint cycling_paint
+  | Dark -> repaint dark_paint
 
 let shift dr dg db (c : colour) =
   let f x d = Float.max 0. (Float.min 1. (x +. d)) in
