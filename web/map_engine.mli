@@ -22,6 +22,8 @@ type t = {
   labels : Label_layer.t;
   route_layer : Overlay.layer;
   alternative_layers : Overlay.layer list;  (** Under the route. *)
+  decode_worker : Decode_worker.t option;
+  label_worker : Label_remote.t;
 }
 (** All that is lost with the WebGL context. *)
 
@@ -29,3 +31,6 @@ val create :
   files -> Dom_html.canvasElement Js.t -> on_change:(unit -> unit) -> t
 (** [on_change]: there is something new to draw.
     @raise Failure without WebGL2. *)
+
+val stop : t -> unit
+(** Its requests and its workers. *)

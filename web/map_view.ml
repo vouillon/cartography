@@ -489,6 +489,18 @@ let start_engine t =
   apply_theme t engine;
   apply_hidden t engine
 
+(* A phone short of memory or a driver that restarts takes the context back, with all that
+   was made of it. *)
+let survive_context_loss t =
+  on t.canvas (Dom_html.Event.make "webglcontextlost") (fun event ->
+      (* Else the browser never gives it back. *)
+      Dom.preventDefault event;
+      Gl.report "WebGL context lost";
+      Option.iter Map_engine.stop t.engine;
+      t.engine <- None);
+  on t.canvas (Dom_html.Event.make "webglcontextrestored") (fun _ ->
+      try start_engine t with Failure message -> Gl.report message)
+
 (* ---- The page ---- *)
 
 (* WebKit forgets the picture of a canvas that is moved, even within the page. The
@@ -585,6 +597,7 @@ let start files ~theme ~insets ~centre ~zoom container =
     }
   in
   start_engine t;
+  survive_context_loss t;
   add_layer container canvas;
   add_layer container t.markers_layer;
   resize t;

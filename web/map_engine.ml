@@ -33,6 +33,8 @@ type t = {
   labels : Label_layer.t;
   route_layer : Overlay.layer;
   alternative_layers : Overlay.layer list;
+  decode_worker : Decode_worker.t option;
+  label_worker : Label_remote.t;
 }
 
 let create_decode_worker renderer { assets; pages; decoder = _, wasm_module; _ }
@@ -81,4 +83,18 @@ let create files canvas ~on_change =
   (* Drawn in the order of their creation. *)
   let alternative_layers = List.init Route_query.max_alternatives layer in
   let route_layer = layer () in
-  { gl; renderer; loader; labels; route_layer; alternative_layers }
+  {
+    gl;
+    renderer;
+    loader;
+    labels;
+    route_layer;
+    alternative_layers;
+    decode_worker;
+    label_worker;
+  }
+
+let stop { loader; decode_worker; label_worker; _ } =
+  Chunk_loader.reset loader;
+  Option.iter Decode_worker.stop decode_worker;
+  Label_remote.stop label_worker
