@@ -102,7 +102,7 @@ let interface map =
       Map_view.itinerary map (profile name) ~origin:(position west south)
         ~destination:(position east north)
       |> Promise.map (function
-        | Ok { Map_view.route; alternatives } ->
+        | Ok { Map_view.route; alternatives; _ } ->
             paths :=
               List.map (fun { Map_view.path; _ } -> path) (route :: alternatives);
             Js.string

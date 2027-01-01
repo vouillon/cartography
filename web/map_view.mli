@@ -2,7 +2,10 @@
 
     The map draws the ground, its names, the routes, and moves under the
     fingers. Panels, buttons and drawings over the map belong to the
-    application. The map stays flat, with the north up. *)
+    application. The map stays flat, with the north up.
+
+    The records that only the map makes are [private]: they may have other
+    fields later, so their patterns should end with [; _]. *)
 
 open Js_of_ocaml
 
@@ -68,7 +71,7 @@ val set_theme : t -> theme -> unit
 
 (** {1 View} *)
 
-type view = {
+type view = private {
   centre : position;
   zoom : float;  (** Web Mercator zoom level, for 256 pixel tiles. *)
   south_west : position;
@@ -102,7 +105,7 @@ type element = Node | Way | Relation
 type osm_id = { element : element; id : int64 }
 (** An object of OpenStreetMap. *)
 
-type place = { osm : osm_id; name : string; at : position }
+type place = private { osm : osm_id; name : string; at : position }
 
 type target =
   | Place of place
@@ -135,13 +138,13 @@ val hide_names : t -> osm_id list -> unit
 type cycling_style = Fast | Balanced | Quiet
 type profile = Foot | Bicycle of cycling_style | Car
 
-type route = {
+type route = private {
   duration : float;  (** Seconds. *)
   length : float;  (** Metres. *)
   path : position array;
 }
 
-type itinerary = {
+type itinerary = private {
   route : route;
   alternatives : route list;  (** At most two. *)
 }
