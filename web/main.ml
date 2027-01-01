@@ -19,12 +19,6 @@ open Map_format
 let window = Dom_html.window
 let document = Dom_html.document
 let now () = Js.to_float Performance.performance##now
-
-let reject_msg msg =
-  Promise.reject
-    (Promise.error_of_any
-       (Js.Unsafe.inject (new%js Js.error_constr (Js.string msg))))
-
 let clamp_lat lat = Float.min 85.05112878 (Float.max (-85.05112878) lat)
 
 type scene =
@@ -3097,7 +3091,7 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
                   in
                   Promise.to_any
                     (Bench.run (bench_env app) ?mode ?frames ~detail path)
-              | Error e -> Promise.to_any (reject_msg e))));
+              | Error e -> Promise.to_any (Fetching.reject e))));
   set "only"
     (f
        (Js.wrap_callback (fun kinds ->
@@ -5419,22 +5413,15 @@ let deployed file =
 let routing_wasm () =
   Option.value (param "wasm") ~default:(deployed "data/routing.wasm")
 
-let fetch_buffer url =
-  Fetch.fetch (Js.string url)
-  |> Promise.then_ (fun (r : Fetch.response Js.t) ->
-      if not (Js.to_bool r##.ok) then
-        reject_msg (Printf.sprintf "%s: HTTP %d" url r##.status)
-      else r##arrayBuffer)
-
 (* The routing of another version than the page's, in a runtime of its own. *)
 let open_routing ~url buf =
-  fetch_buffer (routing_wasm ())
+  Fetching.buffer (routing_wasm ())
   |> Promise.then_ Routing.instantiate
   |> Promise.then_ (fun exports ->
       match Routing.open_any ?store:!Offline.store exports buf ~url with
       | r -> r
       | exception (Container.Format_error m | Failure m) ->
-          reject_msg (url ^ ": " ^ m))
+          Fetching.reject (url ^ ": " ^ m))
 
 let start_map hud url buf ~fetch_ms ~routing =
   let t0 = now () in
@@ -5868,7 +5855,7 @@ let load_tricodec ~chunked =
   match (chunked, param "decoder") with
   | false, _ | _, Some ("ocaml" | "bytes") -> Promise.resolve ()
   | _ ->
-      fetch_buffer
+      Fetching.buffer
         (Option.value (param "tricodec")
            ~default:(deployed "data/tricodec.wasm"))
       |> Promise.then_ (fun buf ->
@@ -5898,7 +5885,8 @@ and load_routing_from url =
   let t0 = now () in
   Promise.all
     [
-      fetch_buffer wasm; Offline.fetch_manifest url (* M8: or the stored copy *);
+      Fetching.buffer wasm;
+      Offline.fetch_manifest url (* M8: or the stored copy *);
     ]
   |> Promise.then_ (function
     | [ w; p ] ->
