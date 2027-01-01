@@ -3,12 +3,26 @@
 ; routing runtime is Rust (routing-rs/build-wasm.sh writes data/routing.wasm). See
 ; README.md.
 
-(executables
- (names main label_worker patch_worker)
- (modes js wasm)
+; The modules of the viewer, except its programs, as a library: an application can use the
+; map without the page of the viewer. Only the modules used are linked.
+
+(library
+ (name cartography)
+ (modes byte)
+ (modules :standard \ main label_worker patch_worker)
  (flags
   (:standard -open Prelude -alert ++poly))
  (libraries js_of_ocaml map_format inertia)
+ (preprocess
+  (pps js_of_ocaml-ppx)))
+
+(executables
+ (names main label_worker patch_worker)
+ (modes js wasm)
+ (modules main label_worker patch_worker)
+ (flags
+  (:standard -open Prelude -open Cartography -alert ++poly))
+ (libraries js_of_ocaml map_format inertia cartography)
  (wasm_of_ocaml
   (flags --pretty))
  (preprocess
