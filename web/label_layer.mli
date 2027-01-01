@@ -364,6 +364,9 @@ val placed : t -> Camera.t -> Js_of_ocaml.Js.Unsafe.any
 type picked = {
   text : string;
   style : string;
+  osm_type : int;  (** 0 node, 1 way, 2 relation. *)
+  id : float;  (** The OSM id. *)
+  line : bool;  (** Along a road or a river, or one of its signs. *)
   x : float;
   y : float;
   is_poi : bool;

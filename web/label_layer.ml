@@ -3391,6 +3391,9 @@ let dump t =
 type picked = {
   text : string;
   style : string;
+  osm_type : int;
+  id : float;
+  line : bool;
   x : float;
   y : float;
   is_poi : bool;
@@ -3427,6 +3430,9 @@ let pick t (cam : Camera.t) (sx, sy) =
                 {
                   text = c.text;
                   style;
+                  osm_type = c.osm_type;
+                  id = c.id;
+                  line = c.line;
                   x = it.p.x;
                   y = it.p.y;
                   is_poi;
