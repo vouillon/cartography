@@ -3314,10 +3314,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
     if a <. 0.99 then (0., 0., 0., 0.)
     else
       match m.classes.(key / m.buckets) with
-      | "rock" when cover >. 0. -> (1., 0., 0., 0.)
-      | ("wood" | "wood_mixed" | "wood_conifer") when cover >. 0. ->
-          (0., 1., 0., 0.)
-      | ("scree" | "shingle") when stones >. 0. -> (0., 0., 1., 0.)
+      | "rock" -> (1., 0., 0., 0.)
+      | "wood" | "wood_mixed" | "wood_conifer" -> (0., 1., 0., 0.)
+      | "scree" | "shingle" -> (0., 0., 1., 0.)
       | "water" | "sea" | "swimming_pool" -> (0., 0., 0., 1.)
       | _ -> (0., 0., 0., 0.)
   in

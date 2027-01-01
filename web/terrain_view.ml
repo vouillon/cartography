@@ -480,13 +480,14 @@ void main() {
     float upright = sides(slope_len) * max(max(a, b), c);
     if (upright > 0.0) {
       highp vec3 at = vec3(v_at, 1.0);
+      float w1 = clamp(a + b, 0.0, 1.0);
       vec3 kinds = vec3(0.0);
-      if (u_textures.w > 0.0)
-        kinds = c * textureLod(u_kinds2,
+      if (u_textures.w > 0.0 && (w1 < 1.0 || u_textures.z <= 0.0))
+        kinds = textureLod(u_kinds2,
           0.5 + 0.5 * vec2(dot(at, u_views[4]), dot(at, u_views[5])), 0.0).rgb;
-      if (u_textures.z > 0.0)
+      if (u_textures.z > 0.0 && w1 > 0.0)
         kinds = mix(kinds, textureLod(u_kinds1,
-          0.5 + 0.5 * vec2(dot(at, u_views[2]), dot(at, u_views[3])), 0.0).rgb, b);
+          0.5 + 0.5 * vec2(dot(at, u_views[2]), dot(at, u_views[3])), 0.0).rgb, w1);
       highp vec2 back_at = back * v_at * u_paper.w + u_paper.xy;
       float level = clamp(float(u_paper_at.y) + log2(inv_away), 0.0, 7.0);
       colour += upright * shade_mask * side(back_at, use_y, kinds, level, w_max);
