@@ -3951,8 +3951,10 @@ let () =
 
 `data` is a chunked map, with its cell pack (`.rcells`, `.rcellsidx`, `.rchunks`) next to it for
 the itineraries, on a server with range requests. `assets` is a directory of the server of the
-page, with the files that the package installs in `share/cartography`. To build the package, Rust
-needs the target of the browser: `rustup target add wasm32-unknown-unknown`.
+page, with the files that the package installs in `share/cartography`. The names are written in
+the fonts of the system: give `font` for that of the page, since the worker that draws them does
+not see its `@font-face`. To build the package, Rust needs the target of the browser:
+`rustup target add wasm32-unknown-unknown`.
 
 ## Tests
 

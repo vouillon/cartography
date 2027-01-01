@@ -8,7 +8,7 @@
    atlas, the items and the drawing. See web/README.md, "Label placement in a worker".
 
    Protocol (page -> worker): init {manifest, url, dpr, ah, port, fail,
-   smoothTier}; view {key?,
+   smoothTier, font}; view {key?,
    recs?, keys?, stored?, pagesOk, mapOk, zoom, bearing, dpr, ah, theme, routes,
    textScale}; ping. Worker -> page: ready {urls}; inited; result {gen, key, base, k,
    bearing, placed, own, meta, texts, xy, dropped, counts, stats}; trees {chunk, xy} (null: no longer in view); pong; error {msg, fatal}. [fail] (labelworkerfail=..., a test of the
@@ -2034,6 +2034,25 @@ let urls () =
          })|})
     [||]
 
+(* Once the font is there, when there is one. *)
+let init d =
+  let fail message =
+    post
+      [
+        ("op", str "error");
+        ("msg", str ("init: " ^ message));
+        ("fatal", inj Js._true);
+      ]
+  in
+  let start () = try on_init d with e -> fail (Printexc.to_string e) in
+  let font = field d "font" in
+  if present font then
+    Map_font.load (Map_font.of_message font)
+    |> Promise.map start
+    |> Promise.catch (fun e -> Promise.resolve (fail (error_text e)))
+    |> ignore
+  else start ()
+
 let () =
   Js.Unsafe.set Js.Unsafe.global (Js.string "onmessage")
     (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
@@ -2049,15 +2068,7 @@ let () =
            ->
              (* Uncaught: an error event on the page. *)
              failwith "labelworkerfail=crash"
-         | "init", _, _ -> (
-             try on_init d
-             with e ->
-               post
-                 [
-                   ("op", str "error");
-                   ("msg", str ("init: " ^ Printexc.to_string e));
-                   ("fatal", inj Js._true);
-                 ])
+         | "init", _, _ -> init d
          | "view", Some st, _ -> on_view st d
          | "icons", Some st, _ -> on_icons st d
          | "draw", st, _ -> on_draw st d

@@ -61,6 +61,7 @@ val create :
   ?dir:string ->
   ?pre:pre ->
   ?hold:float ->
+  ?font:Map_font.t ->
   ?smooth_tier:int ->
   manifest:Typed_array.arrayBuffer Js.t ->
   Map_manifest.t ->
@@ -75,11 +76,11 @@ val create :
   t
 (** Takes [pre] (else starts a worker, as {!prestart}), then sends it a copy of
     the manifest's bytes and a port to the store's worker once it is ready.
-    [on_change] is called when a result arrives, and when the worker fails;
-    [on_width] with each text width (device pixels) the worker measured, when
-    its candidate is first read (to seed the atlas); [on_urls] with the URLs of
-    the scripts and code the worker loaded (for the service worker's shell
-    list). *)
+    [font]: of the names, loaded by the worker too. [on_change] is called when a
+    result arrives, and when the worker fails; [on_width] with each text width
+    (device pixels) the worker measured, when its candidate is first read (to
+    seed the atlas); [on_urls] with the URLs of the scripts and code the worker
+    loaded (for the service worker's shell list). *)
 
 val view :
   t ->

@@ -7,24 +7,26 @@ type files = {
   manifest : Typed_array.arrayBuffer Js.t;
   pages : Map_pages.t;
   icons : Map_icons.t option Promise.t;
+  font : Map_font.t option;
   decoder : Tri_wasm.t * Tri_wasm.module_;
 }
 
 (* Another file of the map. *)
 let sibling data file = Filename.concat (Filename.dirname data) file
 
-let fetch ~data ~assets =
+let fetch ~data ~assets ~font =
   let decoder =
     Fetching.buffer (Filename.concat assets "tricodec.wasm")
     |> Promise.then_ Tri_wasm.load
   in
-  Fetching.both (Fetching.buffer data) decoder
-  |> Promise.then_ (fun (manifest, decoder) ->
+  Fetching.both (Fetching.both (Fetching.buffer data) decoder) font
+  |> Promise.then_ (fun ((manifest, decoder), font) ->
       Fetching.reading (fun () ->
           let m = Map_manifest.read (Pack_source.of_array_buffer manifest) in
           let pages = Map_pages.create m ~url:(sibling data m.paging.index) in
           let icons = Map_icons.load m ~url:data in
-          Promise.resolve { data; assets; manifest; pages; icons; decoder }))
+          Promise.resolve
+            { data; assets; manifest; pages; icons; font; decoder }))
 
 type t = {
   gl : Gl.ctx;
@@ -51,7 +53,9 @@ let create_decode_worker renderer { assets; pages; decoder = _, wasm_module; _ }
       ~wasm_module ~buckets ~dashed ~has_offset ~smoothing ()
 
 let create files canvas ~on_change =
-  let { data; assets; manifest; pages; icons; decoder = decoder, _ } = files in
+  let { data; assets; manifest; pages; icons; font; decoder = decoder, _ } =
+    files
+  in
   let m = Map_pages.manifest pages in
   let gl = Gl.create ~depth:true canvas in
   let renderer =
@@ -66,7 +70,7 @@ let create files canvas ~on_change =
     Chunk_loader.create ?decode_worker ~pages renderer m ~data_url ~on_change
   in
   let label_worker =
-    Label_remote.create ~dir:assets ?smooth_tier ~manifest m ~data_url
+    Label_remote.create ~dir:assets ?font ?smooth_tier ~manifest m ~data_url
       ~js:Label_remote.js_build ~fail:None ~on_change
       ~on_width:(Label_layer.seed_width labels)
       ~on_urls:ignore ()

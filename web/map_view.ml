@@ -4,6 +4,7 @@ open Map_format
 type position = { lon : float; lat : float }
 type insets = { top : float; right : float; bottom : float; left : float }
 type theme = Light | Dark
+type font = { regular : string list; bold : string list }
 
 type view = {
   centre : position;
@@ -615,6 +616,17 @@ let new_markers_layer () =
   layer##.style##.pointerEvents := Js.string "none";
   layer
 
+(* The map is better without its font than not at all. *)
+let load_font = function
+  | None -> Promise.resolve None
+  | Some { regular; bold } ->
+      let contents files = Promise.all (List.map Fetching.buffer files) in
+      Fetching.both (contents regular) (contents bold)
+      |> Promise.then_ (fun (regular, bold) ->
+          let font = { Map_font.regular; bold } in
+          Map_font.load font |> Promise.map (fun () -> Some font))
+      |> or_else None
+
 let start files ~theme ~insets ~centre ~zoom container =
   let canvas = new_canvas () in
   let cam = Camera.create () in
@@ -663,10 +675,10 @@ let start files ~theme ~insets ~centre ~zoom container =
   listen t;
   t
 
-let create ~data ~assets ~theme ~insets ~centre ~zoom container =
+let create ?font ~data ~assets ~theme ~insets ~centre ~zoom container =
   (* The address of the page changes, not these. *)
   let data = Store.absolute data and assets = Store.absolute assets in
-  Map_engine.fetch ~data ~assets
+  Map_engine.fetch ~data ~assets ~font:(load_font font)
   |> Promise.then_ (fun files ->
       Fetching.reading (fun () ->
           Promise.resolve (start files ~theme ~insets ~centre ~zoom container)))

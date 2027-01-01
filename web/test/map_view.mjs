@@ -19,6 +19,33 @@ const check = (ok, what, detail = '') => {
   console.log(`${ok ? '    ' : 'FAIL'} ${what}${ok ? '' : `: ${detail}`}`);
 };
 
+const screenshot = async (cdp, p) => (await cdp.send('Page.captureScreenshot', { format: 'png' }, p.sessionId)).data;
+
+// Once nothing changes on the screen: the view, the chunks and the names.
+async function still(cdp, p) {
+  let last = null;
+  for (let same = 0, t0 = Date.now(); same < 3 && Date.now() - t0 < 20000; ) {
+    await sleep(200);
+    const now = await screenshot(cdp, p);
+    same = now === last ? same + 1 : 0;
+    last = now;
+  }
+  return last;
+}
+
+// To a rounding of the colours: an image of a name may have another place in the texture.
+const alike = (cdp, p, a, b) =>
+  evaluate(cdp, p.sessionId, `(async () => {
+    const read = async (data) => {
+      const image = await createImageBitmap(await (await fetch("data:image/png;base64," + data)).blob());
+      const c = new OffscreenCanvas(image.width, image.height).getContext("2d");
+      c.drawImage(image, 0, 0);
+      return c.getImageData(0, 0, image.width, image.height).data;
+    };
+    const [a, b] = [await read("${a}"), await read("${b}")];
+    return a.every((v, i) => Math.abs(v - b[i]) <= 4);
+  })()`);
+
 async function tests(cdp) {
   const p = await openPage(cdp, process.argv[2], { width: WIDTH, height: HEIGHT });
   if (p.state !== 'ready') throw new Error(`page: ${p.state} ${p.errors}`);
@@ -31,27 +58,10 @@ async function tests(cdp) {
       await mouse('mouseReleased', at, i, button);
     }
   };
-  const picture = async () => (await cdp.send('Page.captureScreenshot', { format: 'png' }, p.sessionId)).data;
-  // To a rounding of the colours: an image of a name may have another place in the texture.
-  const same = (a, b) =>
-    evaluate(cdp, p.sessionId, `(async () => {
-      const read = async (data) => {
-        const image = await createImageBitmap(await (await fetch("data:image/png;base64," + data)).blob());
-        const c = new OffscreenCanvas(image.width, image.height).getContext("2d");
-        c.drawImage(image, 0, 0);
-        return c.getImageData(0, 0, image.width, image.height).data;
-      };
-      const [a, b] = [await read("${a}"), await read("${b}")];
-      return a.every((v, i) => Math.abs(v - b[i]) <= 4);
-    })()`);
-  // Until nothing changes on the screen: the view, the chunks and the names.
+  const picture = () => screenshot(cdp, p);
+  const same = (a, b) => alike(cdp, p, a, b);
   const rest = async () => {
-    for (let last = null, still = 0, t0 = Date.now(); still < 3 && Date.now() - t0 < 20000; ) {
-      await sleep(200);
-      const now = await picture();
-      still = now === last ? still + 1 : 0;
-      last = now;
-    }
+    await still(cdp, p);
     return map('events()');
   };
   const mercator = (lat) => Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360));
@@ -173,6 +183,19 @@ async function tests(cdp) {
   check(p.errors.every((e) => /context.lost/i.test(e)), 'no error', p.errors.join(' | '));
 }
 
+// The names in a font of the page, or in those of the system without its file.
+async function fonts(cdp) {
+  const names = async (query) => {
+    const p = await openPage(cdp, process.argv[2] + query, { width: WIDTH, height: HEIGHT });
+    return [await still(cdp, p), p];
+  };
+  const [system] = await names('');
+  const [own, p] = await names('?font=serif.ttf');
+  check(!(await alike(cdp, p, own, system)) && p.errors.length === 0, 'the names in a font of the page', p.errors);
+  const [without, q] = await names('?font=missing.ttf');
+  check((await alike(cdp, q, without, system)) && q.errors.length > 0, 'the map without it', q.errors);
+}
+
 const tried = [];
 const browser = await startFast({}, tried);
 if (!browser) {
@@ -183,6 +206,7 @@ const cdp = new Cdp(browser.ws);
 try {
   await cdp.open();
   await tests(cdp);
+  await fonts(cdp);
 } catch (e) {
   check(false, 'the test itself', e.stack);
 }

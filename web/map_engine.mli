@@ -9,11 +9,16 @@ type files = {
   manifest : Typed_array.arrayBuffer Js.t;
   pages : Map_pages.t;
   icons : Map_icons.t option Promise.t;
+  font : Map_font.t option;
   decoder : Tri_wasm.t * Tri_wasm.module_;
 }
 (** All that is fetched only once. *)
 
-val fetch : data:string -> assets:string -> files Promise.t
+val fetch :
+  data:string ->
+  assets:string ->
+  font:Map_font.t option Promise.t ->
+  files Promise.t
 
 type t = {
   gl : Gl.ctx;

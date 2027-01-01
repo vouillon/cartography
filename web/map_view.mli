@@ -13,9 +13,16 @@ type insets = { top : float; right : float; bottom : float; left : float }
 (** The part of the map covered by the interface, in CSS pixels. *)
 
 type theme = Light | Dark
+
+type font = { regular : string list; bold : string list }
+(** The addresses of the files of a font, by weight: several when each has a
+    part of the characters. Its letters and digits must be at least 0.18 em
+    wide. *)
+
 type t
 
 val create :
+  ?font:font ->
   data:string ->
   assets:string ->
   theme:theme ->
@@ -34,6 +41,9 @@ val create :
     [assets] is the address of the directory of the programs of the engine: what
     the package installs in [share/cartography]. They must come from the origin
     of the page, because a browser does not start a worker from another one.
+
+    [font] is that of the names. The fonts of the system replace it for the
+    characters that it does not have, and when it cannot be fetched.
 
     The promise is resolved once the map can be moved, and rejected when it
     cannot be shown (no WebGL2, no data, no programs): nothing is then left in

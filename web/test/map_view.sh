@@ -1,7 +1,7 @@
 #!/bin/sh
 # Headless test of the library for applications (Map_view), on Monaco: see map_view.mjs.
-# Needs web/data/monaco.{map,chunks,routing} and web/data/{tricodec,routing}.wasm, and
-# routing-rs's cch tool.
+# Needs web/data/monaco.{map,chunks,routing} and web/data/{tricodec,routing}.wasm,
+# routing-rs's cch tool, and fontconfig.
 #
 #   web/test/map_view.sh
 set -e
@@ -20,6 +20,8 @@ for f in "$BUILD"/default/web/test/map_view/index.html "$BUILD"/default/web/test
   "$BUILD"/default/web/decode_worker.js "$BUILD"/default/web/label_worker.bc.js web/data/tricodec.wasm web/data/routing.wasm; do
   ln -s "$(realpath "$f")" "$WORK/site/"
 done
+# Any font that the map does not use by itself.
+ln -s "$(fc-match -f "%{file}" serif)" "$WORK/site/serif.ttf"
 for f in web/data/monaco.*; do ln -s "$(realpath "$f")" "$WORK/site/data/"; done
 $CCH cells web/data/monaco.routing "$WORK/site/data/monaco" --max-bytes 65536 --cells 0 > /dev/null
 PORT=${PORT:-$(python3 web/test/free_port.py)}
