@@ -43,6 +43,39 @@ type tilt = {
       (** Timestamp when the tilted camera last changed. *)
 }
 
+(* ---- Interaction: drag to pan, wheel or pinch to zoom ---- *)
+
+(* CSS pixels, from the top left corner of the canvas. *)
+type point = float * float
+
+(* What a press on something drawn over the map drags instead of the map. *)
+type grip =
+  | Handle of (point -> unit)
+      (** Follows the pointer; a press on it is no click on the map. *)
+  | Line of (point -> point -> unit)
+      (** Makes a handle where it is pulled from. *)
+
+type gestures = {
+  mutable gesturing : bool;  (** Active pointer pan/pinch on the map. *)
+  mutable turning : bool;  (** By a gesture in progress. *)
+  mutable pitch : float;  (** Wanted; the camera's follows. *)
+}
+
+(* What the gestures ask for. *)
+type actions = {
+  redraw : unit -> unit;  (** At the next frame. *)
+  on_pan : unit -> unit;  (** The user leaves the place that was followed. *)
+  on_view : unit -> unit;  (** The view is changing. *)
+  on_release : unit -> unit;  (** No pointer holds the map any more. *)
+  on_click : touch:bool -> point -> unit;
+  on_long_press : point -> unit;  (** Or a click of the right button. *)
+  on_undo : unit -> unit;
+      (** The last click was the first of two, or the long press none: the
+          finger was moving. *)
+  on_hover : point -> unit;  (** The mouse moves, no button pressed. *)
+  grip : mouse:bool -> point -> grip option;
+}
+
 type app = {
   canvas : Dom_html.canvasElement Js.t;
   cam : Camera.t;
@@ -113,9 +146,7 @@ type app = {
   mutable regions : Region_overlay.t option;  (** Those downloaded. *)
   mutable put_pin : unit -> unit;
   mutable update_compass : unit -> unit;
-  mutable turning : bool;  (** By a gesture in progress. *)
-  mutable gesturing : bool;  (** Active pointer pan/pinch on the map. *)
-  mutable pitch : float;  (** Wanted; the camera's follows. *)
+  gestures : gestures;
   mutable pitch_speed : float;  (** Degrees per second. *)
   mutable pitch_time : float;
   mutable pitch_kept : float;  (** The one the camera has reached. *)
@@ -232,7 +263,7 @@ let sync_label_bearing app =
     && Float.abs (Camera.difference cam.label_bearing cam.bearing) <. 25.
   then ()
   else if
-    (not (app.turning || Motion.turning app.motion))
+    (not (app.gestures.turning || Motion.turning app.motion))
     || Float.abs (Camera.difference cam.label_bearing cam.bearing) >. 35.
   then cam.label_bearing <- cam.bearing
 
@@ -392,8 +423,10 @@ let set_ground app tilt =
   (* Well above the ground when the tilt is chosen; then it stays the same as the map
      moves, or the view would nod, but for a mountain about to be met. What it is lowered
      to is what is wanted from then on. *)
-  let chosen = app.pitch <>. app.pitch_kept in
-  let target = allowed ~least:(if chosen then 0.3 else 0.1) app.pitch in
+  let chosen = app.gestures.pitch <>. app.pitch_kept in
+  let target =
+    allowed ~least:(if chosen then 0.3 else 0.1) app.gestures.pitch
+  in
   let step = target -. cam.pitch in
   let time = now () in
   let dt =
@@ -411,7 +444,7 @@ let set_ground app tilt =
     end
     else begin
       (* Close to the fingers; slower when the button is pressed. *)
-      let w = if app.turning then 22. else 11. in
+      let w = if app.gestures.turning then 22. else 11. in
       let e = Float.exp (-.w *. dt) in
       let b = (app.pitch_speed -. (w *. step)) *. dt in
       let left = (b -. step) *. e in
@@ -430,7 +463,7 @@ let set_ground app tilt =
        || (not app.relief_enabled)
        || not (Camera.tilted cam))
   then begin
-    app.pitch <- target;
+    app.gestures.pitch <- target;
     app.pitch_kept <- target
   end;
   if not (Camera.tilted cam) then app.base <- Float.nan;
@@ -467,7 +500,8 @@ let draw_tilted app tilt r l ~h0 ~pitch_moving =
       tilt.last_cam <- Some (cam.cx, cam.cy, cam.zoom, cam.bearing, cam.pitch);
       tilt.last_cam_ms <- t_now);
   let drag_moving =
-    (app.gesturing || app.turning) && t_now -. tilt.last_cam_ms <. 80.
+    (app.gestures.gesturing || app.gestures.turning)
+    && t_now -. tilt.last_cam_ms <. 80.
   in
   let in_motion = Motion.active app.motion || pitch_moving || drag_moving in
   tilt.in_motion <- in_motion;
@@ -845,9 +879,9 @@ let draw_tilted app tilt r l ~h0 ~pitch_moving =
   ({ !stats with draw_calls = !stats.draw_calls + n + 1 }, post_draw)
 
 let draw_scene app =
-  if app.pitch >. 0. && Option.is_none app.tilt then begin
+  if app.gestures.pitch >. 0. && Option.is_none app.tilt then begin
     app.tilt <- app.make_tilt ();
-    if Option.is_none app.tilt then app.pitch <- 0.
+    if Option.is_none app.tilt then app.gestures.pitch <- 0.
   end;
   let draw_2d r l =
     Option.iter (fun tilt -> Terrain_view.abandon tilt.view) app.tilt;
@@ -858,8 +892,8 @@ let draw_scene app =
   in
   match app.scene with
   | Chunked (r, l)
-    when (app.pitch >. 0. || Camera.tilted app.cam) && Option.is_some app.tilt
-    ->
+    when (app.gestures.pitch >. 0. || Camera.tilted app.cam)
+         && Option.is_some app.tilt ->
       let tilt = Option.get app.tilt in
       let h0, pitch_moving = set_ground app tilt in
       if not (Camera.tilted app.cam) then draw_2d r l
@@ -961,18 +995,15 @@ let request app =
   app.changed <- true;
   request_frame app
 
-(* ---- Interaction: drag to pan, wheel or pinch to zoom ---- *)
-
-let position app (e : #Dom_html.mouseEvent Js.t) =
-  let r = app.canvas##getBoundingClientRect in
+let position canvas (e : #Dom_html.mouseEvent Js.t) =
+  let r = canvas##getBoundingClientRect in
   ( Js.to_float e##.clientX -. Js.to_float r##.left,
     Js.to_float e##.clientY -. Js.to_float r##.top )
 
 module Int_tbl = Hashtbl.Make (Int)
 
-(* With routing: a click (press and release within 4 pixels, not the second click of
-   a double click) sets the origin, then the destination; pressing a marker drags it,
-   rerouting at every move. Anything else pans and zooms as before.
+(* A click is a press and release within 4 pixels, not the second click of a double
+   click. A press on a grip drags it; anything else pans and zooms.
 
    Inertia (web/inertia/inertia.mli, web/motion.mli): on release, a pan or a pinch
    keeps going at the velocity of the last 100 ms of the gesture and slows down; a
@@ -981,7 +1012,7 @@ module Int_tbl = Hashtbl.Make (Int)
    coalesced events of a move and their timestamps; or a pinch's accumulated pan and
    zoom), so that going from two fingers to one never flings at the pinch's pan
    velocity nor jumps. Two fingers lifted within [Inertia.pinch_grace] fling with the
-   pinch's velocity, measured at the first lift. Never after a click, a marker drag
+   pinch's velocity, measured at the first lift. Never after a click, a handle drag
    or a pointercancel. A press stops any motion at once (and is then not a click). *)
 (* Degrees: the fingers turn by so much before the map does; so close to north, a map
    left there goes back to it. *)
@@ -991,13 +1022,11 @@ let north_snap = 7.
 (* A drag of the right button. *)
 let degrees_per_px = 0.5
 
-let install_input app =
+let install_input ~canvas ~(cam : Camera.t) ~motion (g : gestures) act =
   let pointers = Int_tbl.create 4 in
-  let canvas = app.canvas in
-  let motion = app.motion in
   let config = Motion.config motion in
   let dragging = ref None
-  and on_marker = ref false
+  and holds_handle = ref false
   and down_at = ref (0., 0.)
   and moved = ref 0.
   and stopped = ref false in
@@ -1018,8 +1047,8 @@ let install_input app =
   (* Two fingers side by side that move up or down together tilt the map. *)
   and tilting = ref `No
   and turn_end = ref neg_infinity
-  (* A mouse press on the route, on this leg: a drag adds a stop there. *)
-  and on_leg = ref None
+  (* A press on a line: a drag takes it from there. *)
+  and on_line = ref None
   (* The last press was that of a finger: a click does not always tell. *)
   and touched = ref false
   and wheel = Inertia.Wheel.classifier () in
@@ -1043,13 +1072,12 @@ let install_input app =
     | Some t when time e -. t <. long_press_ms ->
         long_press := None;
         long_pressed := false;
-        app.close_inspect ()
+        act.on_undo ()
     | _ -> ()
   in
   let on typ f =
     ignore (Dom_html.addEventListener canvas typ (Dom_html.handler f) Js._false)
   in
-  let frame_point p = Camera.of_screen app.cam p in
   (* The samples restart whenever the number of pointers changes. *)
   let restart t =
     Inertia.Velocity.clear samples;
@@ -1081,15 +1109,15 @@ let install_input app =
       then begin
         Motion.stop motion;
         (try canvas##setPointerCapture e##.pointerId with _ -> ());
-        let p = position app e in
+        let p = position canvas e in
         down_at := p;
         moved := 0.;
         stopped := false;
         long_pressed := false;
-        on_marker := false;
+        holds_handle := false;
         turn_drag := Some (e##.pointerId, fst p, ref secondary);
         turn_y := snd p;
-        request_frame app;
+        act.redraw ();
         Js._false
       end
       else if is_mouse && e##.button <> 0 then Js._true
@@ -1099,7 +1127,7 @@ let install_input app =
         Motion.stop motion;
         touched := is_touch;
         (try canvas##setPointerCapture e##.pointerId with _ -> ());
-        let p = position app e in
+        let p = position canvas e in
         if Int_tbl.length pointers = 0 then begin
           down_at := p;
           moved := 0.;
@@ -1124,15 +1152,15 @@ let install_input app =
           one_hand := None;
           cancel_long_press ()
         end;
-        (match app.route with
-        | Some r when Int_tbl.length pointers = 0 ->
-            dragging := Route_ui.marker_at r app.cam p
-        | _ -> dragging := None);
-        on_marker := Option.is_some !dragging;
-        on_leg :=
-          if is_mouse && Option.is_none !dragging then
-            Option.bind app.route (fun r -> Route_ui.leg_at r app.cam p)
-          else None;
+        dragging := None;
+        on_line := None;
+        if Int_tbl.length pointers = 0 then
+          Option.iter
+            (function
+              | Handle drag -> dragging := Some drag
+              | Line pull -> on_line := Some pull)
+            (act.grip ~mouse:is_mouse p);
+        holds_handle := Option.is_some !dragging;
         if
           is_touch
           && Int_tbl.length pointers = 0
@@ -1148,40 +1176,40 @@ let install_input app =
                       if !moved <=. 12. && Int_tbl.length pointers = 1 then begin
                         long_pressed := true;
                         long_press := Some pressed;
-                        if not (app.inspect_at p) then app.inspect_point p
+                        act.on_long_press p
                       end))
                  (Js.float long_press_ms))
         end;
         Int_tbl.replace pointers e##.pointerId p;
-        app.gesturing <- Int_tbl.length pointers > 0 && not !on_marker;
+        g.gesturing <- Int_tbl.length pointers > 0 && not !holds_handle;
         restart (time e);
         Js._false
       end);
   on Dom_html.Event.pointermove (fun e ->
       (if !long_pressed && Int_tbl.mem pointers e##.pointerId then
-         let x, y = position app e in
+         let x, y = position canvas e in
          if Float.hypot (x -. fst !down_at) (y -. snd !down_at) >. 12. then
            undo_long_press e);
       if !long_pressed then Js._false
       else if Option.is_some !turn_drag then begin
         (match !turn_drag with
         | Some (id, x0, menu) when id = e##.pointerId ->
-            let x, y = position app e in
+            let x, y = position canvas e in
             moved :=
               Float.max !moved
                 (Float.hypot (x -. fst !down_at) (y -. snd !down_at));
             if !moved >. 4. then begin
-              app.turning <- true;
-              Camera.set_bearing app.cam
-                (app.cam.bearing +. ((x -. x0) *. degrees_per_px));
+              g.turning <- true;
+              Camera.set_bearing cam
+                (cam.bearing +. ((x -. x0) *. degrees_per_px));
               turn_drag := Some (id, x, menu);
-              app.pitch <-
+              g.pitch <-
                 Float.max 0.
                   (Float.min Camera.max_pitch
-                     (app.pitch -. ((y -. !turn_y) *. 0.35)));
-              if app.pitch <. 3. && y >. !turn_y then app.pitch <- 0.;
+                     (g.pitch -. ((y -. !turn_y) *. 0.35)));
+              if g.pitch <. 3. && y >. !turn_y then g.pitch <- 0.;
               turn_y := y;
-              request_frame app
+              act.redraw ()
             end
         | _ -> ());
         Js._false
@@ -1189,24 +1217,10 @@ let install_input app =
       else begin
         let id = e##.pointerId in
         (match Int_tbl.find_opt pointers id with
-        | None -> (
-            (* The pointer over what can be dragged. *)
-            match app.route with
-            | Some r when Int_tbl.length pointers = 0 ->
-                let p = position app e in
-                canvas##.style##.cursor
-                := Js.string
-                     (if
-                        Option.is_some (Route_ui.marker_at r app.cam p)
-                        || Option.is_some (Route_ui.leg_at r app.cam p)
-                      then "grab"
-                      else if
-                        Option.is_some (app.route_alternative_at ~touch:false p)
-                      then "pointer"
-                      else "")
-            | _ -> ())
+        | None ->
+            if Int_tbl.length pointers = 0 then act.on_hover (position canvas e)
         | Some (x0, y0) ->
-            let rect = app.canvas##getBoundingClientRect in
+            let rect = canvas##getBoundingClientRect in
             let left = Js.to_float rect##.left
             and top = Js.to_float rect##.top in
             let x1 = Js.to_float e##.clientX -. left
@@ -1216,17 +1230,13 @@ let install_input app =
               Float.max !moved
                 (Float.hypot (x1 -. fst !down_at) (y1 -. snd !down_at));
             if !moved >. 12. then cancel_long_press ();
-            (match (!on_leg, !dragging, app.route) with
-            | Some leg, _, Some r when !moved >. 4. ->
-                let x, y = frame_point p1 in
-                on_leg := None;
-                on_marker := true;
-                dragging := Some (leg + 1);
-                Route_ui.insert_stop r (leg + 1) x y
-            | None, Some slot, Some _ ->
-                let x, y = frame_point p1 in
-                app.route_on_drag slot x y
-            | Some _, _, _ -> ()
+            (match (!on_line, !dragging) with
+            | Some pull, _ when !moved >. 4. ->
+                on_line := None;
+                holds_handle := true;
+                dragging := Some (pull p1)
+            | None, Some drag -> drag p1
+            | Some _, _ -> ()
             | _ -> (
                 match
                   Int_tbl.fold
@@ -1238,26 +1248,26 @@ let install_input app =
                     | Some (ax, ay, _, dragged) ->
                         if !moved >. 6. then begin
                           dragged := true;
-                          Location.on_user_pan app.location;
+                          act.on_pan ();
                           let dz = (y1 -. y0) *. 0.012 in
-                          if dz <>. 0. then Camera.zoom_at app.cam (ax, ay) dz;
-                          app.schedule_save ()
+                          if dz <>. 0. then Camera.zoom_at cam (ax, ay) dz;
+                          act.on_view ()
                         end
                     | None ->
-                        if !moved >. 4. then Location.on_user_pan app.location;
-                        if Camera.tilted app.cam then begin
+                        if !moved >. 4. then act.on_pan ();
+                        if Camera.tilted cam then begin
                           let point =
                             match !held with
                             | Some p -> p
                             | None ->
-                                let p = Camera.of_screen app.cam (x0, y0) in
+                                let p = Camera.of_screen cam (x0, y0) in
                                 held := Some p;
                                 p
                           in
-                          Camera.hold app.cam point (x1, y1)
+                          Camera.hold cam point (x1, y1)
                         end
-                        else Camera.pan app.cam ~dx:(x1 -. x0) ~dy:(y1 -. y0);
-                        app.schedule_save ();
+                        else Camera.pan cam ~dx:(x1 -. x0) ~dy:(y1 -. y0);
+                        act.on_view ();
                         (* Every position the pointer went through since the last
                          event, with its time. *)
                         let all =
@@ -1294,24 +1304,24 @@ let install_input app =
                              tilting := `Yes
                            end;
                            match !tilting with `Yes -> true | _ -> false) ->
-                    app.turning <- true;
-                    app.pitch <-
+                    g.turning <- true;
+                    g.pitch <-
                       Float.max 0.
                         (Float.min Camera.max_pitch
-                           (app.pitch -. ((y1 -. y0) *. 0.2)));
-                    if app.pitch <. 2. && y1 >. y0 then app.pitch <- 0.
+                           (g.pitch -. ((y1 -. y0) *. 0.2)));
+                    if g.pitch <. 2. && y1 >. y0 then g.pitch <- 0.
                 | [ (ox, oy) ] ->
                     (* Two-finger pinch: the midpoint pans, the distance zooms. *)
-                    Location.on_user_pan app.location;
+                    act.on_pan ();
                     let mx0 = (x0 +. ox) /. 2. and my0 = (y0 +. oy) /. 2. in
                     let mx1 = (x1 +. ox) /. 2. and my1 = (y1 +. oy) /. 2. in
-                    Camera.pan app.cam ~dx:(mx1 -. mx0) ~dy:(my1 -. my0);
+                    Camera.pan cam ~dx:(mx1 -. mx0) ~dy:(my1 -. my0);
                     let d0 = Float.hypot (x0 -. ox) (y0 -. oy)
                     and d1 = Float.hypot (x1 -. ox) (y1 -. oy) in
                     let dz =
                       if d0 >. 1. && d1 >. 1. then Float.log2 (d1 /. d0) else 0.
                     in
-                    if dz <>. 0. then Camera.zoom_at app.cam (mx1, my1) dz;
+                    if dz <>. 0. then Camera.zoom_at cam (mx1, my1) dz;
                     (* And their angle turns, once clearly meant. *)
                     if d0 >. 1. && d1 >. 1. then begin
                       let degrees y x = Float.atan2 y x *. 180. /. Float.pi in
@@ -1320,15 +1330,14 @@ let install_input app =
                           (degrees (y0 -. oy) (x0 -. ox))
                           (degrees (y1 -. oy) (x1 -. ox))
                       in
-                      if app.turning then
-                        Camera.turn_at app.cam (mx1, my1) (-.da)
+                      if g.turning then Camera.turn_at cam (mx1, my1) (-.da)
                       else begin
                         twist := !twist +. da;
                         if Float.abs !twist >. twist_start then
-                          app.turning <- true
+                          g.turning <- true
                       end
                     end;
-                    app.schedule_save ();
+                    act.on_view ();
                     let px, py, pz = !pinch_pan in
                     let px = px +. (mx1 -. mx0)
                     and py = py +. (my1 -. my0)
@@ -1338,29 +1347,28 @@ let install_input app =
                     Inertia.Velocity.add samples ~time:(time e) px py pz
                 | _ -> ()));
             Int_tbl.replace pointers id p1;
-            (if Option.is_some !dragging then request else request_frame) app);
+            act.redraw ());
         Js._false
       end);
   (* The gesture is over: the labels are placed for the bearing, and a map left almost
      north up goes back to it. *)
   let settle_north () =
-    if app.turning then begin
-      app.turning <- false;
-      app.schedule_save ();
-      request_frame app
+    if g.turning then begin
+      g.turning <- false;
+      act.on_view ();
+      act.redraw ()
     end;
     twist := 0.;
-    let c = app.cam in
     let north =
-      c.bearing <>. 0.
-      && Float.abs (Camera.difference c.bearing 0.) <. north_snap
+      cam.bearing <>. 0.
+      && Float.abs (Camera.difference cam.bearing 0.) <. north_snap
     in
     if north then begin
       Motion.stop motion;
       Motion.move_to motion ~bearing:0. ~time:(now ()) ~duration_ms:200.
-        ~cx:c.cx ~cy:c.cy ~zoom:c.zoom;
-      app.schedule_save ();
-      request_frame app
+        ~cx:cam.cx ~cy:cam.cy ~zoom:cam.zoom;
+      act.on_view ();
+      act.redraw ()
     end
   in
   let end_turn ~cancel e =
@@ -1369,8 +1377,8 @@ let install_input app =
         turn_drag := None;
         turn_end := time e;
         if (not cancel) && !menu && !moved <=. 4. then begin
-          let p = position app e in
-          if not (app.inspect_at p) then app.inspect_point p
+          let p = position canvas e in
+          act.on_long_press p
         end;
         settle_north ();
         true
@@ -1380,9 +1388,9 @@ let install_input app =
     let id = e##.pointerId in
     if Int_tbl.mem pointers id then begin
       let before = Int_tbl.length pointers in
-      let was_gesturing = app.gesturing in
+      let was_gesturing = g.gesturing in
       Int_tbl.remove pointers id;
-      app.gesturing <- Int_tbl.length pointers > 0 && not !on_marker;
+      g.gesturing <- Int_tbl.length pointers > 0 && not !holds_handle;
       let t = time e in
       if before = 2 && Int_tbl.length pointers = 1 then
         pinch_end :=
@@ -1398,18 +1406,18 @@ let install_input app =
             one_hand := None;
             if (not cancel) && not !dragged then begin
               Motion.finish motion;
-              Camera.zoom_at app.cam (ax, ay) 1.;
-              app.schedule_save ();
-              request_frame app
+              Camera.zoom_at cam (ax, ay) 1.;
+              act.on_view ();
+              act.redraw ()
             end
         | None -> (
             if
               (not cancel) && is_touch && before = 1 && !moved <=. 6.
-              && Option.is_none !dragging && (not !on_marker) && (not !stopped)
-              && not !long_pressed
+              && Option.is_none !dragging && (not !holds_handle)
+              && (not !stopped) && not !long_pressed
             then last_touch_tap := Some (t, fst !down_at, snd !down_at);
             if
-              (not cancel) && Option.is_none !dragging && (not !on_marker)
+              (not cancel) && Option.is_none !dragging && (not !holds_handle)
               && (not !long_pressed) && !moved >. 4.
             then
               let fling =
@@ -1431,39 +1439,33 @@ let install_input app =
               match fling with
               | Some (f, anchor, start) ->
                   Motion.fling motion ~time:start f ~anchor;
-                  app.schedule_save ();
-                  request_frame app
+                  act.on_view ();
+                  act.redraw ()
               | None -> ()));
         Inertia.Velocity.clear samples;
-        on_leg := None;
+        on_line := None;
         dragging := None;
         settle_north ();
-        if was_gesturing && not app.gesturing then
-          match app.tilt with
-          | Some tilt when tilt.in_motion -> request_frame app
-          | _ -> ()
+        if was_gesturing && not g.gesturing then act.on_release ()
       end
     end;
     Js._false
   in
   let clear_pointers () =
-    let was_turning = app.turning and was_gesturing = app.gesturing in
+    let was_turning = g.turning and was_gesturing = g.gesturing in
     cancel_long_press ();
     turn_drag := None;
     twist := 0.;
-    app.turning <- false;
+    g.turning <- false;
     Int_tbl.clear pointers;
-    app.gesturing <- false;
+    g.gesturing <- false;
     Inertia.Velocity.clear samples;
-    on_leg := None;
+    on_line := None;
     dragging := None;
     pinch_end := None;
     one_hand := None;
-    if was_turning then request_frame app
-    else if was_gesturing then
-      match app.tilt with
-      | Some tilt when tilt.in_motion -> request_frame app
-      | _ -> ()
+    if was_turning then act.redraw ()
+    else if was_gesturing then act.on_release ()
   in
   on Dom_html.Event.pointerup (fun e ->
       cancel_long_press ();
@@ -1491,34 +1493,32 @@ let install_input app =
         | None -> time e -. !turn_end <. 300.
       in
       if not (was_long || turn) then begin
-        let p = position app (Js.Unsafe.coerce e) in
-        if not (app.inspect_at p) then app.inspect_point p
+        let p = position canvas (Js.Unsafe.coerce e) in
+        act.on_long_press p
       end;
       Js._false);
   on Dom_html.Event.click (fun e ->
       if
         !moved <=. 4.
         && (Js.Unsafe.coerce e)##.detail <= 1
-        && (not !on_marker) && (not !stopped) && not !long_pressed
+        && (not !holds_handle) && (not !stopped) && not !long_pressed
       then begin
-        let p = position app e in
-        let fp = frame_point p in
-        if app.route_map_click ~touch:!touched p fp then request app
-        else if not (app.inspect_at p) then app.close_inspect ()
+        let p = position canvas e in
+        act.on_click ~touch:!touched p
       end;
       long_pressed := false;
       Js._false);
   on Dom_html.Event.dblclick (fun e ->
-      app.close_inspect ();
-      let p = position app e in
+      act.on_undo ();
+      let p = position canvas e in
       if config.enabled && config.ease_ms >. 0. then
         Motion.wheel_notch motion ~time:(now ()) p 1.
       else begin
         Motion.finish motion;
-        Camera.zoom_at app.cam p 1.
+        Camera.zoom_at cam p 1.
       end;
-      app.schedule_save ();
-      request_frame app;
+      act.on_view ();
+      act.redraw ();
       Js._false);
   (* Wheel: a notch eases (from the target of the ease in progress), a trackpad's
      stream of small deltas and a trackpad pinch (ctrlKey) zoom at once
@@ -1535,7 +1535,8 @@ let install_input app =
               | Delta_page -> Page
             in
             let dy = Js.to_float e##.deltaY and dx = Js.to_float e##.deltaX in
-            let p = position app e and dz = Inertia.Wheel.zoom_delta mode dy in
+            let p = position canvas e
+            and dz = Inertia.Wheel.zoom_delta mode dy in
             (match
                Inertia.Wheel.classify wheel ~time:(time e) mode ~dx ~dy
                  ~ctrl:(Js.to_bool e##.ctrlKey)
@@ -1544,13 +1545,90 @@ let install_input app =
                 Motion.wheel_notch motion ~time:(time e) p dz
             | Notch | Direct ->
                 Motion.finish motion;
-                Camera.zoom_at app.cam p dz);
-            app.schedule_save ();
-            request_frame app;
+                Camera.zoom_at cam p dz);
+            act.on_view ();
+            act.redraw ();
             Js._false)));
+  (* A hidden tab or unfocused window draws no frame: clear pointers and end motion. *)
+  ignore
+    (Dom_html.addEventListener window Dom_html.Event.blur
+       (Dom_html.handler (fun _ ->
+            clear_pointers ();
+            Js._true))
+       Js._false);
+  ignore
+    (Dom_html.addEventListener document
+       (Dom_html.Event.make "visibilitychange")
+       (Dom_html.handler (fun _ ->
+            if Js.to_bool document##.hidden then begin
+              clear_pointers ();
+              Motion.finish motion;
+              act.redraw ()
+            end;
+            Js._true))
+       Js._false)
+
+(* ---- What the gestures do here ---- *)
+
+(* With routing: a click sets the origin, then the destination; a marker is dragged, and
+   the route pulled to add a stop, rerouting at every move. *)
+let actions app =
+  let drag slot p =
+    let x, y = Camera.of_screen app.cam p in
+    app.route_on_drag slot x y;
+    request app
+  in
+  let pull r leg p =
+    let x, y = Camera.of_screen app.cam p in
+    Route_ui.insert_stop r (leg + 1) x y;
+    request app;
+    drag (leg + 1)
+  in
+  let grip ~mouse p =
+    Option.bind app.route (fun r ->
+        match Route_ui.marker_at r app.cam p with
+        | Some slot -> Some (Handle (drag slot))
+        | None when mouse ->
+            Option.map
+              (fun leg -> Line (pull r leg))
+              (Route_ui.leg_at r app.cam p)
+        | None -> None)
+  in
+  {
+    redraw = (fun () -> request_frame app);
+    on_pan = (fun () -> Location.on_user_pan app.location);
+    on_view = (fun () -> app.schedule_save ());
+    on_release =
+      (fun () ->
+        match app.tilt with
+        | Some tilt when tilt.in_motion -> request_frame app
+        | _ -> ());
+    on_click =
+      (fun ~touch p ->
+        if app.route_map_click ~touch p (Camera.of_screen app.cam p) then
+          request app
+        else if not (app.inspect_at p) then app.close_inspect ());
+    on_long_press =
+      (fun p -> if not (app.inspect_at p) then app.inspect_point p);
+    on_undo = (fun () -> app.close_inspect ());
+    on_hover =
+      (fun p ->
+        if Option.is_some app.route then
+          app.canvas##.style##.cursor
+          := Js.string
+               (if Option.is_some (grip ~mouse:true p) then "grab"
+                else if Option.is_some (app.route_alternative_at ~touch:false p)
+                then "pointer"
+                else ""));
+    grip;
+  }
+
+(* ---- The page ---- *)
+
+let install_resize app =
   let on_resize () =
     app.needs_resize <- true;
-    Motion.finish motion;
+    Motion.finish app.motion;
     request_frame app
   in
   ignore
@@ -1570,24 +1648,13 @@ let install_input app =
       in
       let ro = Js.Unsafe.new_obj ctor [| Js.Unsafe.inject cb |] in
       ignore
-        (Js.Unsafe.meth_call ro "observe" [| Js.Unsafe.inject canvas |]
+        (Js.Unsafe.meth_call ro "observe" [| Js.Unsafe.inject app.canvas |]
           : Js.Unsafe.any));
-  (* A hidden tab or unfocused window draws no frame: clear pointers and end motion. *)
-  ignore
-    (Dom_html.addEventListener window Dom_html.Event.blur
-       (Dom_html.handler (fun _ ->
-            clear_pointers ();
-            Js._true))
-       Js._false);
   ignore
     (Dom_html.addEventListener document
        (Dom_html.Event.make "visibilitychange")
        (Dom_html.handler (fun _ ->
-            if Js.to_bool document##.hidden then begin
-              clear_pointers ();
-              Motion.finish motion;
-              request app
-            end;
+            if Js.to_bool document##.hidden then request app;
             Js._true))
        Js._false)
 
@@ -2967,9 +3034,9 @@ let install_hook app ~(zero_copy : Js.Unsafe.any) =
   set "setPitch"
     (f
        (Js.wrap_callback (fun pitch ->
-            app.pitch <-
+            app.gestures.pitch <-
               Float.max 0. (Float.min Camera.max_pitch (Js.to_float pitch));
-            Camera.set_pitch app.cam app.pitch;
+            Camera.set_pitch app.cam app.gestures.pitch;
             render app)));
   set "pitch" (f (Js.wrap_callback (fun () -> Js.float app.cam.pitch)));
   set "bearing" (f (Js.wrap_callback (fun () -> Js.float app.cam.bearing)));
@@ -4466,14 +4533,14 @@ let install_controls app =
       b##setAttribute (Js.string "aria-label") (Js.string (Tr.s "3D view"));
       b##.onclick :=
         Dom_html.handler (fun _ ->
-            app.pitch <- (if app.pitch >. 0. then 0. else 55.);
+            app.gestures.pitch <- (if app.gestures.pitch >. 0. then 0. else 55.);
             request_frame app;
             Js._false);
       Dom.appendChild bar b;
       let shown = ref false in
       app.update_tilt <-
         (fun () ->
-          let tilted = app.pitch >. 0. in
+          let tilted = app.gestures.pitch >. 0. in
           if not (Bool.equal !shown tilted) then begin
             shown := tilted;
             b##.textContent :=
@@ -4986,7 +5053,6 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       route_sync = ignore;
       update_scale = (fun () -> ());
       update_compass = ignore;
-      pitch = 0.;
       pitch_speed = 0.;
       pitch_time = 0.;
       pitch_kept = 0.;
@@ -4999,8 +5065,7 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       tilt = None;
       make_tilt = (fun () -> None);
       update_tilt = ignore;
-      turning = false;
-      gesturing = false;
+      gestures = { gesturing = false; turning = false; pitch = 0. };
       schedule_save = (fun () -> ());
       inspect_at = (fun _ -> false);
       inspect_point = ignore;
@@ -5098,7 +5163,9 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
             end;
             Js._true))
        Js._false);
-  install_input app;
+  install_input ~canvas:app.canvas ~cam:app.cam ~motion:app.motion app.gestures
+    (actions app);
+  install_resize app;
   install_controls app;
   install_menu app;
   if
@@ -5704,7 +5771,7 @@ let start_map hud url buf ~fetch_ms ~routing =
               })
             (Terrain_view.create gl));
   (match Option.bind (param "pitch") float_of_string_opt with
-  | Some p when p >. 0. -> a.pitch <- Float.min Camera.max_pitch p
+  | Some p when p >. 0. -> a.gestures.pitch <- Float.min Camera.max_pitch p
   | _ -> ());
   install_context_loss a;
   (* M8: the manifest's chunks for the offline store, named regions CTA and drawer. *)
