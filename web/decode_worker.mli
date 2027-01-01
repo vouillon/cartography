@@ -15,6 +15,9 @@ val prestart : ?script:string -> count:int -> unit -> prestarted option
 (** Spawns [count] decode workers early at startup so their scripts load in
     parallel with manifest and Wasm fetches. *)
 
+val default_count : unit -> int
+(** For this device: from 1 to 3. *)
+
 val discard_prestarted : prestarted -> unit
 (** Terminates pre-started workers if they are not used (e.g. non-v3 pack or
     [decodeworker=0]). *)

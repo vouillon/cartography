@@ -40,6 +40,9 @@ type result = {
   poi_candidates : int;
 }
 
+val js_build : bool
+(** This program is compiled to JavaScript, not to Wasm. *)
+
 type pre
 (** A worker started before the map is known (its runtime starting while the
     page fetches the manifest). *)

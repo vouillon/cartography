@@ -36,6 +36,11 @@ type result = {
 
 type state = Starting | Ready | Failed of string
 
+let js_build =
+  match Sys.backend_type with
+  | Other s -> String.equal s "js_of_ocaml"
+  | _ -> false
+
 type pre = {
   w : Js.Unsafe.any;
   started : float;

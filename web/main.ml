@@ -5329,28 +5329,15 @@ let decode_worker_count () =
   match param "decodeworkers" with
   | Some s -> (
       match int_of_string_opt s with Some n -> max 1 (min 8 n) | None -> 2)
-  | None ->
-      let cores =
-        let nav = Js.Unsafe.get Js.Unsafe.global "navigator" in
-        let c = Js.Unsafe.get nav "hardwareConcurrency" in
-        if Js.Unsafe.equals c Js.null then 4
-        else
-          let f = Js.float_of_number (Js.Unsafe.coerce c) in
-          if Float.is_finite f && f >=. 1. then int_of_float f else 4
-      in
-      min 3 (max 1 (cores / 2))
+  | None -> Decode_worker.default_count ()
 
 let decode_prestarted : Decode_worker.prestarted option ref = ref None
-
-let js_build =
-  match Sys.backend_type with
-  | Other s -> String.equal s "js_of_ocaml"
-  | _ -> false
 
 (* The label worker compiled to JavaScript (labelworkerjs=1; the page's own target
    otherwise; compared in bench/m10-france.md). *)
 let worker_js =
-  js_build || Option.equal String.equal (param "labelworkerjs") (Some "1")
+  Label_remote.js_build
+  || Option.equal String.equal (param "labelworkerjs") (Some "1")
 
 (* Label worker: started with the page, before the manifest is known (on by
    default for chunked maps; labelworker=0 disables it, labelworkerearly=0
