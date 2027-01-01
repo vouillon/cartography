@@ -99,12 +99,10 @@ val zoom_by : t -> float -> unit
 
 type element = Node | Way | Relation
 
-type place = {
-  element : element;
-  id : int64;  (** OpenStreetMap identifier. *)
-  name : string;
-  at : position;
-}
+type osm_id = { element : element; id : int64 }
+(** An object of OpenStreetMap. *)
+
+type place = { osm : osm_id; name : string; at : position }
 
 type target =
   | Place of place
@@ -127,9 +125,10 @@ val set_markers : t -> (position * Dom_html.element Js.t) list -> unit
     zooms: no field to edit there, nor anything that scrolls. The map sets their
     CSS [position], [top], [left], [transform] and [pointer-events]. *)
 
-val hide_name : t -> place option -> unit
-(** Draws neither the name nor the icon of this place, because a marker already
-    shows it: it cannot be touched either. [None] draws them all. *)
+val hide_names : t -> osm_id list -> unit
+(** Draws neither the names nor the icons of these objects, because markers
+    already show them: they cannot be touched either. They replace the former
+    ones, which are drawn again. *)
 
 (** {1 Routes} *)
 

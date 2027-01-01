@@ -178,9 +178,9 @@ val set_routes : t -> bool * bool -> unit
 (** Whether the signs of cycle and hiking routes ({!Map_format.Route_sign}) are
     shown: {!Map_format.Map_theme.shows_routes}. At first, neither. *)
 
-val set_unwritten : t -> (int * float) option -> unit
-(** An OSM object ([osm_type] and [id], as in {!type-picked}) whose label is not
-    drawn. It keeps its place among the others. *)
+val set_unwritten : t -> (int * float) list -> unit
+(** The OSM objects ([osm_type] and [id], as in {!type-picked}) whose labels are
+    not drawn. They keep their places among the others. *)
 
 val set_text_scale : t -> float -> unit
 (** The size of every text, relative to the map's styles (1 at first). Also in

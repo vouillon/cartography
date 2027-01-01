@@ -11,7 +11,7 @@ let element = function
   | Relation -> "relation"
 
 let target = function
-  | Map_view.Place { element = e; id; name; _ } ->
+  | Map_view.Place { osm = { element = e; id }; name; _ } ->
       Printf.sprintf "place %s %Ld %s" (element e) id name
   | Alternative rank -> Printf.sprintf "alternative %d" rank
   | Ground { lon; lat } -> Printf.sprintf "ground %.5f %.5f" lon lat
@@ -92,8 +92,11 @@ let interface map =
     method unmark = Map_view.set_markers map []
 
     (* The last place touched. *)
-    method hide = Map_view.hide_name map !touched
-    method unhide = Map_view.hide_name map None
+    method hide =
+      Map_view.hide_names map
+        (Option.to_list !touched |> List.map (fun { Map_view.osm; _ } -> osm))
+
+    method unhide = Map_view.hide_names map []
 
     method itinerary name west south east north =
       Map_view.itinerary map (profile name) ~origin:(position west south)

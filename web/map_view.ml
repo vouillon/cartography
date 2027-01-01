@@ -22,7 +22,8 @@ type view = {
 }
 
 type element = Node | Way | Relation
-type place = { element : element; id : int64; name : string; at : position }
+type osm_id = { element : element; id : int64 }
+type place = { osm : osm_id; name : string; at : position }
 type target = Place of place | Alternative of int | Ground of position
 type cycling_style = Fast | Balanced | Quiet
 type profile = Foot | Bicycle of cycling_style | Car
@@ -51,7 +52,7 @@ type t = {
       (** Those shown, the first one over the others. *)
   mutable route_colours : Route_lines.colours;
   mutable alternative_colours : Route_lines.colours;
-  mutable hidden : place option;  (** Its name is not written. *)
+  mutable hidden : osm_id list;  (** Their names are not written. *)
   mutable routing : Routing.t Promise.t option;  (** Once asked for. *)
   mutable at_rest : Dom_html.timeout_id_safe option;
       (** Waits for the end of the movement. *)
@@ -391,8 +392,7 @@ let place t (label : Label_layer.picked) =
   | _, Some element ->
       Some
         {
-          element;
-          id = Int64.of_float label.id;
+          osm = { element; id = Int64.of_float label.id };
           (* It may be written on several lines. *)
           name = String.map (function '\n' -> ' ' | c -> c) label.text;
           at = of_frame t.frame (label.x, label.y);
@@ -400,13 +400,13 @@ let place t (label : Label_layer.picked) =
 
 let apply_hidden t { Map_engine.labels; _ } =
   Label_layer.set_unwritten labels
-    (Option.map
-       (fun { element; id; _ } -> (osm_type element, Int64.to_float id))
+    (List.map
+       (fun { element; id } -> (osm_type element, Int64.to_float id))
        t.hidden);
   request t
 
-let hide_name t place =
-  t.hidden <- place;
+let hide_names t objects =
+  t.hidden <- objects;
   Option.iter (apply_hidden t) t.engine
 
 let place_at t point =
@@ -657,7 +657,7 @@ let start files ~theme ~insets ~centre ~zoom container =
       routes = [];
       route_colours = Route_lines.route_colours;
       alternative_colours = Route_lines.alternative_colours;
-      hidden = None;
+      hidden = [];
       routing = None;
       at_rest = None;
       to_tell = None;

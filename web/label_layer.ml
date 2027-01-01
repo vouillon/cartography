@@ -309,7 +309,7 @@ type t = {
   mutable base : float;
   mutable enabled : bool;
   mutable theme : Map_theme.t;
-  mutable unwritten : (int * float) option;
+  mutable unwritten : (int * float) list;
   mutable routes : bool * bool;
       (** Whether the signs of cycle and hiking routes are shown. *)
   mutable job : job option;
@@ -601,7 +601,7 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     base = now ();
     enabled = true;
     theme = Map_theme.General;
-    unwritten = None;
+    unwritten = [];
     routes = (false, false);
     job = None;
     prep = None;
@@ -836,14 +836,14 @@ let set_theme t theme =
     Option.iter (fun rem -> Label_remote.set_theme rem.r theme) t.remote
   end
 
-let set_unwritten t place =
-  t.unwritten <- place;
+let set_unwritten t objects =
+  t.unwritten <- objects;
   t.dirty <- true
 
 let is_unwritten t (c : P.candidate) =
-  match t.unwritten with
-  | Some (osm_type, id) -> c.osm_type = osm_type && Float.equal c.id id
-  | None -> false
+  List.exists
+    (fun (osm_type, id) -> c.osm_type = osm_type && Float.equal c.id id)
+    t.unwritten
 
 let set_routes t (cycling, hiking) =
   let c, h = t.routes in
