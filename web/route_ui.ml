@@ -806,33 +806,12 @@ let polyline t =
     |> List.filter (fun (x, _) ->
         Float.is_finite x && not (Map_pack.is_break x))
 
-(* The point ending the segment nearest to a position, of a line of [n] points, and its
-   distance: less than [within]. *)
-let nearest (qx, qy) ~within n point =
-  let best = ref within and at = ref (-1) in
-  for i = 1 to n - 1 do
-    let x0, y0 = point (i - 1) and x1, y1 = point i in
-    let dx = x1 -. x0 and dy = y1 -. y0 in
-    let d2 = (dx *. dx) +. (dy *. dy) in
-    let q =
-      if d2 >. 0. then
-        Float.max 0.
-          (Float.min 1. ((((qx -. x0) *. dx) +. ((qy -. y0) *. dy)) /. d2))
-      else 0.
-    in
-    let d = Float.hypot (x0 +. (q *. dx) -. qx) (y0 +. (q *. dy) -. qy) in
-    if d <. !best then begin
-      best := d;
-      at := i
-    end
-  done;
-  if !at < 0 then None else Some (!at, !best)
-
-let on_route t p ~within =
-  if t.status <> 0 then None else nearest p ~within t.poly_n (poly_point t)
+let route_line t : Polyline.t =
+  { points = (if t.status = 0 then t.poly_n else 0); point = poly_point t }
 
 let on_screen_route t cam p =
-  on_route t (Camera.of_screen cam p) ~within:(7. /. Camera.pixels_per_unit cam)
+  Polyline.nearest (route_line t) (Camera.of_screen cam p)
+    ~within:(7. /. Camera.pixels_per_unit cam)
 
 let leg_at t cam p =
   if not (can_add_stop t) then None
@@ -841,6 +820,12 @@ let leg_at t cam p =
         Array.find_index (fun e -> at <= e) t.leg_ends)
 
 let alternative_at t cam ~touch p =
+  let line l : Polyline.t =
+    {
+      points = Array.length l.xy / 2;
+      point = (fun i -> (l.xy.(2 * i), l.xy.((2 * i) + 1)));
+    }
+  in
   if Array.length t.choices = 0 || Option.is_some (on_screen_route t cam p) then
     None
   else
@@ -849,11 +834,7 @@ let alternative_at t cam ~touch p =
     List.fold_left
       (fun best (i, l) ->
         let within = Option.fold ~none:within ~some:snd best in
-        match
-          nearest p ~within
-            (Array.length l.xy / 2)
-            (fun k -> (l.xy.(2 * k), l.xy.((2 * k) + 1)))
-        with
+        match Polyline.nearest (line l) p ~within with
         | Some (_, d) -> Some (i, d)
         | None -> best)
       None (others t)
@@ -869,12 +850,11 @@ let follow t x y =
     match t.stops.(0) with
     | Some p -> Float.hypot (x -. p.qx) (y -. p.qy) <=. astray_m
     | None -> false
+  and on_way () =
+    Option.is_some (Polyline.nearest (route_line t) (x, y) ~within:astray_m)
   in
-  if
-    not
-      (chosen
-      && (at_start || Option.is_some (on_route t (x, y) ~within:astray_m)))
-  then set_point ~delay_ms:follow_delay_ms t 0 x y
+  if not (chosen && (at_start || on_way ())) then
+    set_point ~delay_ms:follow_delay_ms t 0 x y
 
 let marker_at t cam (px, py) =
   let near i =
