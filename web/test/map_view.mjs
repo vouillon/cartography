@@ -230,7 +230,11 @@ async function tests(cdp) {
   events = await rest();
   check(events.length === 1 && !told(events, 'alternative'), 'the route is over it', events);
 
-  await map('dark(true)');
+  const general = await picture();
+  await map("theme('calm')");
+  await rest();
+  check(!(await same(await picture(), general)), 'another theme');
+  await map("theme('dark')");
   await rest();
   const before = await picture();
   await evaluate(cdp, p.sessionId, `(() => { const other = document.createElement('div'); other.append(document.getElementById('map')); document.body.append(other); })()`);
@@ -242,7 +246,7 @@ async function tests(cdp) {
   await evaluate(cdp, p.sessionId, '__lose.restoreContext()');
   await rest();
   check(await same(await picture(), before), 'the same picture after a lost context');
-  await map('dark(false); __map.unshow()');
+  await map("theme('general'); __map.unshow()");
   await rest();
   check(await same(await picture(), bare), 'nothing stays of an itinerary');
   check(p.errors.every((e) => /context.lost/i.test(e)), 'no error', p.errors.join(' | '));

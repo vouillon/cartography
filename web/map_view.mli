@@ -12,7 +12,13 @@ type position = { lon : float; lat : float }
 type insets = { top : float; right : float; bottom : float; left : float }
 (** The part of the map covered by the interface, in CSS pixels. *)
 
-type theme = Light | Dark
+type theme = Map_format.Map_theme.t =
+  | General
+  | Outdoor  (** With the marked hiking routes. *)
+  | Cycling  (** With the marked cycle routes. *)
+  | Dark
+  | Calm  (** Quiet colours, and fewer places: routes and markers stand out. *)
+  | Calm_dark
 
 type font = { regular : string list; bold : string list }
 (** The addresses of the files of a font, by weight: several when each has a

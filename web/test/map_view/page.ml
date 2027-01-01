@@ -25,6 +25,13 @@ let profile name =
   | "driving" -> Car
   | name -> invalid_arg ("profile: " ^ name)
 
+let theme name =
+  match Js.to_string name with
+  | "general" -> Map_view.General
+  | "dark" -> Dark
+  | "calm" -> Calm
+  | name -> invalid_arg ("theme: " ^ name)
+
 let path { Map_view.path; _ } =
   Array.map
     (fun { Map_view.lon; lat } -> Js.array [| Js.float lon; Js.float lat |])
@@ -63,8 +70,7 @@ let interface map =
       [| zoom; south_west.lon; south_west.lat; north_east.lon; north_east.lat |]
       |> Array.map Js.float |> Js.array
 
-    method dark dark =
-      Map_view.set_theme map (if Js.to_bool dark then Dark else Light)
+    method theme name = Map_view.set_theme map (theme name)
 
     method fly lon lat zoom =
       Map_view.fly_to map ~zoom:(Js.to_float zoom) (position lon lat)
@@ -124,7 +130,7 @@ let font () =
 let () =
   let set value = Js.Unsafe.set Js.Unsafe.global (Js.string "__map") value in
   Map_view.create ?font:(font ()) ~data:"data/monaco.map" ~assets:"."
-    ~theme:Light
+    ~theme:General
     ~insets:{ top = 0.; right = 0.; bottom = 0.; left = 0. }
     ~centre:{ lon = 7.4275; lat = 43.7392 }
     ~zoom:15.5

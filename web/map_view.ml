@@ -3,7 +3,15 @@ open Map_format
 
 type position = { lon : float; lat : float }
 type insets = { top : float; right : float; bottom : float; left : float }
-type theme = Light | Dark
+
+type theme = Map_theme.t =
+  | General
+  | Outdoor
+  | Cycling
+  | Dark
+  | Calm
+  | Calm_dark
+
 type font = { regular : string list; bold : string list }
 
 type view = {
@@ -521,14 +529,11 @@ let listen t =
 
 (* ---- Theme ---- *)
 
-let map_theme = function Light -> Map_theme.Calm | Dark -> Calm_dark
-
 let apply_theme t { Map_engine.renderer; labels; _ } =
-  let theme = map_theme t.theme in
-  Chunk_renderer.set_theme renderer theme;
-  Label_layer.set_theme labels theme;
+  Chunk_renderer.set_theme renderer t.theme;
+  Label_layer.set_theme labels t.theme;
   Label_layer.set_routes labels
-    (Map_theme.shows_routes theme Map_theme.theme_routes);
+    (Map_theme.shows_routes t.theme Map_theme.theme_routes);
   request t
 
 let set_theme t theme =
