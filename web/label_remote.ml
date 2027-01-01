@@ -628,9 +628,9 @@ let prestart ?(dir = "") ~js ~fail () =
              p.early_error <- Some (message ev)));
       Some p
 
-let create ?dir ?pre ?hold ?font ?(smooth_tier = -1) ~manifest
-    (m : Map_manifest.t) ~data_url ?store ~js ~fail ~on_change ~on_width
-    ~on_urls () =
+let create ?dir ?pre ?hold ?font ?(icon_scale = 1.) ?(smooth_tier = -1)
+    ~manifest (m : Map_manifest.t) ~data_url ?store ~js ~fail ~on_change
+    ~on_width ~on_urls () =
   let pre =
     match pre with Some p -> Some p | None -> prestart ?dir ~js ~fail ()
   in
@@ -745,6 +745,7 @@ let create ?dir ?pre ?hold ?font ?(smooth_tier = -1) ~manifest
         ("dpr", num 1.);
         ("ah", inj 1024);
         ("smoothTier", inj smooth_tier);
+        ("iconScale", num icon_scale);
         ("font", Option.fold ~none:(inj Js.null) ~some:Map_font.to_message font);
         ("port", match port with Some p -> p | None -> inj Js.null);
         ("verify", inj (Js.bool verify));

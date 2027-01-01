@@ -8,7 +8,7 @@
    atlas, the items and the drawing. See web/README.md, "Label placement in a worker".
 
    Protocol (page -> worker): init {manifest, url, dpr, ah, port, fail,
-   smoothTier, font}; view {key?,
+   smoothTier, font, iconScale}; view {key?,
    recs?, keys?, stored?, pagesOk, mapOk, zoom, bearing, dpr, ah, theme, routes,
    textScale}; ping. Worker -> page: ready {urls}; inited; result {gen, key, base, k,
    bearing, placed, own, meta, texts, xy, dropped, counts, stats}; trees {chunk, xy} (null: no longer in view); pong; error {msg, fatal}. [fail] (labelworkerfail=..., a test of the
@@ -1931,7 +1931,10 @@ let on_init (d : Js.Unsafe.any) =
   let buf : Typed_array.arrayBuffer Js.t =
     Js.Unsafe.coerce (field d "manifest")
   in
-  let m = Map_manifest.read (Pack_source.of_array_buffer buf) in
+  let m =
+    Map_manifest.read (Pack_source.of_array_buffer buf)
+    |> Map_manifest.scale_icons (to_float (field d "iconScale"))
+  in
   let port_v = field d "port" in
   let verify =
     let v = field d "verify" in

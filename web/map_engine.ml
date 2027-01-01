@@ -11,6 +11,9 @@ type files = {
   decoder : Tri_wasm.t * Tri_wasm.module_;
 }
 
+(* Larger than in the viewer, because there are fewer of them. *)
+let icon_scale = 1.15
+
 (* Another file of the map. *)
 let sibling data file = Filename.concat (Filename.dirname data) file
 
@@ -22,7 +25,10 @@ let fetch ~data ~assets ~font =
   Fetching.both (Fetching.both (Fetching.buffer data) decoder) font
   |> Promise.then_ (fun ((manifest, decoder), font) ->
       Fetching.reading (fun () ->
-          let m = Map_manifest.read (Pack_source.of_array_buffer manifest) in
+          let m =
+            Map_manifest.read (Pack_source.of_array_buffer manifest)
+            |> Map_manifest.scale_icons icon_scale
+          in
           let pages = Map_pages.create m ~url:(sibling data m.paging.index) in
           let icons = Map_icons.load m ~url:data in
           Promise.resolve
@@ -70,8 +76,8 @@ let create files canvas ~on_change =
     Chunk_loader.create ?decode_worker ~pages renderer m ~data_url ~on_change
   in
   let label_worker =
-    Label_remote.create ~dir:assets ?font ?smooth_tier ~manifest m ~data_url
-      ~js:Label_remote.js_build ~fail:None ~on_change
+    Label_remote.create ~dir:assets ?font ~icon_scale ?smooth_tier ~manifest m
+      ~data_url ~js:Label_remote.js_build ~fail:None ~on_change
       ~on_width:(Label_layer.seed_width labels)
       ~on_urls:ignore ()
   in

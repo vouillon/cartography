@@ -368,6 +368,9 @@ val has_icons_file : t -> bool
 val icon_paths : label_extras -> string
 (** The contents of that file: the paths, each followed by a newline. *)
 
+val scale_icons : float -> t -> t
+(** The icons at this size, relative to that of the map. *)
+
 val set_icon_paths : t -> string -> unit
 (** Fills in the paths of the icons from that file.
     @raise Container.Format_error when it is not for these icons. *)
