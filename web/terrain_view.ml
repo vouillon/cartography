@@ -497,13 +497,14 @@ void main() {
      else "  if (shade_mask < 0.99 && colour.b - colour.r > 0.02) {\n")
   ^ {|    // Soft grazing-angle Fresnel sky sheen with continuous, Nyquist-filtered ripples on water.
     highp vec3 at = vec3(v_at, 1.0);
+    float w1 = clamp(a + b, 0.0, 1.0);
     float water = 0.0;
-    if (u_textures.w > 0.0)
-      water = c * textureLod(u_kinds2,
+    if (u_textures.w > 0.0 && (w1 < 1.0 || u_textures.z <= 0.0))
+      water = max(w1, c) * textureLod(u_kinds2,
         0.5 + 0.5 * vec2(dot(at, u_views[4]), dot(at, u_views[5])), 0.0).a;
-    if (u_textures.z > 0.0)
+    if (u_textures.z > 0.0 && w1 > 0.0)
       water = mix(water, textureLod(u_kinds1,
-        0.5 + 0.5 * vec2(dot(at, u_views[2]), dot(at, u_views[3])), 0.0).a, clamp(a + b, 0.0, 1.0));
+        0.5 + 0.5 * vec2(dot(at, u_views[2]), dot(at, u_views[3])), 0.0).a, w1);
     water *= (1.0 - shade_mask) * smoothstep(0.02, 0.08, colour.b - colour.r);
     if (water > 0.01) {
       vec2 r_rot = u_paper_at.zw;
