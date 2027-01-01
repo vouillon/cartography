@@ -44,24 +44,32 @@
   const pack = params.get('pack');
   const mapParam = params.get('map');
   const mapUrl = !pack ? (mapParam || 'data/france.map') : null;
-  // Match main.ml's initial theme before Wasm starts so dark launches do not flash light.
+  // Match main.ml's initial theme before Wasm starts so dark launches do not flash light:
+  // the names are Map_theme.of_string's, the saved view is read as load_saved_state does.
   const themeParam = params.get('theme');
   const prefersDark = () => Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  // true: dark; false: another theme; null: not a theme's name.
+  const darkName = (s) => {
+    const t = s.trim().toLowerCase();
+    if (t === 'dark' || t === 'night') return true;
+    return /^(general|default|outdoor|hiking|topo|cycling|bike|cycle|)$/.test(t) ? false : null;
+  };
   let startDark = false;
-  if (themeParam) {
-    const t = themeParam.toLowerCase();
-    startDark = t === 'dark' || (t === 'auto' && prefersDark());
-  } else if (mapUrl && params.get('hud') !== '0' && !params.get('bench')) {
-    let savedTheme = null;
+  if (themeParam !== null) {
+    startDark = themeParam.toLowerCase() === 'auto' ? prefersDark() : darkName(themeParam) === true;
+  } else if (mapUrl && params.get('hud') !== '0' && params.get('bench') === null) {
+    // lon,lat,zoom,theme[,bearing]; anything else is as nothing saved: the system's theme.
+    let saved = null;
     try {
       const raw = localStorage.getItem('osm-ng:view:' + mapUrl);
-      if (raw) {
-        const parts = raw.split(',');
-        if (parts.length >= 4) savedTheme = parts[3].toLowerCase();
-      }
+      const parts = raw ? raw.split(',') : [];
+      const number = (v) => /^-?\d+(\.\d*)?$/.test(v);
+      if ((parts.length === 4 || parts.length === 5)
+          && [parts[0], parts[1], parts[2], ...parts.slice(4)].every(number)
+          && parts[3].toLowerCase() !== 'auto')
+        saved = darkName(parts[3]);
     } catch (_) {}
-    startDark = savedTheme === 'dark'
-      || ((!savedTheme || savedTheme === 'auto' || !/^(general|outdoor|cycling)$/.test(savedTheme)) && prefersDark());
+    startDark = saved === null ? prefersDark() : saved;
   }
   if (startDark) {
     document.documentElement.classList.add('theme-dark');
