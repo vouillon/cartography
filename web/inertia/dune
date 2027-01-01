@@ -4,6 +4,7 @@
 
 (library
  (name inertia)
+ (public_name cartography.inertia)
  (libraries prelude)
  (flags
   (:standard -open Prelude -alert ++poly)))

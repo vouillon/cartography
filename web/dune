@@ -8,6 +8,7 @@
 
 (library
  (name cartography)
+ (public_name cartography)
  (modes byte)
  (modules :standard \ main label_worker patch_worker)
  (flags
@@ -64,3 +65,16 @@
   (glob_files_rec patch_worker.bc.wasm.assets/**)
   dem_worker.js)
  (action (progn)))
+
+; The programs of the map, for the directory [assets] of {!Map_view.create}.
+
+(install
+ (package cartography)
+ (section share)
+ (files
+  decode_worker.js
+  label_worker.bc.js
+  label_worker.bc.wasm.js
+  (glob_files_rec label_worker.bc.wasm.assets/**)
+  (../routing-rs/routing.wasm as routing.wasm)
+  (../tricodec-rs/tricodec.wasm as tricodec.wasm)))

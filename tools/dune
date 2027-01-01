@@ -1,6 +1,7 @@
 (executable
  (name osmq)
  (public_name osmq)
+ (package osm_ng)
  (libraries
   engine
   engine_pool
