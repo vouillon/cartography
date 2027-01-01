@@ -31,6 +31,8 @@ type t = {
   renderer : Chunk_renderer.t;
   loader : Chunk_loader.t;
   labels : Label_layer.t;
+  route_layer : Overlay.layer;
+  alternative_layers : Overlay.layer list;
 }
 
 let create_decode_worker renderer { assets; pages; decoder = _, wasm_module; _ }
@@ -73,4 +75,10 @@ let create files canvas ~on_change =
        (Option.iter (fun icons ->
             if Map_icons.fill icons labels then on_change ()))
   |> ignore;
-  { gl; renderer; loader; labels }
+  let layer _ =
+    Overlay.layer (Chunk_renderer.overlays renderer) ~capacity:1024
+  in
+  (* Drawn in the order of their creation. *)
+  let alternative_layers = List.init Route_query.max_alternatives layer in
+  let route_layer = layer () in
+  { gl; renderer; loader; labels; route_layer; alternative_layers }

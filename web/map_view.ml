@@ -14,7 +14,18 @@ type view = {
 
 type element = Node | Way | Relation
 type place = { element : element; id : int64; name : string; at : position }
-type target = Place of place | Ground of position
+type target = Place of place | Alternative of int | Ground of position
+type cycling_style = Fast | Balanced | Quiet
+type profile = Walking | Cycling of cycling_style | Driving
+type route = { duration : float; length : float; path : position array }
+type itinerary = { route : route; alternatives : route list }
+type failure = Route_query.failure = No_route | Data_unavailable
+
+type lines = {
+  main : (float * float) array;
+  others : (float * float) array list;
+}
+(** An itinerary in the frame of the map. *)
 
 type t = {
   container : Dom_html.divElement Js.t;
@@ -31,7 +42,9 @@ type t = {
   mutable check_size : bool;  (** It may have changed since the last frame. *)
   markers_layer : Dom_html.divElement Js.t;
   mutable markers : (position * Dom_html.element Js.t) list;
+  mutable lines : lines option;  (** The itinerary shown. *)
   mutable hidden : place option;  (** Its name is not written. *)
+  mutable routing : Routing.t Promise.t option;  (** Once asked for. *)
   mutable at_rest : Dom_html.timeout_id_safe option;
       (** Waits for the end of the movement. *)
   mutable to_tell : Dom_html.timeout_id_safe option;
@@ -226,6 +239,130 @@ let zoom_by t levels =
   view_changes t;
   request t
 
+(* Instead of a rejection, that the console tells. *)
+let or_else value promise =
+  Promise.catch
+    (fun error ->
+      Console.console##error (Promise.error_to_any error);
+      Promise.resolve value)
+    promise
+
+(* ---- Routes ---- *)
+
+let profile_name = function
+  | Walking -> "foot"
+  | Cycling Fast -> "bicycle_fast"
+  | Cycling Balanced -> "bicycle"
+  | Cycling Quiet -> "bicycle_safe"
+  | Driving -> "car"
+
+(* The roads are next to the map, with the same name. *)
+let load_routing { Map_engine.data; assets; _ } =
+  let url = Filename.remove_extension data ^ ".rcells" in
+  Fetching.both
+    (Fetching.buffer (Filename.concat assets "routing.wasm")
+    |> Promise.then_ Routing.instantiate)
+    (Fetching.buffer url)
+  |> Promise.then_ (fun (exports, pack) ->
+      Fetching.reading (fun () -> Routing.open_any exports pack ~url))
+
+(* After a failure, the next request tries again. *)
+let routing t =
+  match t.routing with
+  | Some routing -> routing
+  | None ->
+      let routing = load_routing t.files in
+      t.routing <- Some routing;
+      Promise.catch
+        (fun error ->
+          t.routing <- None;
+          Promise.reject error)
+        routing
+
+(* From elsewhere, the nearest road of the map would be far away. *)
+let on_map t position =
+  let x, y = to_frame t.frame position in
+  let { Map_pack.min_x; min_y; max_x; max_y; _ } = t.frame in
+  min_x <=. x && x <=. max_x && min_y <=. y && y <=. max_y
+
+let find routing ~metric ~origin ~destination =
+  let frame = (Routing.header routing).h_frame in
+  let route { Route_query.duration; length; line } =
+    { duration; length; path = Array.map (of_frame frame) line }
+  in
+  Route_query.find routing ~metric ~origin:(to_frame frame origin)
+    ~destination:(to_frame frame destination)
+  |> Promise.map
+       (Result.map (fun { Route_query.route = best; alternatives } ->
+            { route = route best; alternatives = List.map route alternatives }))
+
+let itinerary t profile ~origin ~destination =
+  if not (on_map t origin && on_map t destination) then
+    Promise.resolve (Error Data_unavailable)
+  else
+    routing t
+    |> Promise.then_ (fun routing ->
+        let name = profile_name profile in
+        match
+          Array.find_index (String.equal name)
+            (Routing.header routing).h_profiles
+        with
+        | Some metric -> find routing ~metric ~origin ~destination
+        | None -> Fetching.reject ("routing: no profile " ^ name))
+    |> or_else (Error Data_unavailable)
+
+let draw_line renderer layer batches ~on_align line =
+  let points = Array.length line in
+  let xy = new%js Typed_array.float32Array (2 * points) in
+  let set i v = Typed_array.set xy i (Js.number_of_float v) in
+  Array.iteri
+    (fun i (x, y) ->
+      set (2 * i) x;
+      set ((2 * i) + 1) y)
+    line;
+  Overlay.set_route
+    (Chunk_renderer.overlays renderer)
+    layer xy ~points ~smooth:true ~on_align batches
+
+let route_colours : Route_lines.colours =
+  { inline = Theme_base.hex 0xf0641e; casing = Theme_base.hex 0x9e3808 }
+
+let alternative_colours : theme -> Route_lines.colours = function
+  | Light ->
+      { inline = Theme_base.hex 0xb0aaa0; casing = Theme_base.hex 0x80796e }
+  | Dark ->
+      { inline = Theme_base.hex 0x687086; casing = Theme_base.hex 0x3c4356 }
+
+let apply_lines t { Map_engine.renderer; route_layer; alternative_layers; _ } =
+  let main, others =
+    match t.lines with
+    | None -> (None, [])
+    | Some { main; others } -> (Some main, others)
+  in
+  let draw layer batches = function
+    | Some line ->
+        draw_line renderer layer batches ~on_align:(fun () -> request t) line
+    | None -> Overlay.clear_route layer
+  in
+  draw route_layer (Route_lines.route route_colours) main;
+  List.iteri
+    (fun rank layer ->
+      draw layer
+        (Route_lines.alternative (alternative_colours t.theme))
+        (List.nth_opt others rank))
+    alternative_layers;
+  request t
+
+let show_itinerary t itinerary =
+  let line route = Array.map (to_frame t.frame) route.path in
+  t.lines <-
+    Option.map
+      (fun { route; alternatives } ->
+        let others = List.take Route_query.max_alternatives alternatives in
+        { main = line route; others = List.map line others })
+      itinerary;
+  Option.iter (apply_lines t) t.engine
+
 (* ---- What the user touches ---- *)
 
 let on_tap t handler = t.on_tap <- handler
@@ -269,10 +406,22 @@ let place_at t point =
   let* label = Label_layer.pick labels t.cam point in
   place t label
 
-let target t point =
-  match place_at t point with
-  | Some place -> Place place
-  | None -> Ground (position_at t point)
+let alternative_at t ~touch point =
+  let line xy : Polyline.t =
+    { points = Array.length xy; point = Array.get xy }
+  in
+  Option.bind t.lines (fun { main; others } ->
+      Route_lines.alternative_at t.cam ~touch ~route:(line main)
+        (List.mapi (fun rank xy -> (rank, line xy)) others)
+        point)
+
+let target t ~touch point =
+  match alternative_at t ~touch point with
+  | Some rank -> Alternative rank
+  | None -> (
+      match place_at t point with
+      | Some place -> Place place
+      | None -> Ground (position_at t point))
 
 let take_back t =
   Option.iter Dom_html.clearTimeout t.to_tell;
@@ -300,8 +449,8 @@ let listen t =
       on_release = ignore;
       (* It may be the first of two, that zoom. *)
       on_click =
-        (fun ~touch:_ point ->
-          let target = target t point in
+        (fun ~touch point ->
+          let target = target t ~touch point in
           tell_later t ~delay_ms:Gestures.double_tap_ms (fun () ->
               t.on_tap target));
       (* When the page is late, the finger may have moved already. *)
@@ -318,13 +467,13 @@ let listen t =
 
 let map_theme = function Light -> Map_theme.Calm | Dark -> Calm_dark
 
-let apply_theme t { Map_engine.renderer; labels; _ } =
+let apply_theme t ({ Map_engine.renderer; labels; _ } as engine) =
   let theme = map_theme t.theme in
   Chunk_renderer.set_theme renderer theme;
   Label_layer.set_theme labels theme;
   Label_layer.set_routes labels
     (Map_theme.shows_routes theme Map_theme.theme_routes);
-  request t
+  apply_lines t engine
 
 let set_theme t theme =
   t.theme <- theme;
@@ -425,7 +574,9 @@ let start files ~theme ~insets ~centre ~zoom container =
       check_size = true;
       markers_layer = new_markers_layer ();
       markers = [];
+      lines = None;
       hidden = None;
+      routing = None;
       at_rest = None;
       to_tell = None;
       on_view = ignore;

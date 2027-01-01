@@ -1,5 +1,5 @@
 (** What draws a map without the viewer: its renderer, its names, the workers
-    that decode and place them. *)
+    that decode and place them, and the lines over it. *)
 
 open Js_of_ocaml
 
@@ -20,6 +20,8 @@ type t = {
   renderer : Chunk_renderer.t;
   loader : Chunk_loader.t;
   labels : Label_layer.t;
+  route_layer : Overlay.layer;
+  alternative_layers : Overlay.layer list;  (** Under the route. *)
 }
 (** All that is lost with the WebGL context. *)
 

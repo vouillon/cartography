@@ -86,7 +86,12 @@ type place = {
   at : position;
 }
 
-type target = Place of place | Ground of position
+type target =
+  | Place of place
+  | Alternative of int
+      (** Its rank, from 0, in the alternatives of the last {!show_itinerary}.
+      *)
+  | Ground of position
 
 val on_tap : t -> (target -> unit) -> unit
 (** Called 0.3 s after the tap, if it is not the first of two: these zoom. *)
@@ -105,3 +110,39 @@ val set_markers : t -> (position * Dom_html.element Js.t) list -> unit
 val hide_name : t -> place option -> unit
 (** Draws neither the name nor the icon of this place, because a marker already
     shows it: it cannot be touched either. [None] draws them all. *)
+
+(** {1 Routes} *)
+
+type cycling_style = Fast | Balanced | Quiet
+type profile = Walking | Cycling of cycling_style | Driving
+
+type route = {
+  duration : float;  (** Seconds. *)
+  length : float;  (** Metres. *)
+  path : position array;
+}
+
+type itinerary = {
+  route : route;
+  alternatives : route list;  (** At most two. *)
+}
+
+type failure = Route_query.failure = No_route | Data_unavailable
+
+val itinerary :
+  t ->
+  profile ->
+  origin:position ->
+  destination:position ->
+  (itinerary, failure) result Promise.t
+(** The recommended route and its alternatives. Computed in the browser, without
+    drawing anything: the application asks for several profiles to compare them.
+
+    The path starts and ends on the nearest roads. The data is unavailable when
+    it cannot be fetched: the next call tries again. It is also unavailable for
+    a position outside the bounds of the map. *)
+
+val show_itinerary : t -> itinerary option -> unit
+(** Draws the route over its alternatives, two at most, or nothing ([None]).
+    When the user prefers one of them, the application calls this function again
+    with this one as the route: the map does not remember any choice. *)
