@@ -3,10 +3,10 @@
 //   node web/test/map_view.mjs BASE_URL        (run by web/test/map_view.sh)
 //
 // The view told once the map rests, moves in the part that is not covered; a tap on a name, a
-// double one that only zooms, a long press; the keyboard; a marker on its position, a hidden name;
-// the itineraries of every profile asked together, drawn, an alternative touched; the map in
-// another element of the page; a WebGL context lost then restored, with the same picture. Exit 1
-// on a failure, 2 when no browser starts.
+// double one that only zooms, a long press; the keyboard; a marker on its position, its click, a
+// drag from it; a hidden name; the itineraries of every profile asked together, drawn, an
+// alternative touched; the map in another element of the page; a WebGL context lost then restored,
+// with the same picture. Exit 1 on a failure, 2 when no browser starts.
 
 import { Cdp, evaluate, openPage, sleep, startFast, stop } from './cdp.mjs';
 
@@ -51,7 +51,7 @@ async function tests(cdp) {
   if (p.state !== 'ready') throw new Error(`page: ${p.state} ${p.errors}`);
   const map = (call) => evaluate(cdp, p.sessionId, `__map.${call}`);
   const mouse = (type, [x, y], clickCount = 1, button = 'left') =>
-    cdp.send('Input.dispatchMouseEvent', { type, x, y, button, clickCount, buttons: type === 'mousePressed' ? 1 : 0 }, p.sessionId);
+    cdp.send('Input.dispatchMouseEvent', { type, x, y, button, clickCount, buttons: type === 'mouseReleased' ? 0 : 1 }, p.sessionId);
   const click = async (at, count = 1, button) => {
     for (let i = 1; i <= count; i++) {
       await mouse('mousePressed', at, i, button);
@@ -136,6 +136,51 @@ async function tests(cdp) {
   await rest();
   check(Math.abs((await map('view()'))[0] - 16) < 0.01, 'the zoom of a move is that of the next one');
   check(near(await tip(), project(await map('view()'), NAME.at)), 'a marker stays on its position', await tip());
+  // On the marker, whose tip is at its bottom.
+  const grasp = async () => { const [x, y] = await tip(); return [x, y - 20]; };
+  await click(await grasp());
+  events = await rest();
+  check(told(events, 'marker'), 'its click is its own', events);
+  const fingers = (type, ...points) =>
+    cdp.send('Input.dispatchTouchEvent', { type: `touch${type}`, touchPoints: points.map(([x, y], id) => ({ x, y, id })) }, p.sessionId);
+  const moves = {
+    mouse: [(at) => mouse('mousePressed', at), (at) => mouse('mouseMoved', at), (at) => mouse('mouseReleased', at)],
+    finger: [(at) => fingers('Start', at), (at) => fingers('Move', at), () => fingers('End')],
+  };
+  for (const [name, [press, move, release]] of Object.entries(moves)) {
+    const [x, y] = await grasp();
+    await press([x, y]);
+    await move([x + 5, y]);
+    await release([x + 5, y]);
+    events = await rest();
+    check(told(events, 'marker'), `a press that hardly moves is a click (${name})`, events);
+    await press([x, y]);
+    for (let i = 1; i <= 10; i++) await move([x - 9 * i, y + 5 * i]);
+    await sleep(200); // no fling
+    await release([x - 90, y + 50]);
+    events = await rest();
+    const [x1, y1] = await grasp();
+    check(told(events, 'view') && near([x1, y1], [x - 90, y + 50]), `a drag from it moves the map (${name})`, `${events} ${x1 - x} ${y1 - y}`);
+  }
+  await evaluate(cdp, p.sessionId, "document.querySelector('.marker').focus()");
+  for (const type of ['keyDown', 'keyUp'])
+    await cdp.send('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: type === 'keyDown' ? '\r' : undefined }, p.sessionId);
+  events = await rest();
+  check(told(events, 'marker'), 'then Enter is a click', events);
+  let [zoom] = await map('view()');
+  const resting = await grasp();
+  await fingers('Start', resting, [resting[0] + 100, resting[1]]);
+  for (let i = 1; i <= 10; i++) await fingers('Move', resting, [resting[0] + 100 + 5 * i, resting[1]]);
+  await sleep(200);
+  await fingers('End');
+  events = await rest();
+  const pinched = (await map('view()'))[0] - zoom;
+  check(told(events, 'view') && Math.abs(pinched - Math.log2(1.5)) < 0.1, 'a pinch, a finger still on it', `${events} ${pinched}`);
+  const [x, y] = await grasp();
+  [zoom] = await map('view()');
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: 0, deltaY: -120 }, p.sessionId);
+  events = await rest();
+  check(told(events, 'view') && (await map('view()'))[0] > zoom, 'the wheel on it zooms', events);
   await evaluate(cdp, p.sessionId, "document.querySelector('.marker').remove()");
   await map('unmark()');
 

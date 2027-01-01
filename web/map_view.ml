@@ -600,11 +600,15 @@ let add_layer container (layer : #Dom_html.element Js.t) =
   style##.height := Js.string "100%";
   Dom.appendChild container layer
 
+(* The fingers do not scroll the page. *)
+let keep_touches (element : #Dom_html.element Js.t) =
+  ignore
+    (element##.style##setProperty
+       (Js.string "touch-action") (Js.string "none") Js.undefined)
+
 let new_canvas () =
   let canvas = Dom_html.createCanvas Dom_html.document in
-  ignore
-    (canvas##.style##setProperty
-       (Js.string "touch-action") (Js.string "none") Js.undefined);
+  keep_touches canvas;
   canvas##.tabIndex := 0;
   (* The mark of the focus, inside: the map may fill the page. *)
   canvas##.style##.outlineOffset := Js.string "-3px";
@@ -612,6 +616,7 @@ let new_canvas () =
 
 let new_markers_layer () =
   let layer = Dom_html.createDiv Dom_html.document in
+  keep_touches layer;
   layer##.style##.overflow := Js.string "hidden";
   layer##.style##.pointerEvents := Js.string "none";
   layer
@@ -673,6 +678,7 @@ let start files ~theme ~insets ~centre ~zoom container =
   follow_size t;
   redraw_when_moved t;
   listen t;
+  Over_map.install t.markers_layer ~canvas ~motion;
   t
 
 let create ?font ~data ~assets ~theme ~insets ~centre ~zoom container =

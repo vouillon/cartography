@@ -31,10 +31,15 @@ let path { Map_view.path; _ } =
     path
   |> Js.array
 
-let marker () =
-  let marker = Dom_html.createDiv Dom_html.document in
+let marker ~on_click =
+  let marker = Dom_html.createA Dom_html.document in
   marker##.className := Js.string "marker";
-  marker
+  marker##.href := Js.string "#marker";
+  marker##.onclick :=
+    Dom_html.handler (fun _ ->
+        on_click ();
+        Js._true);
+  (marker :> Dom_html.element Js.t)
 
 let interface map =
   let events = new%js Js.array_empty in
@@ -48,7 +53,7 @@ let interface map =
       tell "" (target it));
   Map_view.on_long_press map (fun _ -> tell "long press" "");
   let shown = ref None in
-  let marker = marker () in
+  let marker = marker ~on_click:(fun () -> tell "marker" "") in
   object%js
     val ready = Js._true
     method events = events##splice 0 events##.length

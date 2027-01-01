@@ -114,9 +114,10 @@ val on_long_press : t -> (position -> unit) -> unit
 
 val set_markers : t -> (position * Dom_html.element Js.t) list -> unit
 (** Elements that follow their position, by the middle of their bottom edge.
-    They replace the former ones; an element that stays is not rebuilt. The map
-    sets their CSS [position], [top], [left], [transform] and [pointer-events].
-*)
+    They replace the former ones; an element that stays is not rebuilt. They
+    keep their clicks, but a drag from them moves the map, a pinch or the wheel
+    zooms: no field to edit there, nor anything that scrolls. The map sets their
+    CSS [position], [top], [left], [transform] and [pointer-events]. *)
 
 val hide_name : t -> place option -> unit
 (** Draws neither the name nor the icon of this place, because a marker already
