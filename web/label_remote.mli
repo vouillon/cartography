@@ -47,16 +47,18 @@ type pre
 (** A worker started before the map is known (its runtime starting while the
     page fetches the manifest). *)
 
-val prestart : js:bool -> fail:string option -> pre option
-(** [label_worker.bc.js] with [js], else [label_worker.bc.wasm.js]; [None] if
-    the page cannot start a worker. [fail]: [labelworkerfail=...] (tests:
-    ["start"] starts a script that does not exist; the others go to the worker,
-    see [label_worker.ml]). *)
+val prestart :
+  ?dir:string -> js:bool -> fail:string option -> unit -> pre option
+(** The script is in [dir] (default: that of the page). [label_worker.bc.js]
+    with [js], else [label_worker.bc.wasm.js]; [None] if the page cannot start a
+    worker. [fail]: [labelworkerfail=...] (tests: ["start"] starts a script that
+    does not exist; the others go to the worker, see [label_worker.ml]). *)
 
 val discard_pre : pre -> unit
 (** Terminates a pre-started worker that will not be used. *)
 
 val create :
+  ?dir:string ->
   ?pre:pre ->
   ?hold:float ->
   ?smooth_tier:int ->
@@ -71,12 +73,13 @@ val create :
   on_urls:(Js.Unsafe.any -> unit) ->
   unit ->
   t
-(** Takes [pre] (else starts a worker), then sends it a copy of the manifest's
-    bytes and a port to the store's worker once it is ready. [on_change] is
-    called when a result arrives, and when the worker fails; [on_width] with
-    each text width (device pixels) the worker measured, when its candidate is
-    first read (to seed the atlas); [on_urls] with the URLs of the scripts and
-    code the worker loaded (for the service worker's shell list). *)
+(** Takes [pre] (else starts a worker, as {!prestart}), then sends it a copy of
+    the manifest's bytes and a port to the store's worker once it is ready.
+    [on_change] is called when a result arrives, and when the worker fails;
+    [on_width] with each text width (device pixels) the worker measured, when
+    its candidate is first read (to seed the atlas); [on_urls] with the URLs of
+    the scripts and code the worker loaded (for the service worker's shell
+    list). *)
 
 val view :
   t ->

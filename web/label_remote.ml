@@ -583,18 +583,20 @@ let on_result t d =
 
 (* ---- The worker ---- *)
 
-let script ~js ~fail =
-  match fail with
-  | Some "start" -> "label_worker.missing.js"
-  | _ -> if js then "label_worker.bc.js" else "label_worker.bc.wasm.js"
+let script ~dir ~js ~fail =
+  Filename.concat dir
+    (match fail with
+    | Some "start" -> "label_worker.missing.js"
+    | _ -> if js then "label_worker.bc.js" else "label_worker.bc.wasm.js")
 
 let discard_pre p =
   try ignore (Js.Unsafe.meth_call p.w "terminate" [||] : Js.Unsafe.any)
   with _ -> ()
 
-let prestart ~js ~fail =
+let prestart ?(dir = "") ~js ~fail () =
   match
-    Js.Unsafe.new_obj Js.Unsafe.global##._Worker [| str (script ~js ~fail) |]
+    Js.Unsafe.new_obj Js.Unsafe.global##._Worker
+      [| str (script ~dir ~js ~fail) |]
   with
   | exception _ -> None
   | w ->
@@ -620,9 +622,11 @@ let prestart ~js ~fail =
              p.early_error <- Some (message ev)));
       Some p
 
-let create ?pre ?hold ?(smooth_tier = -1) ~manifest (m : Map_manifest.t)
+let create ?dir ?pre ?hold ?(smooth_tier = -1) ~manifest (m : Map_manifest.t)
     ~data_url ?store ~js ~fail ~on_change ~on_width ~on_urls () =
-  let pre = match pre with Some p -> Some p | None -> prestart ~js ~fail in
+  let pre =
+    match pre with Some p -> Some p | None -> prestart ?dir ~js ~fail ()
+  in
   let t =
     {
       worker = (match pre with Some p -> p.w | None -> inj Js.null);

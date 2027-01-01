@@ -5897,7 +5897,7 @@ let () =
     && not (is "labelworkerearly" "0")
   then
     label_worker :=
-      Label_remote.prestart ~js:worker_js ~fail:(param "labelworkerfail");
+      Label_remote.prestart ~js:worker_js ~fail:(param "labelworkerfail") ();
   if
     chunked
     && (not (is "decodeworker" "0"))
