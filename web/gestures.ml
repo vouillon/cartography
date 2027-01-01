@@ -540,12 +540,7 @@ let install ?(turns = true) ~canvas ~(cam : Camera.t) ~motion g act =
   on Dom_html.Event.dblclick (fun e ->
       act.on_undo ();
       let p = position canvas e in
-      if config.enabled && config.ease_ms >. 0. then
-        Motion.wheel_notch motion ~time:(now ()) p 1.
-      else begin
-        Motion.finish motion;
-        Camera.zoom_at cam p 1.
-      end;
+      Motion.zoom_by motion ~time:(now ()) p 1.;
       act.on_view ();
       act.redraw ();
       Js._false);
@@ -570,9 +565,8 @@ let install ?(turns = true) ~canvas ~(cam : Camera.t) ~motion g act =
                Inertia.Wheel.classify wheel ~time:(time e) mode ~dx ~dy
                  ~ctrl:(Js.to_bool e##.ctrlKey)
              with
-            | Notch when config.enabled && config.ease_ms >. 0. ->
-                Motion.wheel_notch motion ~time:(time e) p dz
-            | Notch | Direct ->
+            | Notch -> Motion.zoom_by motion ~time:(time e) p dz
+            | Direct ->
                 Motion.finish motion;
                 Camera.zoom_at cam p dz);
             act.on_view ();

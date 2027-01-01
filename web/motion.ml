@@ -141,6 +141,13 @@ let wheel_notch m ~time p dz =
             screen = p;
           }
 
+let zoom_by m ~time p dz =
+  if m.config.enabled && m.config.ease_ms >. 0. then wheel_notch m ~time p dz
+  else begin
+    finish m;
+    Camera.zoom_at m.cam p dz
+  end
+
 (* A fling's pan, then its zoom about its anchor. The view centre does not leave
    the map's extent: an axis that would take it further out stops. *)
 let step_fling m f anchor dt =
