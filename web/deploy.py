@@ -28,8 +28,10 @@ REVALIDATE = "public, max-age=300, must-revalidate"
 HOUR = "public, max-age=3600"
 JSON = "application/json; charset=utf-8"
 
-STATIC = ["icon.svg", "manifest.webmanifest", "store_worker.js", "store_hash.js",
-          "decode_worker.js", "dem_worker.js"]
+STATIC = ["icon.svg", "manifest.webmanifest", "store_worker.js",
+          "store_hash.js", "decode_worker.js", "dem_worker.js"]
+ICONS = ["icon-192.png", "icon-512.png", "icon-maskable-512.png",
+         "apple-touch-icon.png"]
 DECODERS = ["data/dem.wasm", "data/tricodec.wasm", "data/routing.wasm"]
 # Those that load them, and find their names there (names).
 LOADERS = ["main.bc.js", "main.bc.wasm.js", "dem_worker.js"]
@@ -51,6 +53,8 @@ def headers(rel):
         return "application/manifest+json; charset=utf-8", HOUR
     if rel.endswith(".svg"):
         return "image/svg+xml", "public, max-age=86400"
+    if rel.endswith(".png"):
+        return "image/png", "public, max-age=86400"
     if ".wasm.assets/" in rel or HASHED.fullmatch(rel):  # named after their contents
         return "application/wasm", "public, max-age=31536000, immutable"
     raise ValueError(f"unclassified file: {rel}")
@@ -59,6 +63,7 @@ def headers(rel):
 def build():
     # Not @web/site, which copies gigabytes of map data into the build directory.
     targets = [f"web/{p}.bc{ext}" for p in PROGRAMS for ext in (".js", ".wasm.js")]
+    targets += [f"web/{f}" for f in ICONS]
     subprocess.run(["dune", "build", "--root", ".", "--build-dir", BUILD,
                     "--profile", "release", *targets], cwd=ROOT, check=True)
 
@@ -73,6 +78,7 @@ def files_of_site():
             sys.exit(f"no Wasm modules for {p}: build first")
         files += [(f"{p}.bc.wasm.assets/{a.name}", a) for a in assets]
     files += [(f, web / f) for f in DECODERS + STATIC]
+    files += [(f, out / f) for f in ICONS]
     files += [(f"{p}.bc{ext}", out / f"{p}.bc{ext}")
               for p in PROGRAMS for ext in (".js", ".wasm.js")]
     files += [(f, web / f) for f in LAST]

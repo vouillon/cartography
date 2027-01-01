@@ -9,6 +9,7 @@
 <meta name="theme-color" content="#f2efe9">
 <title>osm-ng map</title>
 <link rel="icon" type="image/svg+xml" href="icon.svg">
+<link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
 <link rel="manifest" href="manifest.webmanifest">
 <!-- PRELOADS -->
 <script>
@@ -28,6 +29,30 @@
   const pack = params.get('pack');
   const mapParam = params.get('map');
   const mapUrl = !pack ? (mapParam || 'data/france.map') : null;
+  // Match main.ml's initial theme before Wasm starts so dark launches do not flash light.
+  const themeParam = params.get('theme');
+  const prefersDark = () => Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  let startDark = false;
+  if (themeParam) {
+    const t = themeParam.toLowerCase();
+    startDark = t === 'dark' || (t === 'auto' && prefersDark());
+  } else if (mapUrl && params.get('hud') !== '0' && !params.get('bench')) {
+    let savedTheme = null;
+    try {
+      const raw = localStorage.getItem('osm-ng:view:' + mapUrl);
+      if (raw) {
+        const parts = raw.split(',');
+        if (parts.length >= 4) savedTheme = parts[3].toLowerCase();
+      }
+    } catch (_) {}
+    startDark = savedTheme === 'dark'
+      || ((!savedTheme || savedTheme === 'auto' || !/^(general|outdoor|cycling)$/.test(savedTheme)) && prefersDark());
+  }
+  if (startDark) {
+    document.documentElement.classList.add('theme-dark');
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) metaTheme.setAttribute('content', '#1a1e24');
+  }
   const dec = params.get('decoder');
   const dems = params.getAll('dem');
   let demUrls = [];
@@ -134,6 +159,7 @@
 </script>
 <style>
   :root {
+    color-scheme: light;
     --ui-bg: rgba(255, 255, 255, 0.95);
     --ui-bg-hover: #ffffff;
     --ui-text: #22262b;
@@ -147,7 +173,8 @@
     --ui-scale-bg: rgba(255, 255, 255, 0.78);
     --ui-scale-ink: #222;
   }
-  body.theme-dark {
+  html.theme-dark, body.theme-dark {
+    color-scheme: dark;
     --ui-bg: rgba(34, 39, 48, 0.94);
     --ui-bg-hover: #2d3340;
     --ui-text: #e6edf3;
@@ -173,7 +200,24 @@
     -webkit-user-select: none;
     -webkit-tap-highlight-color: transparent;
   }
-  body.theme-dark { background: #1a1e24; }
+  html.theme-dark, body.theme-dark { background: #1a1e24; }
+  /* iOS standalone ignores display:fullscreen and uses black-translucent (always-white
+     status-bar text): shade the top safe area in light themes so the clock stays legible. */
+  @supports (-webkit-touch-callout: none) {
+    @media (display-mode: standalone) {
+      html:not(.theme-dark) body::before {
+        content: "";
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        height: calc(env(safe-area-inset-top) * 1.25);
+        background: linear-gradient(to bottom, rgba(0, 0, 0, 0.38) 0%, rgba(0, 0, 0, 0.22) 68%, rgba(0, 0, 0, 0) 100%);
+        pointer-events: none;
+        z-index: 1;
+      }
+    }
+  }
   #map {
     position: fixed;
     inset: 0;
@@ -199,7 +243,7 @@
     border-radius: 6px;
     box-shadow: var(--ui-shadow);
     pointer-events: none;
-    max-width: calc(100vw - 16px);
+    max-width: calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right));
     overflow: hidden;
   }
   #hud.visible { display: block; }
@@ -222,7 +266,7 @@
     display: none;
     flex-direction: column;
     gap: 10px;
-    max-height: calc(100dvh - 24px);
+    max-height: calc(100dvh - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
     overflow-y: auto;
   }
   #route-panel > *, #track-panel > * { flex-shrink: 0; }
@@ -635,7 +679,7 @@
     display: none;
     flex-direction: column;
     gap: 4px;
-    max-height: calc(100dvh - 16px);
+    max-height: calc(100dvh - 32px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
     box-sizing: border-box;
     overflow-y: auto;
   }
@@ -731,7 +775,7 @@
   #search-box {
     display: none;
     width: min(340px, calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right)));
-    max-height: calc(100dvh - 24px);
+    max-height: calc(100dvh - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
     overflow: auto;
     border-radius: 14px;
     background: var(--ui-bg);
@@ -772,7 +816,7 @@
     overflow: hidden;
     /* Between the menu and the search. */
     width: max-content;
-    max-width: calc(100vw - 136px);
+    max-width: calc(100vw - 136px - env(safe-area-inset-left) - env(safe-area-inset-right));
     font: 500 13px/1.2 ui-sans-serif, system-ui, -apple-system, sans-serif;
   }
   #region-cta.visible { display: inline-flex; }
@@ -820,8 +864,8 @@
     top: 50%;
     transform: translate(-50%, -50%);
     z-index: 6;
-    width: min(380px, calc(100vw - 24px));
-    max-height: min(560px, calc(100dvh - 48px));
+    width: min(380px, calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+    max-height: min(560px, calc(100dvh - 48px - env(safe-area-inset-top) - env(safe-area-inset-bottom)));
     border-radius: 14px;
     background: var(--ui-bg);
     color: var(--ui-text);
@@ -1027,7 +1071,7 @@
   .drawer .trace-toggle { width: auto; border: none; padding: 8px 4px; }
   .trace-errors { color: #d93025; font-size: 12px; overflow-wrap: anywhere; }
   .trace-errors:empty { display: none; }
-  body.theme-dark .trace-errors { color: #ff8a80; }
+  html.theme-dark .trace-errors, body.theme-dark .trace-errors { color: #ff8a80; }
   /* Hidden compatibility panel for offline.mjs */
   #offline { display: none; }
   /* The names of the favourite places in the drawer */
@@ -1054,7 +1098,7 @@
     transform: translateX(-50%);
     z-index: 3;
     min-width: 220px;
-    max-width: min(360px, calc(100vw - 140px));
+    max-width: min(360px, calc(100vw - 140px - env(safe-area-inset-left) - env(safe-area-inset-right)));
     padding: 10px 12px;
     border-radius: 12px;
     background: var(--ui-bg);

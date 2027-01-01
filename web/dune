@@ -23,6 +23,18 @@
    build_info.ml
    (echo "let profile = \"%{profile}\"\n"))))
 
+; PNG PWA icons rendered from icon.svg (rebuilt automatically when icon.svg changes).
+
+(rule
+ (targets
+  icon-192.png
+  icon-512.png
+  icon-maskable-512.png
+  apple-touch-icon.png)
+ (deps icon.svg make_icons.py)
+ (action
+  (run python3 %{dep:make_icons.py} %{dep:icon.svg} .)))
+
 ; A directory to serve: dune build --build-dir _build-web @web/site. Not data/, which dune
 ; would copy (gigabytes): web/serve.py takes it from the sources.
 
@@ -31,6 +43,10 @@
  (deps
   index.html
   icon.svg
+  icon-192.png
+  icon-512.png
+  icon-maskable-512.png
+  apple-touch-icon.png
   manifest.webmanifest
   ; M8: the service worker of the app shell, the offline store's worker
   sw.js

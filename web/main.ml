@@ -2929,7 +2929,12 @@ let auto_theme () =
 
 let sync_theme_chrome th =
   let dark = th == Map_theme.Dark in
-  document##.body##.className := Js.string (if dark then "theme-dark" else "");
+  let cls = Js.string "theme-dark" in
+  let set el =
+    if dark then el##.classList##add cls else el##.classList##remove cls
+  in
+  set document##.documentElement;
+  set document##.body;
   match
     document##querySelector (Js.string "meta[name=\"theme-color\"]")
     |> Js.Opt.to_option
