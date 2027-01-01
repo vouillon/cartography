@@ -698,9 +698,8 @@ let draw_tilted app tilt r l ~h0 ~pitch_moving =
       ~px_per_metre:(px_per_metre *. Camera.rise cam)
   in
   let haze =
-    match app.theme with
-    | Map_theme.Dark -> (0.09, 0.11, 0.15)
-    | _ -> (0.80, 0.87, 0.93)
+    if Map_theme.is_dark app.theme then (0.09, 0.11, 0.15)
+    else (0.80, 0.87, 0.93)
   in
   let has_tall = cam.zoom >=. Extrude.from_zoom && Chunk_renderer.tall r in
   if not has_tall then tilt.dense_buildings <- false;
@@ -727,7 +726,7 @@ let draw_tilted app tilt r l ~h0 ~pitch_moving =
       (if app.relief_enabled then
          Option.fold ~none:1. ~some:(Relief.contrast ~zoom:cam.zoom) app.relief
        else 0.)
-    ~dark:(app.theme == Map_theme.Dark)
+    ~dark:(Map_theme.is_dark app.theme)
     ~background:(Chunk_renderer.background r)
     ~haze;
   let cover = Terrain_view.cover tilt.view v in
@@ -2828,7 +2827,7 @@ let auto_theme () =
   if system_prefers_dark () then Map_theme.Dark else Map_theme.General
 
 let sync_theme_chrome th =
-  let dark = th == Map_theme.Dark in
+  let dark = Map_theme.is_dark th in
   document##.body##.className := Js.string (if dark then "theme-dark" else "");
   match
     document##querySelector (Js.string "meta[name=\"theme-color\"]")

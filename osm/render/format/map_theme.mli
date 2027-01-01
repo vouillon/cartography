@@ -6,6 +6,10 @@
 type t = General | Outdoor | Cycling | Dark
 
 val all : t list
+
+val is_dark : t -> bool
+(** Its ground is dark, and what is written on it light. *)
+
 val of_string : string -> t option
 val to_string : t -> string
 val label : t -> string

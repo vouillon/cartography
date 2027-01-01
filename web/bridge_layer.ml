@@ -487,7 +487,7 @@ let bands ~inner ~colour routes =
 
 let build t (cam : Camera.t) ~(theme : Map_theme.t) ~h0 ~ground ~style ~routes
     ~chunks =
-  let dark = theme == Map_theme.Dark in
+  let dark = Map_theme.is_dark theme in
   let g_scale = Tree_layer.ground t.frame cam.cy in
   (* Gather all styled spans across the visible chunks along with their chunk
      index so we can skip only viaduct groups on the ground layer. *)
@@ -1226,7 +1226,7 @@ let draw_3d ?(fast = false) t (cam : Camera.t) ~tilt ~(theme : Map_theme.t) ~h0
       gl##uniform1f t.u_h0 (Js.float h0);
       let lx, ly = Camera.unturn cam (-0.5) 0.58 in
       gl##uniform3f t.u_light (Js.float lx) (Js.float ly) (Js.float 0.643);
-      let dark = theme == Map_theme.Dark in
+      let dark = Map_theme.is_dark theme in
       gl##uniform1f t.u_dark (Js.float (if dark then 1. else 0.));
       let eye_d = 0.75 *. cam.height in
       let px_per_metre = g *. Camera.pixels_per_unit cam in

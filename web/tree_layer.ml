@@ -1033,11 +1033,11 @@ let ensure_bushes t (cam : Camera.t) hedges =
       build_bushes t ~g:(ground t.frame cam.cy) ~x ~y ~reach hedges;
       t.built_bushes <- Some key
 
-let leaves : Map_theme.t -> Map_pack.colour = function
-  | Dark -> { r = 0.22; g = 0.32; b = 0.24; a = 1. }
-  | _ -> { r = 0.52; g = 0.68; b = 0.46; a = 1. }
+let leaves theme : Map_pack.colour =
+  if Map_theme.is_dark theme then { r = 0.22; g = 0.32; b = 0.24; a = 1. }
+  else { r = 0.52; g = 0.68; b = 0.46; a = 1. }
 
-let shadow : Map_theme.t -> float = function Dark -> 0.35 | _ -> 0.2
+let shadow theme = if Map_theme.is_dark theme then 0.35 else 0.2
 
 let draw ?(shadows_only = false) t (cam : Camera.t) ~size:(w, h)
     ~(theme : Map_theme.t) ~rows ~mask =
@@ -1066,9 +1066,8 @@ let draw ?(shadows_only = false) t (cam : Camera.t) ~size:(w, h)
       gl##bindVertexArray t.vao;
       let { Map_pack.r; g; b; _ } = leaves theme and shadow = shadow theme in
       let (r', g', b'), alpha =
-        match theme with
-        | Dark -> ((0.17, 0.27, 0.25), 0.85)
-        | _ -> ((0.40, 0.57, 0.46), 0.86)
+        if Map_theme.is_dark theme then ((0.17, 0.27, 0.25), 0.85)
+        else ((0.40, 0.57, 0.46), 0.86)
       in
       (* Every shadow under every crown, and none on the buildings.
          In 3D (shadows_only), cast slightly further to match the raised crowns. *)
@@ -1278,7 +1277,7 @@ let draw_3d ?(z_range = (-400., 600.)) t (cam : Camera.t)
         gl##uniform1f t.u3_max_scale (Js.float max_scale);
         let lx, ly = Camera.unturn cam (-0.5) 0.58 in
         gl##uniform3f t.u3_light (Js.float lx) (Js.float ly) (Js.float 0.643);
-        let dark = theme == Map_theme.Dark in
+        let dark = Map_theme.is_dark theme in
         gl##uniform1f t.u3_dark (Js.float (if dark then 1. else 0.));
         (* Match Terrain_view's horizon haze (cam is v.pictures.(1) at 2x height). *)
         let px_per_metre = g *. cam_ppu in

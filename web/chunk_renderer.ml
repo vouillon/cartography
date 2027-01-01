@@ -3637,7 +3637,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
       && cam.zoom >. Extrude.from_zoom
       && List.memq Map_pack.Triangles t.kinds
     then begin
-      let dark = t.theme == Map_theme.Dark in
+      let dark = Map_theme.is_dark t.theme in
       let px_per_metre = Tree_layer.ground m.frame cam.cy *. ppu in
       (* [colour]: instead of that of the roof; [dx], [dy]: moved, Mercator metres. *)
       let part c = String.contains t.tall_parts c in
@@ -3936,23 +3936,22 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   let coastline =
     if Option.is_none t.shore then 1.
     else
-      let least = match t.theme with Map_theme.Dark -> 0.4 | _ -> 0. in
+      let least = if Map_theme.is_dark t.theme then 0.4 else 0. in
       Float.max least (Float.min 1. ((13. -. cam.zoom) /. 3.))
   in
   (* What stays of it in the dark theme is mixed with the colour of the sea rather than
      translucent: a translucent stroke takes a pass over the whole screen. *)
   let sea_colour =
-    match t.theme with
-    | Map_theme.Dark when coastline <. 1. ->
-        Array.find_opt
-          (fun (l : Map_manifest.layer) ->
-            l.kind == Triangles && l.cls >= 0
-            && l.cls < Array.length m.classes
-            && String.equal m.classes.(l.cls) "sea")
-          layers
-        |> Option.map (fun l ->
-            Map_theme.layer_colour t.theme "sea" l ~zoom:cam.zoom)
-    | _ -> None
+    if Map_theme.is_dark t.theme && coastline <. 1. then
+      Array.find_opt
+        (fun (l : Map_manifest.layer) ->
+          l.kind == Triangles && l.cls >= 0
+          && l.cls < Array.length m.classes
+          && String.equal m.classes.(l.cls) "sea")
+        layers
+      |> Option.map (fun l ->
+          Map_theme.layer_colour t.theme "sea" l ~zoom:cam.zoom)
+    else None
   in
   let is_coastline (l : Map_manifest.layer) =
     l.kind == Segments && l.cls >= 0
@@ -4429,10 +4428,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                 (Js.float oy);
               let k = Float.min 1. ((cam.zoom -. 7.) /. 1.5) in
               Line_program.set_colour gl fp.f_colour
-                (match t.theme with
-                | Map_theme.Dark ->
-                    { r = 0.; g = 0.02; b = 0.05; a = 0.45 *. k }
-                | _ -> { r = 0.20; g = 0.47; b = 0.62; a = 0.38 *. k });
+                (if Map_theme.is_dark t.theme then
+                   { r = 0.; g = 0.02; b = 0.05; a = 0.45 *. k }
+                 else { r = 0.20; g = 0.47; b = 0.62; a = 0.38 *. k });
               (* Each pixel once, where polygons overlap. *)
               gl##clearStencil 0;
               gl##stencilMask 0xff;
@@ -4475,7 +4473,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                 let n =
                   Relief.draw ~cliffs:(Option.is_none sides)
                     ~shade:(stage != Ground) dem m.frame
-                    ~dark:(t.theme == Map_theme.Dark)
+                    ~dark:(Map_theme.is_dark t.theme)
                     ~depth cam
                 in
                 Line_program.invalidate_tex1 t.line;
@@ -4642,10 +4640,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
               Float.min 3.4 (1.6 +. ((cam.zoom -. 13.5) *. 0.45)) *. cam.dpr
             in
             let wcol : Map_pack.colour =
-              match t.theme with
-              | Map_theme.Dark ->
-                  { r = 0.01; g = 0.03; b = 0.07; a = 0.48 *. wfade }
-              | _ -> { r = 0.08; g = 0.28; b = 0.40; a = 0.22 *. wfade }
+              if Map_theme.is_dark t.theme then
+                { r = 0.01; g = 0.03; b = 0.07; a = 0.48 *. wfade }
+              else { r = 0.08; g = 0.28; b = 0.40; a = 0.22 *. wfade }
             in
             draw_rim ~pool_scale:0.5
               ~dx:(wshift *. 0.85 /. ppu)
@@ -4657,10 +4654,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                 Float.min 1.35 (0.85 +. ((cam.zoom -. 14.5) *. 0.2)) *. cam.dpr
               in
               let gcol : Map_pack.colour =
-                match t.theme with
-                | Map_theme.Dark ->
-                    { r = 0.42; g = 0.66; b = 0.86; a = 0.16 *. gfade }
-                | _ -> { r = 0.96; g = 0.99; b = 1.0; a = 0.36 *. gfade }
+                if Map_theme.is_dark t.theme then
+                  { r = 0.42; g = 0.66; b = 0.86; a = 0.16 *. gfade }
+                else { r = 0.96; g = 0.99; b = 1.0; a = 0.36 *. gfade }
               in
               draw_rim ~dx:(-.gshift *. 0.85 /. ppu) ~dy:(-.gshift /. ppu) gcol
             end
@@ -4678,7 +4674,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
               Float.min 3.2 (1.6 +. ((cam.zoom -. 15.5) *. 0.65)) *. cam.dpr
             in
             let shadow_alpha =
-              (match t.theme with Map_theme.Dark -> 0.30 | _ -> 0.16) *. fade
+              (if Map_theme.is_dark t.theme then 0.30 else 0.16) *. fade
             in
             let shadow_col : Map_pack.colour =
               { r = 0.06; g = 0.05; b = 0.04; a = shadow_alpha }
@@ -4846,10 +4842,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                 on_ground (bshift *. 0.85 /. ppu) (bshift /. ppu)
               in
               let bcol : Map_pack.colour =
-                match t.theme with
-                | Map_theme.Dark ->
-                    { r = 0.76; g = 0.84; b = 0.98; a = 0.24 *. bf }
-                | _ -> { r = 1.0; g = 0.99; b = 0.95; a = 0.58 *. bf }
+                if Map_theme.is_dark t.theme then
+                  { r = 0.76; g = 0.84; b = 0.98; a = 0.24 *. bf }
+                else { r = 1.0; g = 0.99; b = 0.95; a = 0.58 *. bf }
               in
               let used_bevel = ref false in
               let draw_bldg_fills ~shifted =
@@ -5361,9 +5356,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                         g = 0.05;
                         b = 0.07;
                         a =
-                          (match t.theme with
-                            | Map_theme.Dark -> 0.44
-                            | _ -> 0.24)
+                          (if Map_theme.is_dark t.theme then 0.44 else 0.24)
                           *. fade;
                       }
                     in
@@ -5717,10 +5710,9 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                   if is_tunnel_portal && not prepare then begin
                     let fade = Float.min 1. ((cam.zoom -. 15.0) /. 0.6) in
                     let portal_col : Map_pack.colour =
-                      match t.theme with
-                      | Map_theme.Dark ->
-                          { r = 0.72; g = 0.75; b = 0.80; a = 0.60 *. fade }
-                      | _ -> { r = 0.34; g = 0.32; b = 0.30; a = 0.58 *. fade }
+                      if Map_theme.is_dark t.theme then
+                        { r = 0.72; g = 0.75; b = 0.80; a = 0.60 *. fade }
+                      else { r = 0.34; g = 0.32; b = 0.30; a = 0.58 *. fade }
                     in
                     let pad_p = (half +. (5. *. cam.dpr)) /. ppu in
                     let hwp = half_w_m +. pad_p and hhp = half_h_m +. pad_p in
@@ -5836,7 +5828,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
            let n =
              Relief.draw ~cliffs:(Option.is_none sides) ~shade:(stage != Ground)
                dem m.frame
-               ~dark:(t.theme == Map_theme.Dark)
+               ~dark:(Map_theme.is_dark t.theme)
                cam
            in
            Line_program.invalidate_tex1 t.line;

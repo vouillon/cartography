@@ -316,8 +316,9 @@ let restyled t =
 (* The texts are coloured when drawn, but not the signs of the road numbers: only the
    dark theme has others. *)
 let set_theme t theme =
-  let dark = function Map_theme.Dark -> true | _ -> false in
-  let changed = not (Bool.equal (dark theme) (dark t.theme)) in
+  let changed =
+    not (Bool.equal (Map_theme.is_dark theme) (Map_theme.is_dark t.theme))
+  in
   t.theme <- theme;
   if changed then begin
     Pair_tbl.reset t.pre;

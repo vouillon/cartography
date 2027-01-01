@@ -3,6 +3,7 @@ open Map_pack
 type t = General | Outdoor | Cycling | Dark
 
 let all = [ General; Outdoor; Cycling; Dark ]
+let is_dark = function Dark -> true | General | Outdoor | Cycling -> false
 
 let of_string s =
   match String.lowercase_ascii (String.trim s) with
@@ -539,17 +540,17 @@ let apply_layers theme classes layers =
       in
       match (name, l.pass) with
       | "building", Fill when glass.(l.cls) ->
-          recolour (fun _ -> hex (if theme == Dark then 0x2f4355 else 0xc3d6e0))
+          recolour (fun _ -> hex (if is_dark theme then 0x2f4355 else 0xc3d6e0))
       | "building", Fill when Option.is_some metal.(l.cls) ->
           recolour (fun _ ->
               hex
                 (match metal.(l.cls) with
-                | Some Gold -> if theme == Dark then 0x8c7233 else 0xe6c46a
-                | _ -> if theme == Dark then 0x40655a else 0xa9d0c0))
+                | Some Gold -> if is_dark theme then 0x8c7233 else 0xe6c46a
+                | _ -> if is_dark theme then 0x40655a else 0xa9d0c0))
       | ("building" | "building_major" | "building_light"), Fill
         when Option.is_none l.paint.pattern && not part.(l.cls) ->
           recolour (roof theme l.bucket)
-      | _, Casing when theme != Dark -> recolour (warm_casing name)
+      | _, Casing when not (is_dark theme) -> recolour (warm_casing name)
       | _ -> l)
 
 type routes = { cycling : bool option; hiking : bool option }
@@ -585,7 +586,7 @@ let apply_routes theme routes classes layers =
         in
         let colour =
           if not shown then { p.colour with a = 0. }
-          else if theme == Dark then hex ~a:p.colour.a dark
+          else if is_dark theme then hex ~a:p.colour.a dark
           else p.colour
         in
         { l with paint = { p with colour } }
@@ -629,7 +630,7 @@ let apply_manifest theme (m : Map_manifest.t) =
    borders: the roads and rivers are darker there, these two lighter. The colour below
    the first zoom, blending into that of the map at the second. *)
 let low_zoom theme cls (l : Map_manifest.layer) =
-  let dark = theme == Dark in
+  let dark = is_dark theme in
   let base =
     List.fold_left
       (fun n suffix ->

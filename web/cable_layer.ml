@@ -814,7 +814,7 @@ let draw_3d ?(fast = false) t (cam : Camera.t) ~view_zoom ~tilt ~cover
       gl##uniform1f t.u_h0 (Js.float h0);
       gl##uniform2f t.u_half_px (Js.float (0.5 *. w)) (Js.float (0.5 *. h));
       gl##uniform1f t.u_dpr (Js.float cam.dpr);
-      let dark = theme == Map_theme.Dark in
+      let dark = Map_theme.is_dark theme in
       let eye_d = 0.75 *. cam.height in
       let px_per_metre = g *. Camera.pixels_per_unit cam in
       let haze_dist = Float.max (14_000. *. px_per_metre) (2.4 *. eye_d) in
