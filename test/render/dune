@@ -59,7 +59,9 @@
   osm_routing
   compiler-libs.common)
  ; The names of classes in it
- (deps %{project_root}/osm/render/format/map_theme.ml))
+ (deps
+  %{project_root}/osm/render/format/map_theme.ml
+  %{project_root}/osm/render/format/theme_calm.ml))
 
 ; The search index and the metro lines, on synthetic tables.
 

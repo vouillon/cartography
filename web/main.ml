@@ -4648,7 +4648,7 @@ let install_controls app =
                      Js._false);
                Dom.appendChild pop btn;
                (Some th, btn))
-             Map_theme.all
+             Map_theme.[ General; Outdoor; Cycling; Dark ]
       in
       app.theme_buttons <- btns;
       ignore
