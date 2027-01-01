@@ -47,6 +47,8 @@ type tilt = {
       (** [(cx, cy, zoom, bearing, pitch)] of the previous tilted frame. *)
   mutable last_cam_ms : float;
       (** Timestamp when the tilted camera last changed. *)
+  mutable distant_rr : int;
+      (** Round-robin starting offset across distant loaders while moving. *)
 }
 
 type app = {
@@ -482,12 +484,34 @@ let draw_tilted app tilt r l ~h0 ~pitch_moving =
     | Some b -> Some (Float.min b cap)
     | None -> Some cap
   in
-  let near_budget = if in_motion then cap_budget 3. else app.chunk_budget in
-  let distant_budget = if in_motion then cap_budget 1.5 else app.chunk_budget in
+  let total_budget = if in_motion then cap_budget 3. else app.chunk_budget in
+  let n_pics = Array.length v.pictures in
+  let has_distant_queued =
+    in_motion
+    &&
+    let rec check i =
+      if i >= n_pics then false
+      else
+        let d = tilt.distant.(i - 2) in
+        (Lazy.is_val d && Chunk_loader.queued (fst (Lazy.force d)) > 0)
+        || check (i + 1)
+    in
+    check 2
+  in
+  let near_budget =
+    if not in_motion then app.chunk_budget
+    else if has_distant_queued then cap_budget 2.2
+    else total_budget
+  in
+  let distant_budget =
+    if not in_motion then app.chunk_budget
+    else if Chunk_loader.queued l > 0 then cap_budget 1.0
+    else cap_budget 1.5
+  in
   (* Over a relief the zoom changes as the view moves: the levels stay for longer. The
      relief of each picture but the first is a level coarser, as its pixels are. *)
   Chunk_loader.set_hysteresis l 0.7;
-  Chunk_loader.set_budget l near_budget;
+  Chunk_loader.set_budget ?total:total_budget l near_budget;
   Chunk_loader.update l v.pictures.(1);
   let relief i =
     if not app.relief_enabled then None
@@ -496,11 +520,17 @@ let draw_tilted app tilt r l ~h0 ~pitch_moving =
     else Some (snd (Lazy.force tilt.distant.(i - 2)))
   in
   let loader i = if i < 2 then l else fst (Lazy.force tilt.distant.(i - 2)) in
-  for i = 2 to Array.length v.pictures - 1 do
-    let l' = loader i in
-    Chunk_loader.set_budget l' distant_budget;
-    Chunk_loader.update ~keep_spent:true l' v.pictures.(i)
-  done;
+  let n_dist = max 0 (n_pics - 2) in
+  if n_dist > 0 then begin
+    let start = if in_motion then tilt.distant_rr mod n_dist else 0 in
+    for k = 0 to n_dist - 1 do
+      let i = 2 + ((start + k) mod n_dist) in
+      let l' = loader i in
+      Chunk_loader.set_budget ?total:total_budget l' distant_budget;
+      Chunk_loader.update ~keep_spent:true l' v.pictures.(i)
+    done;
+    if in_motion then tilt.distant_rr <- (start + 1) mod n_dist
+  end;
   let update_relief () =
     for i = 0 to Array.length v.pictures - 1 do
       Option.iter
@@ -4961,8 +4991,9 @@ let attach_late app routing =
 
 let start ?(theme = Map_theme.General) ?(theme_auto = false)
     ?(routes = Map_theme.theme_routes) ?(text_scale = 1.) ?(metro = false)
-    ?labels ?relief hud ~url ~scene ~gl ~canvas ~(frame : Map_pack.frame)
-    ~background ~info ~overlays ~zero_copy ~routing =
+    ?chunk_budget ?make_tilt ?(initial_pitch = 0.) ?labels ?relief hud ~url
+    ~scene ~gl ~canvas ~(frame : Map_pack.frame) ~background ~info ~overlays
+    ~zero_copy ~routing =
   let cam = Camera.create () in
   let motion =
     Motion.create cam
@@ -5071,11 +5102,11 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
       base = Float.nan;
       tilting = false;
       tilt_label_timer = false;
-      chunk_budget = Some 8.;
+      chunk_budget = Option.value chunk_budget ~default:(Some 8.);
       version = 0;
       changed = false;
       tilt = None;
-      make_tilt = (fun () -> None);
+      make_tilt = Option.value make_tilt ~default:(fun () -> None);
       update_tilt = ignore;
       turning = false;
       gesturing = false;
@@ -5164,6 +5195,11 @@ let start ?(theme = Map_theme.General) ?(theme_auto = false)
   Option.iter
     (fun (lon, lat, zoom, bearing) -> set_view app ~bearing ~lon ~lat ~zoom)
     initial_view;
+  if initial_pitch >. 0. then begin
+    let p = Float.min Camera.max_pitch initial_pitch in
+    app.pitch <- p;
+    Camera.set_pitch app.cam p
+  end;
   open_hash_pin app;
   (* A link to another view pasted in the address bar. *)
   ignore
@@ -5616,6 +5652,13 @@ let start_map hud url buf ~fetch_ms ~routing =
     | Some d when Float.is_finite d && d >. 0. -> d
     | _ -> Js.to_float window##.devicePixelRatio
   in
+  let initial_pitch =
+    match Option.bind (param "pitch") float_of_string_opt with
+    | Some p
+      when p >. 0. && Option.is_some relief && not (List.is_empty dem_urls) ->
+        Float.min Camera.max_pitch p
+    | _ -> 0.
+  in
   let pages =
     Map_pages.create ?store:!Offline.store m
       ~url:(Filename.concat (Filename.dirname url) m.paging.index)
@@ -5652,32 +5695,46 @@ let start_map hud url buf ~fetch_ms ~routing =
             Camera.set_bearing cam bearing
           end)
         initial_view;
-      let k =
-        match Option.bind (param "tier") int_of_string_opt with
-        | Some t when t >= 0 && t < Array.length m.tiers -> t
-        | _ ->
-            Chunk_policy.choose_tier m.tiers ~current:None ~hysteresis:0.3
-              ~zoom:cam.zoom
+      if initial_pitch >. 0. then Camera.set_pitch cam initial_pitch;
+      let pages_for ~with_labels (c : Camera.t) =
+        let k =
+          match Option.bind (param "tier") int_of_string_opt with
+          | Some t when t >= 0 && t < Array.length m.tiers -> t
+          | _ ->
+              Chunk_policy.choose_tier m.tiers ~current:None ~hysteresis:0.3
+                ~zoom:c.zoom
+        in
+        let box_of margin =
+          let min_x, min_y, max_x, max_y = Camera.view_box c ~margin in
+          { Map_chunk.min_x; min_y; max_x; max_y }
+        in
+        let view = box_of 0. and wide = box_of 0.1 in
+        let missing labels tier box =
+          Map_manifest.missing_pages m ~labels ~tier box
+        in
+        let label_pages =
+          if not (with_labels && labels_enabled) then []
+          else
+            List.filter
+              (fun j ->
+                let z = Map_manifest.label_tier_min_zoom m j in
+                z <=. 0. || c.zoom >=. z)
+              (Map_manifest.label_tiers_of m ~tier:k)
+            |> List.concat_map (fun j -> missing true j wide)
+        in
+        missing false k wide @ missing false 0 view @ label_pages
       in
-      let box_of margin =
-        let min_x, min_y, max_x, max_y = Camera.view_box cam ~margin in
-        { Map_chunk.min_x; min_y; max_x; max_y }
+      let all =
+        if initial_pitch >. 0. then (
+          let tv = Terrain_view.views cam ~below:0. in
+          let pics = tv.pictures in
+          let acc = ref (pages_for ~with_labels:true pics.(1)) in
+          for i = 2 to Array.length pics - 1 do
+            acc := pages_for ~with_labels:false pics.(i) @ !acc
+          done;
+          !acc)
+        else pages_for ~with_labels:true cam
       in
-      let view = box_of 0. and wide = box_of 0.1 in
-      let missing labels tier box =
-        Map_manifest.missing_pages m ~labels ~tier box
-      in
-      let label_pages =
-        if not labels_enabled then []
-        else
-          List.filter
-            (fun j ->
-              let z = Map_manifest.label_tier_min_zoom m j in
-              z <=. 0. || cam.zoom >=. z)
-            (Map_manifest.label_tiers_of m ~tier:k)
-          |> List.concat_map (fun j -> missing true j wide)
-      in
-      let all = missing false k wide @ missing false 0 view @ label_pages in
       if not (List.is_empty all) then
         Map_pages.request pages all ~on_error:ignore
     end
@@ -5917,8 +5974,37 @@ let start_map hud url buf ~fetch_ms ~routing =
       (Js.wrap_callback (fun () ->
            Js.bool (Chunk_loader.stats loader).zero_copy))
   in
+  let make_tilt () =
+    match (relief, dem_urls) with
+    | None, _ | _, [] -> None
+    | Some _, urls ->
+        Option.map
+          (fun view ->
+            {
+              view;
+              middle =
+                lazy
+                  (Relief.create gl ~labels:false ~store:!Offline.store ~urls
+                     ~capacity:160 ~on_change);
+              distant =
+                Array.init 3 (fun _ ->
+                    lazy
+                      (let ld = afar_loader () in
+                       Chunk_loader.share_budget ~from:loader ld;
+                       ( ld,
+                         Relief.create gl ~labels:false ~store:!Offline.store
+                           ~urls ~capacity:128 ~on_change )));
+              dense_buildings = false;
+              in_motion = false;
+              last_cam = None;
+              last_cam_ms = 0.;
+              distant_rr = 0;
+            })
+          (Terrain_view.create gl)
+  in
   let a =
-    start ~theme ~theme_auto ~routes ~text_scale ~metro ?labels ?relief hud ~url
+    start ~theme ~theme_auto ~routes ~text_scale ~metro ~chunk_budget:budget
+      ~make_tilt ~initial_pitch ?labels ?relief hud ~url
       ~scene:(Chunked (renderer, loader))
       ~gl ~canvas ~frame:m.frame
       ~background:(Chunk_renderer.background renderer)
@@ -5927,37 +6013,6 @@ let start_map hud url buf ~fetch_ms ~routing =
       ~zero_copy ~routing
   in
   app := Some a;
-  a.chunk_budget <- budget;
-  a.make_tilt <-
-    (fun () ->
-      match (relief, dem_urls) with
-      | None, _ | _, [] -> None
-      | Some _, urls ->
-          Option.map
-            (fun view ->
-              {
-                view;
-                middle =
-                  lazy
-                    (Relief.create gl ~labels:false ~store:!Offline.store ~urls
-                       ~capacity:160 ~on_change);
-                distant =
-                  Array.init 3 (fun _ ->
-                      lazy
-                        (let ld = afar_loader () in
-                         Chunk_loader.share_budget ~from:loader ld;
-                         ( ld,
-                           Relief.create gl ~labels:false ~store:!Offline.store
-                             ~urls ~capacity:128 ~on_change )));
-                dense_buildings = false;
-                in_motion = false;
-                last_cam = None;
-                last_cam_ms = 0.;
-              })
-            (Terrain_view.create gl));
-  (match Option.bind (param "pitch") float_of_string_opt with
-  | Some p when p >. 0. -> a.pitch <- Float.min Camera.max_pitch p
-  | _ -> ());
   install_context_loss a;
   (* M8: the manifest's chunks for the offline store, named regions CTA and drawer. *)
   Offline.register_map ~url pages;

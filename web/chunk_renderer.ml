@@ -736,7 +736,7 @@ type t = {
   fp : fill_program Lazy.t;
   plain_fp : fill_program Lazy.t;
   flat_fp : fill_program;
-  pat : pattern_program;
+  pat : pattern_program Lazy.t;
   cov : cov_program;
   bg_grain : bg_program option;
   river : (Line_program.solid_prog * grain_locs) Lazy.t option;
@@ -1011,9 +1011,6 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
         (ext, p_flat, p_plain, p_lc))
       md_ext
   in
-  let p_pat =
-    start_fill_program gl ~name:"chunk pattern" ~fragment:pattern_fragment
-  in
   let p_cov =
     Gl.start_program gl ~name:"chunk cov" ~vertex:cov_vertex
       ~fragment:cov_fragment
@@ -1025,6 +1022,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
         (Gl.start_program gl ~name:"chunk bg grain" ~vertex:cov_vertex
            ~fragment:fill_fragment_bg_grain)
   in
+  let p_line = Line_program.start gl in
   let fp_eager =
     Option.map (fun p -> finish_fill_program gl p ~has_grain:grain) p_fp
   in
@@ -1099,18 +1097,24 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
         with Failure _ -> None)
   in
   let pat =
-    let pp = finish_fill_program gl p_pat ~has_grain:false in
-    {
-      pp;
-      p_half_viewport = Gl.uniform gl pp.fp "u_half_viewport";
-      p_rot = Gl.uniform gl pp.fp "u_rot";
-      p_kind = Gl.uniform gl pp.fp "u_kind";
-      p_pat = Gl.uniform gl pp.fp "u_pat";
-      p_inv = Gl.uniform gl pp.fp "u_inv";
-      p_dir = Gl.uniform gl pp.fp "u_dir";
-      p_step0 = Gl.uniform gl pp.fp "u_step0";
-      p_step1 = Gl.uniform gl pp.fp "u_step1";
-    }
+    lazy
+      (let pp =
+         finish_fill_program gl
+           (start_fill_program gl ~name:"chunk pattern"
+              ~fragment:pattern_fragment)
+           ~has_grain:false
+       in
+       {
+         pp;
+         p_half_viewport = Gl.uniform gl pp.fp "u_half_viewport";
+         p_rot = Gl.uniform gl pp.fp "u_rot";
+         p_kind = Gl.uniform gl pp.fp "u_kind";
+         p_pat = Gl.uniform gl pp.fp "u_pat";
+         p_inv = Gl.uniform gl pp.fp "u_inv";
+         p_dir = Gl.uniform gl pp.fp "u_dir";
+         p_step0 = Gl.uniform gl pp.fp "u_step0";
+         p_step1 = Gl.uniform gl pp.fp "u_step1";
+       })
   in
   let cov =
     let cp = Gl.finish_program gl p_cov in
@@ -1162,8 +1166,8 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
              start_fill_program gl ~name:"shore mask" ~fragment:fill_fragment
            and p_tint =
              start_fill_program gl ~name:"shore tint" ~fragment:Shore.tint
-           in
-           let sh = Shore.create gl in
+           and p_sh = Shore.start gl in
+           let sh = Shore.finish gl p_sh in
            let mask = finish_fill_program gl p_mask ~has_grain:false in
            let tint = finish_fill_program gl p_tint ~has_grain:false in
            gl##uniform1i (Gl.uniform gl tint.fp "u_shore") 3;
@@ -1325,7 +1329,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
           Extrude.extent ~cls ~bucket:(key mod m.buckets)
         else None)
   in
-  let line = Line_program.create gl in
+  let line = Line_program.finish gl p_line in
   let t =
     {
       id;
@@ -3425,13 +3429,14 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
               end
           | None -> ())
       | `Pattern ->
-          gl##useProgram t.pat.pp.fp;
+          let pat = Lazy.force t.pat in
+          gl##useProgram pat.pp.fp;
           gl##bindVertexArray t.vao;
           gl##activeTexture gl##._TEXTURE0;
           if not !pattern_scale_set then begin
-            set_scale t.pat.pp.f_scale;
-            gl##uniform2f t.pat.p_rot (Js.float cam.cos) (Js.float cam.sin);
-            gl##uniform2f t.pat.p_half_viewport
+            set_scale pat.pp.f_scale;
+            gl##uniform2f pat.p_rot (Js.float cam.cos) (Js.float cam.sin);
+            gl##uniform2f pat.p_half_viewport
               (Js.float (w /. 2.))
               (Js.float (h /. 2.));
             pattern_scale_set := true
@@ -3447,7 +3452,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
   (* A pattern layer's uniforms at this view (Pattern.steps, Pattern.phase): the view
      centre on the Mercator plane in float64. *)
   let set_pattern (q : Map_pack.pattern) colour =
-    let pp = t.pat in
+    let pp = Lazy.force t.pat in
     Line_program.set_colour gl pp.pp.f_colour colour;
     gl##uniform1i pp.p_kind
       (match q.kind with
@@ -5142,13 +5147,14 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                                       end;
                                       fp
                                   | Some q ->
+                                      let pat = Lazy.force t.pat in
                                       use `Pattern;
                                       if !first then begin
                                         set_pattern q colour;
-                                        gl##uniform1f t.pat.pp.f_depth
+                                        gl##uniform1f pat.pp.f_depth
                                           (Js.float z)
                                       end;
-                                      t.pat.pp
+                                      pat.pp
                                 in
                                 first := false;
                                 gl##bindTexture gl##._TEXTURE_2D_ c.texture;

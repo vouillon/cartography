@@ -108,8 +108,14 @@
       pf[key] = p;
     } catch (_) {}
   };
+  let storeWarm = false;
+  if (params.get('storeclear') === '1') {
+    try { localStorage.removeItem('osm-ng:store-warm'); } catch (_) {}
+  } else if (window.__preStore && !params.get('manifestwait')) {
+    try { storeWarm = localStorage.getItem('osm-ng:store-warm') === '1'; } catch (_) {}
+  }
   if (mapUrl) {
-    grab(mapUrl, mapUrl, { cache: 'no-cache' });
+    if (!storeWarm) grab(mapUrl, mapUrl, { cache: 'no-cache' });
     if (dec !== 'ocaml' && dec !== 'bytes') {
       const metaTri = document.querySelector('meta[name="tricodec-url"]');
       const local = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
@@ -119,8 +125,10 @@
       if (triUrl) grab(triUrl, triUrl);
     }
   }
-  for (const u of demUrls) {
-    grab(u + '#0-262143', u, { headers: { Range: 'bytes=0-262143' } });
+  if (!storeWarm) {
+    for (const u of demUrls) {
+      grab(u + '#0-262143', u, { headers: { Range: 'bytes=0-262143' } });
+    }
   }
 })();
 </script>

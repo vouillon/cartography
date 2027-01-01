@@ -250,8 +250,9 @@ type label_request = {
 
 val label_request : t -> label_request
 val stats : t -> stats
+val queued : t -> int
 val set_hysteresis : t -> float -> unit
-val set_budget : t -> float option -> unit
+val set_budget : ?total:float -> t -> float option -> unit
 
 val share_budget : from:t -> t -> unit
 (** Shares the per-frame upload-time accumulator from [from] into the second

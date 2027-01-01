@@ -3,7 +3,10 @@
     Texture unit 3 is its own. *)
 
 type t
+type pending
 
+val start : Gl.ctx -> pending
+val finish : Gl.ctx -> pending -> t
 val create : Gl.ctx -> t
 
 val tint : string

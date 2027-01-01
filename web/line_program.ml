@@ -904,19 +904,28 @@ let create_solid (gl : Gl.ctx) ~name ~shade =
     ~fragment:(solid_fragment shade)
   |> finish_solid gl
 
-let create (gl : Gl.ctx) =
+type pending = {
+  p_solid : Gl.pending_program;
+  p_dashed : Gl.pending_program;
+  p_deco : Gl.pending_program;
+}
+
+let start (gl : Gl.ctx) =
   (* Submit all 3 line programs before querying LINK_STATUS so ANGLE compiles
-     them in parallel. *)
-  let p_solid =
-    Gl.start_program gl ~name:"line solid" ~vertex:solid_vertex
-      ~fragment:(solid_fragment "vec4 stroke_colour(vec4 c) { return c; }")
-  and p_dashed =
-    Gl.start_program gl ~name:"line dashed" ~vertex:dashed_vertex
-      ~fragment:dashed_fragment
-  and p_deco =
-    Gl.start_program gl ~name:"line deco" ~vertex:deco_vertex
-      ~fragment:deco_fragment
-  in
+     them in parallel (and callers can overlap them with other shader batches). *)
+  {
+    p_solid =
+      Gl.start_program gl ~name:"line solid" ~vertex:solid_vertex
+        ~fragment:(solid_fragment "vec4 stroke_colour(vec4 c) { return c; }");
+    p_dashed =
+      Gl.start_program gl ~name:"line dashed" ~vertex:dashed_vertex
+        ~fragment:dashed_fragment;
+    p_deco =
+      Gl.start_program gl ~name:"line deco" ~vertex:deco_vertex
+        ~fragment:deco_fragment;
+  }
+
+let finish (gl : Gl.ctx) { p_solid; p_dashed; p_deco } =
   let solid, _ = finish_solid gl p_solid in
   let dp = Gl.finish_program gl p_dashed in
   gl##useProgram dp;
@@ -1046,6 +1055,8 @@ let create (gl : Gl.ctx) =
     last_dist_shift = min_int;
     last_dash_p = nan;
   }
+
+let create gl = finish gl (start gl)
 
 let premultiplied (c : Map_format.Map_pack.colour) =
   (c.r *. c.a, c.g *. c.a, c.b *. c.a, c.a)

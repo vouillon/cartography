@@ -115,6 +115,13 @@ let ask_persist t =
           t.persisted <- Some (Js.to_bool (Js.Unsafe.coerce b)))
       |> Promise.catch (fun _ -> Promise.resolve ()))
 
+let mark_warm warm =
+  try
+    Js.Optdef.iter Dom_html.window##.localStorage (fun ls ->
+        let k = Js.string "osm-ng:store-warm" in
+        if warm then ls##setItem k (Js.string "1") else ls##removeItem k)
+  with _ -> ()
+
 let create ?(cap = -1.) ?(clear = false) ?(verify = false)
     ?(script = "store_worker.js") () =
   let g = Js.Unsafe.global in
@@ -122,6 +129,7 @@ let create ?(cap = -1.) ?(clear = false) ?(verify = false)
   let pre = Js.Unsafe.get g pre_key in
   let has_pre = present pre in
   if has_pre then Js.Unsafe.delete g pre_key;
+  if clear then mark_warm false;
   let use_pre =
     has_pre && cap =. -1. && (not clear)
     && String.equal script "store_worker.js"
@@ -448,7 +456,7 @@ let fetch_manifest ?(load = fetch_network) ?(wait = default_wait)
           { buf; origin = Network; identity = ""; previous = None })
   | Some t ->
       let key = absolute url in
-      let net =
+      let start_net () =
         load url
         |> Promise.then_
              ~on_error:(fun e -> Promise.resolve (Error e))
@@ -497,17 +505,19 @@ let fetch_manifest ?(load = fetch_network) ?(wait = default_wait)
         send buf
         |> Promise.map (fun d ->
             if defined d "error" then fallback
-            else
+            else begin
+              mark_warm true;
               let identity = to_string (get_field d "identity") in
               let previous =
                 match opt_string d "previous" with
                 | Some p when not (String.equal p identity) -> Some p
                 | _ -> None
               in
-              { buf; origin = Network; identity; previous })
+              { buf; origin = Network; identity; previous }
+            end)
         |> Promise.catch (fun _ -> Promise.resolve fallback)
       in
-      let revalidate m =
+      let revalidate_with net m =
         ignore
           (Promise.then_
              (function
@@ -528,13 +538,24 @@ let fetch_manifest ?(load = fetch_network) ?(wait = default_wait)
       if prefer_stored then
         stored ~offline:(not (Js.to_bool Dom_html.window##.navigator##.onLine))
         |> Promise.then_ (function
-          | Some m -> revalidate m
+          | Some m ->
+              mark_warm true;
+              (* Defer background revalidation until after startup settles so
+                 repeat visits don't contend on HTTP/OPFS before first draw. *)
+              ignore
+                (after 1500.
+                 |> Promise.then_ (fun () ->
+                     revalidate_with (start_net ()) m |> Promise.map ignore)
+                 |> Promise.catch (fun _ -> Promise.resolve ())
+                  : unit Promise.t);
+              Promise.resolve m
           | None ->
               Promise.then_
                 (function
                   | Ok buf -> from_network buf | Error e -> Promise.reject e)
-                net)
+                (start_net ()))
       else
+        let net = start_net () in
         (* The network's answer when it comes in time; else the stored copy, without
            waiting for a slow network: its answer is then for the next visit. *)
         Promise.race
@@ -561,7 +582,7 @@ let fetch_manifest ?(load = fetch_network) ?(wait = default_wait)
                         | Ok buf -> from_network buf
                         | Error e -> Promise.reject e)
                       net
-                | Some m -> revalidate m))
+                | Some m -> revalidate_with net m))
 
 let keep_aside t ~url (buf : Typed_array.arrayBuffer Js.t) =
   let copy = buf##slice 0 buf##.byteLength in
@@ -713,6 +734,7 @@ let sync t =
 let idle t = request t [ ("op", str "idle") ] |> Promise.map ignore
 
 let clear t =
+  mark_warm false;
   request t [ ("op", str "clear") ]
   |> Promise.map (fun _ -> String_tbl.reset (t : t).keys)
 

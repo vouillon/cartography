@@ -498,7 +498,11 @@ let cached_progs : (Gl.ctx * prog * prog) option ref = ref None
 
 let shared_progs (gl : Gl.ctx) =
   match !cached_progs with
-  | Some (g, interior, blended_prog) when g == gl -> (interior, blended_prog)
+  | Some (g, interior, blended_prog)
+    when g == gl
+         && Js.to_bool (gl##isProgram interior.p)
+         && Js.to_bool (gl##isProgram blended_prog.p) ->
+      (interior, blended_prog)
   | _ ->
       let p0 =
         Gl.start_program gl ~name:"relief interior" ~vertex
@@ -1429,7 +1433,7 @@ type heights_prog = {
   h_slot : int WebGL.uniformLocation Js.t;
 }
 
-let heights_program : heights_prog option ref = ref None
+let heights_program : (Gl.ctx * heights_prog) option ref = ref None
 
 let draw_heights t frame (cam : Camera.t) ~h0 =
   match t.state with
@@ -1437,8 +1441,8 @@ let draw_heights t frame (cam : Camera.t) ~h0 =
       let gl = t.gl in
       let p =
         match !heights_program with
-        | Some p -> p
-        | None ->
+        | Some (g, p) when g == gl && Js.to_bool (gl##isProgram p.hp) -> p
+        | _ ->
             let hp =
               Gl.program gl ~name:"heights" ~vertex:height_vertex
                 ~fragment:height_fragment
@@ -1456,7 +1460,7 @@ let draw_heights t frame (cam : Camera.t) ~h0 =
                 h_slot = u "u_slot";
               }
             in
-            heights_program := Some p;
+            heights_program := Some (gl, p);
             p
       in
       let x, y, _, _ = geometry frame cam first.z in

@@ -153,11 +153,17 @@ type t = {
   mutable deliveries : delivery list;
   mutable deliveries_len : int;
   mutable budget : float option;
-      (** ms of chunk reading and uploading per frame ({!update}). *)
+      (** Per-loader ms of chunk reading and uploading per frame ({!update}). *)
+  mutable total_budget : float option;
+      (** Shared ms cap across loaders sharing [spent] (defaults to [budget]).
+      *)
   queue : pending Queue.t array;
       (** Five priority buckets (rank 0..4), FIFO each. *)
   mutable queue_len : int;
-  mutable spent : float ref;  (** Of the budget, since the last {!update}. *)
+  mutable self_spent : float;
+      (** This loader's upload time since its last {!update}. *)
+  mutable spent : float ref;
+      (** Shared upload time since the last resetting {!update}. *)
   mutable slice : bool;  (** A task to work on the queue is scheduled. *)
   mutable zero_copy : bool;
   store : Store.t option;
@@ -257,8 +263,10 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6)
     deliveries = [];
     deliveries_len = 0;
     budget;
+    total_budget = budget;
     queue = Array.init 5 (fun _ -> Queue.create ());
     queue_len = 0;
+    self_spent = 0.;
     spent = ref 0.;
     slice = false;
     zero_copy = false;
@@ -723,32 +731,38 @@ let refresh_queue t =
    no longer wanted when its turn comes is dropped. Returns the chunks read. *)
 let drain t =
   let n = ref 0 in
+  let capped () =
+    (match t.budget with Some b -> t.self_spent >=. b | None -> false)
+    || match t.total_budget with Some tb -> !(t.spent) >=. tb | None -> false
+  in
   let rec go () =
-    match t.budget with
-    | Some b when !(t.spent) >=. b -> ()
-    | _ -> (
-        match take t with
-        | None -> ()
-        | Some p ->
-            if t.states.(p.p_chunk) == Loading then
-              if is_wanted t p.p_chunk then begin
-                let t0 = now () in
-                (match p.p_payload with
-                | Raw { p_buf; p_src; p_pos } ->
-                    receive_chunk t p.p_chunk p_buf p_src ~pos:p_pos ~nth:!n
-                | Decoded { p_decoded; p_decode_ms; p_recycle } ->
-                    receive_decoded t p.p_chunk p_decoded p_decode_ms
-                      ~recycle:p_recycle ~nth:!n);
-                incr n;
-                if Option.is_some t.budget then
-                  t.spent := !(t.spent) +. (now () -. t0)
+    if capped () then ()
+    else
+      match take t with
+      | None -> ()
+      | Some p ->
+          if t.states.(p.p_chunk) == Loading then
+            if is_wanted t p.p_chunk then begin
+              let t0 = now () in
+              (match p.p_payload with
+              | Raw { p_buf; p_src; p_pos } ->
+                  receive_chunk t p.p_chunk p_buf p_src ~pos:p_pos ~nth:!n
+              | Decoded { p_decoded; p_decode_ms; p_recycle } ->
+                  receive_decoded t p.p_chunk p_decoded p_decode_ms
+                    ~recycle:p_recycle ~nth:!n);
+              incr n;
+              if Option.is_some t.budget || Option.is_some t.total_budget then begin
+                let dt = now () -. t0 in
+                t.self_spent <- t.self_spent +. dt;
+                t.spent := !(t.spent) +. dt
               end
-              else begin
-                drop_payload p.p_payload;
-                t.states.(p.p_chunk) <- Absent
-              end
-            else drop_payload p.p_payload;
-            go ())
+            end
+            else begin
+              drop_payload p.p_payload;
+              t.states.(p.p_chunk) <- Absent
+            end
+          else drop_payload p.p_payload;
+          go ()
   in
   go ();
   !n
@@ -1361,6 +1375,7 @@ let schedule_slice t =
   end
 
 let update ?(keep_spent = false) t (cam : Camera.t) =
+  t.self_spent <- 0.;
   if not keep_spent then t.spent := 0.;
   let same_cam =
     match t.last_cam with
@@ -1577,8 +1592,13 @@ let stats t =
     early_labels = t.early_labels;
   }
 
+let queued t = t.queue_len
 let set_hysteresis t h = t.hysteresis <- h
-let set_budget t b = t.budget <- b
+
+let set_budget ?total t b =
+  t.budget <- b;
+  t.total_budget <- (match total with Some _ -> total | None -> b)
+
 let share_budget ~from dst = dst.spent <- from.spent
 
 let complete t =
@@ -1635,6 +1655,7 @@ let reset t =
     (fun dw -> Decode_worker.cancel dw ~generation:t.generation)
     t.decode_worker;
   t.dirty := true;
+  t.self_spent <- 0.;
   t.spent := 0.;
   t.view_loaded <- true;
   t.unloaded_at <- 0.;

@@ -48,8 +48,13 @@ type t = {
   s_texel : [ `vec2 ] WebGL.uniformLocation Js.t;
 }
 
-let create gl =
-  let q = Gl.program gl ~name:"shore shade" ~vertex:Blur.quad ~fragment:shade in
+type pending = Gl.pending_program
+
+let start gl =
+  Gl.start_program gl ~name:"shore shade" ~vertex:Blur.quad ~fragment:shade
+
+let finish gl pend =
+  let q = Gl.finish_program gl pend in
   gl##useProgram q;
   gl##uniform1i (Gl.uniform gl q "u_tex") 0;
   {
@@ -59,6 +64,8 @@ let create gl =
     s_reach = Gl.uniform gl q "u_reach";
     s_texel = Gl.uniform gl q "u_texel";
   }
+
+let create gl = finish gl (start gl)
 
 (* The size of the mask, a texel for [factor] device pixels, no larger than the view: what
    is beyond may not be loaded, and would look like land. The blur repeats its border

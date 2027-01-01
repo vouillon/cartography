@@ -120,6 +120,9 @@ type t = {
   mutable vel_x : float;
   mutable vel_y : float;
       (** Smoothed world-space pan velocity (frame units per ms). *)
+  mutable prev_speed : float;
+      (** Previous frame's smoothed pan speed, to attenuate lead when slowing.
+      *)
   height_views : Camera.t option array;
       (** North up; of the layers, of the pictures from the third. *)
   waiting : float array;
@@ -801,6 +804,7 @@ let create (gl : Gl.ctx) =
             prev_cam = None;
             vel_x = 0.;
             vel_y = 0.;
+            prev_speed = 0.;
             height_views = Array.make 4 None;
             cell = 0.;
             drawn_h0 = Array.make 4 0.;
@@ -1299,7 +1303,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~moving ~version ~chunk_stamp
   let close i (c : Camera.t) (w : Camera.t) =
     let x, y = Camera.offset w (c.cx, c.cy) in
     let reach, zoom, turn =
-      if i = 0 then (0.03, 0.015, 2.)
+      if i = 0 then (0.035, 0.015, 2.)
       else if i = 1 then (0.06, 0.03, 5.)
       else if i = 2 then (0.10, 0.05, 8.)
       else (0.12, 0.06, 10.)
@@ -1310,6 +1314,7 @@ let update (t : t) (cam : Camera.t) (v : views) ~moving ~version ~chunk_stamp
     && Float.abs (Camera.difference c.bearing w.bearing) <=. turn
   in
   let time = Js.to_float Performance.performance##now in
+  let prev_speed = t.prev_speed in
   (match t.prev_cam with
   | Some (cx0, cy0, z0, t0) when moving ->
       let dt = time -. t0 in
@@ -1325,20 +1330,39 @@ let update (t : t) (cam : Camera.t) (v : views) ~moving ~version ~chunk_stamp
   | _ ->
       t.vel_x <- 0.;
       t.vel_y <- 0.);
+  let speed = Float.hypot t.vel_x t.vel_y in
+  t.prev_speed <- speed;
+  (* Only attenuate lead on sharp braking (e.g. stopping a drag), not on gentle
+     fling friction (~0.94/frame), so fast mobile flings still pan cleanly into
+     freshly baked pictures without under-leading. *)
+  let lead_scale =
+    if prev_speed >. 0. && speed <. 0.80 *. prev_speed then
+      let r = speed /. (0.80 *. prev_speed) in
+      r *. r
+    else 1.
+  in
   t.prev_cam <- Some (cam.cx, cam.cy, cam.zoom, time);
   (* During active panning, bias newly started pictures slightly ahead along the
-     smoothed pan direction (clamped within [slack]) so the camera pans into the
-     freshly baked picture instead of immediately out of it. *)
+     smoothed pan direction so the camera pans into the freshly baked picture.
+     Keep distant clamps strictly inside [close] so motion end does not force a
+     redundant post-motion re-bake of distant pictures. *)
   let lead_cam i (c : Camera.t) =
     if (not moving) || (t.vel_x =. 0. && t.vel_y =. 0.) then c
     else
-      let lead_ms = if i = 0 then 40. else if i = 1 then 55. else 65. in
+      let base_ms =
+        if i = 0 then 38. else if i = 1 then 48. else if i = 2 then 55. else 60.
+      in
+      let lead_ms = base_ms *. lead_scale in
       let s = Camera.pixels_per_unit c in
       let px, py =
         Camera.turn c (t.vel_x *. lead_ms *. s) (t.vel_y *. lead_ms *. s)
       in
-      let max_x = (if i = 0 then 0.09 else 0.12) *. c.width
-      and max_y = (if i = 0 then 0.11 else 0.12) *. c.height in
+      let max_x, max_y =
+        if i = 0 then (0.065 *. c.width, 0.075 *. c.height)
+        else if i = 1 then (0.058 *. c.width, 0.058 *. c.height)
+        else if i = 2 then (0.095 *. c.width, 0.095 *. c.height)
+        else (0.115 *. c.width, 0.115 *. c.height)
+      in
       let clamp v lim = Float.max (-.lim) (Float.min lim v) in
       let px = clamp px max_x and py = clamp py max_y in
       let ex, ny = Camera.unturn c (px /. s) (py /. s) in

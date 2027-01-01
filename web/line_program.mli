@@ -12,7 +12,10 @@
 open Js_of_ocaml
 
 type t
+type pending
 
+val start : Gl.ctx -> pending
+val finish : Gl.ctx -> pending -> t
 val create : Gl.ctx -> t
 val quads : t -> Quads.t
 

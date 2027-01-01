@@ -300,7 +300,7 @@ type t = {
       (** Those of [atlas_styles] at a text scale of 1. *)
   mutable text_scale : float;
   atlas : Text_atlas.t;
-  prog_2d : prog;
+  prog_2d : prog Lazy.t;
   prog_3d : prog Lazy.t;
   ubo : WebGL.buffer Js.t;
   palette : Typed_array.float32Array Js.t;
@@ -544,9 +544,10 @@ let create ?atlas_rows ?dpr ?remote ?(smooth_tier = -1) (gl : Gl.ctx)
     }
   in
   let prog_2d =
-    finish_prog ~tilted:false
-      (Gl.start_program gl ~name:"labels 2d" ~vertex:(vertex ~tilted:false)
-         ~fragment)
+    lazy
+      (finish_prog ~tilted:false
+         (Gl.start_program gl ~name:"labels 2d" ~vertex:(vertex ~tilted:false)
+            ~fragment))
   and prog_3d =
     lazy
       (finish_prog ~tilted:true
@@ -2366,7 +2367,8 @@ let declutter t (cam : Camera.t) ~below entries =
         cells x0 y0 x1 y1 (fun key -> t.dc_cells.(key) <- i :: t.dc_cells.(key))
       in
       let hidden = ref 0 in
-      let collides it strips =
+      let recent = ref false in
+      let geom_collides it strips =
         (it.c.line && path_length it *. ppu <. it.c.width)
         ||
         let hit = ref false in
@@ -2380,9 +2382,8 @@ let declutter t (cam : Camera.t) ~below entries =
         in
         let shown = Float.is_nan it.hid in
         let behind_limit = if shown then 0.01 else -0.005 in
-        (more >. 0. && time -. it.hid <. 600.)
-        || (Camera.tilted cam
-           && Camera.away cam (it.p.x, it.p.y) >. if shown then 2.6 else 2.45)
+        (Camera.tilted cam
+        && Camera.away cam (it.p.x, it.p.y) >. if shown then 2.6 else 2.45)
         || (item_boxes cam ~pad:1. it strips (fun x0 y0 x1 y1 ->
                 if not !hit then
                   hit :=
@@ -2397,35 +2398,48 @@ let declutter t (cam : Camera.t) ~below entries =
           if it.dir >. 0. && it.rank >= 0 then
             if (not (Float.is_nan it.hid)) && not (Camera.tilted cam) then
               incr hidden
-            else if collides it strips then begin
-              (* Hide immediately rather than fading over 150 ms while converging. *)
-              if not (Camera.tilted cam) then it.hid <- hidden_now
-              else if Float.is_nan it.hid then begin
-                (* It fades out from what it was, nothing for a new one. *)
-                let seen = Float.min 1. ((time -. it.t0) /. fade_in_ms) in
-                it.hid <- time -. (fade_out_ms *. (1. -. Float.max 0. seen))
-              end;
-              incr hidden
-            end
-            else begin
-              if not (Float.is_nan it.hid) then begin
-                it.hid <- Float.nan;
-                it.t0 <- time
-              end;
-              item_boxes cam ~pad:1. it strips add
-            end
+            else
+              let cooldown =
+                Camera.tilted cam
+                && (not (Float.is_nan it.hid))
+                && time -. it.hid <. 600.
+              in
+              if geom_collides it strips then begin
+                (* Hide immediately rather than fading over 150 ms while converging
+                   or during initial startup before labels are settled. *)
+                if (not (Camera.tilted cam)) || t.instant_initial then
+                  it.hid <- hidden_now
+                else if Float.is_nan it.hid then begin
+                  (* It fades out from what it was, nothing for a new one. *)
+                  let seen = Float.min 1. ((time -. it.t0) /. fade_in_ms) in
+                  if seen <=. 0. then it.hid <- hidden_now
+                  else it.hid <- time -. (fade_out_ms *. (1. -. seen))
+                end;
+                incr hidden
+              end
+              else if cooldown then begin
+                (* Blocked solely by the 600 ms anti-flicker cooldown: re-check once
+                   it expires so this label can reappear. *)
+                recent := true;
+                incr hidden
+              end
+              else begin
+                if not (Float.is_nan it.hid) then begin
+                  it.hid <- Float.nan;
+                  it.t0 <- time
+                end;
+                item_boxes cam ~pad:1. it strips add
+              end
           else if it.dir <. 0. then
             if not (Float.is_nan it.hid) then ()
-            else if collides it strips then begin
+            else if geom_collides it strips then begin
               it.hid <- hidden_now;
               it.t0 <- hidden_now
             end
             else item_boxes cam ~pad:1. it strips add)
         entries;
       t.hidden <- !hidden;
-      t.tilt_recent <-
-        Camera.tilted cam
-        && List.exists (fun (it, _, _, _) -> time -. it.hid <. 700.) entries;
+      t.tilt_recent <- Camera.tilted cam && !recent;
       let dt = now () -. t0 in
       t.declutter_ms <- dt;
       t.declutter_max_ms <- Float.max t.declutter_max_ms dt;
@@ -2607,6 +2621,13 @@ let layout t (cam : Camera.t) =
         t.step
     end;
     let time = t0 -. t.base in
+    if
+      t.instant_initial && t.layouts > 0
+      && (cam.cx <>. t.tilt_x || cam.cy <>. t.tilt_y
+        || cam.pitch <>. t.tilt_pitch
+         || cam.bearing <>. t.layout_bearing
+         || cam.zoom <>. t.layout_zoom)
+    then t.instant_initial <- false;
     t.tilt_x <- cam.cx;
     t.tilt_y <- cam.cy;
     t.tilt_pitch <- cam.pitch;
@@ -2952,7 +2973,7 @@ let draw ?tilt ?(h0 = 0.) ?(defer_layout = false) t (cam : Camera.t) =
       if w <=. 0. || h <=. 0. then 0
       else begin
         let pr =
-          if Option.is_some tilt then Lazy.force t.prog_3d else t.prog_2d
+          Lazy.force (if Option.is_some tilt then t.prog_3d else t.prog_2d)
         in
         gl##useProgram pr.program;
         Option.iter (fun persp -> Perspective.set gl persp tilt) pr.persp;

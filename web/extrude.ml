@@ -799,34 +799,41 @@ let create gl ~quads ~width ~grain =
           } ))
       pending
   in
-  let shade_prog =
+  let shadow_and_shade =
     lazy
-      (let shade =
-         Gl.program gl ~name:"shade of buildings" ~vertex:shade_vertex
+      (let p_shade =
+         Gl.start_program gl ~name:"shade of buildings" ~vertex:shade_vertex
            ~fragment:shade_fragment
        in
-       gl##useProgram shade;
-       gl##uniform1i (Gl.uniform gl shade "u_cov") 0;
-       gl##uniform1i (Gl.uniform gl shade "u_contact") contact_unit;
-       {
-         shade;
-         shade_colour = Gl.uniform gl shade "u_colour";
-         shade_step = Gl.uniform gl shade "u_step";
-         shade_map = Gl.uniform gl shade "u_map";
-       })
-  in
-  {
-    gl;
-    has_grain;
-    tilted = false;
-    progs_2d_shadow =
-      lazy
-        (make_batch ~tilted:false
+       let progs =
+         make_batch ~tilted:false
            [
              (Contact, "foot of buildings", contact_vertex, contact_fragment);
              (Shadow, "shadows of buildings", shadow_vertex, shadow_fragment);
              (Shadow_ends, "shadows of roofs", shadow_end_vertex, plain_fragment);
-           ]);
+           ]
+       in
+       let shade = Gl.finish_program gl p_shade in
+       gl##useProgram shade;
+       gl##uniform1i (Gl.uniform gl shade "u_cov") 0;
+       gl##uniform1i (Gl.uniform gl shade "u_contact") contact_unit;
+       let sp =
+         {
+           shade;
+           shade_colour = Gl.uniform gl shade "u_colour";
+           shade_step = Gl.uniform gl shade "u_step";
+           shade_map = Gl.uniform gl shade "u_map";
+         }
+       in
+       (progs, sp))
+  in
+  let progs_2d_shadow = lazy (fst (Lazy.force shadow_and_shade)) in
+  let shade_prog = lazy (snd (Lazy.force shadow_and_shade)) in
+  {
+    gl;
+    has_grain;
+    tilted = false;
+    progs_2d_shadow;
     progs_2d_flat =
       lazy
         (make_batch ~tilted:false
