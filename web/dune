@@ -3,12 +3,48 @@
 ; routing runtime is Rust (routing-rs/build-wasm.sh writes data/routing.wasm). See
 ; README.md.
 
-(executables
- (names main label_worker patch_worker)
- (modes js wasm)
+; The map for an application, without the page of the viewer: only {!Map_view}, whose
+; interface is stable.
+
+(library
+ (name cartography)
+ (public_name cartography)
+ (modes byte)
+ (modules map_view)
+ (flags
+  (:standard -open Prelude -open Cartography_engine -alert ++poly))
+ (libraries js_of_ocaml map_format inertia cartography_engine)
+ (preprocess
+  (pps js_of_ocaml-ppx)))
+
+; What draws the map, for the viewer and for {!Map_view}. Its interfaces may change at any
+; time. A new module is here, unless viewer/modules.sexp has it.
+
+(library
+ (name cartography_engine)
+ (public_name cartography.engine)
+ (modes byte)
+ (modules
+  :standard
+  \
+  map_view
+  (:include viewer/modules.sexp))
  (flags
   (:standard -open Prelude -alert ++poly))
  (libraries js_of_ocaml map_format inertia)
+ (preprocess
+  (pps js_of_ocaml-ppx)))
+
+; The viewer: its programs, and the modules of its page.
+
+(executables
+ (names main label_worker patch_worker)
+ (modes js wasm)
+ (modules
+  (:include viewer/modules.sexp))
+ (flags
+  (:standard -open Prelude -open Cartography_engine -alert ++poly))
+ (libraries js_of_ocaml map_format inertia cartography_engine)
  (wasm_of_ocaml
   (flags --pretty))
  (preprocess
@@ -50,3 +86,16 @@
   (glob_files_rec patch_worker.bc.wasm.assets/**)
   dem_worker.js)
  (action (progn)))
+
+; The programs of the map, for the directory [assets] of {!Map_view.create}.
+
+(install
+ (package cartography)
+ (section share)
+ (files
+  decode_worker.js
+  label_worker.bc.js
+  label_worker.bc.wasm.js
+  (glob_files_rec label_worker.bc.wasm.assets/**)
+  (../routing-rs/routing.wasm as routing.wasm)
+  (../tricodec-rs/tricodec.wasm as tricodec.wasm)))

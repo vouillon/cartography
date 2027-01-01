@@ -155,20 +155,11 @@ and request = {
 let now () = Js.to_float Performance.performance##now
 let atlas_w = 2048
 
-let fonts =
-  {|"Noto Sans", "DejaVu Sans", Roboto, "Helvetica Neue", Arial, sans-serif|}
-
-let font_of_style (s : Map_labels.style) dpr =
-  Printf.sprintf "%s%s%.2fpx %s"
-    (if s.italic then "italic " else "")
-    (if s.bold then "bold " else "")
-    (s.size_px *. dpr) fonts
-
 let font t cls =
   let cached = t.font_cache.(cls) in
   if not (String.equal cached "") then cached
   else begin
-    let f = font_of_style t.styles.(cls) t.dpr in
+    let f = Map_font.css t.styles.(cls) ~dpr:t.dpr in
     t.font_cache.(cls) <- f;
     f
   end
@@ -316,8 +307,9 @@ let restyled t =
 (* The texts are coloured when drawn, but not the signs of the road numbers: only the
    dark theme has others. *)
 let set_theme t theme =
-  let dark = function Map_theme.Dark -> true | _ -> false in
-  let changed = not (Bool.equal (dark theme) (dark t.theme)) in
+  let changed =
+    not (Bool.equal (Map_theme.is_dark theme) (Map_theme.is_dark t.theme))
+  in
   t.theme <- theme;
   if changed then begin
     Pair_tbl.reset t.pre;

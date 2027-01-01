@@ -4,3 +4,6 @@
 
 (package
  (name osm_ng))
+
+(package
+ (name cartography))

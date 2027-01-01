@@ -1276,7 +1276,7 @@ let test_classifier () =
          layers tl
   in
   check "Map_theme preserves dash/offset masks"
-    (check_theme T.General && check_theme T.Outdoor && check_theme T.Cycling)
+    (List.for_all check_theme T.all)
     "";
   let ink : Map_format.Map_pack.colour =
     { r = 0.2; g = 0.2; b = 0.2; a = 1. }
@@ -1310,10 +1310,6 @@ let test_classifier () =
   (* A name of no class is silently ignored: the borders of the regions were left dark
      on dark so. *)
   let unknown =
-    let source =
-      In_channel.with_open_bin "../../osm/render/format/map_theme.ml"
-        In_channel.input_all
-    in
     let known = Hashtbl.create 256 in
     let add n = Hashtbl.replace known n () in
     Array.iter (fun (c : Style.style_class) -> add c.name) Style.classes;
@@ -1323,7 +1319,7 @@ let test_classifier () =
     Array.iter
       (fun (s : Map_format.Map_labels.style) -> add s.name)
       (Osm_render.Poi_style.styles ());
-    (* The themes, their other names, and what names end with. *)
+    (* The themes, their other names, and what names start or end with. *)
     List.iter add
       ([ ""; "bike"; "cycle"; "default"; "hiking"; "night"; "topo" ]
       @ [
@@ -1333,20 +1329,29 @@ let test_classifier () =
           "_local";
           "_route_local";
           "_tunnel";
+          "poi_";
         ]);
     List.iter
       (fun t ->
         add (T.to_string t);
         add (T.label t))
       T.all;
-    let lexbuf = Lexing.from_string source in
-    let rec go acc =
-      match Lexer.token lexbuf with
-      | Parser.EOF -> List.rev acc
-      | STRING (s, _, _) when not (Hashtbl.mem known s) -> go (s :: acc)
-      | _ -> go acc
-    in
-    go []
+    List.concat_map
+      (fun file ->
+        let lexbuf =
+          Lexing.from_string
+            (In_channel.with_open_bin
+               ("../../osm/render/format/" ^ file)
+               In_channel.input_all)
+        in
+        let rec go acc =
+          match Lexer.token lexbuf with
+          | Parser.EOF -> List.rev acc
+          | STRING (s, _, _) when not (Hashtbl.mem known s) -> go (s :: acc)
+          | _ -> go acc
+        in
+        go [])
+      [ "map_theme.ml"; "theme_calm.ml" ]
   in
   check "Map_theme names existing classes only" (unknown = [])
     (String.concat ", " unknown);
@@ -1418,13 +1423,13 @@ let test_classifier () =
                 Some
                   ( T.to_string th ^ " " ^ s.name,
                     Float.max a b /. Float.min a b,
-                    th <> T.Dark || luminance fill < 0.15 )
+                    (not (T.is_dark th)) || luminance fill < 0.15 )
             | _ -> None)
           (Array.to_list Osm_render.Label_style.classes))
       T.all
   in
-  check "Map_theme signs: readable, and no light box on the dark map"
-    (List.length signs = 20
+  check "Map_theme signs: readable, and no light box on the dark maps"
+    (List.length signs = 30
     && List.for_all (fun (_, c, dim) -> c >= 4. && dim) signs)
     (String.concat ", "
        (List.map (fun (n, c, _) -> Printf.sprintf "%s %.1f" n c) signs));

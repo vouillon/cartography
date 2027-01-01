@@ -1,7 +1,29 @@
-; Standalone cargo workspace, not built by dune (yet). Keep dune out of
-; cargo's target directory and the generated fixtures.
+; Standalone cargo workspace. Keep dune out of cargo's target directory and the
+; generated fixtures.
 
 (dirs :standard \ target fixtures)
+
+; The module of the browser. Cargo's target directory: see kernels-rs/dune.
+
+(rule
+ (targets routing.wasm)
+ (deps
+  build-wasm.sh
+  Cargo.toml
+  Cargo.lock
+  (source_tree cch)
+  (source_tree cch-build))
+ (action
+  (chdir
+   %{workspace_root}/routing-rs
+   (setenv
+    CARGO_TARGET_DIR
+    %{workspace_root}/../cargo-target
+    (setenv
+     CARGO_TERM_QUIET
+     true
+     (ignore-stdout
+      (run sh build-wasm.sh %{targets})))))))
 
 ; Formatting: `dune build @fmt` checks the .rs files, `dune fmt` fixes them.
 ; See tools/rustfmt/gen_rules.sh.

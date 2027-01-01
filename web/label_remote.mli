@@ -40,22 +40,29 @@ type result = {
   poi_candidates : int;
 }
 
+val js_build : bool
+(** This program is compiled to JavaScript, not to Wasm. *)
+
 type pre
 (** A worker started before the map is known (its runtime starting while the
     page fetches the manifest). *)
 
-val prestart : js:bool -> fail:string option -> pre option
-(** [label_worker.bc.js] with [js], else [label_worker.bc.wasm.js]; [None] if
-    the page cannot start a worker. [fail]: [labelworkerfail=...] (tests:
-    ["start"] starts a script that does not exist; the others go to the worker,
-    see [label_worker.ml]). *)
+val prestart :
+  ?dir:string -> js:bool -> fail:string option -> unit -> pre option
+(** The script is in [dir] (default: that of the page). [label_worker.bc.js]
+    with [js], else [label_worker.bc.wasm.js]; [None] if the page cannot start a
+    worker. [fail]: [labelworkerfail=...] (tests: ["start"] starts a script that
+    does not exist; the others go to the worker, see [label_worker.ml]). *)
 
 val discard_pre : pre -> unit
 (** Terminates a pre-started worker that will not be used. *)
 
 val create :
+  ?dir:string ->
   ?pre:pre ->
   ?hold:float ->
+  ?font:Map_font.t ->
+  ?icon_scale:float ->
   ?smooth_tier:int ->
   manifest:Typed_array.arrayBuffer Js.t ->
   Map_manifest.t ->
@@ -68,12 +75,15 @@ val create :
   on_urls:(Js.Unsafe.any -> unit) ->
   unit ->
   t
-(** Takes [pre] (else starts a worker), then sends it a copy of the manifest's
-    bytes and a port to the store's worker once it is ready. [on_change] is
-    called when a result arrives, and when the worker fails; [on_width] with
-    each text width (device pixels) the worker measured, when its candidate is
-    first read (to seed the atlas); [on_urls] with the URLs of the scripts and
-    code the worker loaded (for the service worker's shell list). *)
+(** Takes [pre] (else starts a worker, as {!prestart}), then sends it a copy of
+    the manifest's bytes and a port to the store's worker once it is ready.
+    [font]: of the names, loaded by the worker too. [icon_scale]: when the page
+    has changed the icons of the manifest ({!Map_manifest.scale_icons}).
+    [on_change] is called when a result arrives, and when the worker fails;
+    [on_width] with each text width (device pixels) the worker measured, when
+    its candidate is first read (to seed the atlas); [on_urls] with the URLs of
+    the scripts and code the worker loaded (for the service worker's shell
+    list). *)
 
 val view :
   t ->
@@ -163,6 +173,9 @@ val frame_read_ms : t -> float
 val end_frame : t -> unit
 (** The candidates read in the frame counted (the largest such time: [readMaxMs]
     of {!stats}). *)
+
+val stop : t -> unit
+(** Terminates the worker, for good: nothing more is asked of it. *)
 
 val kill : t -> unit
 (** Terminates the worker without telling the page (a test of {!check}). *)

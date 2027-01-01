@@ -3,9 +3,22 @@
     Switching themes never alters chunk geometry, dashed-line masks, or
     offset-ring masks, so already-uploaded GPU chunks are reused as-is. *)
 
-type t = General | Outdoor | Cycling | Dark
+type t =
+  | General
+  | Outdoor
+  | Cycling
+  | Dark
+  | Calm
+  | Calm_dark
+      (** [Calm] and [Calm_dark] ({!Theme_calm}) are for applications, whose
+          routes and markers stand out on them: the viewer does not offer them.
+      *)
 
 val all : t list
+
+val is_dark : t -> bool
+(** Its ground is dark, and what is written on it light. *)
+
 val of_string : string -> t option
 val to_string : t -> string
 val label : t -> string

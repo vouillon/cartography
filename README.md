@@ -22,6 +22,7 @@ dune build
 ```
 
 This also builds the Rust crate `kernels-rs` (release profile, target directory `_build/cargo-target`) and links its static library into the OCaml library `engine_kernels`.
+The crates `routing-rs` and `tricodec-rs` are built for the browser: that needs `rustup target add wasm32-unknown-unknown`.
 
 See [the map viewer](web/README.md) for chunked maps and the optional
 [shaded relief and contours example](web/README.md#shaded-relief-and-contours-regional-prototype).

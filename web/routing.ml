@@ -65,6 +65,7 @@ type t = {
     (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t;
   mutable views : int;
   customized : bool array;
+  mutable snaps : int;
 }
 
 let num x = Js.Unsafe.inject (Js.number_of_float x)
@@ -163,6 +164,7 @@ let open_ exports (pack : Typed_array.arrayBuffer Js.t) =
       cells = None;
       handle;
       closed = false;
+      snaps = 0;
       buffer = memory exports;
       out = dummy;
       poly = new%js Typed_array.float32Array 0;
@@ -252,6 +254,7 @@ let open_cells ?store exports (manifest : Typed_array.arrayBuffer Js.t) ~url =
           };
       handle;
       closed = false;
+      snaps = 0;
       buffer = memory exports;
       out = Bigarray.Array1.create Bigarray.float64 Bigarray.c_layout 0;
       poly = new%js Typed_array.float32Array 0;
@@ -882,6 +885,65 @@ let fetch_some t items ~after =
 
 let loads t = match t.cells with Some c -> c.loads | None -> 0
 
+(* ---- Steps that may miss data ---- *)
+
+let max_tries = 64
+let min_retry_ms = 30.
+
+let run ?(current = fun () -> true) ?(on_wait = ignore) t ~customize ~on_error
+    step k =
+  let failure = ref None in
+  let fail e =
+    let text =
+      Js.Unsafe.fun_call Js.Unsafe.global##._String [| Promise.error_to_any e |]
+    in
+    on_error ~async:true ("routing: fetching routing data: " ^ Js.to_string text)
+  in
+  let rec loop async n before =
+    let t0 = now () in
+    match step () with
+    | `Done v -> k async v
+    | `Fetch _ when n >= max_tries ->
+        on_error ~async
+          "routing: exceeded cell fetch limit while resolving route"
+    | `Fetch items ->
+        let after = Float.max min_retry_ms (2. *. (now () -. t0)) in
+        let all, some = fetch_some t items ~after in
+        (* An answer that fails after [some] is settled is seen at the next one. *)
+        ignore
+          (Promise.catch
+             (fun e ->
+               failure := Some e;
+               Promise.resolve ())
+             all);
+        on_wait 1;
+        let done_ = ref false in
+        let release () =
+          if not !done_ then begin
+            done_ := true;
+            on_wait (-1)
+          end
+        in
+        ignore
+          (some
+          |> Promise.map (fun () ->
+              release ();
+              if current () then
+                match !failure with
+                | Some e -> fail e
+                | None -> (
+                    match customize () with
+                    | () ->
+                        let l = loads t in
+                        loop true (if l > before then 0 else n + 1) l
+                    | exception Failure msg -> on_error ~async:true msg))
+          |> Promise.catch (fun e ->
+              release ();
+              if current () then fail e;
+              Promise.resolve ()))
+  in
+  loop false 0 (loads t)
+
 let fetch_all t =
   let c = cells_exn t in
   let all_pages = List.init (Array.length c.manifest.c_pages) Fun.id in
@@ -975,6 +1037,7 @@ let customize t k =
           (Printf.sprintf "routing: customisation of metric %d failed (%d)" k s)
 
 let snap t ~slot ~metric ~x ~y ~max_dist =
+  t.snaps <- t.snaps + 1;
   status t "rt_snap"
     [| num t.handle; int slot; int metric; num x; num y; num max_dist |]
 
@@ -992,6 +1055,7 @@ let alternatives t ~metric ~max =
   let s = status t "rt_alternatives" [| num t.handle; int metric; int max |] in
   (s, if s = 0 then int_of_float t.out.{out_alternatives} else 0)
 
+let snaps t = t.snaps
 let alternative t i = status t "rt_alternative" [| num t.handle; int i |]
 let record t i = t.out.{i}
 let cost t = t.out.{out_cost}

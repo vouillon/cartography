@@ -1,8 +1,16 @@
 open Map_pack
 
-type t = General | Outdoor | Cycling | Dark
+type t = General | Outdoor | Cycling | Dark | Calm | Calm_dark
 
-let all = [ General; Outdoor; Cycling; Dark ]
+let all = [ General; Outdoor; Cycling; Dark; Calm; Calm_dark ]
+
+let is_dark = function
+  | Dark | Calm_dark -> true
+  | General | Outdoor | Cycling | Calm -> false
+
+let is_calm = function
+  | Calm | Calm_dark -> true
+  | General | Outdoor | Cycling | Dark -> false
 
 let of_string s =
   match String.lowercase_ascii (String.trim s) with
@@ -10,6 +18,8 @@ let of_string s =
   | "outdoor" | "hiking" | "topo" -> Some Outdoor
   | "cycling" | "bike" | "cycle" -> Some Cycling
   | "dark" | "night" -> Some Dark
+  | "calm" -> Some Calm
+  | "calm-dark" -> Some Calm_dark
   | _ -> None
 
 let to_string = function
@@ -17,16 +27,18 @@ let to_string = function
   | Outdoor -> "outdoor"
   | Cycling -> "cycling"
   | Dark -> "dark"
+  | Calm -> "calm"
+  | Calm_dark -> "calm-dark"
 
 let label = function
   | General -> "General"
   | Outdoor -> "Outdoor"
   | Cycling -> "Cycling"
   | Dark -> "Dark"
+  | Calm -> "Calm"
+  | Calm_dark -> "Calm, dark"
 
-let hex ?(a = 1.) c =
-  let f k = float ((c lsr k) land 0xff) /. 255. in
-  { r = f 16; g = f 8; b = f 0; a }
+let hex = Theme_base.hex
 
 let blend (a : colour) (b : colour) t =
   let u = 1. -. t in
@@ -435,35 +447,25 @@ let dark_paint cls (l : Map_manifest.layer) =
         { p with colour = base }
 
 let theme_layers theme classes layers =
+  let repaint paint =
+    Array.map
+      (fun (l : Map_manifest.layer) ->
+        let cls =
+          if l.cls >= 0 && l.cls < Array.length classes then classes.(l.cls)
+          else ""
+        in
+        { l with paint = paint cls l })
+      layers
+  in
   match theme with
   | General -> layers
-  | Outdoor ->
-      Array.map
-        (fun (l : Map_manifest.layer) ->
-          let cls =
-            if l.cls >= 0 && l.cls < Array.length classes then classes.(l.cls)
-            else ""
-          in
-          { l with paint = outdoor_paint cls l })
-        layers
-  | Cycling ->
-      Array.map
-        (fun (l : Map_manifest.layer) ->
-          let cls =
-            if l.cls >= 0 && l.cls < Array.length classes then classes.(l.cls)
-            else ""
-          in
-          { l with paint = cycling_paint cls l })
-        layers
-  | Dark ->
-      Array.map
-        (fun (l : Map_manifest.layer) ->
-          let cls =
-            if l.cls >= 0 && l.cls < Array.length classes then classes.(l.cls)
-            else ""
-          in
-          { l with paint = dark_paint cls l })
-        layers
+  | Outdoor -> repaint outdoor_paint
+  | Cycling -> repaint cycling_paint
+  | Dark -> repaint dark_paint
+  | Calm -> repaint (Theme_calm.paint ~dark:false)
+  | Calm_dark ->
+      repaint (fun cls l ->
+          Theme_calm.paint ~dark:true cls { l with paint = dark_paint cls l })
 
 let shift dr dg db (c : colour) =
   let f x d = Float.max 0. (Float.min 1. (x +. d)) in
@@ -474,7 +476,13 @@ let shift dr dg db (c : colour) =
 let roof theme bucket c =
   let level = Building_height.level_of_bucket bucket in
   let t = Building_height.shade_of_bucket bucket in
-  let k = match theme with Dark -> 0.8 | _ -> 1. in
+  let k =
+    match theme with
+    | General | Outdoor | Cycling -> 1.
+    | Dark -> 0.8
+    | Calm -> 0.35
+    | Calm_dark -> 0.5
+  in
   let h = if level = 0 then 0. else 0.003 *. float (4 - level) in
   let d r g b = shift (k *. (r +. h)) (k *. (g +. h)) (k *. (b +. h)) c in
   if t <. 0. then d (0.010 *. t) (0.027 *. t) (0.040 *. t)
@@ -496,15 +504,7 @@ let minor_roads =
 
 (* The grey edges of the minor roads warmer, as light as they were. *)
 let warm_casing name (c : colour) =
-  let base =
-    List.fold_left
-      (fun n suffix ->
-        if String.ends_with ~suffix n then
-          String.sub n 0 (String.length n - String.length suffix)
-        else n)
-      name
-      [ "_lanes"; "_lane_left"; "_lane_right" ]
-  in
+  let base = Theme_base.road_of_lanes name in
   if List.exists (String.equal base) minor_roads && c.r =. c.g && c.g =. c.b
   then shift 0.045 (-0.005) (-0.055) c
   else c
@@ -539,17 +539,18 @@ let apply_layers theme classes layers =
       in
       match (name, l.pass) with
       | "building", Fill when glass.(l.cls) ->
-          recolour (fun _ -> hex (if theme == Dark then 0x2f4355 else 0xc3d6e0))
+          recolour (fun _ -> hex (if is_dark theme then 0x2f4355 else 0xc3d6e0))
       | "building", Fill when Option.is_some metal.(l.cls) ->
           recolour (fun _ ->
               hex
                 (match metal.(l.cls) with
-                | Some Gold -> if theme == Dark then 0x8c7233 else 0xe6c46a
-                | _ -> if theme == Dark then 0x40655a else 0xa9d0c0))
+                | Some Gold -> if is_dark theme then 0x8c7233 else 0xe6c46a
+                | _ -> if is_dark theme then 0x40655a else 0xa9d0c0))
       | ("building" | "building_major" | "building_light"), Fill
         when Option.is_none l.paint.pattern && not part.(l.cls) ->
           recolour (roof theme l.bucket)
-      | _, Casing when theme != Dark -> recolour (warm_casing name)
+      | _, Casing when not (is_dark theme || is_calm theme) ->
+          recolour (warm_casing name)
       | _ -> l)
 
 type routes = { cycling : bool option; hiking : bool option }
@@ -585,7 +586,7 @@ let apply_routes theme routes classes layers =
         in
         let colour =
           if not shown then { p.colour with a = 0. }
-          else if theme == Dark then hex ~a:p.colour.a dark
+          else if is_dark theme then hex ~a:p.colour.a dark
           else p.colour
         in
         { l with paint = { p with colour } }
@@ -623,22 +624,20 @@ let apply_manifest theme (m : Map_manifest.t) =
         background = hex 0x1a1e24;
         layers = apply_layers Dark m.classes m.layers;
       }
+  | Calm | Calm_dark ->
+      {
+        m with
+        background = Theme_calm.background ~dark:(is_dark theme);
+        layers = apply_layers theme m.classes m.layers;
+      }
 
 (* At low zooms the roads have no edges ({!Osm_render.Style}: from zoom 12, 13 for the
    minor ones), and their pale colours are lost on the ground under the railways and the
    borders: the roads and rivers are darker there, these two lighter. The colour below
    the first zoom, blending into that of the map at the second. *)
 let low_zoom theme cls (l : Map_manifest.layer) =
-  let dark = theme == Dark in
-  let base =
-    List.fold_left
-      (fun n suffix ->
-        if String.ends_with ~suffix n then
-          String.sub n 0 (String.length n - String.length suffix)
-        else n)
-      (road_of_tunnel cls)
-      [ "_lanes"; "_lane_left"; "_lane_right" ]
-  in
+  let dark = is_dark theme in
+  let base = Theme_base.road_of_lanes (road_of_tunnel cls) in
   let edged ?(until = 12.) c =
     let c = hex c in
     (* The hiking routes are red too, as at the other zooms. *)
@@ -649,6 +648,8 @@ let low_zoom theme cls (l : Map_manifest.layer) =
     Some (c, until -. 0.7, until)
   in
   match (base, l.pass) with
+  | _, Inline when is_calm theme -> Theme_calm.low_zoom ~dark base
+  | _ when is_calm theme -> None
   (* On the dark map only what is in the way of the large roads, and the rivers. *)
   | ("secondary" | "secondary_link"), Inline when dark -> edged 0x434530
   | ("primary" | "primary_link"), Inline when dark -> edged 0x7a5e30
@@ -722,6 +723,8 @@ let paper_halo name (halo : colour) =
 
 let label_colours theme style_name ~(colour : colour) ~(halo : colour) =
   match theme with
+  | Calm | Calm_dark ->
+      Theme_calm.label_colours ~dark:(is_dark theme) style_name ~colour ~halo
   | (General | Outdoor | Cycling) when String.equal style_name "poi_tree" ->
       (* Darker than the crown it is written on. *)
       (hex ~a:colour.a 0x2f6b2f, paper_halo style_name halo)
@@ -761,12 +764,17 @@ let label_colours theme style_name ~(colour : colour) ~(halo : colour) =
 let shield_colours theme style_name ~(text : colour) ~(fill : colour)
     ~(border : colour) =
   match (theme, style_name) with
-  | Dark, "ref_motorway" -> (hex 0xe6ebf2, hex 0x265688, hex 0x7f9cbb)
-  | Dark, "ref_trunk" -> (hex 0xe6f0e8, hex 0x2b6539, hex 0x7ba586)
-  | Dark, "ref_primary" -> (hex 0xf6e9dc, hex 0x87501f, hex 0xb48a62)
-  | Dark, "ref_secondary" -> (hex 0xf0dc96, hex 0x50451f, hex 0x8f7c3c)
-  | Dark, "motorway_junction" -> (hex 0xe2e5ea, hex 0x2b303a, hex 0x7c8493)
-  | (General | Outdoor | Cycling), "ref_primary" -> (text, hex 0xb4611a, border)
+  | (Dark | Calm_dark), "ref_motorway" ->
+      (hex 0xe6ebf2, hex 0x265688, hex 0x7f9cbb)
+  | (Dark | Calm_dark), "ref_trunk" -> (hex 0xe6f0e8, hex 0x2b6539, hex 0x7ba586)
+  | (Dark | Calm_dark), "ref_primary" ->
+      (hex 0xf6e9dc, hex 0x87501f, hex 0xb48a62)
+  | (Dark | Calm_dark), "ref_secondary" ->
+      (hex 0xf0dc96, hex 0x50451f, hex 0x8f7c3c)
+  | (Dark | Calm_dark), "motorway_junction" ->
+      (hex 0xe2e5ea, hex 0x2b303a, hex 0x7c8493)
+  | (General | Outdoor | Cycling | Calm), "ref_primary" ->
+      (text, hex 0xb4611a, border)
   | _ -> (text, fill, border)
 
 (* The house numbers: where the buildings are wide enough for them not to fill the map. *)
@@ -777,6 +785,7 @@ let label_zoom theme style_name min_zoom =
   | _ when String.equal style_name "housenumber" ->
       Float.max min_zoom housenumber_zoom
   | General | Dark -> min_zoom
+  | Calm | Calm_dark -> Theme_calm.label_zoom style_name min_zoom
   | Outdoor -> (
       match style_name with
       | "poi_peak" | "poi_volcano" | "poi_alpine_hut" -> Float.min min_zoom 12.5

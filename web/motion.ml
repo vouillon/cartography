@@ -45,6 +45,12 @@ let flinging m = Option.is_some m.fling
 let easing m = Option.is_some m.ease
 let gliding m = Option.is_some m.glide
 
+let target_zoom m =
+  match (m.glide, m.ease) with
+  | Some g, _ -> g.to_zoom
+  | None, Some e -> I.Wheel.target e.e
+  | None, None -> m.cam.zoom
+
 let apply_ease m e z =
   Camera.zoom_to m.cam ~centre:e.centre ~anchor:e.anchor e.screen z
 
@@ -140,6 +146,13 @@ let wheel_notch m ~time p dz =
             anchor;
             screen = p;
           }
+
+let zoom_by m ~time p dz =
+  if m.config.enabled && m.config.ease_ms >. 0. then wheel_notch m ~time p dz
+  else begin
+    finish m;
+    Camera.zoom_at m.cam p dz
+  end
 
 (* A fling's pan, then its zoom about its anchor. The view centre does not leave
    the map's extent: an axis that would take it further out stops. *)

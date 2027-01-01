@@ -309,6 +309,7 @@ type t = {
   mutable base : float;
   mutable enabled : bool;
   mutable theme : Map_theme.t;
+  mutable unwritten : (int * float) list;
   mutable routes : bool * bool;
       (** Whether the signs of cycle and hiking routes are shown. *)
   mutable job : job option;
@@ -465,9 +466,8 @@ type t = {
 
 and remote = {
   r : Label_remote.t;
-  source : unit -> Chunk_loader.label_request;
-      (** The loader's label chunks of the view, and the state of its pages. *)
-  on_fallback : unit -> unit;  (** The loader fetches the label chunks again. *)
+  loader : Chunk_loader.t;  (** Of the label chunks of the view. *)
+  on_change : unit -> unit;  (** When the page takes over. *)
 }
 
 let now () = Js.to_float Performance.performance##now
@@ -601,6 +601,7 @@ let create ?atlas_rows ?(smooth_tier = -1) (gl : Gl.ctx) (m : Map_manifest.t) =
     base = now ();
     enabled = true;
     theme = Map_theme.General;
+    unwritten = [];
     routes = (false, false);
     job = None;
     prep = None;
@@ -834,6 +835,15 @@ let set_theme t theme =
     choose_again t;
     Option.iter (fun rem -> Label_remote.set_theme rem.r theme) t.remote
   end
+
+let set_unwritten t objects =
+  t.unwritten <- objects;
+  t.dirty <- true
+
+let is_unwritten t (c : P.candidate) =
+  List.exists
+    (fun (osm_type, id) -> c.osm_type = osm_type && Float.equal c.id id)
+    t.unwritten
 
 let set_routes t (cycling, hiking) =
   let c, h = t.routes in
@@ -1814,7 +1824,7 @@ let update_remote t rm (cam : Camera.t) =
   let r = rm.r in
   let t_start = now () in
   if Text_atlas.set_dpr t.atlas cam.dpr then drop_placed t;
-  let q : Chunk_loader.label_request = rm.source () in
+  let q = Chunk_loader.label_request rm.loader in
   let key, pages_ok =
     if q.view_requested then (q.key, q.pages_ok) else (t.remote_key, false)
   in
@@ -1986,7 +1996,8 @@ let fall_back t rm reason =
   t.fallback <- Some reason;
   t.shown <- None;
   t.pending <- true;
-  rm.on_fallback ()
+  Chunk_loader.set_remote_labels rm.loader false;
+  rm.on_change ()
 
 let update t (cam : Camera.t) set =
   t.f_place <- 0.;
@@ -2617,7 +2628,8 @@ let layout t (cam : Camera.t) =
             else None
           in
           if
-            ((not (has_text it)) && not want_icon)
+            is_unwritten t c
+            || ((not (has_text it)) && not want_icon)
             || Camera.tilted cam
                && not (Camera.near_screen cam ~margin:200. (it.p.x, it.p.y))
             || (has_text it && Option.is_none text)
@@ -3138,8 +3150,9 @@ let note_contour_ms t dt =
 (* With the worker, it draws the atlas's images too (Text_atlas.set_drawer): measured
    (December 16, 2026, Paris and Luxembourg zooms at a pixel ratio of 2.625), drawing
    the texts was nearly all the page's time on labels in the frames over budget. *)
-let set_remote t r ~source ~on_fallback =
-  t.remote <- Some { r; source; on_fallback };
+let set_remote t r loader ~on_change =
+  Chunk_loader.set_remote_labels loader true;
+  t.remote <- Some { r; loader; on_change };
   t.worker <- Some r;
   Label_remote.set_on_trees r (set_trees t);
   Label_remote.set_theme r t.theme;
@@ -3390,6 +3403,9 @@ let dump t =
 type picked = {
   text : string;
   style : string;
+  osm_type : int;
+  id : float;
+  line : bool;
   x : float;
   y : float;
   is_poi : bool;
@@ -3426,6 +3442,9 @@ let pick t (cam : Camera.t) (sx, sy) =
                 {
                   text = c.text;
                   style;
+                  osm_type = c.osm_type;
+                  id = c.id;
+                  line = c.line;
                   x = it.p.x;
                   y = it.p.y;
                   is_poi;

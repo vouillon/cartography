@@ -8,7 +8,7 @@
    atlas, the items and the drawing. See web/README.md, "Label placement in a worker".
 
    Protocol (page -> worker): init {manifest, url, dpr, ah, port, fail,
-   smoothTier}; view {key?,
+   smoothTier, font, iconScale}; view {key?,
    recs?, keys?, stored?, pagesOk, mapOk, zoom, bearing, dpr, ah, theme, routes,
    textScale}; ping. Worker -> page: ready {urls}; inited; result {gen, key, base, k,
    bearing, placed, own, meta, texts, xy, dropped, counts, stats}; trees {chunk, xy} (null: no longer in view); pong; error {msg, fatal}. [fail] (labelworkerfail=..., a test of the
@@ -72,10 +72,7 @@ let reject_msg msg =
     (Promise.error_of_any
        (Js.Unsafe.inject (new%js Js.error_constr (Js.string msg))))
 
-(* ---- Measuring (as Text_atlas: the same font strings, the same sizes) ---- *)
-
-let fonts =
-  {|"Noto Sans", "DejaVu Sans", Roboto, "Helvetica Neue", Arial, sans-serif|}
+(* ---- Measuring (as Text_atlas: the same sizes) ---- *)
 
 type measurer = {
   ctx : Js.Unsafe.any;
@@ -117,13 +114,7 @@ let font_cached ms (styles : Map_labels.style array) cls =
   let cached = ms.font_cache.(cls) in
   if not (String.equal cached "") then cached
   else begin
-    let s = styles.(cls) in
-    let f =
-      Printf.sprintf "%s%s%.2fpx %s"
-        (if s.italic then "italic " else "")
-        (if s.bold then "bold " else "")
-        (s.size_px *. ms.dpr) fonts
-    in
+    let f = Map_font.css styles.(cls) ~dpr:ms.dpr in
     ms.font_cache.(cls) <- f;
     f
   end
@@ -1940,7 +1931,10 @@ let on_init (d : Js.Unsafe.any) =
   let buf : Typed_array.arrayBuffer Js.t =
     Js.Unsafe.coerce (field d "manifest")
   in
-  let m = Map_manifest.read (Pack_source.of_array_buffer buf) in
+  let m =
+    Map_manifest.read (Pack_source.of_array_buffer buf)
+    |> Map_manifest.scale_icons (to_float (field d "iconScale"))
+  in
   let port_v = field d "port" in
   let verify =
     let v = field d "verify" in
@@ -2043,6 +2037,25 @@ let urls () =
          })|})
     [||]
 
+(* Once the font is there, when there is one. *)
+let init d =
+  let fail message =
+    post
+      [
+        ("op", str "error");
+        ("msg", str ("init: " ^ message));
+        ("fatal", inj Js._true);
+      ]
+  in
+  let start () = try on_init d with e -> fail (Printexc.to_string e) in
+  let font = field d "font" in
+  if present font then
+    Map_font.load (Map_font.of_message font)
+    |> Promise.map start
+    |> Promise.catch (fun e -> Promise.resolve (fail (error_text e)))
+    |> ignore
+  else start ()
+
 let () =
   Js.Unsafe.set Js.Unsafe.global (Js.string "onmessage")
     (Js.wrap_callback (fun (ev : Js.Unsafe.any) ->
@@ -2058,15 +2071,7 @@ let () =
            ->
              (* Uncaught: an error event on the page. *)
              failwith "labelworkerfail=crash"
-         | "init", _, _ -> (
-             try on_init d
-             with e ->
-               post
-                 [
-                   ("op", str "error");
-                   ("msg", str ("init: " ^ Printexc.to_string e));
-                   ("fatal", inj Js._true);
-                 ])
+         | "init", _, _ -> init d
          | "view", Some st, _ -> on_view st d
          | "icons", Some st, _ -> on_icons st d
          | "draw", st, _ -> on_draw st d

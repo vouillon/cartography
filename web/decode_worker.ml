@@ -91,6 +91,8 @@ let die_slot s =
       fetches
   end
 
+let stop t = Array.iter die_slot t.slots
+
 let make_recycler s (buf : Typed_array.arrayBuffer Js.t) =
   let used = ref false in
   fun () ->
@@ -368,6 +370,17 @@ let spawn_workers ~script count =
 let prestart ?(script = "decode_worker.js") ~count () =
   let ws = spawn_workers ~script count in
   if Array.length ws = 0 then None else Some ws
+
+let default_count () =
+  let cores =
+    let nav = Js.Unsafe.get Js.Unsafe.global "navigator" in
+    let c = Js.Unsafe.get nav "hardwareConcurrency" in
+    if Js.Unsafe.equals c Js.null then 4
+    else
+      let f = Js.float_of_number (Js.Unsafe.coerce c) in
+      if Float.is_finite f && f >=. 1. then int_of_float f else 4
+  in
+  min 3 (max 1 (cores / 2))
 
 let discard_prestarted ws = Array.iter terminate_worker ws
 

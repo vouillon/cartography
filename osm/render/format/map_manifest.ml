@@ -2277,6 +2277,10 @@ let check_labels t i (l : Map_labels.t) =
         fail "label chunk %d: a label of class %d in label tier %d" i lb.cls j)
     l.labels
 
+let scale_icons scale t =
+  let scaled i = { i with icon_px = scale *. i.icon_px } in
+  { t with extras = { t.extras with icons = Array.map scaled t.extras.icons } }
+
 let set_icon_paths t text =
   let e = t.extras in
   let l = Array.of_list (String.split_on_char '\n' text) in
