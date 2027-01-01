@@ -38,7 +38,7 @@ import { join } from 'node:path';
 import { Cdp, evaluate, openPage, sleep, start, stop } from './cdp.mjs';
 
 const plan = JSON.parse(readFileSync(process.argv[2], 'utf8'));
-const ROUTE = [138, 43, 226]; // Route_ui.route_inline
+const ROUTE = [138, 43, 226]; // Route_ui.route_colours
 const failures = [];
 const report = [];
 const fail = (msg) => {

@@ -9,10 +9,9 @@ let colour r g b : Map_pack.colour =
 
 (* Colours absent from the style table (osm/render/style.ml), so that the tests can
    find the route's pixels. *)
-let route_inline = colour 138 43 226
-let route_casing = colour 60 10 90
-let route_shadow : Map_pack.colour = { r = 0.06; g = 0.02; b = 0.14; a = 0.28 }
-let route_chevron : Map_pack.colour = { r = 1.; g = 1.; b = 1.; a = 0.90 }
+let route_colours : Route_lines.colours =
+  { inline = colour 138 43 226; casing = colour 60 10 90 }
+
 let marker_outline = colour 255 255 255
 let origin_fill = colour 0 160 80
 let destination_fill = colour 232 56 13
@@ -23,8 +22,8 @@ let log_fields = 21
 let max_stops = 10
 
 (* The alternatives: a grey that no road has, readable on the light and dark maps. *)
-let alternative_inline = colour 150 156 168
-let alternative_casing = colour 84 90 104
+let alternative_colours : Route_lines.colours =
+  { inline = colour 150 156 168; casing = colour 84 90 104 }
 
 (* They are looked for once the route has not changed for this long: not at each move
    of a marker. *)
@@ -303,9 +302,7 @@ let update_alternatives t =
             l.xy;
           Overlay.set_route t.overlays layer xy ~points:(n / 2)
             ~smooth:(smooth t) ~on_align:ignore
-            [
-              (alternative_casing, 7.5, Stroke); (alternative_inline, 5., Stroke);
-            ])
+            (Route_lines.alternative alternative_colours))
     t.alternative_layers
 
 let update_route t =
@@ -315,12 +312,7 @@ let update_route t =
     Overlay.set_route t.overlays t.route_layer t.poly ~points:t.poly_n
       ~smooth:(smooth t)
       ~on_align:(fun () -> update_markers t)
-      [
-        (route_shadow, 9., Shadow 3.5);
-        (route_casing, 9., Stroke);
-        (route_inline, 5.5, Ramp);
-        (route_chevron, 5.8, Chevrons 72.);
-      ]
+      (Route_lines.route route_colours)
   else Overlay.clear_route t.route_layer
 
 let finish ~notify t =
@@ -803,9 +795,7 @@ let polyline t =
 let route_line t : Polyline.t =
   { points = (if t.status = 0 then t.poly_n else 0); point = poly_point t }
 
-let on_screen_route t cam p =
-  Polyline.nearest (route_line t) (Camera.of_screen cam p)
-    ~within:(7. /. Camera.pixels_per_unit cam)
+let on_screen_route t cam p = Route_lines.on_route cam (route_line t) p
 
 let leg_at t cam p =
   if not (can_add_stop t) then None
@@ -820,19 +810,9 @@ let alternative_at t cam ~touch p =
       point = (fun i -> (l.xy.(2 * i), l.xy.((2 * i) + 1)));
     }
   in
-  if Array.length t.choices = 0 || Option.is_some (on_screen_route t cam p) then
-    None
-  else
-    let within = (if touch then 16. else 10.) /. Camera.pixels_per_unit cam in
-    let p = Camera.of_screen cam p in
-    List.fold_left
-      (fun best (i, l) ->
-        let within = Option.fold ~none:within ~some:snd best in
-        match Polyline.nearest (line l) p ~within with
-        | Some (_, d) -> Some (i, d)
-        | None -> best)
-      None (others t)
-    |> Option.map fst
+  Route_lines.alternative_at cam ~touch ~route:(route_line t)
+    (List.map (fun (i, l) -> (i, line l)) (others t))
+    p
 
 (* Farther than a position is often wrong. *)
 let astray_m = 50.
