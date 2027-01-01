@@ -4,9 +4,10 @@
 //
 // The view told once the map rests, moves in the part that is not covered; a tap on a name, a
 // double one that only zooms, a long press; the keyboard; a marker on its position, its click, a
-// drag from it; a hidden name; the itineraries of every profile asked together, drawn, an
-// alternative touched; the map in another element of the page; a WebGL context lost then restored,
-// with the same picture. Exit 1 on a failure, 2 when no browser starts.
+// drag from it; a hidden name; the itineraries of every profile asked together, drawn, in the
+// colours of the application, an alternative touched; the map in another element of the page; a
+// WebGL context lost then restored, with the same picture. Exit 1 on a failure, 2 when no browser
+// starts.
 
 import { Cdp, evaluate, openPage, sleep, startFast, stop } from './cdp.mjs';
 
@@ -44,6 +45,19 @@ const alike = (cdp, p, a, b) =>
     };
     const [a, b] = [await read("${a}"), await read("${b}")];
     return a.every((v, i) => Math.abs(v - b[i]) <= 4);
+  })()`);
+
+// The number of pixels of this colour.
+const painted = (cdp, p, data, colour) =>
+  evaluate(cdp, p.sessionId, `(async () => {
+    const image = await createImageBitmap(await (await fetch("data:image/png;base64,${data}")).blob());
+    const c = new OffscreenCanvas(image.width, image.height).getContext("2d");
+    c.drawImage(image, 0, 0);
+    const d = c.getImageData(0, 0, image.width, image.height).data;
+    const rgb = [${colour >> 16}, ${(colour >> 8) & 255}, ${colour & 255}];
+    let n = 0;
+    for (let i = 0; i < d.length; i += 4) if (rgb.every((v, k) => Math.abs(d[i + k] - v) <= 4)) n++;
+    return n;
   })()`);
 
 async function tests(cdp) {
@@ -200,6 +214,12 @@ async function tests(cdp) {
   await rest();
   const routes = await map('paths()');
   const shown = await map('view()');
+  const [VIOLET, GREEN] = [0x8a2be2, 0x00a050];
+  const pixels = async (colour) => painted(cdp, p, await picture(), colour);
+  check((await pixels(VIOLET)) > 500, 'the route is violet');
+  await map(`colourRoutes(${GREEN})`);
+  await rest();
+  check((await pixels(GREEN)) > 500 && (await pixels(VIOLET)) === 0, 'then in the colour of the application');
   const [route, other] = routes.map((path) => path.map((q) => project(shown, q)));
   const far = (q) => Math.min(...route.map((r) => Math.hypot(r[0] - q[0], r[1] - q[1])));
   const aside = other.reduce((best, q) => (far(q) > far(best) ? q : best));

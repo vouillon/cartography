@@ -104,6 +104,11 @@ let interface map =
     method show = Map_view.show_itinerary map !shown
     method unshow = Map_view.show_itinerary map None
 
+    method colourRoutes inside =
+      let colours inside = { Map_view.inside; edge = 0x202020 } in
+      Map_view.set_route_colours map
+        { first = colours inside; others = colours 0x808080 }
+
     method paths =
       match !shown with
       | None -> Js.array [||]

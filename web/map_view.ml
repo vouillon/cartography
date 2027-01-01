@@ -18,6 +18,8 @@ type place = { element : element; id : int64; name : string; at : position }
 type target = Place of place | Alternative of int | Ground of position
 type cycling_style = Fast | Balanced | Quiet
 type profile = Walking | Cycling of cycling_style | Driving
+type line_colours = { inside : int; edge : int }
+type route_colours = { first : line_colours; others : line_colours }
 type route = { duration : float; length : float; path : position array }
 type itinerary = { route : route; alternatives : route list }
 type failure = Route_query.failure = No_route | Data_unavailable
@@ -44,6 +46,8 @@ type t = {
   markers_layer : Dom_html.divElement Js.t;
   mutable markers : (position * Dom_html.element Js.t) list;
   mutable lines : lines option;  (** The itinerary shown. *)
+  mutable route_colours : Route_lines.colours;
+  mutable alternative_colours : Route_lines.colours;
   mutable hidden : place option;  (** Its name is not written. *)
   mutable routing : Routing.t Promise.t option;  (** Once asked for. *)
   mutable at_rest : Dom_html.timeout_id_safe option;
@@ -337,15 +341,6 @@ let draw_line renderer layer batches ~on_align line =
     (Chunk_renderer.overlays renderer)
     layer xy ~points ~smooth:true ~on_align batches
 
-let route_colours : Route_lines.colours =
-  { inline = Theme_base.hex 0xf0641e; casing = Theme_base.hex 0x9e3808 }
-
-let alternative_colours : theme -> Route_lines.colours = function
-  | Light ->
-      { inline = Theme_base.hex 0xb0aaa0; casing = Theme_base.hex 0x80796e }
-  | Dark ->
-      { inline = Theme_base.hex 0x687086; casing = Theme_base.hex 0x3c4356 }
-
 let apply_lines t { Map_engine.renderer; route_layer; alternative_layers; _ } =
   let main, others =
     match t.lines with
@@ -357,11 +352,11 @@ let apply_lines t { Map_engine.renderer; route_layer; alternative_layers; _ } =
         draw_line renderer layer batches ~on_align:(fun () -> request t) line
     | None -> Overlay.clear_route layer
   in
-  draw route_layer (Route_lines.route route_colours) main;
+  draw route_layer (Route_lines.route t.route_colours) main;
   List.iteri
     (fun rank layer ->
       draw layer
-        (Route_lines.alternative (alternative_colours t.theme))
+        (Route_lines.alternative t.alternative_colours)
         (List.nth_opt others rank))
     alternative_layers;
   request t
@@ -374,6 +369,14 @@ let show_itinerary t itinerary =
         let others = List.take Route_query.max_alternatives alternatives in
         { main = line route; others = List.map line others })
       itinerary;
+  Option.iter (apply_lines t) t.engine
+
+let set_route_colours t { first; others } =
+  let colours { inside; edge } : Route_lines.colours =
+    { inline = Theme_base.hex inside; casing = Theme_base.hex edge }
+  in
+  t.route_colours <- colours first;
+  t.alternative_colours <- colours others;
   Option.iter (apply_lines t) t.engine
 
 (* ---- What the user touches ---- *)
@@ -520,13 +523,13 @@ let listen t =
 
 let map_theme = function Light -> Map_theme.Calm | Dark -> Calm_dark
 
-let apply_theme t ({ Map_engine.renderer; labels; _ } as engine) =
+let apply_theme t { Map_engine.renderer; labels; _ } =
   let theme = map_theme t.theme in
   Chunk_renderer.set_theme renderer theme;
   Label_layer.set_theme labels theme;
   Label_layer.set_routes labels
     (Map_theme.shows_routes theme Map_theme.theme_routes);
-  apply_lines t engine
+  request t
 
 let set_theme t theme =
   t.theme <- theme;
@@ -540,6 +543,7 @@ let start_engine t =
   in
   t.engine <- Some engine;
   apply_theme t engine;
+  apply_lines t engine;
   apply_hidden t engine
 
 (* A phone short of memory or a driver that restarts takes the context back, with all that
@@ -659,6 +663,8 @@ let start files ~theme ~insets ~centre ~zoom container =
       markers_layer = new_markers_layer ();
       markers = [];
       lines = None;
+      route_colours = Route_lines.route_colours;
+      alternative_colours = Route_lines.alternative_colours;
       hidden = None;
       routing = None;
       at_rest = None;

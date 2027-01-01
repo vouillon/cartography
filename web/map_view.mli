@@ -158,3 +158,13 @@ val show_itinerary : t -> itinerary option -> unit
 (** Draws the route over its alternatives, two at most, or nothing ([None]).
     When the user prefers one of them, the application calls this function again
     with this one as the route: the map does not remember any choice. *)
+
+type line_colours = { inside : int; edge : int }
+(** [0xRRGGBB]. *)
+
+type route_colours = { first : line_colours; others : line_colours }
+(** Of the route, and of its alternatives. *)
+
+val set_route_colours : t -> route_colours -> unit
+(** At first, the route is violet and its alternatives grey: to be seen on any
+    {!type-theme}. The arrows on the route are always white. *)

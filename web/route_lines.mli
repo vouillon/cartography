@@ -5,6 +5,12 @@ open Map_format
 type colours = { inline : Map_pack.colour; casing : Map_pack.colour }
 type batches = (Map_pack.colour * float * Overlay.style) list
 
+val route_colours : colours
+(** Those of the viewer: violet. *)
+
+val alternative_colours : colours
+(** Grey. *)
+
 val route : colours -> batches
 (** For {!Overlay.set_route}. *)
 

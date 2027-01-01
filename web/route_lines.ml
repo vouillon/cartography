@@ -3,6 +3,15 @@ open Map_format
 type colours = { inline : Map_pack.colour; casing : Map_pack.colour }
 type batches = (Map_pack.colour * float * Overlay.style) list
 
+(* Colours absent from the style table (osm/render/style.ml), so that the tests can
+   find the route's pixels. *)
+let route_colours =
+  { inline = Theme_base.hex 0x8a2be2; casing = Theme_base.hex 0x3c0a5a }
+
+(* A grey that no road has, readable on the light and dark maps. *)
+let alternative_colours =
+  { inline = Theme_base.hex 0x969ca8; casing = Theme_base.hex 0x545a68 }
+
 let shadow : Map_pack.colour = { r = 0.06; g = 0.02; b = 0.14; a = 0.28 }
 let chevron : Map_pack.colour = { r = 1.; g = 1.; b = 1.; a = 0.90 }
 

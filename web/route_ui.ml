@@ -7,11 +7,6 @@ let now () = Js.to_float Performance.performance##now
 let colour r g b : Map_pack.colour =
   { r = float r /. 255.; g = float g /. 255.; b = float b /. 255.; a = 1. }
 
-(* Colours absent from the style table (osm/render/style.ml), so that the tests can
-   find the route's pixels. *)
-let route_colours : Route_lines.colours =
-  { inline = colour 138 43 226; casing = colour 60 10 90 }
-
 let marker_outline = colour 255 255 255
 let origin_fill = colour 0 160 80
 let destination_fill = colour 232 56 13
@@ -20,10 +15,6 @@ let marker_radius = 7.
 let log_capacity = 4096
 let log_fields = 21
 let max_stops = 10
-
-(* The alternatives: a grey that no road has, readable on the light and dark maps. *)
-let alternative_colours : Route_lines.colours =
-  { inline = colour 150 156 168; casing = colour 84 90 104 }
 
 (* They are looked for once the route has not changed for this long: not at each move
    of a marker. *)
@@ -259,12 +250,16 @@ let set_climbs t levels =
     && Array.length (climb_scale t) > 0
     && Array.exists (fun level -> level > 0) levels
   then begin
+    let flat =
+      let byte x = Float.to_int (Float.round (255. *. x)) in
+      let { Map_pack.r; g; b; _ } = Route_lines.route_colours.inline in
+      (byte r, byte g, byte b)
+    in
     let a = new%js Typed_array.uint8Array (4 * n) in
     Array.iteri
       (fun i level ->
         let r, g, b =
-          Option.value ~default:(138, 43, 226)
-            (Elevation_profile.climb_colour level)
+          Option.value ~default:flat (Elevation_profile.climb_colour level)
         in
         List.iteri
           (fun k v -> Typed_array.set a ((4 * i) + k) v)
@@ -302,7 +297,7 @@ let update_alternatives t =
             l.xy;
           Overlay.set_route t.overlays layer xy ~points:(n / 2)
             ~smooth:(smooth t) ~on_align:ignore
-            (Route_lines.alternative alternative_colours))
+            Route_lines.(alternative alternative_colours))
     t.alternative_layers
 
 let update_route t =
@@ -312,7 +307,7 @@ let update_route t =
     Overlay.set_route t.overlays t.route_layer t.poly ~points:t.poly_n
       ~smooth:(smooth t)
       ~on_align:(fun () -> update_markers t)
-      (Route_lines.route route_colours)
+      Route_lines.(route route_colours)
   else Overlay.clear_route t.route_layer
 
 let finish ~notify t =
