@@ -68,6 +68,18 @@
     freed. Wanted and drawn chunks are never evicted (so the cache can exceed
     its limit only when one view needs more).
 
+    {b Loaders of one cache} ([create ~share]; the distant pictures of the
+    tilted view): each chooses, asks for and draws the chunks of its own view,
+    with its own requests, decode worker and queue; a chunk loaded by one is
+    there for all, once on the GPU. The cache owns the chunks: it frees only
+    those that no loader wants nor draws, the least recently drawn by any of
+    them first. A chunk wanted by several is asked for by the first of them (in
+    the order they were made) only, and a chunk that arrives is kept if any of
+    them wants it. A loader whose view is no longer shown must {!rest}, else its
+    last view stays wanted. While others than the first work, the cache may hold
+    more than [limit]: what their views want and two thirds of [limit], up to
+    7/4 of it.
+
     {b Drawing} ({!passes}): the chunks of the current tier when all its visible
     ones are loaded; otherwise first the tier nearest to it whose visible chunks
     are all loaded (tier 0 at worst, once loaded), then the loaded chunks of the
@@ -124,7 +136,9 @@ type delivery = {
 type stats = {
   tier : int;
   visible : int;  (** Chunks of the tier in the view. *)
-  loaded : int;  (** Chunks on the GPU. *)
+  loaded : int;
+      (** Chunks on the GPU, in the cache (and [cached_bytes], [limit_bytes]: of
+          all the loaders that share it). *)
   in_flight : int;
       (** Chunks being fetched, or received and queued (with a budget). *)
   cached_bytes : int;
@@ -169,6 +183,7 @@ type stats = {
 }
 
 val create :
+  ?share:t ->
   ?limit:int ->
   ?max_in_flight:int ->
   ?max_gap:int ->
@@ -185,26 +200,34 @@ val create :
   data_url:string ->
   on_change:(unit -> unit) ->
   t
-(** [limit] in bytes (default 96 MB), [max_in_flight] 6, [max_gap] 32 kB,
-    [max_length] (of a request) 1 MB, [margin] 0.1 (of the view's size, on each
-    side), [hysteresis] 0.3 zoom levels. [on_change] is called when chunks
-    arrive that change the drawing or the label set (to redraw). [budget] (ms,
-    default none): see Budget above. [check] (default [false]): [getError] after
-    each chunk uploaded, to tell which upload made a WebGL error. Off, errors
-    are found by the renderer's periodic check and by {!Gl.errors}: [getError]
-    is a round trip to the GPU process that waits for every command sent before
-    it, 2 ms per chunk on a Pixel 8a, 8 to 9 ms right after a frame. *)
+(** [share]: another loader of the same map and renderer, whose cache it shares
+    (see above; then [limit] is not used). [limit] in bytes (default 96 MB),
+    [max_in_flight] 6, [max_gap] 32 kB, [max_length] (of a request) 1 MB,
+    [margin] 0.1 (of the view's size, on each side), [hysteresis] 0.3 zoom
+    levels. [on_change] is called when chunks arrive that change the drawing or
+    the label set (to redraw). [budget] (ms, default none): see Budget above.
+    [check] (default [false]): [getError] after each chunk uploaded, to tell
+    which upload made a WebGL error. Off, errors are found by the renderer's
+    periodic check and by {!Gl.errors}: [getError] is a round trip to the GPU
+    process that waits for every command sent before it, 2 ms per chunk on a
+    Pixel 8a, 8 to 9 ms right after a frame. *)
 
 val update : ?keep_spent:bool -> t -> Camera.t -> unit
 (** Selects, cancels, requests and evicts for the camera's view. When
     [keep_spent] is [true] (default [false]), preserves the current frame's
     spent upload time (for loaders sharing a budget via {!share_budget}). *)
 
+val rest : t -> unit
+(** Its view is no longer shown: it wants and draws nothing until the next
+    {!update}, and its requests are cancelled. What it had loaded stays in the
+    cache as long as there is room. *)
+
 val passes : t -> Chunk_renderer.chunk list list
 (** What to draw, for the view of the last {!update}. *)
 
 val loaded_chunks : t -> Chunk_renderer.chunk list
-(** All geometry chunks currently resident in the loader's LRU cache. *)
+(** All geometry chunks currently resident in the loader's LRU cache, those
+    loaded by the others that share it too. *)
 
 val sees : t -> Camera.t -> int list -> int list
 (** The chunks, of these, that meet another view. *)
@@ -214,7 +237,8 @@ val drawn_in : t -> Camera.t -> int list
 *)
 
 val touched : t -> int
-(** Monotonic counter incremented whenever loaded geometry chunks change. *)
+(** Monotonic counter incremented whenever loaded geometry chunks change, by any
+    of the loaders that share the cache. *)
 
 val labels : t -> (int * Map_format.Map_labels.t) list option
 (** The label chunks of the current tier meeting the view (with the margin),
@@ -282,13 +306,16 @@ val forget_tier : t -> unit
 (** The next {!update} chooses the tier from the zoom alone (no hysteresis). *)
 
 val reset : t -> unit
-(** Aborts every request and frees every chunk: a cold cache (benchmarks). The
-    offline store is left as it is. *)
+(** Aborts every request and frees every chunk, those of the loaders that share
+    its cache too: a cold cache (benchmarks). The offline store is left as it
+    is. *)
 
 val set_tier : t -> int option -> unit
 (** Forces a tier ([None]: by zoom). *)
 
 val set_limit : t -> int -> unit
+(** Of its cache. *)
+
 val manifest : t -> Map_format.Map_manifest.t
 
 val log : t -> Js.Unsafe.any

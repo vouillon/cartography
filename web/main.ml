@@ -460,6 +460,14 @@ let tilted_views app =
 let wide_camera app =
   if Camera.tilted app.cam then (tilted_views app).pictures.(1) else app.cam
 
+(* The loaders of the distant pictures not drawn now, from the [from]th: they hold no
+   chunk any more. *)
+let rest_distant tilt ~from =
+  for i = from to Array.length tilt.distant - 1 do
+    let d = tilt.distant.(i) in
+    if Lazy.is_val d then Chunk_loader.rest (fst (Lazy.force d))
+  done
+
 let draw_tilted app tilt r l ~h0 ~pitch_moving =
   let cam = app.cam in
   let v = tilted_views app in
@@ -501,6 +509,7 @@ let draw_tilted app tilt r l ~h0 ~pitch_moving =
     Chunk_loader.set_budget l' distant_budget;
     Chunk_loader.update ~keep_spent:true l' v.pictures.(i)
   done;
+  rest_distant tilt ~from:(Array.length v.pictures - 2);
   let update_relief () =
     for i = 0 to Array.length v.pictures - 1 do
       Option.iter
@@ -744,26 +753,12 @@ let draw_tilted app tilt r l ~h0 ~pitch_moving =
     || Overlay.has_content (Chunk_renderer.overlays r)
   in
   if raised then begin
+    (* Those of the distant pictures too. *)
     let tunnel_context =
-      let cs = ref (Chunk_loader.touched l) in
-      Array.iter
-        (fun d ->
-          if Lazy.is_val d then begin
-            let ld, _ = Lazy.force d in
-            cs := !cs + Chunk_loader.touched ld
-          end)
-        tilt.distant;
-      let get_ctx () =
-        let acc = ref (Chunk_loader.loaded_chunks l) in
-        Array.iter
-          (fun d ->
-            if Lazy.is_val d then
-              let ld, _ = Lazy.force d in
-              acc := Chunk_loader.loaded_chunks ld @ !acc)
-          tilt.distant;
-        !acc
-      in
-      (!cs, near_stamp, distant_stamp, get_ctx)
+      ( Chunk_loader.touched l,
+        near_stamp,
+        distant_stamp,
+        fun () -> Chunk_loader.loaded_chunks l )
     in
     let st =
       Chunk_renderer.draw
@@ -862,6 +857,7 @@ let draw_scene app =
     Chunk_loader.set_hysteresis l 0.3;
     Chunk_loader.set_budget l app.chunk_budget;
     Chunk_loader.update l app.cam;
+    Option.iter (rest_distant ~from:0) app.tilt;
     let active_relief = if app.relief_enabled then app.relief else None in
     app.tilting <- false;
     let passes = Chunk_loader.passes l in
@@ -5727,25 +5723,20 @@ let start_map hud url buf ~fetch_ms ~routing =
             ~wasm_module ~buckets ~dashed ~has_offset ~smoothing ()
       | _ -> None)
   in
-  let afar_limit =
-    match limit with
-    | Some b -> max (8 * 1048576) (b / 4)
-    | None -> 24 * 1048576
+  let loader =
+    Chunk_loader.create ?store:!Offline.store ?decode_worker ~pages ?limit
+      ?budget ~check ?max_length renderer m ~data_url ~on_change
   in
   let afar_loader () =
     let decode_worker = Lazy.force afar_decode_worker in
     let l =
-      Chunk_loader.create ?store:!Offline.store ?decode_worker ~pages
-        ~max_in_flight:2 ~limit:afar_limit ?budget ~check ?max_length renderer m
-        ~data_url ~on_change
+      Chunk_loader.create ~share:loader ?store:!Offline.store ?decode_worker
+        ~pages ~max_in_flight:2 ?budget ~check ?max_length renderer m ~data_url
+        ~on_change
     in
     Chunk_loader.set_labels l false;
     Chunk_loader.set_hysteresis l 0.7;
     l
-  in
-  let loader =
-    Chunk_loader.create ?store:!Offline.store ?decode_worker ~pages ?limit
-      ?budget ~check ?max_length renderer m ~data_url ~on_change
   in
   Chunk_loader.set_tier loader (Option.bind (param "tier") int_of_string_opt);
   (match param "layering" with

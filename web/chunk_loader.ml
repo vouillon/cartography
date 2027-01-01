@@ -5,15 +5,15 @@ module Int_tbl = Hashtbl.Make (Int)
 
 let now () = Js.to_float Performance.performance##now
 
-(* [Stale]: the bytes the server sent do not hash to the manifest's (the map was
+(* What a loader does about a chunk it does not find in the cache ([Absent] too for one
+   that is there).
+   [Stale]: the bytes the server sent do not hash to the manifest's (the map was
    regenerated since the manifest was read): never drawn, not fetched again (until the
    page is reloaded with the new manifest). *)
-type state =
-  | Absent
-  | Loading
-  | Loaded of Chunk_renderer.chunk
-  | Labels of Map_labels.t
-  | Stale
+type state = Absent | Loading | Stale
+
+(* A chunk in the cache. *)
+type held = Geometry of Chunk_renderer.chunk | Labels of Map_labels.t
 
 type request = {
   range : int Chunk_policy.range;
@@ -104,14 +104,26 @@ type payload =
 
 type pending = { p_chunk : int; p_payload : payload }
 
-type t = {
+(* The chunks loaded, shared by the loaders of a map ([create ~share]): it owns them, and
+   alone frees them ({!evict}, {!reset}). *)
+type cache = {
+  held : held option array;
+  lru : int Lru.t;
+  mutable limit : int;
+  mutable changes : int;  (** See {!touched}. *)
+  mutable loaders : t list;  (** In the order they were made. *)
+}
+
+and t = {
   m : Map_manifest.t;
   renderer : Chunk_renderer.t;
   data_url : string;
   on_change : unit -> unit;
+  cache : cache;
+  order : int;  (** Among the loaders of the cache. *)
+  mutable resting : bool;
+      (** Wants nothing, until the next {!update} ({!rest}). *)
   states : state array;
-  lru : int Lru.t;
-  mutable limit : int;
   max_in_flight : int;
   max_gap : int;
   max_length : int;
@@ -191,9 +203,6 @@ type t = {
   mutable stale : int;
   mutable generation : int;
       (** Incremented by {!reset}: a decode of before is dropped. *)
-  mutable touched : int;
-      (** Geometry chunks handled and chunks refused: what may change the
-          drawing (label chunks change it only once their set is complete). *)
   mutable remote_labels : bool;
       (** [labelworker=1]: label chunks chosen, not fetched (a worker does). *)
   mutable label_reads : int;  (** Label chunks whose reading started. *)
@@ -201,7 +210,7 @@ type t = {
       (** Of which while the view's geometry was not all loaded. *)
 }
 
-let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6)
+let create ?share ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6)
     ?(max_gap = 32 * 1024) ?(max_length = 1024 * 1024) ?(margin = 0.1)
     ?(hysteresis = 0.3) ?budget ?(check = false) ?store ?decode_worker ~pages
     renderer (m : Map_manifest.t) ~data_url ~on_change =
@@ -213,81 +222,105 @@ let create ?(limit = 96 * 1024 * 1024) ?(max_in_flight = 6)
   in
   Map_pages.on_load pages (fun _ -> on_change ());
   Chunk_renderer.set_check_uploads renderer check;
-  {
-    m;
-    renderer;
-    data_url;
-    on_change;
-    states = Array.make n Absent;
-    lru = Lru.create ();
-    limit;
-    max_in_flight;
-    max_gap;
-    max_length;
-    margin;
-    hysteresis;
-    forced = None;
-    labels_on = true;
-    tier = None;
-    view = Map_chunk.empty_box;
-    wanted_gen = Array.make n 0;
-    want_mark = 0;
-    wanted_list = [];
-    dirty;
-    last_cam = None;
-    visible = [];
-    label_view = [];
-    label_tiers_on = [];
-    label_set = None;
-    drawn = [];
-    fallback = -1;
-    live = [];
-    requests = 0;
-    log = [];
-    log_len = 0;
-    fetched = 0.;
-    aborted = 0;
-    uploads = 0;
-    upload_ms = 0.;
-    upload_max_ms = 0.;
-    decode_ms = 0.;
-    decode_max_ms = 0.;
-    timings = [];
-    timings_len = 0;
-    deliveries = [];
-    deliveries_len = 0;
-    budget;
-    queue = Array.init 5 (fun _ -> Queue.create ());
-    queue_len = 0;
-    spent = ref 0.;
-    slice = false;
-    zero_copy = false;
-    store;
-    decode_worker;
-    decoding = 0;
-    keys = Array.make n None;
-    pages;
-    pages_ok = false;
-    label_pages_ok = false;
-    wide_pages_ok = false;
-    geometry_pages_ok = false;
-    view_requested = false;
-    view_loaded = true;
-    unloaded_at = 0.;
-    retry_at = Array.make n 0.;
-    failures = Array.make n 0;
-    store_hits = 0;
-    store_bytes = 0.;
-    stale = 0;
-    generation = 0;
-    touched = 0;
-    remote_labels = false;
-    label_reads = 0;
-    early_labels = 0;
-  }
+  let cache =
+    match share with
+    | Some l -> l.cache
+    | None ->
+        {
+          held = Array.make n None;
+          lru = Lru.create ();
+          limit;
+          changes = 0;
+          loaders = [];
+        }
+  in
+  let t =
+    {
+      m;
+      renderer;
+      data_url;
+      on_change;
+      cache;
+      order = List.length cache.loaders;
+      resting = false;
+      states = Array.make n Absent;
+      max_in_flight;
+      max_gap;
+      max_length;
+      margin;
+      hysteresis;
+      forced = None;
+      labels_on = true;
+      tier = None;
+      view = Map_chunk.empty_box;
+      wanted_gen = Array.make n 0;
+      want_mark = 0;
+      wanted_list = [];
+      dirty;
+      last_cam = None;
+      visible = [];
+      label_view = [];
+      label_tiers_on = [];
+      label_set = None;
+      drawn = [];
+      fallback = -1;
+      live = [];
+      requests = 0;
+      log = [];
+      log_len = 0;
+      fetched = 0.;
+      aborted = 0;
+      uploads = 0;
+      upload_ms = 0.;
+      upload_max_ms = 0.;
+      decode_ms = 0.;
+      decode_max_ms = 0.;
+      timings = [];
+      timings_len = 0;
+      deliveries = [];
+      deliveries_len = 0;
+      budget;
+      queue = Array.init 5 (fun _ -> Queue.create ());
+      queue_len = 0;
+      spent = ref 0.;
+      slice = false;
+      zero_copy = false;
+      store;
+      decode_worker;
+      decoding = 0;
+      keys = Array.make n None;
+      pages;
+      pages_ok = false;
+      label_pages_ok = false;
+      wide_pages_ok = false;
+      geometry_pages_ok = false;
+      view_requested = false;
+      view_loaded = true;
+      unloaded_at = 0.;
+      retry_at = Array.make n 0.;
+      failures = Array.make n 0;
+      store_hits = 0;
+      store_bytes = 0.;
+      stale = 0;
+      generation = 0;
+      remote_labels = false;
+      label_reads = 0;
+      early_labels = 0;
+    }
+  in
+  cache.loaders <- cache.loaders @ [ t ];
+  t
 
 let manifest t = t.m
 let is_wanted t i = t.wanted_gen.(i) = t.want_mark
+let wanted_by_any c i = List.exists (fun t -> is_wanted t i) c.loaders
+
+(* A chunk several loaders want is asked for by the first of them only. *)
+let left_to_another t i =
+  List.exists (fun o -> o.order < t.order && is_wanted o i) t.cache.loaders
+
+(* The next {!update} of each does its work, though the view is the same. *)
+let all_dirty c = List.iter (fun t -> t.dirty := true) c.loaders
 
 let set_tier t k =
   t.forced <- k;
@@ -298,13 +331,28 @@ let set_labels t b =
   t.dirty := true
 
 let set_limit t l =
-  t.limit <- l;
+  t.cache.limit <- l;
   t.dirty := true
 
-let loaded t i =
-  match t.states.(i) with Loaded _ | Labels _ -> true | _ -> false
+let loaded t i = Option.is_some t.cache.held.(i)
 
-let chunk t i = match t.states.(i) with Loaded c -> Some c | _ -> None
+let chunk t i =
+  match t.cache.held.(i) with Some (Geometry c) -> Some c | _ -> None
+
+(* Whether what this loader is loading is still of use, to it or to another (which left
+   it to this one, or would ask for it again). *)
+let of_use t i = (not t.resting) && wanted_by_any t.cache i && not (loaded t i)
+
+(* Chunk [i], loaded by [t], for all the loaders. *)
+let hold t i h ~bytes =
+  let c = t.cache in
+  t.failures.(i) <- 0;
+  t.states.(i) <- Absent;
+  c.held.(i) <- Some h;
+  Lru.add c.lru i ~bytes;
+  match h with Geometry _ -> all_dirty c | Labels _ -> ()
+
+let note_change t = t.cache.changes <- t.cache.changes + 1
 
 (* The label chunks of the view (with the margin) are all loaded, their pages too: the
    next {!update} takes them as the set to show. *)
@@ -364,30 +412,59 @@ let view_box (cam : Camera.t) ~margin =
 
 (* ---- Eviction ---- *)
 
-let pinned_set t =
+(* What the loaders draw, or show the labels of. *)
+let pinned_set c =
   let h = Int_tbl.create 64 in
   List.iter
-    (List.iter (fun c -> Int_tbl.replace h (Chunk_renderer.index c) ()))
-    t.drawn;
-  Option.iter (List.iter (fun (j, _) -> Int_tbl.replace h j ())) t.label_set;
+    (fun t ->
+      List.iter
+        (List.iter (fun c -> Int_tbl.replace h (Chunk_renderer.index c) ()))
+        t.drawn;
+      Option.iter (List.iter (fun (j, _) -> Int_tbl.replace h j ())) t.label_set)
+    c.loaders;
   h
 
-let evict t =
-  if Lru.bytes t.lru > t.limit then begin
-    let pinned = pinned_set t in
-    List.iter
+let drop t i =
+  let c = t.cache in
+  (match c.held.(i) with
+  | Some (Geometry g) -> Chunk_renderer.free t.renderer g
+  | Some (Labels _) | None -> ());
+  c.held.(i) <- None;
+  Lru.remove c.lru i
+
+(* The bytes the cache may hold: [limit] for one loader. With others at work (the tilted
+   view), room for two thirds of [limit] besides what their views want, never less than
+   [limit], nor more than 7/4 of it (96 and 168 MB). Tilted over Paris on a phone, a turn
+   on the spot at zoom 16 wants 35 MB at a time, 86 in all: nothing is loaded twice. At
+   zoom 14, where the views want 80 MB, 96 would leave so little room that a turn loads
+   twice as many chunks as with 150. *)
+let budget c =
+  if not (List.exists (fun t -> t.order > 0 && not t.resting) c.loaders) then
+    c.limit
+  else
+    let wanted = ref 0 in
+    Lru.iter
       (fun i ->
-        match t.states.(i) with
-        | Loaded c ->
-            Chunk_renderer.free t.renderer c;
-            t.states.(i) <- Absent;
-            Lru.remove t.lru i
-        | Labels _ ->
-            t.states.(i) <- Absent;
-            Lru.remove t.lru i
-        | _ -> Lru.remove t.lru i)
-      (Lru.victims t.lru ~limit:t.limit ~keep:(fun i ->
-           is_wanted t i || Int_tbl.mem pinned i))
+        match c.held.(i) with
+        | Some (Geometry g) when wanted_by_any c i ->
+            wanted := !wanted + Chunk_renderer.bytes g
+        | _ -> ())
+      c.lru;
+    min
+      (c.limit + (c.limit / 4 * 3))
+      (max c.limit (!wanted + (c.limit / 3 * 2)))
+
+(* Never what a loader wants or draws, be it another one than [t]. *)
+let evict t =
+  let c = t.cache in
+  if Lru.bytes c.lru > c.limit then begin
+    let limit = budget c in
+    if Lru.bytes c.lru > limit then begin
+      let pinned = pinned_set c in
+      List.iter (drop t)
+        (Lru.victims c.lru ~limit ~keep:(fun i ->
+             wanted_by_any c i || Int_tbl.mem pinned i))
+    end
   end
 
 (* ---- Fetching ---- *)
@@ -429,9 +506,15 @@ let back_off t items =
        (Js.wrap_callback (fun () ->
             if
               List.exists
-                (fun i -> is_wanted t i && t.states.(i) == Absent)
+                (fun i ->
+                  wanted_by_any t.cache i
+                  && t.states.(i) == Absent
+                  && not (loaded t i))
                 items
-            then t.on_change ()))
+            then begin
+              all_dirty t.cache;
+              t.on_change ()
+            end))
        (Js.float (!delay +. 10.)))
 
 (* Reads and uploads chunk [i], at byte [pos] of [buf] (of its source [src]): its first
@@ -471,7 +554,7 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
     if not (t.pages_ok && List.for_all (loaded t) t.visible) then
       t.early_labels <- t.early_labels + 1
   end
-  else t.touched <- t.touched + 1;
+  else note_change t;
   (if label then
      match Map_labels.stored_version (sub ()) with
      | exception Container.Format_error msg ->
@@ -500,10 +583,8 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
          | l, n, t1, t2 ->
              decode_ms := t2 -. t1;
              read_ms := t1 -. t0 +. (now () -. t2);
-             t.failures.(i) <- 0;
-             t.states.(i) <- Labels l;
              (* The decoded labels and their strings: about twice the body. *)
-             Lru.add t.lru i ~bytes:(2 * n)
+             hold t i (Labels l) ~bytes:(2 * n)
          | exception Container.Format_error msg ->
              back_off t [ i ];
              Gl.report (Printf.sprintf "label chunk %d: %s" i msg))
@@ -515,10 +596,8 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
          with
          | l ->
              read_ms := now () -. t0;
-             t.failures.(i) <- 0;
-             t.states.(i) <- Labels l;
              (* The decoded labels and their strings: about twice the chunk. *)
-             Lru.add t.lru i ~bytes:(2 * len)
+             hold t i (Labels l) ~bytes:(2 * len)
          | exception Container.Format_error msg ->
              back_off t [ i ];
              Gl.report (Printf.sprintf "label chunk %d: %s" i msg))
@@ -543,9 +622,7 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
              triangles := nt;
              decode_ms := Chunk_renderer.last_decode_ms t.renderer;
              check_ms := Chunk_renderer.last_check_ms t.renderer;
-             t.failures.(i) <- 0;
-             t.states.(i) <- Loaded g;
-             Lru.add t.lru i ~bytes:(Chunk_renderer.bytes g)
+             hold t i (Geometry g) ~bytes:(Chunk_renderer.bytes g)
          | exception Container.Format_error msg ->
              back_off t [ i ];
              Gl.report (Printf.sprintf "chunk %d: %s" i msg))
@@ -573,9 +650,7 @@ let receive_chunk t i (buf : Typed_array.arrayBuffer Js.t) src ~pos ~nth =
              | g ->
                  decode_ms := Chunk_renderer.last_decode_ms t.renderer;
                  check_ms := Chunk_renderer.last_check_ms t.renderer;
-                 t.failures.(i) <- 0;
-                 t.states.(i) <- Loaded g;
-                 Lru.add t.lru i ~bytes:(Chunk_renderer.bytes g)
+                 hold t i (Geometry g) ~bytes:(Chunk_renderer.bytes g)
              | exception Container.Format_error msg ->
                  back_off t [ i ];
                  Gl.report (Printf.sprintf "chunk %d: %s" i msg))
@@ -608,7 +683,7 @@ let receive_decoded t i decoded decode_ms ~recycle ~nth =
   let e = t.m.chunks.(i) in
   let len = e.prefix in
   let t0 = now () in
-  t.touched <- t.touched + 1;
+  note_change t;
   t.zero_copy <- true;
   let triangles = ref 0 and check_ms = ref 0. in
   (match
@@ -618,9 +693,7 @@ let receive_decoded t i decoded decode_ms ~recycle ~nth =
   | g, nt ->
       triangles := nt;
       check_ms := Chunk_renderer.last_check_ms t.renderer;
-      t.failures.(i) <- 0;
-      t.states.(i) <- Loaded g;
-      Lru.add t.lru i ~bytes:(Chunk_renderer.bytes g)
+      hold t i (Geometry g) ~bytes:(Chunk_renderer.bytes g)
   | exception Container.Format_error msg ->
       back_off t [ i ];
       Gl.report (Printf.sprintf "chunk %d: %s" i msg));
@@ -685,7 +758,7 @@ let take t =
     in
     find 0
 
-(* Drops chunks no longer wanted from the upload queue and re-buckets surviving
+(* Drops chunks no longer of use from the upload queue and re-buckets surviving
    wanted chunks using their current view rank so panning keeps queue order fresh
    and immediately releases unneeded buffers. *)
 let drop_payload = function
@@ -700,7 +773,7 @@ let refresh_queue t =
       while not (Queue.is_empty q) do
         let p = Queue.take q in
         if t.states.(p.p_chunk) == Loading then
-          if is_wanted t p.p_chunk then kept := p :: !kept
+          if of_use t p.p_chunk then kept := p :: !kept
           else begin
             drop_payload p.p_payload;
             t.states.(p.p_chunk) <- Absent
@@ -731,7 +804,7 @@ let drain t =
         | None -> ()
         | Some p ->
             if t.states.(p.p_chunk) == Loading then
-              if is_wanted t p.p_chunk then begin
+              if of_use t p.p_chunk then begin
                 let t0 = now () in
                 (match p.p_payload with
                 | Raw { p_buf; p_src; p_pos } ->
@@ -799,7 +872,7 @@ let rec dispatch_decode t i buf ~pos ~transfer =
           if gen = t.generation then begin
             t.decoding <- t.decoding - 1;
             if t.states.(i) == Loading then
-              if is_wanted t i then
+              if of_use t i then
                 deliver t ~source:Queue ~bytes:0 (fun () ->
                     enqueue_decoded t i decoded decode_ms recycle)
               else begin
@@ -838,7 +911,7 @@ and receive t r (buf : Typed_array.arrayBuffer Js.t) ~whole ~part_base =
       let pos = int_of_float (t.m.chunks.(i).offset -. base) in
       if t.states.(i) == Loading then
         if can_worker_decode t i then
-          if is_wanted t i then dispatch_decode t i buf ~pos ~transfer:false
+          if of_use t i then dispatch_decode t i buf ~pos ~transfer:false
           else t.states.(i) <- Absent
         else enqueue_raw t i buf src ~pos)
     r.range.items
@@ -847,7 +920,7 @@ and receive t r (buf : Typed_array.arrayBuffer Js.t) ~whole ~part_base =
 and receive_own t i (buf : Typed_array.arrayBuffer Js.t) =
   if t.states.(i) == Loading then
     if can_worker_decode t i then
-      if is_wanted t i then dispatch_decode t i buf ~pos:0 ~transfer:true
+      if of_use t i then dispatch_decode t i buf ~pos:0 ~transfer:true
       else t.states.(i) <- Absent
     else enqueue_raw t i buf (Pack_source.of_array_buffer buf) ~pos:0
 
@@ -934,7 +1007,7 @@ and start_checked t store (range : int Chunk_policy.range) =
                   List.iter
                     (fun i ->
                       t.states.(i) <- Stale;
-                      t.touched <- t.touched + 1;
+                      note_change t;
                       t.stale <- t.stale + 1;
                       Gl.report
                         (Printf.sprintf
@@ -947,7 +1020,7 @@ and start_checked t store (range : int Chunk_policy.range) =
             if gen = t.generation then begin
               t.decoding <- t.decoding - 1;
               if t.states.(i) == Loading then
-                if is_wanted t i then
+                if of_use t i then
                   deliver t ~source:Queue ~bytes:0 (fun () ->
                       enqueue_decoded t i decoded decode_ms recycle)
                 else begin
@@ -1027,7 +1100,7 @@ and start_checked t store (range : int Chunk_policy.range) =
                           if t.states.(i) == Loading then receive_own t i buf
                       | None ->
                           t.states.(i) <- Stale;
-                          t.touched <- t.touched + 1;
+                          note_change t;
                           t.stale <- t.stale + 1;
                           Gl.report
                             (Printf.sprintf
@@ -1057,7 +1130,7 @@ and failed t r e =
 and deliver t ~source ~bytes receive =
   t.dirty := true;
   let t0 = now () in
-  let touched = t.touched in
+  let changes = t.cache.changes in
   receive ();
   let chunks = drain t in
   let t1 = now () in
@@ -1070,7 +1143,7 @@ and deliver t ~source ~bytes receive =
      no frame for them (now that they come after the map, a frame of the whole map for
      each answer put the 445 label chunks of zoom 14 over Paris on screen 350 ms later,
      on a laptop). *)
-  if t.touched <> touched || t.queue_len > 0 || labels_ready t then
+  if t.cache.changes <> changes || t.queue_len > 0 || labels_ready t then
     t.on_change ();
   push_delivery t
     {
@@ -1122,7 +1195,7 @@ and start_stored t store i =
               t.fetched <- t.fetched +. float e.prefix;
               deliver t ~source:Store ~bytes:e.prefix (fun () ->
                   if t.states.(i) == Loading then
-                    if is_wanted t i then
+                    if of_use t i then
                       enqueue_decoded t i decoded decode_ms recycle
                     else begin
                       recycle ();
@@ -1189,6 +1262,8 @@ and refill t =
     (fun i ->
       if
         t.states.(i) == Absent
+        && (not (loaded t i))
+        && (not (left_to_another t i))
         && t.retry_at.(i) <=. time
         && (t.geometry_pages_ok || not (Map_manifest.is_label_chunk t.m i))
       then missing := i :: !missing)
@@ -1360,6 +1435,45 @@ let schedule_slice t =
          (Js.float 0.))
   end
 
+(* Cancels the requests of no more use. *)
+let cancel_useless t =
+  List.iter
+    (fun r ->
+      if not (List.exists (of_use t) r.range.items) then begin
+        let abort = r.abort in
+        finish t r 2;
+        if not r.stored then t.aborted <- t.aborted + 1;
+        List.iter
+          (fun i -> if t.states.(i) == Loading then t.states.(i) <- Absent)
+          r.range.items;
+        abort ()
+      end)
+    t.live
+
+(* The list of the chunks wanted: those that [t] no longer wants may have been left to it
+   by the loaders after it. *)
+let set_wanted t l =
+  if not (List.equal Int.equal l t.wanted_list) then
+    List.iter
+      (fun o -> if o.order > t.order then o.dirty := true)
+      t.cache.loaders;
+  t.wanted_list <- l
+
+let rest t =
+  if not t.resting then begin
+    t.resting <- true;
+    t.dirty := true;
+    t.want_mark <- t.want_mark + 1;
+    set_wanted t [];
+    t.visible <- [];
+    t.label_view <- [];
+    t.label_set <- None;
+    t.drawn <- [];
+    refresh_queue t;
+    cancel_useless t;
+    evict t
+  end
+
 let update ?(keep_spent = false) t (cam : Camera.t) =
   if not keep_spent then t.spent := 0.;
   let same_cam =
@@ -1372,6 +1486,7 @@ let update ?(keep_spent = false) t (cam : Camera.t) =
   if same_cam && not !(t.dirty) then schedule_slice t
   else begin
     t.dirty := false;
+    t.resting <- false;
     t.last_cam <-
       Some (cam.cx, cam.cy, cam.zoom, cam.width, cam.height, cam.bearing);
     let tiers = t.m.tiers in
@@ -1419,7 +1534,7 @@ let update ?(keep_spent = false) t (cam : Camera.t) =
       else []
     in
     if not t.remote_labels then List.iter mark label_view;
-    t.wanted_list <- !wl;
+    set_wanted t !wl;
     let visible =
       if k = 0 then tier0_view
       else
@@ -1435,26 +1550,16 @@ let update ?(keep_spent = false) t (cam : Camera.t) =
          Some
            (List.filter_map
               (fun i ->
-                match t.states.(i) with Labels l -> Some (i, l) | _ -> None)
+                match t.cache.held.(i) with
+                | Some (Labels l) -> Some (i, l)
+                | _ -> None)
               label_view)
      else
        match t.label_set with
        | Some ((i, _) :: _) when Map_manifest.tier_of_chunk t.m i <> k ->
            t.label_set <- None
        | _ -> ());
-    (* Cancel what is no longer wanted. *)
-    List.iter
-      (fun r ->
-        if not (List.exists (is_wanted t) r.range.items) then begin
-          let abort = r.abort in
-          finish t r 2;
-          if not r.stored then t.aborted <- t.aborted + 1;
-          List.iter
-            (fun i -> if t.states.(i) == Loading then t.states.(i) <- Absent)
-            r.range.items;
-          abort ()
-        end)
-      t.live;
+    cancel_useless t;
     (* What to draw. *)
     let loaded_of l = List.filter_map (chunk t) l in
     (* A tier is complete in the view when the pages there are loaded too (else the
@@ -1496,9 +1601,9 @@ let update ?(keep_spent = false) t (cam : Camera.t) =
           t.drawn <- [ loaded_of visible ]
     end;
     List.iter
-      (List.iter (fun c -> Lru.touch t.lru (Chunk_renderer.index c)))
+      (List.iter (fun c -> Lru.touch t.cache.lru (Chunk_renderer.index c)))
       t.drawn;
-    Option.iter (List.iter (fun (i, _) -> Lru.touch t.lru i)) t.label_set;
+    Option.iter (List.iter (fun (i, _) -> Lru.touch t.cache.lru i)) t.label_set;
     evict t;
     refill t;
     schedule_slice t
@@ -1509,8 +1614,8 @@ let passes t = t.drawn
 let loaded_chunks t =
   let acc = ref [] in
   Lru.iter
-    (fun i -> match t.states.(i) with Loaded c -> acc := c :: !acc | _ -> ())
-    t.lru;
+    (fun i -> Option.iter (fun c -> acc := c :: !acc) (chunk t i))
+    t.cache.lru;
   !acc
 
 let labels t = t.label_set
@@ -1523,7 +1628,7 @@ let sees t (cam : Camera.t) l =
         ~max_y:b.max_y)
     l
 
-let touched t = t.touched
+let touched t = t.cache.changes
 
 let drawn_in t cam =
   match List.rev t.drawn with
@@ -1545,10 +1650,10 @@ let stats t =
   {
     tier = current_tier t;
     visible = List.length t.visible;
-    loaded = Lru.length t.lru;
+    loaded = Lru.length t.cache.lru;
     in_flight = in_flight t;
-    cached_bytes = Lru.bytes t.lru;
-    limit_bytes = t.limit;
+    cached_bytes = Lru.bytes t.cache.lru;
+    limit_bytes = t.cache.limit;
     fetched_bytes = t.fetched;
     requests = t.requests;
     (* HTTP requests only: store reads are not logged *)
@@ -1653,21 +1758,16 @@ let reset t =
       finish t r 2;
       abort ())
     t.live;
-  Array.iteri
-    (fun i s ->
-      match s with
-      | Loaded c ->
-          Chunk_renderer.free t.renderer c;
-          t.states.(i) <- Absent;
-          Lru.remove t.lru i
-      | Labels _ ->
-          t.states.(i) <- Absent;
-          Lru.remove t.lru i
-      | Loading -> t.states.(i) <- Absent
-      | Absent | Stale -> ())
-    t.states;
-  t.drawn <- [];
-  t.label_set <- None;
+  Array.iteri (fun i s -> if s == Loading then t.states.(i) <- Absent) t.states;
+  (* Of the other loaders too: they start from an empty cache at their next update. *)
+  Array.iteri (fun i h -> if Option.is_some h then drop t i) t.cache.held;
+  List.iter
+    (fun o ->
+      o.drawn <- [];
+      o.label_set <- None)
+    t.cache.loaders;
+  all_dirty t.cache;
+  note_change t;
   t.tier <- None
 
 let log t =
