@@ -170,6 +170,9 @@ val end_frame : t -> unit
 (** The candidates read in the frame counted (the largest such time: [readMaxMs]
     of {!stats}). *)
 
+val stop : t -> unit
+(** Terminates the worker, for good: nothing more is asked of it. *)
+
 val kill : t -> unit
 (** Terminates the worker without telling the page (a test of {!check}). *)
 

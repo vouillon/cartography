@@ -53,6 +53,9 @@ val cancel : t -> generation:int -> unit
 (** Drops any pending callbacks from older generations and asks every alive
     worker to abort/skip queued jobs from older generations. *)
 
+val stop : t -> unit
+(** Terminates the workers: what waits for them is told, as when they crash. *)
+
 val decode :
   t ->
   generation:int ->

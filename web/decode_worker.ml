@@ -91,6 +91,8 @@ let die_slot s =
       fetches
   end
 
+let stop t = Array.iter die_slot t.slots
+
 let make_recycler s (buf : Typed_array.arrayBuffer Js.t) =
   let used = ref false in
   fun () ->

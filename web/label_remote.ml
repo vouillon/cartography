@@ -34,7 +34,7 @@ type result = {
   poi_candidates : int;
 }
 
-type state = Starting | Ready | Failed of string
+type state = Starting | Ready | Failed of string | Stopped
 
 let js_build =
   match Sys.backend_type with
@@ -295,7 +295,7 @@ let end_frame t =
 
 let post ?(transfer = [||]) t fields =
   match t.state with
-  | Failed _ -> ()
+  | Failed _ | Stopped -> ()
   | _ ->
       ignore
         (Js.Unsafe.meth_call t.worker "postMessage"
@@ -308,21 +308,27 @@ let post ?(transfer = [||]) t fields =
 let draw t (msg : Js.Unsafe.any) transfer =
   Js.Unsafe.set msg (Js.string "op") (str "draw");
   match t.state with
-  | Failed _ -> ()
+  | Failed _ | Stopped -> ()
   | _ ->
       ignore
         (Js.Unsafe.meth_call t.worker "postMessage"
            [| msg; inj (Js.array transfer) |]
           : Js.Unsafe.any)
 
+let terminate t =
+  try ignore (Js.Unsafe.meth_call t.worker "terminate" [||] : Js.Unsafe.any)
+  with _ -> ()
+
+let stop t =
+  t.state <- Stopped;
+  terminate t
+
 let give_up t msg =
   match t.state with
-  | Failed _ -> ()
+  | Failed _ | Stopped -> ()
   | _ ->
       t.state <- Failed msg;
-      (try
-         ignore (Js.Unsafe.meth_call t.worker "terminate" [||] : Js.Unsafe.any)
-       with _ -> ());
+      terminate t;
       Gl.report ("label worker: " ^ msg ^ "; labels placed on the page");
       t.on_change ()
 
@@ -331,7 +337,7 @@ let failed t = match t.state with Failed m -> Some m | _ -> None
 let view t ~key ~pages_ok ~map_ok ~zoom ~bearing ~dpr ~ah =
   if Float.is_nan t.first_want then t.first_want <- now ();
   match t.state with
-  | Failed _ -> ()
+  | Failed _ | Stopped -> ()
   | Starting -> t.want <- Some (key, pages_ok, map_ok, zoom, bearing, dpr, ah)
   | Ready ->
       Option.iter
@@ -755,7 +761,7 @@ let create ?dir ?pre ?hold ?(smooth_tier = -1) ~manifest (m : Map_manifest.t)
                  t.last_heard <- now ();
                  let d = field ev "data" in
                  match (to_string (field d "op"), t.state) with
-                 | _, Failed _ -> ()
+                 | _, (Failed _ | Stopped) -> ()
                  | "ready", _ ->
                      mark t "ready";
                      p.ready_at <- now ();
@@ -846,7 +852,7 @@ let rec schedule_watch t =
          (Js.wrap_callback (fun () ->
               t.watching <- false;
               match t.state with
-              | Failed _ -> ()
+              | Failed _ | Stopped -> ()
               | Starting | Ready ->
                   t.watch_ms <- Float.min watch_most_ms (2. *. t.watch_ms);
                   look t;
@@ -864,7 +870,7 @@ and look t =
   in
   t.last_check <- time;
   match t.state with
-  | Failed _ -> ()
+  | Failed _ | Stopped -> ()
   | Starting ->
       if gap && not (Float.is_nan t.first_want) then t.first_want <- time;
       if
@@ -915,10 +921,7 @@ let take t =
     None
 
 (* For a test: the worker stopped as if it had died (no error event). *)
-let kill t =
-  try ignore (Js.Unsafe.meth_call t.worker "terminate" [||] : Js.Unsafe.any)
-  with _ -> ()
-
+let kill = terminate
 let clear_rows t = Int_tbl.reset t.rows
 
 let reset_max t =
@@ -937,7 +940,8 @@ let stats t =
           (match t.state with
           | Starting -> "starting"
           | Ready -> "ready"
-          | Failed _ -> "failed") );
+          | Failed _ -> "failed"
+          | Stopped -> "stopped") );
       ("failure", match t.state with Failed m -> str m | _ -> inj Js.null);
       ("views", inj t.views);
       ("results", inj t.results);
