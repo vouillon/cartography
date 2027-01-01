@@ -1,7 +1,7 @@
 open Js_of_ocaml
 open Map_format
 
-type kind = Major | Minor | Rail
+type kind = Major | Minor | Rail | Water | Cycleway | Track | Footway
 type polyline = { kind : kind; pts : float array }
 type end_buf = { mutable e_data : float array; mutable e_len : int }
 
@@ -12,11 +12,49 @@ type chunk_data = {
   c_tunnels : polyline list;
   c_road_ends : float array;
   c_rail_ends : float array;
+  c_water_ends : float array;
+  c_path_ends : float array;
 }
 
+let all_kinds = [| Major; Rail; Minor; Water; Cycleway; Track; Footway |]
+let num_kinds = Array.length all_kinds
+
+let kind_index = function
+  | Major -> 0
+  | Rail -> 1
+  | Minor -> 2
+  | Water -> 3
+  | Cycleway -> 4
+  | Track -> 5
+  | Footway -> 6
+
 let from_zoom = 12.0
-let rail_from_zoom = 13.0
-let minor_from_zoom = 14.0
+
+let kind_min_zoom = function
+  | Major -> from_zoom
+  | Rail | Cycleway | Track -> 13.0
+  | Minor | Water | Footway -> 14.0
+
+let kind_hw = function
+  | Major -> 1.6
+  | Water -> 1.4
+  | Minor -> 1.15
+  | Rail | Track -> 0.95
+  | Cycleway -> 0.85
+  | Footway -> 0.80
+
+let kind_record_labels = function Rail -> false | _ -> true
+
+let kind_colour ~dark = function
+  | Major -> if dark then (0.76, 0.72, 0.68, 0.36) else (0.36, 0.30, 0.26, 0.42)
+  | Rail -> if dark then (0.68, 0.72, 0.78, 0.34) else (0.34, 0.36, 0.40, 0.36)
+  | Minor -> if dark then (0.72, 0.72, 0.74, 0.30) else (0.40, 0.38, 0.36, 0.34)
+  | Water -> if dark then (0.42, 0.68, 0.90, 0.38) else (0.18, 0.48, 0.62, 0.42)
+  | Cycleway ->
+      if dark then (0.46, 0.66, 0.96, 0.36) else (0.24, 0.36, 0.78, 0.38)
+  | Track -> if dark then (0.76, 0.64, 0.46, 0.34) else (0.52, 0.38, 0.14, 0.36)
+  | Footway ->
+      if dark then (0.84, 0.56, 0.48, 0.34) else (0.68, 0.34, 0.28, 0.36)
 
 let vertex =
   {|#version 300 es
@@ -235,9 +273,8 @@ type t = {
   vbo : WebGL.buffer Js.t;
   mutable ref_x : float;
   mutable ref_y : float;
-  mutable major_verts : int;
-  mutable rail_verts : int;
-  mutable minor_verts : int;
+  kind_first : int array;
+  kind_verts : int array;
   mutable cached : cache_key option;
   mutable built : built_tunnel array;
   mutable built_g_scale : float;
@@ -292,9 +329,8 @@ let create (gl : Gl.ctx) frame =
     vbo;
     ref_x = 0.;
     ref_y = 0.;
-    major_verts = 0;
-    rail_verts = 0;
-    minor_verts = 0;
+    kind_first = Array.make num_kinds 0;
+    kind_verts = Array.make num_kinds 0;
     cached = None;
     built = [||];
     built_g_scale = 1.;
@@ -593,9 +629,9 @@ let subdivide (pts : float array) max_step =
     !acc )
 
 (* Batch O(T + R) surface portal check: indexes all tunnel chain endpoints in a
-   spatial grid, then scans surface road/rail endpoints once across overlapping
+   spatial grid, then scans matching surface endpoints once across overlapping
    chunks. *)
-let mark_surface_portals ~snap_r ~is_rail (tier_chunks : chunk_data array)
+let mark_surface_portals ~snap_r ~kind (tier_chunks : chunk_data array)
     (chains : chain array) =
   let n = Array.length chains in
   let p0 = Array.make n false and p1 = Array.make n false in
@@ -634,43 +670,49 @@ let mark_surface_portals ~snap_r ~is_rail (tier_chunks : chunk_data array)
     and by0 = !min_y -. snap_r
     and bx1 = !max_x +. snap_r
     and by1 = !max_y +. snap_r in
+    let scan_ends (ends : float array) =
+      let m = Array.length ends in
+      let j = ref 0 in
+      while !j < m do
+        let ex = Array.unsafe_get ends !j
+        and ey = Array.unsafe_get ends (!j + 1) in
+        if ex >=. bx0 && ex <=. bx1 && ey >=. by0 && ey <=. by1 then begin
+          let gx = int_of_float (Float.floor (ex *. inv_cell))
+          and gy = int_of_float (Float.floor (ey *. inv_cell)) in
+          for dy = -1 to 1 do
+            for dx = -1 to 1 do
+              match Cell_tbl.find_opt grid (gx + dx, gy + dy) with
+              | None -> ()
+              | Some entries ->
+                  List.iter
+                    (fun (idx, is_end, px, py) ->
+                      let hit = if is_end then p1.(idx) else p0.(idx) in
+                      if not hit then begin
+                        let ddx = ex -. px and ddy = ey -. py in
+                        if (ddx *. ddx) +. (ddy *. ddy) <=. r2 then
+                          if is_end then p1.(idx) <- true else p0.(idx) <- true
+                      end)
+                    entries
+            done
+          done
+        end;
+        j := !j + 2
+      done
+    in
     let nc = Array.length tier_chunks in
     for ci = 0 to nc - 1 do
       let c = Array.unsafe_get tier_chunks ci in
       let b = c.c_box in
       if
         b.max_x >=. bx0 && b.min_x <=. bx1 && b.max_y >=. by0 && b.min_y <=. by1
-      then begin
-        let ends = if is_rail then c.c_rail_ends else c.c_road_ends in
-        let m = Array.length ends in
-        let j = ref 0 in
-        while !j < m do
-          let ex = Array.unsafe_get ends !j
-          and ey = Array.unsafe_get ends (!j + 1) in
-          if ex >=. bx0 && ex <=. bx1 && ey >=. by0 && ey <=. by1 then begin
-            let gx = int_of_float (Float.floor (ex *. inv_cell))
-            and gy = int_of_float (Float.floor (ey *. inv_cell)) in
-            for dy = -1 to 1 do
-              for dx = -1 to 1 do
-                match Cell_tbl.find_opt grid (gx + dx, gy + dy) with
-                | None -> ()
-                | Some entries ->
-                    List.iter
-                      (fun (idx, is_end, px, py) ->
-                        let hit = if is_end then p1.(idx) else p0.(idx) in
-                        if not hit then begin
-                          let ddx = ex -. px and ddy = ey -. py in
-                          if (ddx *. ddx) +. (ddy *. ddy) <=. r2 then
-                            if is_end then p1.(idx) <- true
-                            else p0.(idx) <- true
-                        end)
-                      entries
-              done
-            done
-          end;
-          j := !j + 2
-        done
-      end
+      then
+        match kind with
+        | Major | Minor -> scan_ends c.c_road_ends
+        | Rail -> scan_ends c.c_rail_ends
+        | Water -> scan_ends c.c_water_ends
+        | Cycleway | Track | Footway ->
+            scan_ends c.c_path_ends;
+            scan_ends c.c_road_ends
     done;
     (p0, p1)
   end
@@ -980,15 +1022,13 @@ let chain_relief ~ground_nan (pts : float array) =
 
 let build_tier_guides t ~g_scale ~ground_nan ~need_distant_dem
     (tier_chunks : chunk_data array) =
-  let major_in = ref [] and rail_in = ref [] and minor_in = ref [] in
+  let by_kind = Array.make num_kinds [] in
   Array.iter
     (fun (c : chunk_data) ->
       List.iter
         (fun (pl : polyline) ->
-          match pl.kind with
-          | Major -> major_in := (true, pl) :: !major_in
-          | Rail -> rail_in := (true, pl) :: !rail_in
-          | Minor -> minor_in := (true, pl) :: !minor_in)
+          let ki = kind_index pl.kind in
+          by_kind.(ki) <- (true, pl) :: by_kind.(ki))
         c.c_tunnels)
     tier_chunks;
   let snap_r = 4.5 *. g_scale in
@@ -1007,7 +1047,7 @@ let build_tier_guides t ~g_scale ~ground_nan ~need_distant_dem
     done;
     !l
   in
-  let process kind is_rail items =
+  let process kind items =
     if not (List.is_empty items) then begin
       (* Only build cross-tier guides for long tunnels passing through hilly/
          mountain terrain (relief >= 15 m or incomplete DEM). Flat urban
@@ -1022,7 +1062,7 @@ let build_tier_guides t ~g_scale ~ground_nan ~need_distant_dem
         |> Array.of_list
       in
       let p0_arr, p1_arr =
-        mark_surface_portals ~snap_r ~is_rail tier_chunks chains
+        mark_surface_portals ~snap_r ~kind tier_chunks chains
       in
       for idx = 0 to Array.length chains - 1 do
         let ch = chains.(idx) in
@@ -1068,15 +1108,13 @@ let build_tier_guides t ~g_scale ~ground_nan ~need_distant_dem
       done
     end
   in
-  process Major false !major_in;
-  process Rail true !rail_in;
-  process Minor false !minor_in;
+  Array.iteri (fun ki kind -> process kind by_kind.(ki)) all_kinds;
   !guides
 
 (* In steps, given to [later], which puts them before those that follow. *)
-let emit_kind t b built_acc debug_acc ~later ~kind ~is_rail ~rx ~ry ~g_scale
-    ~ground_nan ~hw ~record_labels ~tier_chunks ~guides ~need_context
-    ~need_distant_dem (chains : chain list) =
+let emit_kind t b built_acc debug_acc ~later ~kind ~rx ~ry ~g_scale ~ground_nan
+    ~hw ~record_labels ~tier_chunks ~guides ~need_context ~need_distant_dem
+    (chains : chain list) =
   let vis_chains =
     Array.of_list (List.filter (fun (ch : chain) -> ch.visible) chains)
   in
@@ -1184,7 +1222,7 @@ let emit_kind t b built_acc debug_acc ~later ~kind ~is_rail ~rx ~ry ~g_scale
       let n_hilly = Array.length hilly_chains in
       if n_hilly > 0 then begin
         let p0_arr, p1_arr =
-          mark_surface_portals ~snap_r ~is_rail tier_chunks hilly_chains
+          mark_surface_portals ~snap_r ~kind tier_chunks hilly_chains
         in
         let emit idx =
           let ch = hilly_chains.(idx) in
@@ -1438,24 +1476,21 @@ let steps t (cam : Camera.t) ~later ~need_context ~need_distant_dem ~ground_nan
         fresh_guides := gs @ !fresh_guides)
     by_coarse_tier;
   let guides = !fresh_guides @ t.known_guides in
-  let major_in = ref [] and rail_in = ref [] and minor_in = ref [] in
+  let by_kind = Array.make num_kinds [] in
+  let any_in = ref false in
   Array.iter
     (fun (c : chunk_data) ->
       let vis = Int_tbl.mem vis_ids c.c_id in
       List.iter
         (fun (pl : polyline) ->
-          match pl.kind with
-          | Major -> major_in := (vis, pl) :: !major_in
-          | Rail -> rail_in := (vis, pl) :: !rail_in
-          | Minor -> minor_in := (vis, pl) :: !minor_in)
+          let ki = kind_index pl.kind in
+          by_kind.(ki) <- (vis, pl) :: by_kind.(ki);
+          any_in := true)
         c.c_tunnels)
     same_tier_arr;
-  if
-    List.is_empty !major_in && List.is_empty !rail_in && List.is_empty !minor_in
-  then begin
-    t.major_verts <- 0;
-    t.rail_verts <- 0;
-    t.minor_verts <- 0;
+  if not !any_in then begin
+    Array.fill t.kind_first 0 num_kinds 0;
+    Array.fill t.kind_verts 0 num_kinds 0;
     set_built t [||];
     need_context := false;
     need_distant_dem := false
@@ -1466,17 +1501,24 @@ let steps t (cam : Camera.t) ~later ~need_context ~need_distant_dem ~ground_nan
     b.len <- 0;
     let built_acc = ref [] in
     let debug_acc = ref [] in
-    let emit kind ~is_rail ~hw ~record_labels items () =
-      let chains = stitch ~g_scale items in
-      later
-        [
-          (fun () ->
-            emit_kind t b built_acc debug_acc ~later ~kind ~is_rail ~rx ~ry
-              ~g_scale ~ground_nan ~hw ~record_labels ~tier_chunks:same_tier_arr
-              ~guides ~need_context ~need_distant_dem chains);
-        ]
+    let starts = Array.make num_kinds 0 and counts = Array.make num_kinds 0 in
+    let emit ki kind () =
+      let items = by_kind.(ki) in
+      starts.(ki) <- b.len / 10;
+      if not (List.is_empty items) then begin
+        let chains = stitch ~g_scale items in
+        later
+          [
+            (fun () ->
+              emit_kind t b built_acc debug_acc ~later ~kind ~rx ~ry ~g_scale
+                ~ground_nan ~hw:(kind_hw kind)
+                ~record_labels:(kind_record_labels kind)
+                ~tier_chunks:same_tier_arr ~guides ~need_context
+                ~need_distant_dem chains);
+          ]
+      end
     in
-    let after_major = ref 0 and after_rail = ref 0 in
+    let record_end ki () = counts.(ki) <- (b.len / 10) - starts.(ki) in
     let finish () =
       t.debug_last <-
         Printf.sprintf "tier=%d same=%d coarse_guides=%d known=%d | %s"
@@ -1498,20 +1540,17 @@ let steps t (cam : Camera.t) ~later ~need_context ~need_distant_dem ~ground_nan
         gl##bindBuffer gl##._ARRAY_BUFFER_ t.vbo;
         gl##bufferData gl##._ARRAY_BUFFER_ arr gl##._DYNAMIC_DRAW_
       end;
-      t.major_verts <- !after_major;
-      t.rail_verts <- !after_rail - !after_major;
-      t.minor_verts <- (b.len / 10) - !after_rail;
+      Array.blit starts 0 t.kind_first 0 num_kinds;
+      Array.blit counts 0 t.kind_verts 0 num_kinds;
       set_built t (Array.of_list !built_acc)
     in
-    later
-      [
-        emit Major ~is_rail:false ~hw:1.6 ~record_labels:true !major_in;
-        (fun () -> after_major := b.len / 10);
-        emit Rail ~is_rail:true ~hw:0.95 ~record_labels:false !rail_in;
-        (fun () -> after_rail := b.len / 10);
-        emit Minor ~is_rail:false ~hw:1.15 ~record_labels:true !minor_in;
-        finish;
-      ]
+    let kind_steps =
+      Array.to_list all_kinds
+      |> List.concat_map (fun kind ->
+          let ki = kind_index kind in
+          [ emit ki kind; record_end ki ])
+    in
+    later (kind_steps @ [ finish ])
   end
 
 let step job =
@@ -1663,10 +1702,12 @@ let draw_3d ?(fast = false) t (cam : Camera.t) ~view_zoom ~tilt
           end)
         job
     end;
-    let draw_major = t.major_verts > 0 in
-    let draw_rail = t.rail_verts > 0 && view_zoom >=. rail_from_zoom in
-    let draw_minor = t.minor_verts > 0 && view_zoom >=. minor_from_zoom in
-    if (not draw_major) && (not draw_rail) && not draw_minor then (0, 0)
+    let any_draw = ref false in
+    for ki = 0 to num_kinds - 1 do
+      if t.kind_verts.(ki) > 0 && view_zoom >=. kind_min_zoom all_kinds.(ki)
+      then any_draw := true
+    done;
+    if not !any_draw then (0, 0)
     else begin
       let gl = t.gl in
       let pr = Lazy.force t.prog in
@@ -1707,38 +1748,18 @@ let draw_3d ?(fast = false) t (cam : Camera.t) ~view_zoom ~tilt
       gl##blendFunc gl##._ONE gl##._ONE_MINUS_SRC_ALPHA_;
       gl##bindVertexArray t.vao;
       let calls = ref 0 and tris = ref 0 in
-      if draw_major then begin
-        let r, gr, bl, a =
-          if dark then (0.76, 0.72, 0.68, 0.36) else (0.36, 0.30, 0.26, 0.42)
-        in
-        gl##uniform4f pr.u_col (Js.float r) (Js.float gr) (Js.float bl)
-          (Js.float a);
-        gl##drawArrays gl##._TRIANGLES 0 t.major_verts;
-        incr calls;
-        tris := !tris + (t.major_verts / 3)
-      end;
-      if draw_rail then begin
-        let r, gr, bl, a =
-          if dark then (0.68, 0.72, 0.78, 0.34) else (0.34, 0.36, 0.40, 0.36)
-        in
-        gl##uniform4f pr.u_col (Js.float r) (Js.float gr) (Js.float bl)
-          (Js.float a);
-        gl##drawArrays gl##._TRIANGLES t.major_verts t.rail_verts;
-        incr calls;
-        tris := !tris + (t.rail_verts / 3)
-      end;
-      if draw_minor then begin
-        let r, gr, bl, a =
-          if dark then (0.72, 0.72, 0.74, 0.30) else (0.40, 0.38, 0.36, 0.34)
-        in
-        gl##uniform4f pr.u_col (Js.float r) (Js.float gr) (Js.float bl)
-          (Js.float a);
-        gl##drawArrays gl##._TRIANGLES
-          (t.major_verts + t.rail_verts)
-          t.minor_verts;
-        incr calls;
-        tris := !tris + (t.minor_verts / 3)
-      end;
+      for ki = 0 to num_kinds - 1 do
+        let verts = t.kind_verts.(ki) in
+        let kind = all_kinds.(ki) in
+        if verts > 0 && view_zoom >=. kind_min_zoom kind then begin
+          let r, gr, bl, a = kind_colour ~dark kind in
+          gl##uniform4f pr.u_col (Js.float r) (Js.float gr) (Js.float bl)
+            (Js.float a);
+          gl##drawArrays gl##._TRIANGLES t.kind_first.(ki) verts;
+          incr calls;
+          tris := !tris + (verts / 3)
+        end
+      done;
       gl##bindVertexArray_ Js.null;
       gl##depthFunc gl##._LESS;
       gl##depthMask Js._true;

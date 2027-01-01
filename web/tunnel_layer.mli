@@ -1,12 +1,13 @@
 open Map_format
 
-(** 3D underground X-ray tunnels ([tunnel_major], [tunnel_minor], [tunnel_rail])
+(** 3D underground X-ray tunnels ([tunnel_major], [tunnel_minor], [tunnel_rail],
+    [tunnel_water], [tunnel_cycleway], [tunnel_track], [tunnel_footway])
     rendered in the tilted view's raised pass at their interpolated
     portal-to-portal elevation using [GL_GREATER] depth testing so mountain
     tunnels pierce through the base of the terrain rather than draping over
     ridges and glaciers. *)
 
-type kind = Major | Minor | Rail
+type kind = Major | Minor | Rail | Water | Cycleway | Track | Footway
 
 type polyline = {
   kind : kind;
@@ -38,6 +39,8 @@ type chunk_data = {
   c_tunnels : polyline list;
   c_road_ends : float array;
   c_rail_ends : float array;
+  c_water_ends : float array;
+  c_path_ends : float array;
 }
 
 type t

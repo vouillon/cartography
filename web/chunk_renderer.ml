@@ -648,13 +648,19 @@ type chunk = {
   cables : Cable_layer.polyline list;
       (** Whole aerialway and power=line polylines for 3D cable rendering. *)
   tunnels : Tunnel_layer.polyline list;
-      (** Whole major/minor/rail tunnel polylines for 3D X-ray rendering. *)
+      (** Whole underground tunnel polylines for 3D X-ray rendering. *)
   road_ends : float array;
       (** Interleaved frame coordinates of non-tunnel surface road endpoints for
           portal detection (empty on tiers below {!Tunnel_layer.from_zoom}). *)
   rail_ends : float array;
       (** Interleaved frame coordinates of non-tunnel surface rail endpoints for
           rail tunnel portal detection. *)
+  water_ends : float array;
+      (** Interleaved frame coordinates of non-tunnel surface waterway endpoints
+          for waterway tunnel portal detection. *)
+  path_ends : float array;
+      (** Interleaved frame coordinates of non-tunnel surface footway/cycleway/
+          path endpoints for path tunnel portal detection. *)
   bytes : int;
 }
 
@@ -804,6 +810,12 @@ type t = {
   portal_rail_class : bool array;
       (** By class: non-tunnel surface rail classes that define rail tunnel
           portals. *)
+  portal_water_class : bool array;
+      (** By class: non-tunnel surface waterway classes that define waterway
+          tunnel portals. *)
+  portal_path_class : bool array;
+      (** By class: non-tunnel surface path/cycleway/footway classes that define
+          path tunnel portals. *)
   row_codes : int array;
       (** By class: that of the trees along it ({!Trees.code}), or -1. *)
   hedge_class : bool array;
@@ -1441,6 +1453,10 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
             | "tunnel_major" -> Some Tunnel_layer.Major
             | "tunnel_minor" -> Some Tunnel_layer.Minor
             | "tunnel_rail" -> Some Tunnel_layer.Rail
+            | "tunnel_water" -> Some Tunnel_layer.Water
+            | "tunnel_cycleway" -> Some Tunnel_layer.Cycleway
+            | "tunnel_track" -> Some Tunnel_layer.Track
+            | "tunnel_footway" -> Some Tunnel_layer.Footway
             | _ -> None)
           m.classes;
       portal_road_class =
@@ -1450,7 +1466,7 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
             | "primary_link" | "secondary" | "secondary_link" | "tertiary"
             | "tertiary_link" | "minor" | "minor_private" | "minor_unpaved"
             | "living_street" | "service" | "service_private" | "service_minor"
-            | "pedestrian" | "track" | "track_paved" ->
+            | "pedestrian" | "cyclestreet" | "track" | "track_paved" ->
                 true
             | _ -> false)
           m.classes;
@@ -1458,6 +1474,22 @@ let create ?(decoder = Direct) ?(dashes = true) ?(dash_fit = true)
         Array.map
           (function
             | "rail" | "rail_service" | "tram" | "subway" -> true | _ -> false)
+          m.classes;
+      portal_water_class =
+        Array.map
+          (function
+            | "river" | "river_intermittent" | "stream" | "stream_intermittent"
+              ->
+                true
+            | _ -> false)
+          m.classes;
+      portal_path_class =
+        Array.map
+          (function
+            | "footway" | "sidewalk" | "alpine_path" | "cycle_path" | "cycleway"
+            | "steps" | "path_private" | "steps_private" | "track_private" ->
+                true
+            | _ -> false)
           m.classes;
       row_codes =
         Array.map
@@ -2494,6 +2526,34 @@ let make ?read_idx t ~index ~tier ~origin_x ~origin_y ~texture ~points ~elements
          Tunnel_layer.finish_ends b
        end
        else [||]);
+    water_ends =
+      (if t.manifest.tiers.(tier).max_zoom >. Tunnel_layer.from_zoom then begin
+         let b = Tunnel_layer.make_end_buf () in
+         Array.iter
+           (fun (g : Map_chunk.group) ->
+             if g.index_count = 0 && g.cls >= 0 && t.portal_water_class.(g.cls)
+             then
+               Tunnel_layer.add_ends b ~origin_x ~origin_y
+                 ~read:(Bigarray.Array1.get xy) ~first:g.point_first
+                 ~count:g.point_count)
+           groups;
+         Tunnel_layer.finish_ends b
+       end
+       else [||]);
+    path_ends =
+      (if t.manifest.tiers.(tier).max_zoom >. Tunnel_layer.from_zoom then begin
+         let b = Tunnel_layer.make_end_buf () in
+         Array.iter
+           (fun (g : Map_chunk.group) ->
+             if g.index_count = 0 && g.cls >= 0 && t.portal_path_class.(g.cls)
+             then
+               Tunnel_layer.add_ends b ~origin_x ~origin_y
+                 ~read:(Bigarray.Array1.get xy) ~first:g.point_first
+                 ~count:g.point_count)
+           groups;
+         Tunnel_layer.finish_ends b
+       end
+       else [||]);
     layered_mask;
     flat_mask;
     distances;
@@ -2634,6 +2694,8 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
   let track_portals = m.tiers.(d.tier).max_zoom >. Tunnel_layer.from_zoom in
   let road_end_buf = Tunnel_layer.make_end_buf () in
   let rail_end_buf = Tunnel_layer.make_end_buf () in
+  let water_end_buf = Tunnel_layer.make_end_buf () in
+  let path_end_buf = Tunnel_layer.make_end_buf () in
   let xy = Bigarray.array1_of_genarray (Typed_array.to_genarray d.points) in
   let read_idx =
     if d.index_count > 0 then Some (idx_reader d.indices ~wide:d.wide) else None
@@ -2711,6 +2773,14 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
                   ~first:point_first ~count:point_count
               else if t.portal_rail_class.(cls) then
                 Tunnel_layer.add_ends rail_end_buf ~origin_x:d.origin_x
+                  ~origin_y:d.origin_y ~read:(Bigarray.Array1.get xy)
+                  ~first:point_first ~count:point_count
+              else if t.portal_water_class.(cls) then
+                Tunnel_layer.add_ends water_end_buf ~origin_x:d.origin_x
+                  ~origin_y:d.origin_y ~read:(Bigarray.Array1.get xy)
+                  ~first:point_first ~count:point_count
+              else if t.portal_path_class.(cls) then
+                Tunnel_layer.add_ends path_end_buf ~origin_x:d.origin_x
                   ~origin_y:d.origin_y ~read:(Bigarray.Array1.get xy)
                   ~first:point_first ~count:point_count
               end
@@ -2867,6 +2937,8 @@ let upload_v3_decoded t ~index (d : Tri_wasm.decoded) =
       tunnels = !tunnels;
       road_ends = Tunnel_layer.finish_ends road_end_buf;
       rail_ends = Tunnel_layer.finish_ends rail_end_buf;
+      water_ends = Tunnel_layer.finish_ends water_end_buf;
+      path_ends = Tunnel_layer.finish_ends path_end_buf;
       bytes =
         (!road_bytes + hedge_size !hedges
         + (match tall_runs with Some r -> r.size | None -> 0)
@@ -3986,7 +4058,7 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
               gl##disable gl##._STENCIL_TEST_;
               gl##depthFunc gl##._LESS
             end;
-            if part 'e' && not fast then outlines Edges
+            if part 'e' then outlines Edges
           end;
           gl##depthMask Js._true;
           gl##disable gl##._DEPTH_TEST_;
@@ -6184,6 +6256,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                   c_tunnels = c.tunnels;
                   c_road_ends = c.road_ends;
                   c_rail_ends = c.rail_ends;
+                  c_water_ends = c.water_ends;
+                  c_path_ends = c.path_ends;
                 }
               in
               let visible = List.map to_data vis_chunks in
@@ -6200,6 +6274,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                               (not (List.is_empty c.tunnels))
                               || Array.length c.road_ends > 0
                               || Array.length c.rail_ends > 0
+                              || Array.length c.water_ends > 0
+                              || Array.length c.path_ends > 0
                             then Some (to_data c)
                             else None)
                           (get_ctx ()) )
