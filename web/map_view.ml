@@ -17,7 +17,7 @@ type element = Node | Way | Relation
 type place = { element : element; id : int64; name : string; at : position }
 type target = Place of place | Alternative of int | Ground of position
 type cycling_style = Fast | Balanced | Quiet
-type profile = Walking | Cycling of cycling_style | Driving
+type profile = Foot | Bicycle of cycling_style | Car
 type line_colours = { inside : int; edge : int }
 type route_colours = { first : line_colours; others : line_colours }
 type route = { duration : float; length : float; path : position array }
@@ -267,11 +267,11 @@ let or_else value promise =
 (* ---- Routes ---- *)
 
 let profile_name = function
-  | Walking -> "foot"
-  | Cycling Fast -> "bicycle_fast"
-  | Cycling Balanced -> "bicycle"
-  | Cycling Quiet -> "bicycle_safe"
-  | Driving -> "car"
+  | Foot -> "foot"
+  | Bicycle Fast -> "bicycle_fast"
+  | Bicycle Balanced -> "bicycle"
+  | Bicycle Quiet -> "bicycle_safe"
+  | Car -> "car"
 
 (* The roads are next to the map, with the same name. *)
 let load_routing { Map_engine.data; assets; _ } =

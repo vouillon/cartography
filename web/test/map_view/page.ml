@@ -18,11 +18,11 @@ let target = function
 
 let profile name =
   match Js.to_string name with
-  | "walking" -> Map_view.Walking
-  | "fast" -> Cycling Fast
-  | "balanced" -> Cycling Balanced
-  | "quiet" -> Cycling Quiet
-  | "driving" -> Driving
+  | "walking" -> Map_view.Foot
+  | "fast" -> Bicycle Fast
+  | "balanced" -> Bicycle Balanced
+  | "quiet" -> Bicycle Quiet
+  | "driving" -> Car
   | name -> invalid_arg ("profile: " ^ name)
 
 let path { Map_view.path; _ } =

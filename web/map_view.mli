@@ -126,7 +126,7 @@ val hide_name : t -> place option -> unit
 (** {1 Routes} *)
 
 type cycling_style = Fast | Balanced | Quiet
-type profile = Walking | Cycling of cycling_style | Driving
+type profile = Foot | Bicycle of cycling_style | Car
 
 type route = {
   duration : float;  (** Seconds. *)
