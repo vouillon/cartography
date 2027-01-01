@@ -155,20 +155,11 @@ and request = {
 let now () = Js.to_float Performance.performance##now
 let atlas_w = 2048
 
-let fonts =
-  {|"Noto Sans", "DejaVu Sans", Roboto, "Helvetica Neue", Arial, sans-serif|}
-
-let font_of_style (s : Map_labels.style) dpr =
-  Printf.sprintf "%s%s%.2fpx %s"
-    (if s.italic then "italic " else "")
-    (if s.bold then "bold " else "")
-    (s.size_px *. dpr) fonts
-
 let font t cls =
   let cached = t.font_cache.(cls) in
   if not (String.equal cached "") then cached
   else begin
-    let f = font_of_style t.styles.(cls) t.dpr in
+    let f = Map_font.css t.styles.(cls) ~dpr:t.dpr in
     t.font_cache.(cls) <- f;
     f
   end

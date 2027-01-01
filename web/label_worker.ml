@@ -72,10 +72,7 @@ let reject_msg msg =
     (Promise.error_of_any
        (Js.Unsafe.inject (new%js Js.error_constr (Js.string msg))))
 
-(* ---- Measuring (as Text_atlas: the same font strings, the same sizes) ---- *)
-
-let fonts =
-  {|"Noto Sans", "DejaVu Sans", Roboto, "Helvetica Neue", Arial, sans-serif|}
+(* ---- Measuring (as Text_atlas: the same sizes) ---- *)
 
 type measurer = {
   ctx : Js.Unsafe.any;
@@ -117,13 +114,7 @@ let font_cached ms (styles : Map_labels.style array) cls =
   let cached = ms.font_cache.(cls) in
   if not (String.equal cached "") then cached
   else begin
-    let s = styles.(cls) in
-    let f =
-      Printf.sprintf "%s%s%.2fpx %s"
-        (if s.italic then "italic " else "")
-        (if s.bold then "bold " else "")
-        (s.size_px *. ms.dpr) fonts
-    in
+    let f = Map_font.css styles.(cls) ~dpr:ms.dpr in
     ms.font_cache.(cls) <- f;
     f
   end
