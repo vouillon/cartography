@@ -45,6 +45,12 @@ let flinging m = Option.is_some m.fling
 let easing m = Option.is_some m.ease
 let gliding m = Option.is_some m.glide
 
+let target_zoom m =
+  match (m.glide, m.ease) with
+  | Some g, _ -> g.to_zoom
+  | None, Some e -> I.Wheel.target e.e
+  | None, None -> m.cam.zoom
+
 let apply_ease m e z =
   Camera.zoom_to m.cam ~centre:e.centre ~anchor:e.anchor e.screen z
 

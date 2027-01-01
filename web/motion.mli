@@ -41,6 +41,9 @@ val easing : t -> bool
 val gliding : t -> bool
 (** {!move_to} is in progress. *)
 
+val target_zoom : t -> float
+(** That of the camera once the ease or {!move_to} in progress ends. *)
+
 val turning : t -> bool
 (** {!move_to} is changing the bearing. *)
 
