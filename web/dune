@@ -47,6 +47,7 @@
   icon-512.png
   icon-maskable-512.png
   apple-touch-icon.png
+  og-image.jpg
   manifest.webmanifest
   ; M8: the service worker of the app shell, the offline store's worker
   sw.js

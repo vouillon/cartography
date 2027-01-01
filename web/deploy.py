@@ -32,6 +32,9 @@ STATIC = ["icon.svg", "manifest.webmanifest", "store_worker.js",
           "store_hash.js", "decode_worker.js", "dem_worker.js"]
 ICONS = ["icon-192.png", "icon-512.png", "icon-maskable-512.png",
          "apple-touch-icon.png"]
+# The picture of a shared link (index.html's og:image): for those who draw previews, not
+# for the app, so not in build.json.
+PREVIEW = "og-image.jpg"
 DECODERS = ["data/dem.wasm", "data/tricodec.wasm", "data/routing.wasm"]
 # Those that load them, and find their names there (names).
 LOADERS = ["main.bc.js", "main.bc.wasm.js", "dem_worker.js"]
@@ -55,6 +58,8 @@ def headers(rel):
         return "image/svg+xml", "public, max-age=86400"
     if rel.endswith(".png"):
         return "image/png", "public, max-age=86400"
+    if rel == PREVIEW:
+        return "image/jpeg", "public, max-age=86400"
     if ".wasm.assets/" in rel or HASHED.fullmatch(rel):  # named after their contents
         return "application/wasm", "public, max-age=31536000, immutable"
     raise ValueError(f"unclassified file: {rel}")
@@ -77,7 +82,7 @@ def files_of_site():
         if not assets:
             sys.exit(f"no Wasm modules for {p}: build first")
         files += [(f"{p}.bc.wasm.assets/{a.name}", a) for a in assets]
-    files += [(f, web / f) for f in DECODERS + STATIC]
+    files += [(f, web / f) for f in DECODERS + STATIC + [PREVIEW]]
     files += [(f, out / f) for f in ICONS]
     files += [(f"{p}.bc{ext}", out / f"{p}.bc{ext}")
               for p in PROGRAMS for ext in (".js", ".wasm.js")]
@@ -116,7 +121,7 @@ def build_list(files):
     """build.json: the files of the build and their SHA-256, which the service worker
     (sw.js) keeps together. Not the JavaScript build, which few use."""
     shas = {rel: hashlib.sha256(body).hexdigest() for rel, body in files
-            if rel != "sw.js" and not rel.endswith(".bc.js")}
+            if rel not in ("sw.js", PREVIEW) and not rel.endswith(".bc.js")}
     ident = hashlib.sha256(json.dumps(shas, sort_keys=True).encode()).hexdigest()[:20]
     return json.dumps({"id": ident, "files": shas}, indent=1).encode()
 
