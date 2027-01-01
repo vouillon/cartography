@@ -25,9 +25,7 @@ let label = function
   | Cycling -> "Cycling"
   | Dark -> "Dark"
 
-let hex ?(a = 1.) c =
-  let f k = float ((c lsr k) land 0xff) /. 255. in
-  { r = f 16; g = f 8; b = f 0; a }
+let hex = Theme_base.hex
 
 let blend (a : colour) (b : colour) t =
   let u = 1. -. t in
@@ -497,15 +495,7 @@ let minor_roads =
 
 (* The grey edges of the minor roads warmer, as light as they were. *)
 let warm_casing name (c : colour) =
-  let base =
-    List.fold_left
-      (fun n suffix ->
-        if String.ends_with ~suffix n then
-          String.sub n 0 (String.length n - String.length suffix)
-        else n)
-      name
-      [ "_lanes"; "_lane_left"; "_lane_right" ]
-  in
+  let base = Theme_base.road_of_lanes name in
   if List.exists (String.equal base) minor_roads && c.r =. c.g && c.g =. c.b
   then shift 0.045 (-0.005) (-0.055) c
   else c
@@ -631,15 +621,7 @@ let apply_manifest theme (m : Map_manifest.t) =
    the first zoom, blending into that of the map at the second. *)
 let low_zoom theme cls (l : Map_manifest.layer) =
   let dark = is_dark theme in
-  let base =
-    List.fold_left
-      (fun n suffix ->
-        if String.ends_with ~suffix n then
-          String.sub n 0 (String.length n - String.length suffix)
-        else n)
-      (road_of_tunnel cls)
-      [ "_lanes"; "_lane_left"; "_lane_right" ]
-  in
+  let base = Theme_base.road_of_lanes (road_of_tunnel cls) in
   let edged ?(until = 12.) c =
     let c = hex c in
     (* The hiking routes are red too, as at the other zooms. *)
