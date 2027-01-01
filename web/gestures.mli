@@ -27,6 +27,9 @@ type t = {
 
 val create : unit -> t
 
+val double_tap_ms : float
+(** A finger that taps twice within this time zooms. *)
+
 type actions = {
   redraw : unit -> unit;  (** At the next frame. *)
   on_pan : unit -> unit;  (** The user leaves the place that was followed. *)

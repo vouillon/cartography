@@ -22,6 +22,7 @@ type actions = {
 }
 
 let create () = { gesturing = false; turning = false; pitch = 0. }
+let double_tap_ms = 320.
 let now () = Js.to_float Performance.performance##now
 
 let position canvas (e : #Dom_html.mouseEvent Js.t) =
@@ -170,9 +171,12 @@ let install ?(turns = true) ~canvas ~(cam : Camera.t) ~motion g act =
             if is_touch && not was_moving then
               match !last_touch_tap with
               | Some (lt, lx, ly)
-                when time e -. lt <=. 320.
+                when time e -. lt <=. double_tap_ms
                      && Float.hypot (fst p -. lx) (snd p -. ly) <=. 36. ->
                   last_touch_tap := None;
+                  (* It is no click, though WebKit gives one. *)
+                  stopped := true;
+                  act.on_undo ();
                   Some (fst p, snd p, snd p, ref false)
               | _ -> None
             else None
@@ -538,11 +542,14 @@ let install ?(turns = true) ~canvas ~(cam : Camera.t) ~motion g act =
       long_pressed := false;
       Js._false);
   on Dom_html.Event.dblclick (fun e ->
-      act.on_undo ();
-      let p = position canvas e in
-      Motion.zoom_by motion ~time:(now ()) p 1.;
-      act.on_view ();
-      act.redraw ();
+      (* The second press of a finger has zoomed already. *)
+      if not !touched then begin
+        act.on_undo ();
+        let p = position canvas e in
+        Motion.zoom_by motion ~time:(now ()) p 1.;
+        act.on_view ();
+        act.redraw ()
+      end;
       Js._false);
   (* Wheel: a notch eases (from the target of the ease in progress), a trackpad's
      stream of small deltas and a trackpad pinch (ctrlKey) zoom at once
