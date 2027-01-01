@@ -3929,7 +3929,8 @@ node's only heavy child, and `cch` runs under the shell's limits. Both honour
 The library `cartography` has one module, `Map_view`: the map alone, flat and north up. The
 application has the panels and the buttons, and says what to show (`map_view.mli`).
 `web/test/map_view/page.ml` is a whole page with it. What draws the map is in
-`cartography.engine`, whose modules may change at any time.
+`cartography.engine`, whose modules may change at any time. The application must show
+"© OpenStreetMap contributors": the map does not.
 
 ```ocaml
 open Js_of_ocaml

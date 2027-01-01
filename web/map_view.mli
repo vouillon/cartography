@@ -4,6 +4,9 @@
     fingers. Panels, buttons and drawings over the map belong to the
     application. The map stays flat, with the north up.
 
+    The application must show "© OpenStreetMap contributors", with a link to
+    https://www.openstreetmap.org/copyright: the map does not.
+
     The records that only the map makes are [private]: they may have other
     fields later, so their patterns should end with [; _]. *)
 
