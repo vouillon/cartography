@@ -61,6 +61,11 @@ let instantiate (bytes : Typed_array.arrayBuffer Js.t) =
        [| Js.Unsafe.inject bytes; Js.Unsafe.inject (Js.Unsafe.obj [||]) |])
   |> Promise.map (fun r -> make_instance (Js.Unsafe.get r "instance"))
 
+let load bytes =
+  compile bytes
+  |> Promise.then_ (fun m ->
+      instantiate_module m |> Promise.map (fun t -> (t, m)))
+
 let set_masks t ~owner ~buckets ~dashed ~has_offset ~smoothing =
   if t.masks_owner <> owner then begin
     let e = t.exports in

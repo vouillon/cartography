@@ -5819,10 +5819,7 @@ let load_tricodec ~chunked =
       Fetching.buffer
         (Option.value (param "tricodec")
            ~default:(deployed "data/tricodec.wasm"))
-      |> Promise.then_ (fun buf ->
-          Tri_wasm.compile buf
-          |> Promise.then_ (fun m ->
-              Tri_wasm.instantiate_module m |> Promise.map (fun t -> (t, m))))
+      |> Promise.then_ Tri_wasm.load
       |> Promise.map (fun pair -> tricodec := Some pair)
       |> Promise.catch (fun _ -> Promise.resolve ())
 

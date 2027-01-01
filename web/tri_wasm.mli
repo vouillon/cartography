@@ -22,6 +22,9 @@ val instantiate_module : module_ -> t Promise.t
     @raise Failure (in the promise) if the module's interface version differs.
 *)
 
+val load : Typed_array.arrayBuffer Js.t -> (t * module_) Promise.t
+(** Both: the module is for the decode workers. *)
+
 val instantiate : Typed_array.arrayBuffer Js.t -> t Promise.t
 (** @raise Failure (in the promise) if the module's interface version differs.
 *)
