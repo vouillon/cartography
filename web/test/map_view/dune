@@ -1,0 +1,12 @@
+; The page of web/test/map_view.sh, which is also the smallest application with a map.
+
+(executable
+ (name page)
+ (modes js)
+ (libraries js_of_ocaml cartography)
+ (preprocess
+  (pps js_of_ocaml-ppx)))
+
+(alias
+ (name page)
+ (deps index.html page.bc.js))
