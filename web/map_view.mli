@@ -146,7 +146,12 @@ type itinerary = {
   alternatives : route list;  (** At most two. *)
 }
 
-type failure = Route_query.failure = No_route | Data_unavailable
+type failure =
+  | No_route
+  | Outside_map  (** One of the positions is not within its bounds. *)
+  | Data_unavailable
+      (** It cannot be fetched, and the next call tries again; or it does not
+          have this profile. *)
 
 val itinerary :
   t ->
@@ -157,9 +162,7 @@ val itinerary :
 (** The recommended route and its alternatives. Computed in the browser, without
     drawing anything: the application asks for several profiles to compare them.
 
-    The path starts and ends on the nearest roads. The data is unavailable when
-    it cannot be fetched: the next call tries again. It is also unavailable for
-    a position outside the bounds of the map. *)
+    The path starts and ends on the nearest roads. *)
 
 val show_routes : t -> position array list -> unit
 (** Draws the first path over the others, two at most, instead of the former

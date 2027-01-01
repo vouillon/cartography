@@ -205,7 +205,7 @@ async function tests(cdp) {
   const alone = [];
   for (const name of profiles) alone.push(await ask(name));
   check(`${alone}` === `${together}`, 'asked together or one by one', `${together} / ${alone}`);
-  check((await map(`itinerary('walking', ${FROM}, 4.85, 45.75)`)) === 'unavailable', 'nothing outside the map');
+  check((await map(`itinerary('walking', ${FROM}, 4.85, 45.75)`)) === 'outside', 'nothing outside the map');
   await map(`fit(${FROM}, ${TO})`);
   await rest();
   const bare = await picture();

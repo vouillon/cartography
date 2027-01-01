@@ -31,7 +31,7 @@ type line_colours = { inside : int; edge : int }
 type route_colours = { first : line_colours; others : line_colours }
 type route = { duration : float; length : float; path : position array }
 type itinerary = { route : route; alternatives : route list }
-type failure = Route_query.failure = No_route | Data_unavailable
+type failure = No_route | Outside_map | Data_unavailable
 
 type t = {
   container : Dom_html.divElement Js.t;
@@ -313,13 +313,15 @@ let find routing ~metric ~origin ~destination =
   in
   Route_query.find routing ~metric ~origin:(to_frame frame origin)
     ~destination:(to_frame frame destination)
-  |> Promise.map
-       (Result.map (fun { Route_query.route = best; alternatives } ->
-            { route = route best; alternatives = List.map route alternatives }))
+  |> Promise.map (function
+    | Ok { Route_query.route = best; alternatives } ->
+        Ok { route = route best; alternatives = List.map route alternatives }
+    | Error Route_query.No_route -> Error No_route
+    | Error Data_unavailable -> Error Data_unavailable)
 
 let itinerary t profile ~origin ~destination =
   if not (on_map t origin && on_map t destination) then
-    Promise.resolve (Error Data_unavailable)
+    Promise.resolve (Error Outside_map)
   else
     routing t
     |> Promise.then_ (fun routing ->

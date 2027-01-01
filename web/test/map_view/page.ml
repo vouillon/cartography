@@ -109,6 +109,7 @@ let interface map =
               (Printf.sprintf "%.0f s %.0f m, %d others" route.duration
                  route.length (List.length alternatives))
         | Error Map_view.No_route -> Js.string "no route"
+        | Error Outside_map -> Js.string "outside"
         | Error Data_unavailable -> Js.string "unavailable")
 
     method show = Map_view.show_routes map !paths
