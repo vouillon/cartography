@@ -6,12 +6,19 @@ let error msg =
 
 let reject msg = Promise.reject (error msg)
 
-let buffer url =
+let fetch url =
   Fetch.fetch (Js.string url)
   |> Promise.then_ (fun (r : Fetch.response Js.t) ->
-      if not (Js.to_bool r##.ok) then
-        reject (Printf.sprintf "%s: HTTP %d" url r##.status)
-      else r##arrayBuffer)
+      if Js.to_bool r##.ok then Promise.resolve r
+      else reject (Printf.sprintf "%s: HTTP %d" url r##.status))
+
+let buffer url =
+  fetch url |> Promise.then_ (fun (r : Fetch.response Js.t) -> r##arrayBuffer)
+
+let text url =
+  fetch url
+  |> Promise.then_ (fun (r : Fetch.response Js.t) -> r##text)
+  |> Promise.map Js.to_string
 
 let both a b =
   Promise.all [ Promise.map ignore a; Promise.map ignore b ]

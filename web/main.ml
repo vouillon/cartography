@@ -5363,42 +5363,6 @@ let discard_prestarted_workers () =
   Option.iter Label_remote.discard_pre !label_worker;
   label_worker := None
 
-(* The drawings of the icons of a manifest that has them in a file of their own: blank
-   until then. Tried again when it fails. *)
-let load_icons app m ~url =
-  let file =
-    Filename.concat (Filename.dirname url) m.Map_manifest.extras.icons_file
-  in
-  let rec attempt delay =
-    Fetch.fetch (Js.string file)
-    |> Promise.then_ (fun (r : Fetch.response Js.t) ->
-        if Js.to_bool r##.ok then r##text
-        else
-          Promise.reject
-            (Promise.error_of_any (Js.Unsafe.inject (Js.string "HTTP error"))))
-    |> Promise.map (fun text ->
-        match
-          Option.iter
-            (fun ll -> Label_layer.set_icon_paths ll (Js.to_string text))
-            app.labels
-        with
-        | () ->
-            Offline.add_shell_urls
-              (Js.Unsafe.inject
-                 (Js.array [| Js.string (Store.absolute file) |]));
-            request app
-        | exception Container.Format_error e -> Gl.report e)
-    |> Promise.catch (fun _ ->
-        ignore
-          (window##setTimeout
-             (Js.wrap_callback (fun () ->
-                  attempt (Float.min 60000. (2. *. delay))))
-             (Js.float delay));
-        Promise.resolve ())
-    |> ignore
-  in
-  attempt 2000.
-
 (* The name on the site of a file that web/deploy.py names after its contents: it puts
    them at the head of this program's script. Its own name on a site not deployed. *)
 let deployed file =
@@ -5808,7 +5772,17 @@ let start_map hud url buf ~fetch_ms ~routing =
   | Some _, Some btn -> btn##.style##.display := Js.string ""
   | _ -> ());
   update_cta ();
-  if Map_manifest.has_icons_file m then load_icons a m ~url;
+  Map_icons.load m ~url
+  |> Promise.map
+       (Option.iter (fun icons ->
+            if Option.fold ~none:true ~some:(Map_icons.fill icons) labels then begin
+              Offline.add_shell_urls
+                (Js.Unsafe.inject
+                   (Js.array
+                      [| Js.string (Store.absolute icons.Map_icons.url) |]));
+              request a
+            end))
+  |> ignore;
   (* A new build of the app alone is no reason to wait for a slow network. *)
   (Notice.before_reload :=
      fun () -> save_resume a ~newest:(Offline.newer_map ()));
