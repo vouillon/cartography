@@ -20,6 +20,9 @@ let text url =
   |> Promise.then_ (fun (r : Fetch.response Js.t) -> r##text)
   |> Promise.map Js.to_string
 
+let reading f =
+  try f () with Map_format.Container.Format_error m | Failure m -> reject m
+
 let both a b =
   Promise.all [ Promise.map ignore a; Promise.map ignore b ]
   |> Promise.then_ (fun _ ->
