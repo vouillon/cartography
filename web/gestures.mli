@@ -46,10 +46,13 @@ type actions = {
 (** What the gestures ask for. *)
 
 val install :
+  ?turns:bool ->
   canvas:Dom_html.canvasElement Js.t ->
   cam:Camera.t ->
   motion:Motion.t ->
   t ->
   actions ->
   unit
-(** Listens to the canvas, for as long as the page. *)
+(** Listens to the canvas, for as long as the page. [turns] (default [true]):
+    whether the map can be turned and tilted. When it cannot, a press of the
+    right button only is a long press. *)

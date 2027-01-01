@@ -51,7 +51,7 @@ let north_snap = 7.
 (* A drag of the right button. *)
 let degrees_per_px = 0.5
 
-let install ~canvas ~(cam : Camera.t) ~motion g act =
+let install ?(turns = true) ~canvas ~(cam : Camera.t) ~motion g act =
   let pointers = Int_tbl.create 4 in
   let config = Motion.config motion in
   let dragging = ref None
@@ -117,7 +117,7 @@ let install ~canvas ~(cam : Camera.t) ~motion g act =
     | [ (x0, y0); (x1, y1) ] ->
         pinch_pan := (0., 0., 0.);
         pinch_centre := ((x0 +. x1) /. 2., (y0 +. y1) /. 2.);
-        if Float.abs (y1 -. y0) <. 0.5 *. Float.abs (x1 -. x0) then
+        if turns && Float.abs (y1 -. y0) <. 0.5 *. Float.abs (x1 -. x0) then
           tilting :=
             `Maybe
               ( (y0 +. y1) /. 2.,
@@ -132,7 +132,7 @@ let install ~canvas ~(cam : Camera.t) ~motion g act =
       and is_touch = String.equal ptype "touch" in
       let secondary = is_mouse && e##.button = 2 in
       if
-        is_mouse
+        turns && is_mouse
         && Int_tbl.length pointers = 0
         && (secondary || (e##.button = 0 && Js.to_bool e##.ctrlKey))
       then begin
@@ -352,7 +352,7 @@ let install ~canvas ~(cam : Camera.t) ~motion g act =
                     in
                     if dz <>. 0. then Camera.zoom_at cam (mx1, my1) dz;
                     (* And their angle turns, once clearly meant. *)
-                    if d0 >. 1. && d1 >. 1. then begin
+                    if turns && d0 >. 1. && d1 >. 1. then begin
                       let degrees y x = Float.atan2 y x *. 180. /. Float.pi in
                       let da =
                         Camera.difference
