@@ -5722,8 +5722,9 @@ let start_map hud url buf ~fetch_ms ~routing =
             Chunk_renderer.masks renderer
           in
           let make_store_port () = Option.bind !Offline.store Store.port in
-          Decode_worker.create ~count:1 ~make_store_port ~wasm_module ~buckets
-            ~dashed ~has_offset ~smoothing ()
+          Decode_worker.create ~count:1 ~make_store_port
+            ?tall_config:(Chunk_renderer.tall_config renderer)
+            ~wasm_module ~buckets ~dashed ~has_offset ~smoothing ()
       | _ -> None)
   in
   let afar_limit =

@@ -25,15 +25,33 @@ type t = {
           the true height of what is very high. *)
 }
 
-val sees : t -> low:float -> high:float -> (float * float) list -> bool
-(** Whether something may be on the screen of what stands on a part of the
-    ground, from its corners in the clip space of the view from above and its
-    heights, metres. *)
+type from_above = {
+  centre_x : float;
+  centre_y : float;  (** What is at the centre of the view. *)
+  scale : float;  (** Pixels per unit of these. *)
+  cos : float;
+  sin : float;  (** Of the bearing. *)
+  width : float;
+  height : float;  (** Of the view, pixels. *)
+  mutable min_w : float;  (** Set by {!sees}. *)
+}
+(** A view from above, where {!sees} looks for a place. Only floats: none is
+    boxed. *)
 
-val sees_min_w :
-  t -> low:float -> high:float -> (float * float) list -> float option
-(** Like {!sees}, returning the smallest positive clip [w] of the corners when
-    visible, or [None] when completely outside the frustum. *)
+val sees :
+  t ->
+  from_above ->
+  low:float ->
+  high:float ->
+  float ->
+  float ->
+  float ->
+  float ->
+  bool
+(** [sees t v ~low ~high x0 y0 x1 y1]: whether something may be on the screen of
+    what stands on this rectangle of the ground, from its heights, metres. Sets
+    [v.min_w] to the smallest positive clip [w] of the corners of the box (0
+    when there is none). *)
 
 val unit_ : int
 (** The texture unit of the heights; {!Terrain_view} uses the next twelve. *)

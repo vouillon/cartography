@@ -3707,15 +3707,21 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                      && y0 <=. cy +. fill_hh +. near
                    in
                    let range = ref (1., 0.) and min_w = ref 0. in
-                   let at x y =
-                     let x, y =
-                       Camera.turn cam ((x -. cx) *. ppu) ((y -. cy) *. ppu)
-                     in
-                     (2. *. x /. w, 2. *. y /. h)
+                   let from_above : Perspective.from_above =
+                     {
+                       centre_x = cx;
+                       centre_y = cy;
+                       scale = ppu;
+                       cos = cam.cos;
+                       sin = cam.sin;
+                       width = w;
+                       height = h;
+                       min_w = 0.;
+                     }
                    in
                    let on_screen () =
                      match (stage, ground) with
-                     | Raised p, Some ground -> (
+                     | Raised p, Some ground ->
                          (* The ground at a few places, and what it may do between
                             them, plus the tallest building of the chunk. Cached in
                             absolute metres per [ground_stamp]. *)
@@ -3753,19 +3759,12 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                            high_v +. more +. (r.max_height *. fst p.raise_)
                          in
                          range := (low, high);
-                         match
-                           Perspective.sees_min_w p ~low ~high
-                             [
-                               at r.x0 r.y0;
-                               at r.x1 r.y0;
-                               at r.x0 r.y1;
-                               at r.x1 r.y1;
-                             ]
-                         with
-                         | Some mw ->
-                             min_w := mw;
-                             true
-                         | None -> false)
+                         Perspective.sees p from_above ~low ~high r.x0 r.y0 r.x1
+                           r.y1
+                         && begin
+                           min_w := from_above.min_w;
+                           true
+                         end
                      | _ -> true
                    in
                    if not (near_view r.x0 r.y0 r.x1 r.y1 && on_screen ()) then
@@ -3777,13 +3776,8 @@ let draw_core ?labels ?relief ?sides ?fbo ?size ?(stage = All) ?ground
                        match stage with
                        | Raised p ->
                            let low, high = !range in
-                           Perspective.sees p ~low ~high
-                             [
-                               at g.min_x g.min_y;
-                               at g.max_x g.min_y;
-                               at g.min_x g.max_y;
-                               at g.max_x g.max_y;
-                             ]
+                           Perspective.sees p from_above ~low ~high g.min_x
+                             g.min_y g.max_x g.max_y
                        | _ -> true
                      in
                      match spans ~seen r.runs with

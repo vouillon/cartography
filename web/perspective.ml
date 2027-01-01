@@ -90,34 +90,44 @@ let glsl_loop =
 |}
   ^ glsl_footer
 
-(* Whether a box of the ground, by its corners in the clip space of the view from above and
-   its lowest and highest heights, has a part on the screen: not all beyond one side. *)
-let sees_min_w t ~low ~high corners =
+type from_above = {
+  centre_x : float;
+  centre_y : float;
+  scale : float;
+  cos : float;
+  sin : float;
+  width : float;
+  height : float;
+  mutable min_w : float;
+}
+
+(* Whether the eight corners are not all beyond one side of the screen. For each group of
+   buildings of each frame: one loop and no list, tuple or closure, as each would be
+   allocated, and their floats boxed. *)
+let sees (t : t) v ~low ~high x0 y0 x1 y1 =
   let m = t.matrix in
   let out = ref 31 and min_w = ref Float.infinity in
-  List.iter
-    (fun (x, y) ->
-      List.iter
-        (fun z ->
-          let at i =
-            (m.(i) *. x) +. (m.(4 + i) *. y) +. (m.(8 + i) *. z) +. m.(12 + i)
-          in
-          let cx = at 0 and cy = at 1 and w = at 3 in
-          if w >. 0. && w <. !min_w then min_w := w;
-          let side b v = if b then v else 0 in
-          out :=
-            !out
-            land (side (cx >. w) 1
-                 lor side (cx <. -.w) 2
-                 lor side (cy >. w) 4
-                 lor side (cy <. -.w) 8
-                 lor side (w <. 0.) 16))
-        [ low; high ])
-    corners;
-  if !out = 0 then Some (if !min_w <. Float.infinity then !min_w else 0.)
-  else None
-
-let sees t ~low ~high corners = Option.is_some (sees_min_w t ~low ~high corners)
+  for i = 0 to 7 do
+    let px = ((if i land 1 = 0 then x0 else x1) -. v.centre_x) *. v.scale
+    and py = ((if i land 2 = 0 then y0 else y1) -. v.centre_y) *. v.scale
+    and z = if i land 4 = 0 then low else high in
+    (* {!Camera.turn}, then to clip space. *)
+    let x = 2. *. ((px *. v.cos) -. (py *. v.sin)) /. v.width
+    and y = 2. *. ((px *. v.sin) +. (py *. v.cos)) /. v.height in
+    let cx = (m.(0) *. x) +. (m.(4) *. y) +. (m.(8) *. z) +. m.(12)
+    and cy = (m.(1) *. x) +. (m.(5) *. y) +. (m.(9) *. z) +. m.(13)
+    and w = (m.(3) *. x) +. (m.(7) *. y) +. (m.(11) *. z) +. m.(15) in
+    if w >. 0. && w <. !min_w then min_w := w;
+    out :=
+      !out
+      land ((if cx >. w then 1 else 0)
+           lor (if cx <. -.w then 2 else 0)
+           lor (if cy >. w then 4 else 0)
+           lor (if cy <. -.w then 8 else 0)
+           lor if w <. 0. then 16 else 0)
+  done;
+  v.min_w <- (if !min_w <. Float.infinity then !min_w else 0.);
+  !out = 0
 
 (* From the ground, as the screen when seen from above: CSS pixels to the right, up and
    above, from the centre. *)
