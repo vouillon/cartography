@@ -279,20 +279,16 @@ val set_icon_paths : t -> string -> unit
     @raise Map_format.Container.Format_error when they are not its icons. *)
 
 val set_remote :
-  t ->
-  Label_remote.t ->
-  source:(unit -> Chunk_loader.label_request) ->
-  on_fallback:(unit -> unit) ->
-  unit
-(** From now on the placements come from the worker: [source ()] gives the
-    loader's label chunks of the view and the state of their pages and of the
-    view's geometry; {!update} sends the chunks (once the pages of the view's
-    geometry are in: the map of the view before its labels) with the zoom, and
-    shows each result of the view's step as it shows its own placements (the
-    items, the atlas, the fades and the drawing are the same). If the worker
-    fails ({!Label_remote.failed}), {!update} places the labels on the page from
-    then on and calls [on_fallback] (the loader must fetch the label chunks
-    again: {!Chunk_loader.set_remote_labels} [false]). *)
+  t -> Label_remote.t -> Chunk_loader.t -> on_change:(unit -> unit) -> unit
+(** From now on the placements come from the worker, and the loader only gives
+    the label chunks of the view and the state of their pages and of the view's
+    geometry ({!Chunk_loader.set_remote_labels}); {!update} sends the chunks
+    (once the pages of the view's geometry are in: the map of the view before
+    its labels) with the zoom, and shows each result of the view's step as it
+    shows its own placements (the items, the atlas, the fades and the drawing
+    are the same). If the worker fails ({!Label_remote.failed}), {!update}
+    places the labels on the page from then on, the loader fetches the label
+    chunks again, and [on_change] is called. *)
 
 val labels_known : t -> (int * Map_format.Map_labels.t) list option -> bool
 (** Contour labels may be admitted (after the other labels): the label chunks

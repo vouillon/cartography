@@ -465,9 +465,8 @@ type t = {
 
 and remote = {
   r : Label_remote.t;
-  source : unit -> Chunk_loader.label_request;
-      (** The loader's label chunks of the view, and the state of its pages. *)
-  on_fallback : unit -> unit;  (** The loader fetches the label chunks again. *)
+  loader : Chunk_loader.t;  (** Of the label chunks of the view. *)
+  on_change : unit -> unit;  (** When the page takes over. *)
 }
 
 let now () = Js.to_float Performance.performance##now
@@ -1814,7 +1813,7 @@ let update_remote t rm (cam : Camera.t) =
   let r = rm.r in
   let t_start = now () in
   if Text_atlas.set_dpr t.atlas cam.dpr then drop_placed t;
-  let q : Chunk_loader.label_request = rm.source () in
+  let q = Chunk_loader.label_request rm.loader in
   let key, pages_ok =
     if q.view_requested then (q.key, q.pages_ok) else (t.remote_key, false)
   in
@@ -1986,7 +1985,8 @@ let fall_back t rm reason =
   t.fallback <- Some reason;
   t.shown <- None;
   t.pending <- true;
-  rm.on_fallback ()
+  Chunk_loader.set_remote_labels rm.loader false;
+  rm.on_change ()
 
 let update t (cam : Camera.t) set =
   t.f_place <- 0.;
@@ -3138,8 +3138,9 @@ let note_contour_ms t dt =
 (* With the worker, it draws the atlas's images too (Text_atlas.set_drawer): measured
    (December 16, 2026, Paris and Luxembourg zooms at a pixel ratio of 2.625), drawing
    the texts was nearly all the page's time on labels in the frames over budget. *)
-let set_remote t r ~source ~on_fallback =
-  t.remote <- Some { r; source; on_fallback };
+let set_remote t r loader ~on_change =
+  Chunk_loader.set_remote_labels loader true;
+  t.remote <- Some { r; loader; on_change };
   t.worker <- Some r;
   Label_remote.set_on_trees r (set_trees t);
   Label_remote.set_theme r t.theme;

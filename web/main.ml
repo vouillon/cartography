@@ -5581,7 +5581,6 @@ let start_map hud url buf ~fetch_ms ~routing =
       Option.iter Label_remote.discard_pre !label_worker;
       label_worker := None
   | _, Some ll ->
-      Chunk_loader.set_remote_labels loader true;
       let r =
         Label_remote.create ?pre:!label_worker ~manifest:buf m ~data_url
           ?store:!Offline.store ~js:worker_js ~fail:(param "labelworkerfail")
@@ -5598,11 +5597,7 @@ let start_map hud url buf ~fetch_ms ~routing =
         (match param "labelworkerdraw" with Some "0" -> false | _ -> true);
       Label_layer.set_remote_pre ll
         (match param "labelworkerpre" with Some "0" -> false | _ -> true);
-      Label_layer.set_remote ll r
-        ~source:(fun () -> Chunk_loader.label_request loader)
-        ~on_fallback:(fun () ->
-          Chunk_loader.set_remote_labels loader false;
-          on_change ()));
+      Label_layer.set_remote ll r loader ~on_change);
   let info =
     Printf.sprintf
       "%s: %.0f kB manifest, %d chunks (%.1f MB) · fetch %.0f ms · read %.1f ms\n\
