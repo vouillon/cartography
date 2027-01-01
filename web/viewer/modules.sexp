@@ -1,0 +1,26 @@
+; The viewer: its programs, and the modules of its page. The others are for the engine.
+("main"
+ label_worker
+ patch_worker
+ back
+ bench
+ build_info
+ drawer
+ elevation_profile
+ favourites
+ hud
+ location
+ marks
+ menu
+ notice
+ offline
+ patches
+ place_search
+ region_overlay
+ route_ui
+ sheet
+ sidecar
+ tr
+ trace_store
+ track
+ transit_layer)

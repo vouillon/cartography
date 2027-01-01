@@ -3926,9 +3926,10 @@ node's only heavy child, and `cch` runs under the shell's limits. Both honour
 
 ## The map in an application
 
-The library `cartography` has the modules of the viewer. `Map_view` is the map alone, flat and
-north up: the application has the panels and the buttons, and says what to show
-(`map_view.mli`). `web/test/map_view/page.ml` is a whole page with it.
+The library `cartography` has one module, `Map_view`: the map alone, flat and north up. The
+application has the panels and the buttons, and says what to show (`map_view.mli`).
+`web/test/map_view/page.ml` is a whole page with it. What draws the map is in
+`cartography.engine`, whose modules may change at any time.
 
 ```ocaml
 open Js_of_ocaml
