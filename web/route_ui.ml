@@ -25,7 +25,6 @@ let max_stops = 10
 (* The alternatives: a grey that no road has, readable on the light and dark maps. *)
 let alternative_inline = colour 150 156 168
 let alternative_casing = colour 84 90 104
-let max_alternatives = 2
 
 (* They are looked for once the route has not changed for this long: not at each move
    of a marker. *)
@@ -33,12 +32,6 @@ let search_delay_ms = 300.
 
 (* While the origin follows the user, who may just be moving slowly. *)
 let follow_delay_ms = 10_000.
-
-(* The search runs on the main thread. By bicycle or on foot, it holds it for up to 70 ms
-   at this length around Paris, 200 at 130 km; by car, up to 50 for any length in
-   France: there are far fewer roads. *)
-let max_search_m profile =
-  if String.equal profile "car" then infinity else 50_000.
 
 (* A point asked for. Replaced, never changed: legs and the runtime's slots refer to it
    by identity. *)
@@ -125,7 +118,8 @@ let create ?(dx = 0.) ?(dy = 0.) ?(slopes = true) ?(prefetch = false)
      texture grows with the routes (Overlay.set_points): the bound on a route's points,
      all of the pack's shape points, is too large a texture for a country. *)
   let alternative_layers =
-    Array.init max_alternatives (fun _ -> Overlay.layer overlays ~capacity:1)
+    Array.init Route_query.max_alternatives (fun _ ->
+        Overlay.layer overlays ~capacity:1)
   in
   let route_layer =
     Overlay.layer overlays
@@ -549,7 +543,8 @@ let search t gen (best : leg) =
   let step () =
     let st, n =
       timed (fun () ->
-          Routing.alternatives r ~metric:t.profile ~max:max_alternatives)
+          Routing.alternatives r ~metric:t.profile
+            ~max:Route_query.max_alternatives)
     in
     if st = 2 then `Fetch (Routing.needed r)
     else begin
@@ -582,8 +577,7 @@ let search_later t ~delay_ms =
   | Some [ best ]
     when t.status = 0
          && best.length_dm /. 10.
-            <=. max_search_m
-                  (String.lowercase_ascii (profile_names t).(t.profile)) ->
+            <=. Route_query.max_search_m t.routing ~metric:t.profile ->
       ignore
         (Dom_html.window##setTimeout
            (Js.wrap_callback (fun () -> if gen = t.gen then search t gen best))

@@ -65,6 +65,7 @@ type t = {
     (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Array1.t;
   mutable views : int;
   customized : bool array;
+  mutable snaps : int;
 }
 
 let num x = Js.Unsafe.inject (Js.number_of_float x)
@@ -163,6 +164,7 @@ let open_ exports (pack : Typed_array.arrayBuffer Js.t) =
       cells = None;
       handle;
       closed = false;
+      snaps = 0;
       buffer = memory exports;
       out = dummy;
       poly = new%js Typed_array.float32Array 0;
@@ -252,6 +254,7 @@ let open_cells ?store exports (manifest : Typed_array.arrayBuffer Js.t) ~url =
           };
       handle;
       closed = false;
+      snaps = 0;
       buffer = memory exports;
       out = Bigarray.Array1.create Bigarray.float64 Bigarray.c_layout 0;
       poly = new%js Typed_array.float32Array 0;
@@ -1034,6 +1037,7 @@ let customize t k =
           (Printf.sprintf "routing: customisation of metric %d failed (%d)" k s)
 
 let snap t ~slot ~metric ~x ~y ~max_dist =
+  t.snaps <- t.snaps + 1;
   status t "rt_snap"
     [| num t.handle; int slot; int metric; num x; num y; num max_dist |]
 
@@ -1051,6 +1055,7 @@ let alternatives t ~metric ~max =
   let s = status t "rt_alternatives" [| num t.handle; int metric; int max |] in
   (s, if s = 0 then int_of_float t.out.{out_alternatives} else 0)
 
+let snaps t = t.snaps
 let alternative t i = status t "rt_alternative" [| num t.handle; int i |]
 let record t i = t.out.{i}
 let cost t = t.out.{out_cost}

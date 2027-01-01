@@ -142,6 +142,10 @@ val is_customized : t -> int -> bool
 val snap :
   t -> slot:int -> metric:int -> x:float -> y:float -> max_dist:float -> int
 
+val snaps : t -> int
+(** How many times {!snap} was called: the points and the route of a request are
+    still those of the runtime if no other has snapped since. *)
+
 val route : ?cost_only:bool -> t -> metric:int -> int
 
 val alternatives : t -> metric:int -> max:int -> int * int
