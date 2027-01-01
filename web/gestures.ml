@@ -216,7 +216,8 @@ let install ?(turns = true) ~canvas ~(cam : Camera.t) ~motion g act =
         Int_tbl.replace pointers e##.pointerId p;
         g.gesturing <- Int_tbl.length pointers > 0 && not !holds_handle;
         restart (time e);
-        Js._false
+        (* WebKit gives no click for a finger whose press is cancelled. *)
+        Js.bool is_touch
       end);
   on Dom_html.Event.pointermove (fun e ->
       (if !long_pressed && Int_tbl.mem pointers e##.pointerId then
