@@ -3924,6 +3924,36 @@ files, so the node driver never starts the native router itself: the browser sta
 node's only heavy child, and `cch` runs under the shell's limits. Both honour
 `CARGO_TARGET_DIR` to find `cch`.
 
+## The map in an application
+
+The library `cartography` has the modules of the viewer. `Map_view` is the map alone, flat and
+north up: the application has the panels and the buttons, and says what to show
+(`map_view.mli`). `web/test/map_view/page.ml` is a whole page with it.
+
+```ocaml
+open Js_of_ocaml
+open Cartography
+
+let () =
+  Map_view.create ~data:"data/monaco.map" ~assets:"map" ~theme:Light
+    ~insets:{ top = 0.; right = 0.; bottom = 0.; left = 0. }
+    ~centre:{ lon = 7.4275; lat = 43.7392 }
+    ~zoom:15.5 container
+  |> Promise.map (fun map ->
+      Map_view.on_tap map (function
+        | Place { name; _ } -> show_place name
+        | Alternative _ | Ground _ -> ()))
+  |> Promise.catch (fun error ->
+      Console.console##error (Promise.error_to_any error);
+      Promise.resolve ())
+  |> ignore
+```
+
+`data` is a chunked map, with its cell pack (`.rcells`, `.rcellsidx`, `.rchunks`) next to it for
+the itineraries, on a server with range requests. `assets` is a directory of the server of the
+page, with the files that the package installs in `share/cartography`. To build the package, Rust
+needs the target of the browser: `rustup target add wasm32-unknown-unknown`.
+
 ## Tests
 
 ```sh
@@ -3935,6 +3965,7 @@ web/test/screenshots.sh                          # regenerates web/screenshots/
 web/test/route.sh                                # routing in both builds against native
 SHOTS=1 web/test/route.sh                        # also writes web/screenshots/*-route*.png
 MAP=pack web/test/route.sh                       # the same on the M6a packs
+web/test/map_view.sh                             # the map of an application (Map_view)
 (cd routing-rs && cargo test --offline)          # runtime against Dijkstra, brute force
 python3 web/test/deploy_map_test.py              # publishing and cleanup, on a bucket in memory
 node routing-rs/cch/wasm-smoke.mjs web/data/routing.wasm web/data/monaco.routing \
